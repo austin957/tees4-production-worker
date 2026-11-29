@@ -1,0 +1,173 @@
+import { link, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { artworkOutputRoot, artworkSnapshotDigest, checkArtworkDirectory, checkArtworkFile, latestArtworkScan,
+  managedArtworkCurrent, managedArtworkManifest } from './artwork-evidence-storage.js';
+import { integer, requiredText } from './config.js';
+import { googleDriveArtwork } from './google-drive-artwork.js';
+import { readApprovedMockupifyConfig } from './mockupify-preparation.js';
+import { mockupifyDigest } from './mockupify-writer-model.js';
+import { asWorkerError, WorkerError } from './model.js';
+import { readArtworkConfig } from './production-artwork-config.js';
+import { discoverProductionArtwork } from './production-artwork.js';
+import type { ArtworkAssignment } from './production-artwork.js';
+import { maxDiscoveryAgeMs } from './production-preparation.js';
+import { readPreparationEvidence } from './production-preparation-input.js';
+import type { ProductionQueue } from './production-queue.js';
+
+type Snapshot = ReturnType<ProductionQueue['snapshot']>;
+type Report = {
+  schemaVersion: 1;
+  snapshot: string;
+  verifiedAt: string;
+  status: 'complete' | 'failed';
+  manifestPath: string | null;
+  manifestDigest?: string;
+  skippedAssignments: number;
+  assignments: ArtworkAssignment[];
+  error?: string;
+};
+
+function summarize(report: Report, current: boolean, limit?: number) {
+  const items = report.assignments;
+  const has = (item: ArtworkAssignment, ...issues: string[]) => issues.some(issue => item.issues.includes(issue));
+  const count = (predicate: (item: ArtworkAssignment) => boolean) => items.filter(predicate).length;
+  return {
+    mode: 'read_only', executionAuthorized: false, status: !current ? 'stale' : report.status, verifiedAt: report.verifiedAt,
+    manifestPath: current && report.status === 'complete' ? report.manifestPath : null,
+    totals: {
+      assignments: items.length, skippedAssignments: report.skippedAssignments,
+      verifiedArtwork: count(item => item.state === 'VERIFIED_ARTWORK'),
+      possibleMatchesRequiringReview: count(item => item.state !== 'VERIFIED_ARTWORK' &&
+        item.originalCandidates.length + item.productionCandidates.length > 0),
+      missingArtwork: count(item => has(item, 'MISSING_ORIGINAL_ARTWORK', 'MISSING_PRODUCTION_ARTWORK')),
+      conflictingRevisions: count(item => item.state === 'CONFLICTING_REVISION'),
+      missingAttribution: count(item => has(item, 'MISSING_DESIGNER_ATTRIBUTION')),
+      conflictingAttribution: count(item => item.state === 'CONFLICTING_ATTRIBUTION'),
+      missingProductionVariations: count(item => has(item, 'MISSING_PRODUCTION_ARTWORK', 'MISSING_GARMENT_VARIATION')),
+      missingSupplierColorMappings: count(item => has(item, 'MISSING_SUPPLIER_COLOR_MAPPING')),
+      draftManifestAssignments: count(item => item.manifestIncluded),
+    },
+    ...(report.error ? { error: report.error } : {}),
+    ...(limit === undefined ? {} : { details: items.slice(0, limit), truncated: items.length > limit }),
+  };
+}
+
+const emptyStatus = (status: 'no_scan' | 'interrupted') => ({ mode: 'read_only', executionAuthorized: false, status, manifestPath: null });
+
+async function status(root: string, snapshot: Snapshot, now: number, limit?: number) {
+  const latest = latestArtworkScan(root);
+  if (!latest) return emptyStatus('no_scan');
+  const path = join(latest, 'report.json');
+  if (!checkArtworkFile(path)) return emptyStatus('interrupted');
+  try {
+    const report = JSON.parse(await readFile(path, 'utf8')) as Report;
+    if (report.schemaVersion !== 1 || !Array.isArray(report.assignments) || !['complete', 'failed'].includes(report.status)) {
+      throw new WorkerError('ARTWORK_REPORT_INVALID', 'The saved artwork report is invalid.');
+    }
+    const age = typeof snapshot.scan?.finishedAt === 'number' ? now - snapshot.scan.finishedAt : Infinity;
+    const current = report.snapshot === artworkSnapshotDigest(snapshot) && age >= 0 && age < maxDiscoveryAgeMs && (report.status === 'failed' ||
+      typeof report.manifestDigest === 'string' && managedArtworkCurrent(join(latest, managedArtworkManifest),
+        report.manifestDigest, report.snapshot));
+    return { ...summarize({ ...report, manifestPath: join(latest, managedArtworkManifest) }, current, limit), reportPath: path };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return emptyStatus('interrupted');
+    throw error;
+  }
+}
+
+async function createScanDirectory(root: string, now: number) {
+  const started = String(now).padStart(13, '0');
+  for (let sequence = 0; sequence <= 999_999; sequence++) {
+    const directory = join(root, `scan-${started}-${String(sequence).padStart(6, '0')}`);
+    try {
+      await mkdir(directory, { mode: 0o700 });
+      return directory;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+  }
+  throw new WorkerError('ARTWORK_OUTPUT_DIRECTORY', 'Could not allocate a dedicated artwork scan directory.');
+}
+
+async function publishReport(path: string, value: unknown) {
+  const temporary = path + '.tmp';
+  await writeFile(temporary, JSON.stringify(value, null, 2), { flag: 'wx', mode: 0o600 });
+  // Link atomically without replacing an existing report.
+  await link(temporary, path);
+  await unlink(temporary);
+}
+
+export async function runArtworkCommand(command: 'production-artwork-discover' | 'production-artwork-status',
+  values: Record<string, unknown>, env: NodeJS.ProcessEnv, queue: ProductionQueue | undefined, clock: () => number, createDrive = googleDriveArtwork) {
+  const databases = [env.TEES4_PRODUCTION_QUEUE_DATABASE, env.TEES4_DATABASE ?? '.tees4/worker.sqlite']
+    .flatMap(path => path ? [path, ...['-wal', '-shm', '-journal'].map(suffix => path + suffix)] : []);
+  const backups: unknown = env.TEES4_PRODUCTION_ARTWORK_BACKUP_DIRECTORIES === undefined ? [] :
+    JSON.parse(env.TEES4_PRODUCTION_ARTWORK_BACKUP_DIRECTORIES);
+  if (!Array.isArray(backups) || !backups.every(path => typeof path === 'string' && path.trim())) {
+    throw new WorkerError('ARTWORK_BACKUP_DIRECTORIES', 'Configure backup locations as a JSON array of local directory paths.');
+  }
+  const output = artworkOutputRoot(requiredText(values.output ?? env.TEES4_PRODUCTION_ARTWORK_OUTPUT_DIRECTORY,
+    'TEES4_PRODUCTION_ARTWORK_OUTPUT_DIRECTORY or --output'), [...databases, ...backups]);
+  const limit = values.limit === undefined ? undefined : integer(
+    typeof values.limit === 'string' && /^\d+$/.test(values.limit) ? Number(values.limit) : NaN, 'Artwork detail limit', 1, 50);
+  const snapshot = queue?.snapshot() ?? { scan: null, items: [], coverage: null, pending: [] };
+  if (command === 'production-artwork-status') return status(output, snapshot, clock(), limit);
+  if (!queue || !snapshot.scan) throw new WorkerError('ARTWORK_QUEUE_REQUIRED', 'Run production discovery before artwork discovery.');
+
+  const config = readArtworkConfig(requiredText(values.config ?? env.TEES4_PRODUCTION_ARTWORK_CONFIG,
+    'TEES4_PRODUCTION_ARTWORK_CONFIG or --config'));
+  const phaseCInputs = readPreparationEvidence(values.evidence === undefined ? env.TEES4_PRODUCTION_PREPARATION_EVIDENCE :
+    requiredText(values.evidence, 'Phase C preparation evidence path'));
+  const approvedGarments = new Set(readApprovedMockupifyConfig().config.mappings.map(mapping => mapping.garment));
+  const sources = queue.readSourceObservations(snapshot.items.flatMap(item => item.source ? [item.source.digest] : []));
+  for (const source of snapshot.pending) sources.set(source.digest, source.rows);
+  const rootIdentity = checkArtworkDirectory(output, true);
+  const directory = await createScanDirectory(output, clock());
+  const scanIdentity = checkArtworkDirectory(directory);
+  const assertLocation = () => {
+    if (checkArtworkDirectory(output) !== rootIdentity || checkArtworkDirectory(directory) !== scanIdentity) {
+      throw new WorkerError('ARTWORK_OUTPUT_DIRECTORY', 'The artwork evidence directory changed during discovery.');
+    }
+  };
+  const reportPath = join(directory, 'report.json');
+  const fileOptions = { mode: 0o600, flag: 'wx' };
+  const staged = new Map<string, string>();
+  const snapshotId = artworkSnapshotDigest(snapshot);
+  let report: Report;
+  let candidates: Awaited<ReturnType<typeof discoverProductionArtwork>>['candidates'];
+  try {
+    const result = await discoverProductionArtwork({
+      snapshot, sources, config, phaseCInputs, approvedGarments, clock,
+      drive: createDrive(config.folders),
+      async stage(digest, bytes) {
+        const saved = staged.get(digest);
+        if (saved) return saved;
+        const name = `${digest}.png`;
+        assertLocation();
+        await writeFile(join(directory, name), bytes, fileOptions);
+        staged.set(digest, name);
+        return name;
+      },
+    });
+    if (artworkSnapshotDigest(queue.snapshot()) !== snapshotId) {
+      throw new WorkerError('ARTWORK_QUEUE_CHANGED', 'The production queue changed during artwork discovery.');
+    }
+    assertLocation();
+    const manifestPath = join(directory, managedArtworkManifest);
+    const manifest = { ...result.manifest, driveArtwork: { snapshot: snapshotId } };
+    await writeFile(manifestPath, JSON.stringify(manifest, null, 2), fileOptions);
+    candidates = result.candidates;
+    report = { schemaVersion: 1, snapshot: snapshotId, verifiedAt: new Date(clock()).toISOString(), status: 'complete', manifestPath, manifestDigest: mockupifyDigest(manifest),
+      skippedAssignments: result.skippedAssignments, assignments: result.assignments };
+  } catch (error) {
+    report = { schemaVersion: 1, snapshot: snapshotId, verifiedAt: new Date(clock()).toISOString(), status: 'failed', manifestPath: null,
+      skippedAssignments: 0, assignments: [], error: asWorkerError(error).code };
+    assertLocation();
+    await publishReport(reportPath, report);
+    throw error;
+  }
+  assertLocation();
+  await publishReport(reportPath, { ...report, candidates });
+  const current = managedArtworkCurrent(report.manifestPath!, report.manifestDigest!, artworkSnapshotDigest(queue.snapshot()));
+  return { ...summarize(report, current, limit), reportPath };
+}

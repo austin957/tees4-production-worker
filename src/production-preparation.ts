@@ -1,4 +1,5 @@
 import { statSync } from 'node:fs';
+import { artworkSnapshotDigest } from './artwork-evidence-storage.js';
 import { integer, requiredText } from './config.js';
 import { mockupifyCorrelation, parseMockupifyPreparationInput, prepareMockupifyExport } from './mockupify-preparation.js';
 import type { readApprovedMockupifyConfig } from './mockupify-preparation.js';
@@ -10,7 +11,7 @@ import { emptyCoverage, observeCatalog } from './production-catalog.js';
 import { pendingProductionItems } from './production-discovery.js';
 import type { ProductionItem } from './production-discovery.js';
 import { indexProductionSources } from './production-matching.js';
-import { verifyPreparationArtwork } from './production-preparation-input.js';
+import { currentDrivePreparation, verifyPreparationArtwork } from './production-preparation-input.js';
 import type { PreparationEvidence } from './production-preparation-input.js';
 import type { ProductionQueue } from './production-queue.js';
 import type { ProductionRegistry } from './production-registry.js';
@@ -94,6 +95,9 @@ function eligibility(item: ProductionItem, snapshot: Snapshot, registry: Product
     return finding('BLOCKED_BY_SOURCE_EVIDENCE', 'PREPARATION_SOURCE_UNVERIFIED');
   }
   if (item.state === 'MANUAL_REVIEW') return finding('BLOCKED_BY_SOURCE_EVIDENCE', 'PREPARATION_SOURCE_UNVERIFIED');
+  if (input?.driveArtwork && !currentDrivePreparation(input, artworkSnapshotDigest(snapshot))) {
+    return finding('BLOCKED_BY_SOURCE_EVIDENCE', 'PREPARATION_DRIVE_EVIDENCE_STALE');
+  }
   if (!input?.artwork || input.artworkSku !== item.artworkSku || !fileExists(input.artwork.originalPath) ||
       !fileExists(input.artwork.preparedPath)) return finding('MISSING_ARTWORK', 'PREPARATION_ARTWORK_REQUIRED');
   if (source && !approved.config.mappings.some(mapping => mapping.garment === source.garment)) {
@@ -213,13 +217,20 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
     return blocked('PREPARATION_CATALOG_VARIANTS', 'Review the exact price and available sizes for each approved Mockupify color.');
   }
 
-  // A catalog scan can take long enough for the local files to be replaced.
+  // A catalog scan can take long enough for a newer Drive scan or replacement file to appear.
+  const assertDriveEvidence = (current: Snapshot) => {
+    if (input.driveArtwork && !currentDrivePreparation(input, artworkSnapshotDigest(current))) {
+      return blocked('PREPARATION_DRIVE_EVIDENCE_STALE', 'Use the current completed Drive artwork scan and its staged files.');
+    }
+  };
+  assertDriveEvidence(evidence.readQueue());
   await verifyPreparationArtwork(art);
   verifiedSource(await evidence.readSource(), item, input);
   if (mockupifyDigest(registry) !== mockupifyDigest(evidence.readRegistry())) {
     return blocked('PREPARATION_REGISTRY_CHANGED', 'Execution evidence changed during preparation. Review the journals and run again.');
   }
   const current = evidence.readQueue();
+  assertDriveEvidence(current);
   const queueIssue = discoveryIssue(current, clock());
   if (queueIssue) return blocked(queueIssue, 'A current complete production discovery scan is required.');
   if (current.scan?.run !== snapshot.scan.run || current.scan?.shopId !== snapshot.scan.shopId ||
@@ -229,7 +240,7 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
 
   const plan = {
     schemaVersion: 1, mode: 'read_only', executionAuthorized: false, source: row, sourceReference: item.source!.reference,
-    sourceDigest: item.source!.digest, artwork: { ...parsed.png, bytes: png.length, designerAttribution: input.designerAttribution },
+    sourceDigest: item.source!.digest, ...(input.driveArtwork ? { driveProvenance: input.driveArtwork.provenance } : {}), artwork: { ...parsed.png, bytes: png.length, designerAttribution: input.designerAttribution },
     mappings: { revision: evidence.approved.revision, fingerprint: evidence.approved.approval.fingerprint,
       template: { id: template.id, title: template.title, type: template.type } },
     colors: parsed.colors.map((color, index) => ({ ...color, sizes: selections[index]!.sizes, price: selections[index]!.price })),

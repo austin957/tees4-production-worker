@@ -3,6 +3,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { integer, requiredText, settings } from './config.js';
 import { readMasterInputSupervisedRows } from './google-sheets.js';
 import { WorkerError } from './model.js';
+import { runArtworkCommand } from './production-artwork-cli.js';
 import { readApprovedMockupifyConfig } from './mockupify-preparation.js';
 import { mockupifyReadOnly } from './mockupify-readonly.js';
 import { discoverProduction, pendingProductionItems } from './production-discovery.js';
@@ -24,6 +25,8 @@ export const productionCommands = {
   },
   'production-next': {},
   'production-prepare': { 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, evidence: { type: 'string' } },
+  'production-artwork-discover': { config: { type: 'string' }, evidence: { type: 'string' }, output: { type: 'string' }, limit: { type: 'string' } },
+  'production-artwork-status': { output: { type: 'string' }, limit: { type: 'string' } },
   'production-preparation-status': { evidence: { type: 'string' }, limit: { type: 'string' } },
 } as const;
 
@@ -175,6 +178,9 @@ export async function runProductionCommand(command: string, positionals: string[
   if (!discover) {
     const queue = queueIdentity ? new ProductionQueue(path, true) : undefined;
     try {
+      if (command === 'production-artwork-discover' || command === 'production-artwork-status') {
+        return await runArtworkCommand(command, values, env, queue, clock);
+      }
       const snapshot = queue?.snapshot() ?? { scan: null, items: [], coverage: null, pending: [] };
       if (prepare || command === 'production-preparation-status') {
         const evidencePath = values.evidence === undefined ? env.TEES4_PRODUCTION_PREPARATION_EVIDENCE :

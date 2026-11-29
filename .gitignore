@@ -180,3 +180,8 @@ application_default_credentials.json
 *hextom*hold*.json
 *hextom*attest*.json
 *recovery-attestation*.json
+
+# Phase D local artwork configuration and generated scan evidence
+artwork-config.json
+phase-c-evidence.json
+scan-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]/

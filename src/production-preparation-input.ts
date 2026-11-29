@@ -1,11 +1,14 @@
 import { createHash } from 'node:crypto';
 import { open } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
+import { checkArtworkFile, managedArtworkCurrent, managedArtworkManifest } from './artwork-evidence-storage.js';
 import { object, onlyKeys, readJson, requiredText } from './config.js';
 import { assertMockupifyPng, readMockupifyPng } from './mockupify-preparation.js';
+import { mockupifyDigest } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
 
 export interface PreparationEvidence {
+  driveArtwork?: { manifestPath: string; manifestDigest: string; snapshot: string; provenance: Record<string, unknown> };
   artworkSku: string;
   sheetArtworkName: string;
   designerAttribution: string;
@@ -25,14 +28,25 @@ export function readPreparationEvidence(path: string | undefined): Map<string, P
   if (path === undefined) return result;
   const file = resolve(requiredText(path, 'Preparation evidence path'));
   const manifest = object(readJson(file, 'production preparation evidence'), 'Production preparation evidence');
-  onlyKeys(manifest, ['schemaVersion', 'assignments'], 'Production preparation evidence');
+  onlyKeys(manifest, ['schemaVersion', 'assignments', 'driveArtwork'], 'Production preparation evidence');
   if (manifest.schemaVersion !== 1 || !Array.isArray(manifest.assignments)) {
     throw new WorkerError('PREPARATION_EVIDENCE_SCHEMA', 'Use version 1 of the production preparation evidence manifest.');
+  }
+  let managed: Omit<NonNullable<PreparationEvidence['driveArtwork']>, 'provenance'> | undefined;
+  if (manifest.driveArtwork !== undefined || basename(file) === managedArtworkManifest) {
+    const marker = object(manifest.driveArtwork, 'Managed Drive evidence manifest');
+    onlyKeys(marker, ['snapshot'], 'Managed Drive evidence manifest');
+    const snapshot = requiredText(marker.snapshot, 'Drive evidence queue snapshot');
+    const manifestDigest = mockupifyDigest(manifest);
+    if (!managedArtworkCurrent(file, manifestDigest, snapshot)) {
+      throw new WorkerError('PREPARATION_DRIVE_EVIDENCE_STALE', 'Use the current completed Drive artwork report and its verified draft manifest.');
+    }
+    managed = { manifestPath: file, manifestDigest, snapshot };
   }
   for (const value of manifest.assignments) {
     const row = object(value, 'Preparation assignment');
     onlyKeys(row, ['productSku', 'artworkSku', 'sheetArtworkName', 'designerAttribution', 'artwork',
-      'supplierColors', 'expectedShopifyTitle'], 'Preparation assignment');
+      'supplierColors', 'expectedShopifyTitle', ...(managed ? ['driveProvenance'] : [])], 'Preparation assignment');
     const productSku = requiredText(row.productSku, 'Product SKU');
     if (result.has(productSku)) throw new WorkerError('PREPARATION_EVIDENCE_DUPLICATE', 'The manifest repeats a Product SKU.');
     const art = row.artwork == null ? null : object(row.artwork, 'Artwork files');
@@ -42,7 +56,13 @@ export function readPreparationEvidence(path: string | undefined): Map<string, P
     if (row.supplierColors !== undefined && !Array.isArray(row.supplierColors)) {
       throw new WorkerError('PREPARATION_COLOR_EVIDENCE', 'Supply supplier colors as an array in source order.');
     }
+    if (managed && (!art || !/^[a-f0-9]{64}$/u.test(String(art.originalSha256)) ||
+        !/^[a-f0-9]{64}$/u.test(String(art.preparedSha256)) || art.originalPath !== art.originalSha256 + '.png' ||
+        art.preparedPath !== art.preparedSha256 + '.png')) {
+      throw new WorkerError('PREPARATION_DRIVE_EVIDENCE_PATH', 'Use the original files staged inside the Drive artwork scan directory.');
+    }
     result.set(productSku, {
+      ...(managed ? { driveArtwork: { ...managed, provenance: object(row.driveProvenance, 'Drive artwork provenance') } } : {}),
       artworkSku: requiredText(row.artworkSku, 'Artwork SKU'),
       sheetArtworkName: requiredText(row.sheetArtworkName, 'Exact Master Input artwork name'),
       designerAttribution: requiredText(row.designerAttribution, 'Designer attribution'),
@@ -85,4 +105,11 @@ export async function verifyPreparationArtwork(artwork: NonNullable<PreparationE
     throw new WorkerError('PREPARATION_ORIGINAL_ARTWORK_MISMATCH', 'The original PNG differs from the recorded artwork digest.');
   }
   return png;
+}
+
+export function currentDrivePreparation(input: PreparationEvidence, snapshot: string) {
+  const managed = input.driveArtwork;
+  return !managed || (managed.snapshot === snapshot &&
+    managedArtworkCurrent(managed.manifestPath, managed.manifestDigest, managed.snapshot) &&
+    !!input.artwork && checkArtworkFile(input.artwork.originalPath) && checkArtworkFile(input.artwork.preparedPath));
 }

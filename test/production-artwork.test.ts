@@ -1,0 +1,397 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Readable } from 'node:stream';
+import test from 'node:test';
+import type { TestContext } from 'node:test';
+import { crc32, deflateSync } from 'node:zlib';
+import { artworkSnapshotDigest } from '../src/artwork-evidence-storage.js';
+import { inspectArtworkPng } from '../src/artwork-png.js';
+import { googleDriveArtwork } from '../src/google-drive-artwork.js';
+import type { DriveRead } from '../src/google-drive-artwork.js';
+import { mockupifyDigest } from '../src/mockupify-writer-model.js';
+import type { SupervisedSourceRow } from '../src/mockupify-writer-model.js';
+import { runArtworkCommand } from '../src/production-artwork-cli.js';
+import { artworkVariations, parseArtworkConfig } from '../src/production-artwork-config.js';
+import { discoverProductionArtwork } from '../src/production-artwork.js';
+import { emptyCoverage } from '../src/production-catalog.js';
+import type { ProductionItem } from '../src/production-discovery.js';
+import { currentDrivePreparation, readPreparationEvidence, verifyPreparationArtwork } from '../src/production-preparation-input.js';
+import type { PreparationEvidence } from '../src/production-preparation-input.js';
+import { ProductionQueue } from '../src/production-queue.js';
+import { masterInput } from '../src/sheets.js';
+
+const now = Date.parse('2026-01-02T18:00:00Z');
+const shop = 'gid://shopify/Shop/9';
+const artSku = '000123';
+const owner = 'fixture@example.invalid';
+const attribution = 'Designed by Fixture';
+const folderMime = 'application/vnd.google-apps.folder';
+const sha = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+
+function png(width = 3, height = 2) {
+  const chunk = (name: string, data: Buffer) => {
+    const type = Buffer.from(name);
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(data.length);
+    const crc = Buffer.alloc(4);
+    const body = Buffer.concat([type, data]);
+    crc.writeUInt32BE(crc32(body));
+    return Buffer.concat([length, body, crc]);
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width);
+  header.writeUInt32BE(height, 4);
+  header[8] = 8;
+  header[9] = 2;
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    chunk('IHDR', header), chunk('IDAT', deflateSync(Buffer.alloc((1 + width * 3) * height))), chunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+function asset(id: string, folderId: string, name = artSku + '.png', bytes = png(), extra = {}) {
+  return { bytes, raw: {
+    id, name, mimeType: 'image/png', parents: [folderId], trashed: false, size: String(bytes.length), version: '7',
+    headRevisionId: 'rev7', owners: [{ emailAddress: owner, displayName: 'Fixture' }],
+    capabilities: { canDownload: true }, properties: { artworkSku: artSku, designerAttribution: attribution }, ...extra,
+  } };
+}
+
+function pin(file: ReturnType<typeof asset>, folderId = file.raw.parents[0]!) {
+  return { artworkSku: artSku, folderId, fileId: file.raw.id, version: file.raw.version, revisionId: file.raw.headRevisionId,
+    sha256: sha(file.bytes), ownerEmail: owner as string | null, approvedBy: 'Fixture owner', evidence: 'Existing fixture source review' };
+}
+
+const folders = [{ id: 'originals', role: 'original' }, ...artworkVariations.map(variation => ({
+  id: variation.toLowerCase(), role: 'production', variation,
+}))];
+const garmentByVariation = { Adult: 'Adult Tank Top', Youth: 'Youth Shirt', Toddler: 'Fixture Toddler', Infant: 'Fixture Infant' };
+const baseConfig = {
+  schemaVersion: 1, folders,
+  garmentVariations: Object.fromEntries(artworkVariations.map(variation => [garmentByVariation[variation], variation])),
+  attributions: [{ artworkSku: artSku, value: attribution, evidence: 'Fixture attribution record' }],
+};
+
+function assignment(variation: typeof artworkVariations[number] = 'Adult', rowNumber = 9) {
+  const row: SupervisedSourceRow = {
+    sourceRow: rowNumber, sheetArtworkName: 'Fixture Artwork', title: 'Fixture title', description: attribution, vendor: 'Fixture',
+    tags: '', garment: garmentByVariation[variation], rawColors: '50', productSku: `${artSku}-${variation}`,
+    artworkSku: artSku, completion: null,
+  };
+  const digest = mockupifyDigest([masterInput, [row]]);
+  const item: ProductionItem = {
+    id: `work:${row.productSku}`, productSku: row.productSku, artworkSku: row.artworkSku,
+    source: { kind: 'live', digest, rowNumbers: [row.sourceRow], reference: `master-input:${digest}`, columnI: null },
+    bindingId: null, shopifyProductId: null, shopifyVariantIds: [], variants: [], observations: [], dispatches: [],
+    mockupifyCorrelationId: null, productEvidenceDigest: null, lastVerifiedAt: null, lastError: null,
+    requiredNextAction: 'Fixture', operatorApprovalRequired: true, state: 'AWAITING_EXPORT', issues: [],
+    exportAssessment: 'NO_MATCH_IN_COMPLETE_SCAN',
+  };
+  return { item, row, digest };
+}
+
+function fake(files: ReturnType<typeof asset>[], hooks: {
+  onStat?: (raw: ReturnType<typeof asset>['raw'], count: number) => unknown;
+  onMedia?: (file: ReturnType<typeof asset>) => Readable;
+  onFolder?: (id: string) => object;
+} = {}) {
+  const requests: URL[] = [];
+  const counters = new Map<string, number>();
+  const read: DriveRead = async (url, type) => {
+    requests.push(url);
+    assert.equal(url.origin, 'https://www.googleapis.com');
+    const fileId = url.pathname.match(/^\/drive\/v3\/files\/([^/]+)$/)?.[1];
+    if (url.pathname === '/drive/v3/files') {
+      const folderId = /^'([^']+)' in parents/u.exec(url.searchParams.get('q') ?? '')?.[1];
+      assert.ok(folders.some(folder => folder.id === folderId));
+      const children = files.filter(file => file.raw.parents.includes(folderId!));
+      // Exercise real cursor handling, even on very small catalogs.
+      return url.searchParams.has('pageToken') ? { files: children.slice(1).map(file => file.raw) }
+        : { files: children.slice(0, 1).map(file => file.raw), ...(children.length > 1 ? { nextPageToken: 'page-two' } : {}) };
+    }
+    assert.ok(fileId);
+    if (folders.some(folder => folder.id === fileId)) {
+      return { id: fileId, name: fileId, mimeType: folderMime, trashed: false, ...hooks.onFolder?.(fileId) };
+    }
+    const file = files.find(file => file.raw.id === fileId)!;
+    assert.ok(file);
+    if (type === 'stream') {
+      assert.equal(url.searchParams.get('alt'), 'media');
+      return hooks.onMedia?.(file) ?? Readable.from([file.bytes]);
+    }
+    const count = (counters.get(fileId) ?? 0) + 1;
+    counters.set(fileId, count);
+    return hooks.onStat?.(file.raw, count) ?? file.raw;
+  };
+  return { read, requests };
+}
+
+function synthetic(files: ReturnType<typeof asset>[], pins: ReturnType<typeof pin>[], hooks?: Parameters<typeof fake>[1],
+  assignments = [assignment()], configOverrides = {}) {
+  const config = parseArtworkConfig({ ...baseConfig, approvedLinks: pins, ...configOverrides });
+  const { read, requests } = fake(files, hooks);
+  const snapshot = { scan: { shopId: shop, run: 1, status: 'complete', finishedAt: now }, items: assignments.map(value => value.item),
+    coverage: { ...emptyCoverage(), complete: true }, pending: [] };
+  const phaseCInputs = new Map<string, PreparationEvidence>([[assignments[0]!.row.productSku!, {
+    artworkSku: artSku, sheetArtworkName: 'Fixture Artwork', designerAttribution: attribution, artwork: null,
+    supplierColors: [{ brand: 'Tultex', style: 'S105', code: '50', name: 'Black', mockupifyColorId: 11, evidence: 'Fixture supplier lookup' }],
+    expectedShopifyTitle: null,
+  }]]);
+  const staged = new Map<string, Buffer>();
+  const options = {
+    snapshot, config, sources: new Map(assignments.map(value => [value.digest, [value.row]])),
+    drive: googleDriveArtwork(config.folders, read), phaseCInputs, approvedGarments: new Set(['Adult Tank Top', 'Youth Shirt']),
+    async stage(digest: string, bytes: Buffer) { staged.set(digest, bytes); return digest + '.png'; },
+    clock: () => now,
+  };
+  return { options, staged, requests };
+}
+
+test('finds exact SKU metadata and exact filename tokens without approving names or longer SKUs', async () => {
+  const original = asset('original', 'originals', 'Unnamed.png');
+  const production = asset('render', 'adult', 'shirt-000123.png', png(), { properties: {} });
+  const unrelated = asset('unrelated', 'adult', 'shirt-0001234.png', png(), { properties: {} });
+  const filenameOnly = asset('name-only', 'youth', 'Fixture Artwork.png', png(), { properties: {} });
+  const { options, requests, staged } = synthetic([original, production, unrelated, filenameOnly], []);
+  const report = await discoverProductionArtwork(options);
+  assert.equal(report.assignments[0]?.state, 'MISSING_PROVENANCE');
+  assert.ok(report.candidates.some(candidate => candidate.reasons.includes('EXACT_ARTWORK_SKU_METADATA')));
+  assert.ok(report.candidates.some(candidate => candidate.reasons.includes('EXACT_ARTWORK_SKU_TOKEN')));
+  assert.deepEqual(report.candidates.find(candidate => candidate.file.id === 'name-only')?.reasons, ['EXACT_SOURCE_ARTWORK_NAME']);
+  assert.ok(report.candidates.every(candidate => candidate.sha256 && candidate.verifiedAt && !candidate.linkVerified));
+  assert.equal(report.manifest.assignments.length, 0);
+  assert.equal(staged.size, 0);
+  assert.equal(requests.some(url => url.pathname.endsWith('/unrelated')), false);
+});
+
+test('flags duplicate filenames and never selects between conflicting reviewed revisions', async () => {
+  const first = asset('first', 'originals', 'Fixture Artwork.png');
+  const second = asset('second', 'originals', first.raw.name, png(2, 2));
+  const production = asset('render', 'adult');
+  const { options } = synthetic([first, second, production], [pin(first), pin(second), pin(production)]);
+  const report = await discoverProductionArtwork(options);
+  assert.equal(report.assignments[0]?.state, 'CANDIDATE_REVIEW');
+  assert.ok(report.assignments[0]?.issues.includes('DUPLICATE_FILENAME_ORIGINAL'));
+  assert.ok(report.assignments[0]?.issues.includes('DUPLICATE_ARTWORK_SKU_ORIGINAL'));
+  assert.ok(report.assignments[0]?.issues.includes('CONFLICTING_APPROVED_LINKS_ORIGINAL'));
+  assert.equal(report.manifest.assignments.length, 0);
+});
+
+test('a reviewed pin does not select automatically while a duplicate candidate remains', async () => {
+  const original = asset('original', 'originals');
+  const duplicate = asset('duplicate', 'originals', original.raw.name);
+  const production = asset('production', 'adult');
+  const { options } = synthetic([original, duplicate, production], [pin(original), pin(production)]);
+  const report = await discoverProductionArtwork(options);
+  assert.equal(report.assignments[0]?.state, 'CANDIDATE_REVIEW');
+  assert.equal(report.manifest.assignments.length, 0);
+});
+
+test('selects existing reviewed bytes in the exact Adult, Youth, Toddler and Infant folders', async () => {
+  const original = asset('original', 'originals', 'Fixture Artwork.png');
+  const variants = artworkVariations.map((variation, index) => asset('variant' + index, variation.toLowerCase(), artSku + '.png', png(index + 5, 3)));
+  const assignments = artworkVariations.map((variation, index) => assignment(variation, 9 + index));
+  const { options, staged, requests } = synthetic([original, ...variants], [pin(original), ...variants.map(file => pin(file))], {}, assignments);
+  const report = await discoverProductionArtwork(options);
+  assert.deepEqual(new Set(report.assignments.map(item => item.variation)), new Set(artworkVariations));
+  assert.ok(report.assignments.every(item => item.state === 'VERIFIED_ARTWORK'));
+  assert.equal(report.manifest.assignments.length, 1);
+  assert.equal(report.manifest.assignments[0]?.productSku, assignments[0]?.row.productSku);
+  assert.equal(report.manifest.assignments[0]?.artwork?.preparedSha256, sha(variants[0]!.bytes));
+  assert.ok(report.assignments.find(item => item.variation === 'Toddler')?.issues.includes('MISSING_APPROVED_MOCKUPIFY_GARMENT'));
+  assert.equal(staged.size, 5);
+  assert.equal(requests.filter(url => url.searchParams.get('alt') === 'media').length, 5);
+  assert.deepEqual(await discoverProductionArtwork(options), report);
+});
+
+test('reports missing original, production and attribution independently of supplier mappings', async () => {
+  const { options } = synthetic([], [], {}, [assignment()], { attributions: [] });
+  options.phaseCInputs.clear();
+  const [entry] = (await discoverProductionArtwork(options)).assignments;
+  assert.equal(entry?.state, 'MISSING_ORIGINAL');
+  for (const issue of ['MISSING_ORIGINAL_ARTWORK', 'MISSING_PRODUCTION_ARTWORK', 'MISSING_DESIGNER_ATTRIBUTION', 'MISSING_SUPPLIER_COLOR_MAPPING']) {
+    assert.ok(entry?.issues.includes(issue));
+  }
+});
+
+test('rejects incorrect pins, conflicting attribution and changed versions during download', async () => {
+  const original = asset('original', 'originals');
+  const production = asset('render', 'adult');
+  const wrongRevision = synthetic([original, production], [{ ...pin(original), revisionId: 'rev6' }, pin(production)]);
+  assert.equal((await discoverProductionArtwork(wrongRevision.options)).assignments[0]?.state, 'CONFLICTING_REVISION');
+  const changed = synthetic([original, production], [pin(original), pin(production)], {
+    onStat: (raw, count) => raw.id === 'render' && count === 2 ? { ...raw, version: '8' } : raw,
+  });
+  const report = await discoverProductionArtwork(changed.options);
+  assert.equal(report.assignments[0]?.state, 'CONFLICTING_REVISION');
+  assert.equal(report.candidates.find(candidate => candidate.file.id === 'render')?.sha256, null);
+  assert.equal(report.manifest.assignments.length, 0);
+  const badAttribution = asset('variant', 'adult', artSku + '.png', png(), {
+    appProperties: { designerAttribution: 'Different designer' },
+  });
+  const conflict = synthetic([original, badAttribution], [pin(original), pin(badAttribution)]);
+  assert.equal((await discoverProductionArtwork(conflict.options)).assignments[0]?.state, 'CONFLICTING_ATTRIBUTION');
+});
+
+test('rejects malformed PNGs and interrupted media without staging those bytes', async () => {
+  const original = asset('original', 'originals');
+  const corrupt = png();
+  corrupt[30] = corrupt[30]! ^ 1;
+  assert.throws(() => inspectArtworkPng(corrupt), { code: 'ARTWORK_PNG_INVALID' });
+  for (const [bytes, onMedia, code] of [
+    [corrupt, undefined, 'ARTWORK_PNG_INVALID'],
+    [png(), (file: ReturnType<typeof asset>) => file.raw.id === 'render' ? Readable.from([file.bytes.subarray(0, 24)]) : Readable.from([file.bytes]),
+      'DRIVE_ARTWORK_DOWNLOAD_INTERRUPTED'],
+  ] as const) {
+    const production = asset('render', 'adult', artSku + '.png', bytes);
+    const { options, staged } = synthetic([original, production], [pin(original), pin(production)], onMedia ? { onMedia } : {});
+    const report = await discoverProductionArtwork(options);
+    assert.ok(report.assignments[0]?.issues.includes(code));
+    assert.equal(report.manifest.assignments.length, 0);
+    assert.equal(report.candidates.find(candidate => candidate.file.id === 'render')?.stagedPath, null);
+    if (code === 'ARTWORK_PNG_INVALID') assert.equal(staged.has(sha(production.bytes)), false);
+  }
+});
+
+test('rejects unlisted files, unknown folders and shared-drive escapes before media reads', async () => {
+  const { read, requests } = fake([]);
+  const drive = googleDriveArtwork([{ id: 'originals', driveId: null }], read);
+  await assert.rejects(drive.list('not-authorized'), { code: 'DRIVE_ARTWORK_UNAUTHORIZED_FOLDER' });
+  await assert.rejects(drive.stat('originals', 'unknown-file'), { code: 'DRIVE_ARTWORK_UNAUTHORIZED_FILE' });
+  assert.equal(requests.length, 0);
+  const foreign = fake([], { onFolder: () => ({ driveId: 'outsideDrive' }) });
+  await assert.rejects(googleDriveArtwork([{ id: 'originals', driveId: 'expectedDrive' }], foreign.read).list('originals'),
+    { code: 'DRIVE_ARTWORK_UNAUTHORIZED_FOLDER' });
+  assert.equal(foreign.requests.length, 1);
+  assert.throws(() => parseArtworkConfig({ ...baseConfig, approvedLinks: [pin(asset('outside', 'foreign'))] }),
+    { code: 'ARTWORK_CONFIGURATION' });
+  const escaped = asset('render', 'adult');
+  const outside = fake([escaped], { onStat: raw => ({ ...raw, parents: ['outside'] }) });
+  const limited = googleDriveArtwork([{ id: 'adult', driveId: null }], outside.read);
+  await limited.list('adult');
+  await assert.rejects(limited.stat('adult', 'render'), { code: 'DRIVE_ARTWORK_UNAUTHORIZED_FILE' });
+  assert.equal(outside.requests.some(url => url.searchParams.has('alt')), false);
+});
+
+test('accepts reviewed shared-drive files without personal owners and scopes their listing to that drive', async () => {
+  const original = asset('original', 'originals');
+  const production = asset('render', 'adult', artSku + '.png', png(5), { driveId: 'fixture-drive', owners: [] });
+  const { options, requests } = synthetic([original, production], [pin(original), { ...pin(production), ownerEmail: null }], {
+    onFolder: id => id === 'adult' ? { driveId: 'fixture-drive' } : {},
+  }, [assignment()], { folders: folders.map(folder => folder.id === 'adult' ? { ...folder, driveId: 'fixture-drive' } : folder) });
+  const report = await discoverProductionArtwork(options);
+  assert.equal(report.manifest.assignments.length, 1);
+  assert.ok(report.candidates.some(candidate => candidate.file.driveId === 'fixture-drive' && candidate.linkVerified));
+  const query = requests.find(url => url.searchParams.get('q')?.startsWith("'adult'"));
+  assert.equal(query?.searchParams.get('corpora'), 'drive');
+  assert.equal(query?.searchParams.get('driveId'), 'fixture-drive');
+});
+
+test('skips completed production assignments entirely', async () => {
+  const done = assignment();
+  done.item.state = 'COMPLETED';
+  const { options, requests } = synthetic([], [], {}, [done]);
+  const report = await discoverProductionArtwork(options);
+  assert.equal(report.skippedAssignments, 1);
+  assert.equal(report.assignments.length, 0);
+  assert.equal(requests.length, 0);
+});
+
+function local(t: TestContext) {
+  const temp = mkdtempSync(join(tmpdir(), 'tees4-artwork-'));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  return temp;
+}
+
+test('CLI writes a Phase C compatible draft, preserves the queue, and reads concise local status', async t => {
+  const temp = local(t);
+  const path = join(temp, 'queue.sqlite');
+  const configPath = join(temp, 'config.json');
+  const inputPath = join(temp, 'input.json');
+  const output = join(temp, 'reports');
+  const { item, row } = assignment();
+  const original = asset('original', 'originals');
+  const production = asset('render', 'adult', artSku + '.png', png(8, 3));
+  writeFileSync(configPath, JSON.stringify({ ...baseConfig, approvedLinks: [pin(original), pin(production)] }));
+  writeFileSync(inputPath, JSON.stringify({ schemaVersion: 1, assignments: [{
+    productSku: row.productSku, artworkSku: artSku, sheetArtworkName: row.sheetArtworkName, designerAttribution: attribution,
+    supplierColors: [{ brand: 'Tultex', style: 'S105', code: '50', name: 'Black', mockupifyColorId: 11, evidence: 'Fixture catalog evidence' }],
+  }] }));
+  const seed = new ProductionQueue(path);
+  const run = seed.begin(shop);
+  seed.captureSource(run, new Map([[row.productSku, [row]]]), now);
+  seed.publish(run, [item], now, { ...emptyCoverage(), complete: true });
+  seed.close();
+  const before = readFileSync(path);
+  const queue = new ProductionQueue(path, true);
+  try {
+    const { read, requests } = fake([original, production]);
+    const args = { config: configPath, evidence: inputPath, output };
+    const create = (folders: Parameters<typeof googleDriveArtwork>[0]) => googleDriveArtwork(folders, read);
+    const report = await runArtworkCommand('production-artwork-discover', args, {}, queue, () => now, create);
+    assert.equal(report.status, 'complete');
+    assert.equal(report.executionAuthorized, false);
+    assert.equal(report.totals?.draftManifestAssignments, 1);
+    const prepared = readPreparationEvidence(report.manifestPath!).get(row.productSku!)!;
+    assert.deepEqual(await verifyPreparationArtwork(prepared.artwork!), production.bytes);
+    assert.equal(currentDrivePreparation(prepared, artworkSnapshotDigest(queue.snapshot())), true);
+    assert.equal(currentDrivePreparation(prepared, 'different-queue'), false);
+    assert.deepEqual(prepared.driveArtwork?.provenance.production, {
+      fileId: 'render', folderId: 'adult', driveId: null, version: '7', revisionId: 'rev7', sha256: sha(production.bytes),
+      owners: [{ email: owner, name: 'Fixture' }], evidence: 'Existing fixture source review', approvedBy: 'Fixture owner',
+    });
+    const second = await runArtworkCommand('production-artwork-discover', args, {}, queue, () => now, create);
+    assert.equal(readFileSync(report.manifestPath!, 'utf8'), readFileSync(second.manifestPath!, 'utf8'));
+    assert.throws(() => readPreparationEvidence(report.manifestPath!), { code: 'PREPARATION_DRIVE_EVIDENCE_STALE' });
+    const previousCalls = requests.length;
+    const status = await runArtworkCommand('production-artwork-status', { output }, {}, queue, () => now);
+    assert.equal(status.status, 'complete');
+    assert.equal(status.manifestPath, second.manifestPath);
+    assert.equal('details' in status, false);
+    const stale = await runArtworkCommand('production-artwork-status', { output }, {}, undefined, () => now);
+    assert.equal(stale.status, 'stale');
+    assert.equal(stale.manifestPath, null);
+    const latestEvidence = readPreparationEvidence(second.manifestPath!).get(row.productSku!)!;
+    const stagedFile = latestEvidence.artwork!.preparedPath;
+    const outside = join(temp, 'outside.png');
+    writeFileSync(outside, production.bytes);
+    rmSync(stagedFile);
+    symlinkSync(outside, stagedFile, 'file');
+    assert.equal(currentDrivePreparation(latestEvidence, artworkSnapshotDigest(queue.snapshot())), false);
+    rmSync(stagedFile);
+    writeFileSync(stagedFile, production.bytes);
+    mkdirSync(join(output, `scan-${now + 1}-000000`));
+    const interrupted = await runArtworkCommand('production-artwork-status', { output }, {}, queue, () => now);
+    assert.equal(interrupted.status, 'interrupted');
+    assert.equal(interrupted.manifestPath, null);
+    assert.throws(() => readPreparationEvidence(second.manifestPath!), { code: 'PREPARATION_DRIVE_EVIDENCE_STALE' });
+    assert.equal(requests.length, previousCalls);
+    assert.deepEqual(readFileSync(path), before);
+  } finally {
+    queue.close();
+  }
+});
+
+test('rejects traversal, symlinked ancestors, SQLite paths and declared backup overlap', async t => {
+  const temp = local(t);
+  const actual = join(temp, 'actual');
+  const alias = join(temp, 'alias');
+  mkdirSync(actual);
+  symlinkSync(actual, alias, 'junction');
+  const dbDir = join(temp, 'db');
+  const backupDir = join(temp, 'safe-backups');
+  mkdirSync(dbDir);
+  mkdirSync(backupDir);
+  const env = { TEES4_DATABASE: join(dbDir, 'worker.sqlite'), TEES4_PRODUCTION_QUEUE_DATABASE: join(dbDir, 'queue.sqlite'),
+    TEES4_PRODUCTION_ARTWORK_BACKUP_DIRECTORIES: JSON.stringify([backupDir]) };
+  const command = (output: string) => runArtworkCommand('production-artwork-status', { output }, env, undefined, () => now);
+  for (const output of [join(alias, 'reports'), temp + '/actual/../other', dbDir, env.TEES4_DATABASE,
+    env.TEES4_PRODUCTION_QUEUE_DATABASE + '-wal', backupDir, join(backupDir, 'artwork')]) {
+    await assert.rejects(command(output), { code: 'ARTWORK_OUTPUT_DIRECTORY' });
+  }
+  const dedicated = join(temp, 'dedicated');
+  assert.equal((await command(dedicated)).status, 'no_scan');
+});
