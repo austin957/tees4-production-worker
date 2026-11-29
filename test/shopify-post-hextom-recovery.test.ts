@@ -3,10 +3,18 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import type { TestContext } from 'node:test';
 import type { MasterInputSkuRow } from '../src/google-sheets.js';
 import type { ProductBinding } from '../src/product-bindings.js';
 import { masterInput } from '../src/sheets.js';
+import {
+  approvePostHextomSkuRecovery, executePostHextomSkuRecovery, pilotRecovery, reconcilePostHextomSkuRecovery,
+} from '../src/shopify-post-hextom-recovery-execution.js';
+import { shopifyRecoveryWriter } from '../src/shopify-sku-write-adapter.js';
+import type { SkuWriter } from '../src/shopify-sku-write-adapter.js';
+import { Store } from '../src/store.js';
 import { planPostHextomSkuRecovery } from '../src/shopify-post-hextom-recovery.js';
 import type { ProductRead, ShopIdentity } from '../src/shopify-readonly.js';
 
@@ -215,4 +223,229 @@ test('the CLI refuses execution flags and requires an existing database without 
   assert.equal(execute.status, 1);
   assert.match(execute.stderr, /CLI_USAGE/);
   assert.equal(existsSync(database), false);
+});
+
+async function executionFixture(t: TestContext, durable = false) {
+  const subject = fixture();
+  const directory = mkdtempSync(join(tmpdir(), 'tees4 recovery execution '));
+  const path = join(directory, 'worker.sqlite');
+  const store = new Store(path);
+  t.after(() => { store.close(); rmSync(directory, { recursive: true, force: true }); });
+  using db = new DatabaseSync(path);
+  db.prepare(`INSERT INTO product_bindings (id, spreadsheet_id, row_number, product_sku, shop_id, product_id, status, created_at, body)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(bindingId, masterInput.spreadsheetId, 9, productSku, shopId, productId,
+    'approved', now, JSON.stringify(subject.binding));
+  subject.product.descriptionHtml = '<p>Synthetic product.</p>';
+  subject.product.hasSalesChannelPublication = false;
+  subject.product.variants.forEach(variant => { variant.price = '10.00'; });
+  assert.equal(await subject.plan().then(report => report.plan.operationId), pilotRecovery.operationId);
+  const { plan } = await subject.plan();
+  const reviewed = { operationId: plan.operationId, planDigest: plan.digest };
+  const installationId = 'gid://shopify/AppInstallation/123';
+  let time = Date.parse('2026-11-29T18:00:00Z');
+  const clock = () => time;
+  const hold = { shopId, productId, paused: true, verifiedBy: 'Fixture verifier', source: 'Synthetic hold',
+    verifiedAt: time, holdUntil: time + 10 * 60_000, noPendingWork: true, noInFlightWork: true };
+  const reader = { verifyShop: subject.shopify.verifyShop, productForExport: subject.shopify.product };
+  const evidence = { shopify: reader, readMasterInput: subject.readSource, readPause: () => hold };
+  const approval = await approvePostHextomSkuRecovery(store, {
+    ...reviewed, installationId, by: 'Fixture owner', evidence: 'Synthetic review',
+  }, evidence, clock, plan.digest);
+  if (durable) await store.verifyMockupifyDurability(directory);
+  else t.mock.method(store, 'hasVerifiedMockupifyDurability', () => true);
+  const replies = plan.variants.map(variant => ({ id: variant.variantId, sku: variant.expectedFinalSku }));
+  let attempts = 0;
+  const writerIdentity = { id: shopId, domain: subject.identity.domain, installationId, scopes: ['write_products'] };
+  const writer: SkuWriter = {
+    async verifyShop() { return writerIdentity; },
+    async updateSkus(request) {
+      attempts++;
+      const observer = new Store(path, { readOnly: true, existing: true });
+      try {
+        const claim = observer.shopifyRecoveryJournal.inspect(reviewed.operationId).claim;
+        assert.equal(claim?.planDigest, reviewed.planDigest);
+        assert.equal(claim.approvalSequence, approval.approvalSequence);
+      } finally {
+        observer.close();
+      }
+      assert.match(request.query, /productVariantsBulkUpdate[\s\S]*allowPartialUpdates: false/);
+      assert.deepEqual(request.variables, { productId, variants: replies.map(({ id, sku }) => ({ id, inventoryItem: { sku } })) });
+      subject.product.variants.forEach(variant => {
+        variant.sku = replies.find(reply => reply.id === variant.id)!.sku;
+      });
+      return { productId, variants: replies, userErrors: [] };
+    },
+  };
+  const options = { ...reviewed, approvalSequence: approval.approvalSequence, enabled: true, execute: true };
+  const execute = () => executePostHextomSkuRecovery(store, options, evidence, writer, clock, plan.digest);
+  const reconcile = async () => {
+    const readOnly = new Store(path, { readOnly: true, existing: true });
+    try {
+      return await reconcilePostHextomSkuRecovery(readOnly, reviewed, reader, plan.digest);
+    } finally {
+      readOnly.close();
+    }
+  };
+  return { subject, store, path, approval, hold, writerIdentity, writer, options, execute, reconcile,
+    attempts: () => attempts, setTime: (value: number) => { time = value; },
+    journal: () => store.shopifyRecoveryJournal.inspect(reviewed.operationId) };
+}
+
+test('supervised recovery commits one durable claim, updates only all 14 SKUs, and verifies fresh readback', async t => {
+  const f = await executionFixture(t, true);
+  const result = await f.execute();
+  assert.equal(result.status, 'VERIFIED_COMPLETE');
+  assert.ok(result.variants.every(variant => variant.expectedFinalSku === variant.observedSku));
+  assert.equal(f.attempts(), 1);
+  assert.deepEqual(f.journal().events.map(e => e.event), ['shopify_response', 'verified_complete']);
+  const journal = f.journal();
+  assert.equal((await f.reconcile()).status, 'VERIFIED_COMPLETE');
+  await assert.rejects(f.execute(), { code: 'SKU_RECOVERY_ALREADY_CLAIMED' });
+  assert.deepEqual(f.journal(), journal);
+  assert.equal(f.attempts(), 1);
+  using db = new DatabaseSync(f.path);
+  assert.throws(() => db.prepare('DELETE FROM shopify_recovery_dispatches').run(), /append-only/);
+  assert.equal(db.prepare('SELECT count(*) AS count FROM shopify_sku_dispatches').get()?.count, 0);
+});
+
+test('requires opt-in and rejects an unadmitted operation or digest before dispatch', async t => {
+  const f = await executionFixture(t);
+  f.options.enabled = false;
+  await assert.rejects(f.execute(), { code: 'SKU_RECOVERY_DISABLED' });
+  f.options.enabled = true;
+  f.options.execute = false;
+  await assert.rejects(f.execute(), { code: 'SKU_RECOVERY_DISABLED' });
+  f.options.execute = true;
+  f.options.planDigest = 'f'.repeat(64);
+  await assert.rejects(f.execute(), { code: 'SKU_RECOVERY_PLAN_CHANGED' });
+  assert.equal(f.journal().claim, null);
+  assert.equal(f.attempts(), 0);
+  assert.throws(() => shopifyRecoveryWriter({}), { code: 'SKU_RECOVERY_SINGLE_APP_REQUIRED' });
+});
+
+test('checks shop GID, domain, installation and write scope before mutation', async t => {
+  const f = await executionFixture(t);
+  const { writerIdentity: identity } = f;
+  identity.id = 'gid://shopify/Shop/1';
+  await assert.rejects(f.execute(), { code: 'SHOPIFY_SHOP_MISMATCH' });
+  identity.id = shopId;
+  identity.domain = 'other.myshopify.com';
+  await assert.rejects(f.execute(), { code: 'SHOPIFY_SHOP_MISMATCH' });
+  identity.domain = f.subject.identity.domain;
+  identity.installationId = 'gid://shopify/AppInstallation/321';
+  await assert.rejects(f.execute(), { code: 'SKU_RECOVERY_INSTALLATION' });
+  identity.installationId = 'gid://shopify/AppInstallation/123';
+  identity.scopes = ['read_products'];
+  await assert.rejects(f.execute(), { code: 'SKU_EXECUTION_WRITE_SCOPE_REQUIRED' });
+  assert.equal(f.journal().claim, null);
+  assert.equal(f.attempts(), 0);
+});
+
+test('rejects an expired approval, protected hours, stale snapshots and missing or expired Hextom evidence', async t => {
+  const f = await executionFixture(t);
+  f.setTime(f.approval.expiresAt);
+  await assert.rejects(f.execute(), { code: 'SKU_RECOVERY_APPROVAL_REQUIRED' });
+  f.setTime(f.approval.approvedAt);
+  f.hold.holdUntil = f.approval.approvedAt + 1;
+  await assert.rejects(f.execute(), { code: 'SKU_EXECUTION_HEXTOM_HOLD' });
+  f.hold.holdUntil = f.approval.expiresAt - 1;
+  for (const field of ['noPendingWork', 'noInFlightWork'] as const) {
+    f.hold[field] = false;
+    await assert.rejects(f.execute(), { code: 'SKU_EXECUTION_HEXTOM_HOLD' });
+    f.hold[field] = true;
+  }
+  // A non-SKU edit with same updatedAt leaves the original plan digest intact.
+  f.subject.product.variants[0]!.price = '10.01';
+  await assert.rejects(f.execute(), { code: 'SKU_RECOVERY_PLAN_CHANGED' });
+  f.subject.product.variants[0]!.price = '10.00';
+  const protectedTime = Date.parse('2026-11-29T22:20:00Z');
+  const approval = f.journal().approvals[0]!;
+  const { sequence: _sequence, ...previous } = approval;
+  f.options.approvalSequence = f.store.shopifyRecoveryJournal.approve({
+    ...previous, approvedAt: protectedTime, expiresAt: protectedTime + 15 * 60_000,
+  }, () => {}).sequence;
+  f.setTime(protectedTime);
+  await assert.rejects(f.execute(), { code: 'HEXTOM_WINDOW' });
+  assert.equal(f.journal().claim, null);
+  assert.equal(f.attempts(), 0);
+});
+
+test('incomplete acknowledgment and timeout retain claims without retry or promotion on reconciliation', async t => {
+  for (const failure of ['incomplete', 'timeout']) {
+    const f = await executionFixture(t);
+    const send = f.writer.updateSkus;
+    f.writer.updateSkus = async request => {
+      const response = await send(request);
+      if (failure === 'timeout') throw new Error('Synthetic timeout after send');
+      return { ...response, variants: response.variants?.slice(1) ?? null };
+    };
+    await assert.rejects(f.execute(), { code: 'SKU_RECOVERY_RECONCILIATION_REQUIRED' });
+    const history = f.journal();
+    assert.ok(history.claim);
+    assert.equal(history.events.at(-1)?.event, 'held');
+    assert.equal((await f.reconcile()).status, 'TARGETS_OBSERVED_COMPLETION_UNVERIFIED');
+    await assert.rejects(f.execute(), { code: 'SKU_RECOVERY_ALREADY_CLAIMED' });
+    assert.deepEqual(f.journal(), history);
+    assert.equal(f.attempts(), 1);
+  }
+});
+
+test('acknowledgment with mismatched readback or an expired hold stays unresolved', async t => {
+  const f = await executionFixture(t);
+  const send = f.writer.updateSkus;
+  f.writer.updateSkus = async request => {
+    const response = await send(request);
+    f.subject.product.variants[0]!.sku = 'unexpected after mutation';
+    return response;
+  };
+  await assert.rejects(f.execute(), { code: 'SKU_RECOVERY_RECONCILIATION_REQUIRED' });
+  assert.equal((await f.reconcile()).status, 'HELD_READBACK_MISMATCH');
+  assert.equal(f.journal().events.at(-1)?.event, 'held');
+  const expired = await executionFixture(t);
+  const expiredSend = expired.writer.updateSkus;
+  expired.writer.updateSkus = async request => {
+    const response = await expiredSend(request);
+    expired.setTime(expired.hold.holdUntil);
+    return response;
+  };
+  await assert.rejects(expired.execute(), { code: 'SKU_RECOVERY_RECONCILIATION_REQUIRED' });
+  assert.equal((await expired.reconcile()).status, 'TARGETS_OBSERVED_COMPLETION_UNVERIFIED');
+  assert.equal(expired.journal().events.at(-1)?.event, 'held');
+});
+
+test('recovery fences the original dispatch without changing its existing journal', async t => {
+  const f = await executionFixture(t);
+  using db = new DatabaseSync(f.path);
+  db.prepare('INSERT INTO shopify_sku_plans VALUES (?, ?, ?)').run('original-plan', bindingId, '{}');
+  const { lastInsertRowid } = db.prepare('INSERT INTO shopify_sku_approvals(plan_id, body) VALUES (?, ?)')
+    .run('original-plan', '{}');
+  db.prepare(`INSERT INTO shopify_sku_dispatches(id, plan_id, approval_sequence, shop_id, product_id, claimed_at)
+    VALUES (?, ?, ?, ?, ?, ?)`).run('original-dispatch', 'original-plan', lastInsertRowid, shopId, productId, now);
+  await assert.rejects(f.execute(), { code: 'SKU_RECOVERY_ORIGINAL_DISPATCH_UNRESOLVED' });
+  assert.equal(f.journal().claim, null);
+  assert.equal(f.attempts(), 0);
+
+  const readback = JSON.stringify({ event: 'readback', dispatchId: 'original-dispatch', status: 'VERIFIED_REJECTED' });
+  db.prepare('INSERT INTO shopify_sku_events(plan_id, body) VALUES (?, ?)').run('original-plan', readback);
+  assert.equal((await f.execute()).status, 'VERIFIED_COMPLETE');
+  assert.equal(db.prepare('SELECT body FROM shopify_sku_events WHERE plan_id = ?').get('original-plan')?.body, readback);
+  assert.throws(() => db.prepare(`INSERT INTO shopify_sku_dispatches(id, plan_id, approval_sequence, shop_id, product_id,
+    claimed_at) VALUES (?, ?, ?, ?, ?, ?)`).run('extra-dispatch', 'original-plan', lastInsertRowid, shopId, productId, now),
+  /A Shopify recovery dispatch already exists/);
+});
+
+test('a failed Shopify readback preserves the acknowledgment and original claim', async t => {
+  const f = await executionFixture(t);
+  const send = f.writer.updateSkus;
+  f.writer.updateSkus = async request => {
+    const response = await send(request);
+    f.subject.identity.domain = 'unavailable.myshopify.com';
+    return response;
+  };
+  await assert.rejects(f.execute(), { code: 'SKU_RECOVERY_RECONCILIATION_REQUIRED' });
+  const history = f.journal();
+  assert.ok(history.claim);
+  assert.deepEqual(history.events.map(event => event.event), ['shopify_response', 'held']);
+  assert.equal((await f.reconcile()).status, 'HELD_READBACK_UNAVAILABLE');
+  assert.deepEqual(f.journal(), history);
 });

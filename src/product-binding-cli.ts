@@ -4,13 +4,16 @@ import { previewMockupifySkuReplacement } from './mockupify-sku-replacement.js';
 import { mockupifyReadOnly } from './mockupify-readonly.js';
 import { WorkerError } from './model.js';
 import { parseBindingAssignment, proposeProductBinding, reviewProductBinding } from './product-bindings.js';
+import {
+  approvePostHextomSkuRecovery, assertRecoveryScope, executePostHextomSkuRecovery, pilotRecovery, reconcilePostHextomSkuRecovery,
+} from './shopify-post-hextom-recovery-execution.js';
 import { planPostHextomSkuRecovery } from './shopify-post-hextom-recovery.js';
 import { reportPostHextom } from './shopify-post-hextom.js';
 import { shopifyReadConfig, ShopifyReadonlyClient } from './shopify-readonly.js';
 import { approveSkuReplacement, dryRunSkuReplacement, executeSkuReplacement, reconcileSkuReplacement } from './shopify-sku-execution.js';
 import type { SkuReplacementPlan } from './shopify-sku-execution.js';
 import { hextomPauseReader } from './shopify-sku-hextom.js';
-import { shopifySkuWriter } from './shopify-sku-write-adapter.js';
+import { shopifyRecoveryWriter, shopifySkuWriter } from './shopify-sku-write-adapter.js';
 import type { Store } from './store.js';
 
 export const bindingCommands = {
@@ -18,6 +21,16 @@ export const bindingCommands = {
   'binding-inspect': {},
   'shopify-post-hextom': {},
   'shopify-post-hextom-recovery-plan': { 'header-row': { type: 'string' } },
+  'shopify-post-hextom-recovery-inspect': {},
+  'shopify-post-hextom-recovery-approve': {
+    'plan-digest': { type: 'string' }, by: { type: 'string' }, source: { type: 'string' },
+    'installation-id': { type: 'string' }, 'header-row': { type: 'string' },
+  },
+  'shopify-post-hextom-recovery-execute': {
+    execute: { type: 'boolean' }, 'plan-digest': { type: 'string' }, 'approval-sequence': { type: 'string' },
+    'header-row': { type: 'string' },
+  },
+  'shopify-post-hextom-recovery-reconcile': { 'plan-digest': { type: 'string' } },
   'mockupify-sku-replacement-preview': { 'header-row': { type: 'string' } },
   'mockupify-sku-replacement-dry-run': { 'header-row': { type: 'string' } },
   'mockupify-sku-replacement-run': {
@@ -59,9 +72,46 @@ function assertPilotPlan(plan: SkuReplacementPlan, bindingId: string) {
   }
 }
 
+async function runRecoveryCommand(store: Store, command: string, id: string, values: Record<string, unknown>) {
+  if (command === 'shopify-post-hextom-recovery-plan') {
+    const headerRow = masterInputHeaderRow(values['header-row']);
+    return planPostHextomSkuRecovery(store, id, shopifyEvidence().shopify, () => readMasterInputSkuRows(headerRow));
+  }
+  if (command === 'shopify-post-hextom-recovery-inspect') {
+    assertRecoveryScope({ operationId: id, planDigest: pilotRecovery.planDigest });
+    return store.shopifyRecoveryJournal.inspect(id);
+  }
+  const reviewed = { operationId: id, planDigest: requiredText(values['plan-digest'], 'Recovery plan digest') };
+  assertRecoveryScope(reviewed);
+  if (command === 'shopify-post-hextom-recovery-reconcile') {
+    const result = await reconcilePostHextomSkuRecovery(store, reviewed, shopifyEvidence().shopify);
+    if (result.status !== 'VERIFIED_COMPLETE') process.exitCode = 1;
+    return result;
+  }
+  const headerRow = masterInputHeaderRow(values['header-row']);
+  if (command === 'shopify-post-hextom-recovery-approve') {
+    return approvePostHextomSkuRecovery(store, {
+      ...reviewed, by: requiredText(values.by, 'Recovery owner supplied with --by'),
+      evidence: requiredText(values.source, 'Approval evidence supplied with --source'),
+      installationId: requiredText(values['installation-id'], 'Authorized writer installation'),
+    }, { shopify: shopifyEvidence().shopify, readMasterInput: () => readMasterInputSkuRows(headerRow) });
+  }
+  if (values.execute !== true || process.env.TEES4_SHOPIFY_SKU_RECOVERY_ENABLE !== 'true') {
+    throw new WorkerError('SKU_RECOVERY_DISABLED', 'Recovery requires explicit enablement and --execute.');
+  }
+  const sequence = values['approval-sequence'];
+  const approvalSequence = integer(typeof sequence === 'string' && /^[1-9][0-9]*$/.test(sequence) ? Number(sequence) : NaN,
+    'Recovery approval sequence', 1, Number.MAX_SAFE_INTEGER);
+  return executePostHextomSkuRecovery(store, { ...reviewed, enabled: true, execute: true, approvalSequence }, {
+    shopify: shopifyEvidence().shopify, readMasterInput: () => readMasterInputSkuRows(headerRow),
+    readPause: hextomPauseReader(process.env),
+  }, shopifyRecoveryWriter(process.env));
+}
+
 export async function runBindingCommand(store: Store, command: string, args: string[], values: Record<string, unknown>) {
   const expectedCount = command === 'binding-list' ? 0 : ['binding-review', 'mockupify-sku-replacement-approve'].includes(command) ? 2 : 1;
   if (args.length !== expectedCount) throw new WorkerError('CLI_USAGE', 'Wrong number of binding arguments. Run worker help for usage.');
+  if (command.startsWith('shopify-post-hextom-recovery-')) return runRecoveryCommand(store, command, args[0]!, values);
   if (command === 'binding-list') return store.listProductBindings();
   if (command === 'binding-inspect') return store.inspectProductBinding(args[0]!);
   if (command === 'mockupify-sku-replacement-inspect') return store.shopifySkuJournal.inspect(args[0]!);
@@ -104,10 +154,6 @@ export async function runBindingCommand(store: Store, command: string, args: str
     if (values['for-live'] === true) assertLiveSkuPilot(store, args[0]!);
     return approveSkuReplacement(store, args[0]!, args[1]!, requiredText(values.by, 'Approver supplied with --by'),
       requiredText(values.source, 'Execution approval evidence supplied with --source'), evidence, Date.now, values['for-live'] === true);
-  }
-  if (command === 'shopify-post-hextom-recovery-plan') {
-    const headerRow = masterInputHeaderRow(values['header-row']);
-    return planPostHextomSkuRecovery(store, args[0]!, shopifyEvidence().shopify, () => readMasterInputSkuRows(headerRow));
   }
   if (command === 'shopify-post-hextom') {
     const { shopId, shopify } = shopifyEvidence();

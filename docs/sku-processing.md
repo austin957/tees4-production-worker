@@ -41,14 +41,54 @@ The pilot must be Active with the lowercase `adjust` tag absent. Each of the 14 
 
 The output sorts entries by variant GID. Its `operationId` is reserved for post-Hextom recovery, and its `digest` identifies the reviewed evidence and proposed values. The read-only report allows review during protected hours and reports when future writes would be blocked. It creates no approvals, execution claims, alerts, or mutations.
 
-### Future supervised recovery execution
+### Supervised pilot recovery
 
-This design has no write command in the current implementation.
+The read-only planner remains the default. The execution command requires both `--execute` and `TEES4_SHOPIFY_SKU_RECOVERY_ENABLE=true`. Only the exact pilot operation and digest below are admitted. If the live digest differs, stop for an independent review of the changed evidence. The command cannot substitute a new digest.
 
-1. Present the entire plan for fresh, short-lived owner approval. Bind approval to the recovery operation ID, exact digest, shop and product, all 14 old and new SKUs, and the authorized writer installation. Preserve the original initial-SKU plan, approval, and dispatch history.
-2. Before any mutation, independently verify a current, product-specific Hextom hold in the exact shop, with enough time for dispatch and readback. Require evidence that no queued or running job can touch the product and keep the hold in place through readback. Reload the binding and live Sheets evidence and repeat the complete Shopify reads. Stop if the approved mapping, current SKUs, or other protected product state changes. Check the daily **4:20 PM inclusive to 9:10 PM exclusive America/Chicago** protected window immediately before sending.
-3. In a separate durable recovery journal, atomically claim the stable operation ID and fence concurrent writes to this shop/product. Use a single supervised operation scoped to the exact 14 variant GIDs and their SKU fields. A changed digest or regenerated plan cannot bypass an existing dispatch claim. An ambiguous or interrupted dispatch requires read-only reconciliation before any further decision.
-4. Re-read Shopify for the exact shop, Product GID and all 14 variant GIDs. Verify all final SKU strings and confirm the tag and other product state were preserved. Hold for manual review on partial, unexpected or unreadable results. Preserve the original claim and results. Recovery leaves the `adjust` tag and Hextom tasks untouched.
+```powershell
+$binding = '3e66387c-df11-4d88-ba05-cd498def29cb'
+$operation = 'post_hextom_sku_recovery:v1:e000931a1c28243198e6a3a976863370af285b9658225e826df9ceecc83c0e3a'
+$digest = '22c24f0e7843ba913d6fc8f6a24de11563601fc245ef7031aadc6f44a968764a'
+npm.cmd run --silent worker -- shopify-post-hextom-recovery-plan $binding
+npm.cmd run --silent worker -- shopify-post-hextom-recovery-inspect $operation
+```
+
+Use the existing [explicit single-app SKU writer configuration](mockupify-writer.md#configure-the-sku-writer-installation) with the same credential pair for read and write, the exact independently verified AppInstallation GID, and `read_products`, `read_publications`, and `write_products`. Before dispatch, the writer uses a separate authentication exchange to verify the shop GID, domain, installation, and write scope. The owner must separately approve all 14 old and new SKU strings for this exact operation. The approval stores two matching Shopify reads as its baseline and expires after 15 minutes.
+
+```powershell
+npm.cmd run --silent worker -- shopify-post-hextom-recovery-approve $operation --plan-digest $digest --by $owner --source $approvalEvidence --installation-id $env:TEES4_SHOPIFY_SKU_WRITE_INSTALLATION_ID
+npm.cmd run --silent worker -- shopify-post-hextom-recovery-inspect $operation
+```
+
+Set `$owner` and `$approvalEvidence` to the approving owner and the actual evidence reference. Approval initializes the separate recovery tables and does not authorize another operation. The first initialization changes the SQLite schema. Reverify durability on the exact owner-controlled database after that initialization. If needed, record a fresh owner approval after verification and use its returned `approvalSequence`. The original pre-Hextom plan and journal remain intact. An unresolved original dispatch blocks recovery, and a recovery claim fences further original SKU dispatches for the same shop/product.
+
+```powershell
+npm.cmd run --silent worker -- mockupify-durability-verify $backupDirectory
+npm.cmd run --silent worker -- mockupify-durability-status
+```
+
+An independent verifier must confirm a current product-specific Hextom hold, including no pending or in-flight work for this product. Point `TEES4_HEXTOM_SKU_PAUSE_FILE` to the access-controlled JSON record. Supply `shopId`, `productId`, `paused: true`, `noPendingWork: true`, `noInFlightWork: true`, `verifiedBy`, `source`, `verifiedAt`, and `holdUntil`. Use Unix epoch milliseconds and an interval of at most 15 minutes. The hold must have enough time for the mutation and readback and remain in force through both. The worker checks the recorded evidence and interval. It relies on the verifier for the actual Hextom state.
+
+After separate live authorization, use the current approval sequence. Dispatch is blocked daily **4:20 PM inclusive to 9:10 PM exclusive America/Chicago**.
+
+```powershell
+$env:TEES4_HEXTOM_SKU_PAUSE_FILE = $recoveryHoldEvidenceFile
+$env:TEES4_SHOPIFY_SKU_RECOVERY_ENABLE = 'true'
+try {
+  npm.cmd run --silent worker -- shopify-post-hextom-recovery-execute $operation --execute --plan-digest $digest --approval-sequence $approvalSequence
+} finally {
+  Remove-Item Env:TEES4_SHOPIFY_SKU_RECOVERY_ENABLE
+}
+```
+
+The worker rechecks the binding, live Master Input evidence and complete Shopify snapshot, then commits an exclusive dispatch claim before one `productVariantsBulkUpdate` request with `allowPartialUpdates: false`. The request sets only each variant’s SKU. Verified completion requires an acknowledgment for all 14 exact values, two matching readback snapshots, preserved non-SKU fields in the product read, and an unchanged valid hold.
+
+On any error, inspect the journal. If a claim exists, preserve it and keep the hold active while reviewing the outcome. A timeout, incomplete response, failed readback, or failure after the claim prevents a second dispatch. Reconciliation only reads Shopify and SQLite. It reports the current values and original claim evidence. Seeing all target SKUs without recorded completion leaves the result unverified. No recovery command restores `adjust` or triggers Hextom.
+
+```powershell
+npm.cmd run --silent worker -- shopify-post-hextom-recovery-inspect $operation
+npm.cmd run --silent worker -- shopify-post-hextom-recovery-reconcile $operation --plan-digest $digest
+```
 
 ## Simulate a sheet-backed job
 

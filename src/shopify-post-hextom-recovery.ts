@@ -53,6 +53,14 @@ export async function planPostHextomSkuRecovery(
   shopify: Pick<ShopifyReadonlyClient, 'verifyShop' | 'product'>,
   readMasterInput: () => Promise<MasterInputSkuRow[]>, clock = Date.now,
 ) {
+  return (await capturePostHextomSkuRecovery(store, bindingId, shopify, readMasterInput, clock)).report;
+}
+
+export async function capturePostHextomSkuRecovery(
+  store: Pick<Store, 'getProductBinding'>, bindingId: string,
+  shopify: Pick<ShopifyReadonlyClient, 'verifyShop' | 'product'>,
+  readMasterInput: () => Promise<MasterInputSkuRow[]>, clock = Date.now,
+) {
   if (bindingId !== pilot.bindingId) {
     throw new WorkerError('SKU_RECOVERY_BINDING_MISMATCH', 'Recovery planning is restricted to the approved Bold Arrow Emblem pilot binding.');
   }
@@ -123,8 +131,13 @@ export async function planPostHextomSkuRecovery(
   };
   const until = protectedUntil(clock());
   return {
-    mode: 'read_only', executionAuthorized: false,
-    futureWritesProtectedUntil: until === undefined ? null : new Date(until).toISOString(),
-    plan: { ...plan, digest: mockupifyDigest(plan) },
+    snapshot: product,
+    report: {
+      mode: 'read_only', executionAuthorized: false,
+      futureWritesProtectedUntil: until === undefined ? null : new Date(until).toISOString(),
+      plan: { ...plan, digest: mockupifyDigest(plan) },
+    },
   };
 }
+
+export type PostHextomRecoveryPlan = Awaited<ReturnType<typeof planPostHextomSkuRecovery>>['plan'];

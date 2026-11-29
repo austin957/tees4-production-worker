@@ -37,7 +37,7 @@ export interface SkuBulkResponse {
 }
 
 export interface SkuWriter {
-  verifyShop(): Promise<Pick<ShopIdentity, 'id' | 'scopes'> & { installationId?: string }>;
+  verifyShop(): Promise<Pick<ShopIdentity, 'id' | 'scopes'> & { installationId?: string; domain?: string }>;
   updateSkus(request: ReturnType<typeof skuBulkUpdateRequest>): Promise<SkuBulkResponse>;
 }
 
@@ -69,7 +69,7 @@ export function shopifySkuWriter(env: NodeJS.ProcessEnv, fetcher = fetch, clock 
       grant = undefined;
       const verified = await authorizeShopifySkuWriter(config, installationId, skuWriteScope, fetcher, clock);
       grant = verified;
-      return { id: verified.id, scopes: verified.scopes, installationId };
+      return { id: verified.id, domain: config.domain, scopes: verified.scopes, installationId };
     },
     async updateSkus(request) {
       const authorized = grant;
@@ -140,4 +140,25 @@ function parseMutationResponse(value: unknown): SkuBulkResponse {
         message: 'Shopify reported a variant update error.' };
     }),
   };
+}
+
+export function shopifyRecoveryWriter(env: NodeJS.ProcessEnv, fetcher = fetch, clock = Date.now): SkuWriter {
+  if (env.TEES4_SHOPIFY_SKU_WRITE_ALLOW_SINGLE_APP !== 'true' ||
+    env.TEES4_SHOPIFY_CLIENT_ID !== env.TEES4_SHOPIFY_SKU_WRITE_CLIENT_ID ||
+    env.TEES4_SHOPIFY_CLIENT_SECRET !== env.TEES4_SHOPIFY_SKU_WRITE_CLIENT_SECRET) {
+    throw new WorkerError('SKU_RECOVERY_SINGLE_APP_REQUIRED', 'Configure the existing explicit single-app SKU writer mode for recovery.');
+  }
+  return shopifySkuWriter(env, fetcher, clock);
+}
+
+export function responseAccepted(response: SkuBulkResponse | undefined): response is SkuBulkResponse {
+  return response !== undefined && !response.graphqlErrorCodes?.length &&
+    (response.httpStatus === undefined || response.httpStatus >= 200 && response.httpStatus < 300);
+}
+
+export function skuUpdateAcknowledged(plan: { productId: string; variants: readonly { variantId: string; targetSku: string }[] }, response: SkuBulkResponse | undefined) {
+  if (!responseAccepted(response) || response.userErrors?.length !== 0 || response.productId !== plan.productId ||
+    response.variants?.length !== plan.variants.length) return false;
+  const returnedSkus = new Map(response.variants.map(variant => [variant.id, variant.sku]));
+  return returnedSkus.size === plan.variants.length && plan.variants.every(variant => returnedSkus.get(variant.variantId) === variant.targetSku);
 }

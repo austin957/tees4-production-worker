@@ -44,6 +44,12 @@ const help = `Tees-4 Production Worker
   binding-review <binding-id> recheck --by <operator> [--header-row <number>]
   shopify-post-hextom <binding-id>
   shopify-post-hextom-recovery-plan <binding-id> [--header-row <number>]
+  shopify-post-hextom-recovery-inspect <operation-id>
+  shopify-post-hextom-recovery-approve <operation-id> --plan-digest <digest> --by <owner> --source <ref>
+    --installation-id <gid> [--header-row <number>]
+  shopify-post-hextom-recovery-execute <operation-id> --execute --plan-digest <digest> --approval-sequence <number>
+    [--header-row <number>]
+  shopify-post-hextom-recovery-reconcile <operation-id> --plan-digest <digest>
   mockupify-auth
   mockupify-batches
   mockupify-designs [batch-id]
@@ -181,10 +187,13 @@ async function main(): Promise<void> {
   const skuReplacement = command.startsWith('mockupify-sku-replacement-');
   const skuJournalWrites = ['mockupify-sku-replacement-approve', 'mockupify-sku-replacement-reconcile'].includes(command) ||
     (command === 'mockupify-sku-replacement-run' && values.execute === true);
-  const recoveryPlan = command === 'shopify-post-hextom-recovery-plan';
+  const recovery = command.startsWith('shopify-post-hextom-recovery-');
+  const recoveryJournalWrites = command === 'shopify-post-hextom-recovery-approve' ||
+    (command === 'shopify-post-hextom-recovery-execute' && values.execute === true &&
+      process.env.TEES4_SHOPIFY_SKU_RECOVERY_ENABLE === 'true');
   const store = new Store(databasePath, {
-    readOnly: recoveryPlan || (skuReplacement && !skuJournalWrites),
-    existing: skuReplacement || recoveryPlan,
+    readOnly: (recovery && !recoveryJournalWrites) || (skuReplacement && !skuJournalWrites),
+    existing: skuReplacement || recovery,
   });
   try {
     if (Object.hasOwn(bindingCommands, command)) {

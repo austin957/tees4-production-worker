@@ -19,11 +19,15 @@ export function hextomPauseReader(env: NodeJS.ProcessEnv): HextomPauseReader {
 }
 
 export function verifyHextomPause(
-  readPause: HextomPauseReader, target: { shopId: string; productId: string }, clock: () => number, minimumRemaining = 0,
+  readPause: HextomPauseReader, target: { shopId: string; productId: string }, clock: () => number, minimumRemaining = 0, recovery = false,
 ) {
   try {
     const value = object(readPause(), 'Hextom pause evidence');
-    onlyKeys(value, ['shopId', 'productId', 'paused', 'verifiedBy', 'source', 'verifiedAt', 'holdUntil'], 'Hextom pause evidence');
+    onlyKeys(value, ['shopId', 'productId', 'paused', 'verifiedBy', 'source', 'verifiedAt', 'holdUntil',
+      ...(recovery ? ['noPendingWork', 'noInFlightWork'] : [])], 'Hextom pause evidence');
+    if (recovery && (value.noPendingWork !== true || value.noInFlightWork !== true)) {
+      throw new Error('Hextom work remains unresolved.');
+    }
     const { verifiedAt, holdUntil } = value;
     const now = clock();
     if (value.shopId !== target.shopId || value.productId !== target.productId || value.paused !== true ||
@@ -35,10 +39,19 @@ export function verifyHextomPause(
     const pause: HextomPause = { shopId: target.shopId, productId: target.productId, paused: true,
       verifiedBy: requiredText(value.verifiedBy, 'Hextom pause verifier'),
       source: requiredText(value.source, 'Hextom pause evidence reference'), verifiedAt, holdUntil };
-    return { ...pause, digest: mockupifyDigest(JSON.stringify(pause)) };
+    const evidence = recovery ? { ...pause, noPendingWork: true, noInFlightWork: true } : pause;
+    return { ...evidence, digest: mockupifyDigest(JSON.stringify(evidence)) };
   } catch {
     throw new WorkerError('SKU_EXECUTION_HEXTOM_HOLD', 'Current independent Hextom pause evidence for this Shopify product is required.');
   }
 }
 
 export type VerifiedHextomPause = ReturnType<typeof verifyHextomPause>;
+
+export function verifyRecoveryHextomPause(
+  readPause: HextomPauseReader, target: { shopId: string; productId: string }, clock: () => number, minimumRemaining = 0,
+) {
+  return verifyHextomPause(readPause, target, clock, minimumRemaining, true);
+}
+
+export type ShopifyRecoveryPause = ReturnType<typeof verifyRecoveryHextomPause>;

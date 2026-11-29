@@ -159,3 +159,40 @@ CREATE TRIGGER IF NOT EXISTS ${table}_no_replace BEFORE INSERT ON ${table}
   BEGIN SELECT RAISE(ABORT, 'SKU journal history is append-only'); END;
 `;
   }).join('');
+
+export const shopifyRecoverySchema = `
+CREATE TABLE IF NOT EXISTS shopify_recovery_approvals (
+  sequence INTEGER PRIMARY KEY,
+  operation_id TEXT NOT NULL,
+  body TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS shopify_recovery_operation_approvals ON shopify_recovery_approvals(operation_id, sequence);
+CREATE TABLE IF NOT EXISTS shopify_recovery_dispatches (
+  operation_id TEXT PRIMARY KEY,
+  shop_id TEXT NOT NULL,
+  product_id TEXT NOT NULL,
+  approval_sequence INTEGER NOT NULL REFERENCES shopify_recovery_approvals(sequence),
+  body TEXT NOT NULL,
+  UNIQUE (shop_id, product_id)
+);
+CREATE TABLE IF NOT EXISTS shopify_recovery_events (
+  sequence INTEGER PRIMARY KEY,
+  operation_id TEXT NOT NULL REFERENCES shopify_recovery_dispatches(operation_id),
+  body TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS shopify_recovery_operation_events ON shopify_recovery_events(operation_id, sequence);
+CREATE TRIGGER IF NOT EXISTS shopify_recovery_fence_original_dispatch BEFORE INSERT ON shopify_sku_dispatches
+  WHEN EXISTS (SELECT 1 FROM shopify_recovery_dispatches WHERE shop_id = NEW.shop_id AND product_id = NEW.product_id)
+  BEGIN SELECT RAISE(ABORT, 'A Shopify recovery dispatch already exists for this product'); END;
+` + ['shopify_recovery_approvals', 'shopify_recovery_dispatches', 'shopify_recovery_events'].map(table => {
+  const key = table === 'shopify_recovery_dispatches' ? 'operation_id' : 'sequence';
+  return `
+CREATE TRIGGER IF NOT EXISTS ${table}_no_update BEFORE UPDATE ON ${table}
+  BEGIN SELECT RAISE(ABORT, 'SKU recovery history is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS ${table}_no_delete BEFORE DELETE ON ${table}
+  BEGIN SELECT RAISE(ABORT, 'SKU recovery history is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS ${table}_no_replace BEFORE INSERT ON ${table}
+  WHEN EXISTS (SELECT 1 FROM ${table} WHERE ${key} = NEW.${key})
+  BEGIN SELECT RAISE(ABORT, 'SKU recovery history is append-only'); END;
+`;
+}).join('');

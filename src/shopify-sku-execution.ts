@@ -10,7 +10,7 @@ import type { ProductRead } from './shopify-readonly.js';
 import { verifyHextomPause } from './shopify-sku-hextom.js';
 import type { HextomPauseReader } from './shopify-sku-hextom.js';
 import type { Dispatch, LiveDispatchEvidence } from './shopify-sku-journal.js';
-import { mutationTimeoutMs, skuBulkUpdateRequest, skuWriteScope } from './shopify-sku-write-adapter.js';
+import { mutationTimeoutMs, responseAccepted, skuBulkUpdateRequest, skuUpdateAcknowledged, skuWriteScope } from './shopify-sku-write-adapter.js';
 import type { SimulatedSkuWriter, SkuBulkResponse, SkuWriter } from './shopify-sku-write-adapter.js';
 import type { Store } from './store.js';
 
@@ -189,7 +189,7 @@ async function dispatchSkuReplacement(
       code: errorCode(error, 'SKU_EXECUTION_NETWORK_UNCERTAIN') });
   }
   if (response) journal.append(planId, { event: 'shopify_response', dispatchId: dispatch.id, at: clock(), response });
-  if (live && !acknowledged(plan, response)) {
+  if (live && !skuUpdateAcknowledged(plan, response)) {
     throw new WorkerError('SKU_EXECUTION_RECONCILIATION_REQUIRED', 'The Shopify result was not fully acknowledged. Run read-only reconciliation for this plan.');
   }
   try {
@@ -198,18 +198,6 @@ async function dispatchSkuReplacement(
     if (!live) throw error;
     throw new WorkerError('SKU_EXECUTION_RECONCILIATION_REQUIRED', 'Shopify acknowledged the request, but readback failed. Run read-only reconciliation for this plan.');
   }
-}
-
-function responseAccepted(response: SkuBulkResponse | undefined): response is SkuBulkResponse {
-  return response !== undefined && !response.graphqlErrorCodes?.length &&
-    (response.httpStatus === undefined || response.httpStatus >= 200 && response.httpStatus < 300);
-}
-
-function acknowledged(plan: SkuReplacementPlan, response: SkuBulkResponse | undefined) {
-  if (!responseAccepted(response) || response.userErrors?.length !== 0 || response.productId !== plan.productId ||
-    response.variants?.length !== plan.variants.length) return false;
-  const returnedSkus = new Map(response.variants.map(variant => [variant.id, variant.sku]));
-  return returnedSkus.size === plan.variants.length && plan.variants.every(variant => returnedSkus.get(variant.variantId) === variant.targetSku);
 }
 
 type ReadbackEvidence = Pick<SkuReplacementEvidence, 'shopId' | 'shopify'>;
@@ -267,7 +255,7 @@ async function readbackSkuReplacement(
     } else if (productShapeDigest(product) !== plan.productShapeDigest) {
       status = 'HELD_PRODUCT_CHANGED';
     } else if (variants.every(variant => variant.status === 'AT_TARGET')) {
-      status = !acknowledged(plan, response) ? 'VERIFIED_TARGETS_DISPATCH_UNCONFIRMED'
+      status = !skuUpdateAcknowledged(plan, response) ? 'VERIFIED_TARGETS_DISPATCH_UNCONFIRMED'
         : live && !hextomPauseVerified ? 'HELD_HEXTOM_PAUSE_UNVERIFIED' : 'VERIFIED_COMPLETE';
     } else if (variants.some(variant => variant.status === 'AT_TARGET')) {
       status = 'HELD_PARTIAL_UPDATE';

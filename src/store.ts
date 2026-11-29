@@ -18,6 +18,7 @@ import type { ProductRead } from './shopify-readonly.js';
 import { existingSku, parseShopifyCatalog, resolveProduct } from './shopify-skus.js';
 import type { InitialSkuTarget, ShopifyProduct, ShopifyProductBinding, ShopifySkuAdapter } from './shopify-skus.js';
 import { ShopifySkuJournal } from './shopify-sku-journal.js';
+import { ShopifyRecoveryJournal } from './shopify-recovery-journal.js';
 import { workerSchema } from './store-schema.js';
 import type { Artwork, Details, GarmentCompletion, Job, Mode, StageResult, Workflow, WriteAction } from './model.js';
 
@@ -40,6 +41,7 @@ function identity(artwork: Artwork, mode: Mode, workflow: Workflow): string {
 
 export class Store {
   private readonly db: DatabaseSync;
+  readonly shopifyRecoveryJournal: ShopifyRecoveryJournal;
   readonly shopifySkuJournal: ShopifySkuJournal;
   private readonly path: string;
   private readonly openedIdentity: string | null;
@@ -62,6 +64,7 @@ export class Store {
         if (!existing) db.exec(workerSchema);
       }
       this.shopifySkuJournal = new ShopifySkuJournal(db, run => this.transaction(run));
+      this.shopifyRecoveryJournal = new ShopifyRecoveryJournal(db, run => this.transaction(run));
     } catch (error) {
       db?.close();
       throw new WorkerError('DATABASE_OPEN', `Could not initialize the worker database: ${error instanceof Error ? error.message : 'unknown error'}`);
