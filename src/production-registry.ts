@@ -1,8 +1,10 @@
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
+import type { MockupifyPreparationRecord } from './mockupify-preparation.js';
 import type { MockupifyJournal } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
 import type { ProductBinding } from './product-bindings.js';
+import { masterInput } from './sheets.js';
 
 export type DispatchEvidence = {
   productId: string;
@@ -12,7 +14,7 @@ export type DispatchEvidence = {
 };
 
 // This connection only inventories existing evidence. It never initializes or migrates the worker DB.
-export function readProductionRegistry(path: string, shopId: string) {
+export function readProductionRegistry(path: string, shopId: string, includePreparationDrafts = false) {
   const url = pathToFileURL(path);
   url.searchParams.set('mode', 'ro');
   let db: DatabaseSync | undefined;
@@ -61,8 +63,11 @@ export function readProductionRegistry(path: string, shopId: string) {
           kind: 'recovery', settled: row.settled === 1 });
       }
     }
+    const preparations = includePreparationDrafts ? db.prepare(`
+      SELECT body FROM mockupify_export_preparations WHERE spreadsheet_id = ? ORDER BY product_sku
+    `).all(masterInput.spreadsheetId).map(row => JSON.parse(row.body as string) as MockupifyPreparationRecord) : undefined;
     db.exec('COMMIT');
-    return { bindings, exports, dispatches };
+    return { bindings, exports, dispatches, ...(preparations ? { preparations } : {}) };
   } catch (error) {
     if (error instanceof WorkerError) throw error;
     throw new WorkerError('PRODUCTION_REGISTRY_READ', 'Could not read production evidence from the existing worker database.');

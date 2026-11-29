@@ -3,9 +3,13 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { integer, requiredText, settings } from './config.js';
 import { readMasterInputSupervisedRows } from './google-sheets.js';
 import { WorkerError } from './model.js';
+import { readApprovedMockupifyConfig } from './mockupify-preparation.js';
+import { mockupifyReadOnly } from './mockupify-readonly.js';
 import { discoverProduction, pendingProductionItems } from './production-discovery.js';
 import type { ProductionItem } from './production-discovery.js';
 import { exportAssessments } from './production-matching.js';
+import { readPreparationEvidence } from './production-preparation-input.js';
+import { preparationDetailLimit, preparationStatus, prepareProduction } from './production-preparation.js';
 import { fileIdentity, ProductionQueue } from './production-queue.js';
 import { readProductionRegistry } from './production-registry.js';
 import { assertExportWindow, ProductionWriteDeferred, protectedUntil } from './production-schedule.js';
@@ -19,6 +23,8 @@ export const productionCommands = {
     assessment: { type: 'string' }, sku: { type: 'string' }, limit: { type: 'string' }, duplicates: { type: 'boolean' },
   },
   'production-next': {},
+  'production-prepare': { 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, evidence: { type: 'string' } },
+  'production-preparation-status': { evidence: { type: 'string' }, limit: { type: 'string' } },
 } as const;
 
 type Snapshot = ReturnType<ProductionQueue['snapshot']>;
@@ -144,9 +150,20 @@ function separateQueuePath(path: string, workerPath: string): string {
   return queuePath;
 }
 
+function readConfiguredSource(values: Record<string, unknown>) {
+  const header = values['header-row'];
+  const headerRow = header === undefined ? 1 : integer(typeof header === 'string' && /^\d+$/.test(header) ? Number(header) : NaN,
+    'Header row', 1, 1_000_000);
+  const garmentHeader = requiredText(values['garment-header'] ?? 'Product', 'Garment header');
+  return () => readMasterInputSupervisedRows(headerRow, garmentHeader);
+}
+
 export async function runProductionCommand(command: string, positionals: string[], values: Record<string, unknown>,
   env = process.env, clock = Date.now) {
-  if (positionals.length) throw new WorkerError('CLI_USAGE', 'Production commands take no positional arguments. Run worker help for usage.');
+  const prepare = command === 'production-prepare';
+  if (positionals.length !== (prepare ? 1 : 0)) {
+    throw new WorkerError('CLI_USAGE', 'Wrong number of arguments. Run worker help for usage.');
+  }
   const discover = command === 'production-discover';
   if (env.TEES4_PRODUCTION_QUEUE_DATABASE === undefined) {
     throw new WorkerError('PRODUCTION_QUEUE_PATH_REQUIRED', 'Set TEES4_PRODUCTION_QUEUE_DATABASE to a dedicated production queue SQLite file.');
@@ -159,6 +176,28 @@ export async function runProductionCommand(command: string, positionals: string[
     const queue = queueIdentity ? new ProductionQueue(path, true) : undefined;
     try {
       const snapshot = queue?.snapshot() ?? { scan: null, items: [], coverage: null, pending: [] };
+      if (prepare || command === 'production-preparation-status') {
+        const evidencePath = values.evidence === undefined ? env.TEES4_PRODUCTION_PREPARATION_EVIDENCE :
+          requiredText(values.evidence, 'Production preparation evidence path');
+        const inputs = readPreparationEvidence(evidencePath);
+        const approved = readApprovedMockupifyConfig();
+        if (prepare) {
+          const productSku = requiredText(positionals[0], 'Product SKU');
+          if (!queue) throw new WorkerError('PREPARATION_SCAN_INCOMPLETE', 'Complete production discovery before preparation.');
+          const config = shopifyReadConfig(env);
+          return await prepareProduction(productSku, {
+            shopId: config.shopId, shopify: new ShopifyReadonlyClient(config), mockupify: () => mockupifyReadOnly(env),
+            readSource: readConfiguredSource(values), readRegistry: () => readProductionRegistry(workerPath, config.shopId, true),
+            readQueue: () => queue.snapshot(), inputs, approved, exportMarginMinutes: settings(env).exportMarginMinutes,
+          }, clock);
+        }
+        const shopId = snapshot.scan?.shopId;
+        const registry = typeof shopId === 'string' ? readProductionRegistry(workerPath, shopId, true) :
+          { bindings: [], exports: [], dispatches: [] };
+        const sources = queue?.readSourceObservations(snapshot.items.flatMap(item => item.source?.kind === 'live' ?
+          [item.source.digest] : [])) ?? new Map();
+        return preparationStatus(snapshot, registry, inputs, approved, clock(), sources, preparationDetailLimit(values.limit));
+      }
       if (command === 'production-coverage') {
         return { mode: 'read_only', executionAuthorized: false, scan: snapshot.scan, coverage: snapshot.coverage,
           complete: snapshot.scan?.status === 'complete' && snapshot.coverage?.complete === true };
@@ -171,15 +210,12 @@ export async function runProductionCommand(command: string, positionals: string[
     }
   }
   const config = shopifyReadConfig(env);
-  const header = values['header-row'];
-  const headerRow = header === undefined ? 1 : integer(typeof header === 'string' && /^\d+$/.test(header) ? Number(header) : NaN,
-    'Header row', 1, 1_000_000);
-  const garmentHeader = requiredText(values['garment-header'] ?? 'Product', 'Garment header');
+  const readSource = readConfiguredSource(values);
   const queue = new ProductionQueue(path);
   try {
     const snapshot = await discoverProduction(queue, {
       shopId: config.shopId, shopify: new ShopifyReadonlyClient(config),
-      readSource: () => readMasterInputSupervisedRows(headerRow, garmentHeader),
+      readSource,
       readRegistry: () => readProductionRegistry(workerPath, config.shopId),
     }, clock);
     return productionStatus(snapshot, values.summary === true);

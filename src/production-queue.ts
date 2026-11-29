@@ -245,6 +245,18 @@ export class ProductionQueue {
     });
   }
 
+  readSourceObservations(digests: Iterable<string>) {
+    return this.transaction(() => {
+      const load = this.db.prepare('SELECT rows FROM production_source_evidence WHERE digest = ?');
+      const sources = new Map<string, SupervisedSourceRow[]>();
+      for (const digest of new Set(digests)) {
+        const row = load.get(digest);
+        if (row) sources.set(digest, JSON.parse(row.rows as string) as SupervisedSourceRow[]);
+      }
+      return sources;
+    }, true);
+  }
+
   snapshot() {
     return this.transaction(() => {
       const scan = this.db.prepare(`SELECT shop_id AS shopId, run, status, finished_at AS finishedAt,

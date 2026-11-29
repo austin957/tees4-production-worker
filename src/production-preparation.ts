@@ -1,0 +1,287 @@
+import { statSync } from 'node:fs';
+import { integer, requiredText } from './config.js';
+import { mockupifyCorrelation, parseMockupifyPreparationInput, prepareMockupifyExport } from './mockupify-preparation.js';
+import type { readApprovedMockupifyConfig } from './mockupify-preparation.js';
+import type { mockupifyReadOnly } from './mockupify-readonly.js';
+import { mockupifyDigest } from './mockupify-writer-model.js';
+import type { SupervisedSourceRow } from './mockupify-writer-model.js';
+import { WorkerError } from './model.js';
+import { emptyCoverage, observeCatalog } from './production-catalog.js';
+import { pendingProductionItems } from './production-discovery.js';
+import type { ProductionItem } from './production-discovery.js';
+import { indexProductionSources } from './production-matching.js';
+import { verifyPreparationArtwork } from './production-preparation-input.js';
+import type { PreparationEvidence } from './production-preparation-input.js';
+import type { ProductionQueue } from './production-queue.js';
+import type { ProductionRegistry } from './production-registry.js';
+import { assertExportWindow, ProductionWriteDeferred } from './production-schedule.js';
+import { masterInput } from './sheets.js';
+import type { ShopifyReadonlyClient } from './shopify-readonly.js';
+
+export const maxDiscoveryAgeMs = 24 * 60 * 60_000;
+
+export const preparationStates = [
+  'READY_FOR_PREPARATION', 'MISSING_ARTWORK', 'MISSING_GARMENT_MAPPING', 'AWAITING_OWNER_REVIEW',
+  'BLOCKED_BY_SHOPIFY_EVIDENCE', 'BLOCKED_BY_MOCKUPIFY_OPERATIONS', 'BLOCKED_BY_SOURCE_EVIDENCE',
+] as const;
+
+type PreparationState = typeof preparationStates[number];
+type Snapshot = ReturnType<ProductionQueue['snapshot']>;
+type ApprovedMappings = ReturnType<typeof readApprovedMockupifyConfig>;
+
+type Finding = { state: PreparationState; reason: string };
+const finding = (state: PreparationState, reason: string): Finding => ({ state, reason });
+const blocked = (code: string, message: string): never => { throw new WorkerError(code, message); };
+
+function discoveryIssue(snapshot: Snapshot, now: number) {
+  if (snapshot.scan?.status !== 'complete' || snapshot.coverage?.complete !== true) return 'PREPARATION_SCAN_INCOMPLETE';
+  const completed = snapshot.scan.finishedAt;
+  if (typeof completed !== 'number' || !Number.isSafeInteger(completed) || now < completed || now - completed >= maxDiscoveryAgeMs) return 'PREPARATION_SCAN_STALE';
+  return null;
+}
+
+function nearbyEvidence(item: ProductionItem, registry: ProductionRegistry) {
+  const reference = mockupifyCorrelation(masterInput.spreadsheetId, item.productSku!);
+  const bindings = registry.bindings.filter(binding => binding.spreadsheetId === masterInput.spreadsheetId &&
+    binding.status !== 'rejected' && (binding.productSku === item.productSku || item.source?.rowNumbers.includes(binding.rowNumber)));
+  const journals = registry.exports.map(entry => entry.journal).filter(journal =>
+    journal.plan.correlation.correlationId === reference.correlationId ||
+    (journal.plan.correlation.spreadsheetId === masterInput.spreadsheetId && journal.plan.correlation.productSku === item.productSku));
+  const ids = new Set([item.shopifyProductId, ...item.observations.map(value => value.productId),
+    ...(item.candidates ?? []).map(value => value.productId), ...bindings.map(binding => binding.productId),
+    ...journals.flatMap(journal => [journal.shopifyProductGid, ...journal.observedProductGids])]);
+  return {
+    bindings, journals, claimedSkuWrite: item.dispatches.length > 0 || registry.dispatches.some(dispatch => ids.has(dispatch.productId)),
+    savedDraft: registry.preparations?.some(record => record.spreadsheetId === masterInput.spreadsheetId &&
+      (record.productSku === item.productSku || item.source?.rowNumbers.includes(record.sourceRow))) ?? false,
+  };
+}
+
+function fileExists(path: string) {
+  try { return statSync(path, { throwIfNoEntry: false })?.isFile() === true; } catch { return false; }
+}
+
+function preparationInput(row: SupervisedSourceRow, input: PreparationEvidence, sourceReference: string) {
+  const art = input.artwork!;
+  return parseMockupifyPreparationInput({
+    source: {
+      row: row.sourceRow, sheetArtworkName: row.sheetArtworkName, title: row.title, artworkSku: row.artworkSku, productSku: row.productSku,
+      garment: row.garment, rawColors: row.rawColors, completion: row.completion, evidence: sourceReference,
+    },
+    supplierColors: input.supplierColors,
+    png: { originalRef: art.originalRef, originalSha256: art.originalSha256, preparedSha256: art.preparedSha256 },
+  });
+}
+
+function eligibility(item: ProductionItem, snapshot: Snapshot, registry: ProductionRegistry, input: PreparationEvidence | undefined,
+  approved: ApprovedMappings, now: number, source?: SupervisedSourceRow): Finding {
+  const existing = nearbyEvidence(item, registry);
+  if (existing.claimedSkuWrite) return finding('BLOCKED_BY_SHOPIFY_EVIDENCE', 'PREPARATION_EXISTING_SKU_CLAIM');
+  if (existing.journals.some(journal => Object.keys(journal.claims).length || journal.batchId !== null ||
+      journal.designId !== null || journal.exportId !== null || journal.shopifyProductGid !== null ||
+      journal.observedProductGids.length || journal.exportStatus !== 'unobserved')) {
+    return finding('BLOCKED_BY_MOCKUPIFY_OPERATIONS', 'PREPARATION_EXISTING_MOCKUPIFY_OPERATION');
+  }
+  const scanIssue = discoveryIssue(snapshot, now);
+  if (scanIssue) return finding('BLOCKED_BY_SHOPIFY_EVIDENCE', scanIssue);
+  if (existing.bindings.length || item.bindingId || item.shopifyProductId || item.potentialDuplicate ||
+      item.observations.length || item.candidates?.length ||
+      item.exportAssessment === 'EXISTING_PRODUCT_VERIFIED' || item.exportAssessment === 'POSSIBLE_EXISTING_PRODUCT') {
+    return finding('BLOCKED_BY_SHOPIFY_EVIDENCE', 'PREPARATION_SHOPIFY_CONFLICT');
+  }
+  if (existing.journals.length || existing.savedDraft) return finding('AWAITING_OWNER_REVIEW', 'PREPARATION_EXISTING_REVIEW');
+  if (!item.artworkSku || item.source?.kind !== 'live' || item.source.rowNumbers.length !== 1 || item.source.columnI !== null) {
+    return finding('BLOCKED_BY_SOURCE_EVIDENCE', 'PREPARATION_SOURCE_UNVERIFIED');
+  }
+  if (item.state === 'MANUAL_REVIEW') return finding('BLOCKED_BY_SOURCE_EVIDENCE', 'PREPARATION_SOURCE_UNVERIFIED');
+  if (!input?.artwork || input.artworkSku !== item.artworkSku || !fileExists(input.artwork.originalPath) ||
+      !fileExists(input.artwork.preparedPath)) return finding('MISSING_ARTWORK', 'PREPARATION_ARTWORK_REQUIRED');
+  if (source && !approved.config.mappings.some(mapping => mapping.garment === source.garment)) {
+    return finding('MISSING_GARMENT_MAPPING', 'PREPARATION_GARMENT_UNMAPPED');
+  }
+  if (!input.supplierColors.length) {
+    return finding('MISSING_GARMENT_MAPPING', 'PREPARATION_COLOR_EVIDENCE');
+  }
+  if (source) {
+    if (input.sheetArtworkName !== source.sheetArtworkName) return finding('MISSING_ARTWORK', 'PREPARATION_ARTWORK_NAME_MISMATCH');
+    if (!source.description?.includes(input.designerAttribution)) {
+      return finding('BLOCKED_BY_SOURCE_EVIDENCE', 'PREPARATION_ATTRIBUTION_UNVERIFIED');
+    }
+    try {
+      preparationInput(source, input, item.source.reference);
+    } catch (error) {
+      if (!(error instanceof WorkerError)) throw error;
+      if (error.code === 'MOCKUPIFY_SUPPLIER_COLORS' || !source.rawColors) {
+        return finding('MISSING_GARMENT_MAPPING', 'PREPARATION_COLOR_EVIDENCE');
+      }
+      return finding('BLOCKED_BY_SOURCE_EVIDENCE', error.code);
+    }
+  }
+  if (item.exportAssessment !== 'NO_MATCH_IN_COMPLETE_SCAN' || item.state !== 'AWAITING_EXPORT') {
+    return finding('BLOCKED_BY_SOURCE_EVIDENCE', 'PREPARATION_SOURCE_UNVERIFIED');
+  }
+  return finding('READY_FOR_PREPARATION', 'PREPARATION_PREFLIGHT_REQUIRED');
+}
+
+type Evidence = {
+  shopId: string;
+  shopify: Pick<ShopifyReadonlyClient, 'verifyShop' | 'catalog' | 'product'>;
+  mockupify: () => Pick<ReturnType<typeof mockupifyReadOnly>, 'listProducts' | 'listBatches' | 'listDesigns' | 'listExports'>;
+  readSource: () => Promise<SupervisedSourceRow[]>;
+  readRegistry: () => ProductionRegistry;
+  readQueue: () => Snapshot;
+  inputs: Map<string, PreparationEvidence>;
+  approved: ApprovedMappings;
+  exportMarginMinutes: number | undefined;
+};
+
+function verifiedSource(rows: SupervisedSourceRow[], item: ProductionItem, input: PreparationEvidence) {
+  const selected = rows.filter(row => row.productSku === item.productSku);
+  const row = selected[0];
+  if (selected.length !== 1 || !row || rows.filter(candidate => candidate.sourceRow === row.sourceRow).length !== 1 ||
+      row.sourceRow !== item.source?.rowNumbers[0] || row.artworkSku !== item.artworkSku || row.artworkSku !== input.artworkSku ||
+      row.sheetArtworkName !== input.sheetArtworkName || row.completion !== null ||
+      mockupifyDigest([masterInput, [row]]) !== item.source.digest) {
+    return blocked('PREPARATION_SOURCE_CHANGED', 'Verify the unique current Master Input row, both SKUs, garment and artwork name, then rerun discovery.');
+  }
+  return row;
+}
+
+export async function prepareProduction(productSku: string, evidence: Evidence, clock = Date.now) {
+  const snapshot = evidence.readQueue();
+  if (snapshot.scan?.shopId !== evidence.shopId) {
+    return blocked('PREPARATION_SHOP_MISMATCH', 'The configured Shopify shop must match the production queue.');
+  }
+  const matching = snapshot.items.filter(item => item.productSku === productSku);
+  if (matching.length !== 1) return blocked('PREPARATION_ASSIGNMENT_UNVERIFIED', 'Supply one exact Product SKU from the production queue.');
+  const item = matching[0]!;
+  const registry = evidence.readRegistry();
+  const local = evidence.inputs.get(productSku);
+  const readiness = eligibility(item, snapshot, registry, local, evidence.approved, clock());
+  if (readiness.state !== 'READY_FOR_PREPARATION') {
+    return blocked(readiness.reason, `Preparation is blocked for this assignment (${readiness.state}).`);
+  }
+  const input = local!;
+  const row = verifiedSource(await evidence.readSource(), item, input);
+  if (!evidence.approved.config.mappings.some(mapping => mapping.garment === row.garment)) {
+    return blocked('PREPARATION_GARMENT_UNMAPPED', 'Supply an approved mapping for the exact Master Input garment.');
+  }
+  const art = input.artwork!;
+  const parsed = preparationInput(row, input, item.source!.reference);
+  const vendor = requiredText(row.vendor, 'Master Input vendor');
+  if (!row.description?.includes(input.designerAttribution)) {
+    return blocked('PREPARATION_ATTRIBUTION_UNVERIFIED', 'The supplied attribution must appear in the current Master Input description.');
+  }
+  const png = await verifyPreparationArtwork(art);
+
+  const coverage = emptyCoverage();
+  const products = await observeCatalog(evidence.shopify, evidence.shopId, [], new Set(), coverage, clock);
+  if (!coverage.complete) return blocked('PREPARATION_SCAN_INCOMPLETE', 'The fresh Shopify catalog check did not cover all visible products.');
+  const matcherRow = { ...row, rawColors: parsed.colors.map(color => color.name).join(', ') };
+  const sourceRows = input.expectedShopifyTitle?.value && input.expectedShopifyTitle.value !== row.title
+    ? [matcherRow, { ...matcherRow, title: input.expectedShopifyTitle.value }] : [matcherRow];
+  const match = indexProductionSources(new Map([[productSku, { rows: sourceRows }]]), new Set([productSku]));
+  // An existing product can be relevant even if it is already reserved in another workflow.
+  if ([...products.values()].some(product => product.snapshot && match(product.snapshot, false).has(productSku))) {
+    return blocked('PREPARATION_SHOPIFY_DUPLICATE', 'The fresh Shopify catalog contains a possible match. Resolve it through independent evidence.');
+  }
+  const shop = await evidence.shopify.verifyShop();
+  if (shop.id !== evidence.shopId) return blocked('PREPARATION_SHOP_MISMATCH', 'Shopify identity changed during preparation.');
+
+  const mockupify = evidence.mockupify();
+  const { batchName, designReference } = mockupifyCorrelation(masterInput.spreadsheetId, productSku);
+  const batches = await mockupify.listBatches();
+  const designs = await mockupify.listDesigns();
+  const exports = await mockupify.listExports();
+  if ([batches, designs, exports].some(records => new Set(records.map(record => record.id)).size !== records.length)) {
+    return blocked('PREPARATION_MOCKUPIFY_INCOMPLETE', 'Mockupify returned duplicate records during the operation check.');
+  }
+  if (batches.some(batch => batch.name === batchName) ||
+      designs.some(design => design.designReference === designReference || design.batchName === batchName || design.title === row.title) ||
+      exports.some(entry => entry.batch?.name === batchName || entry.status === 'generating_images' || entry.status === 'exporting')) {
+    return blocked('PREPARATION_MOCKUPIFY_RECONCILIATION_REQUIRED', 'Reconcile matching Mockupify records and any active exports before preparing.');
+  }
+  const catalog = await mockupify.listProducts();
+  const report = prepareMockupifyExport(evidence.approved, parsed, png, {
+    catalog, batches, batchDesigns: designs.filter(design => design.batchId === evidence.approved.config.observedBatch.id),
+    bindings: registry.bindings,
+  }, designs.map(design => design.designReference));
+  const template = catalog.find(entry => entry.id === report.correlation.mockupifyTemplateId)!;
+  const selections = parsed.colors.map(color => template.colors.find(entry => entry.id === color.mockupifyColorId)!);
+  if (selections.some(color => !/^\d+(?:\.\d{1,2})?$/.test(color.price) || !color.sizes.length ||
+      new Set(color.sizes).size !== color.sizes.length || color.sizes.some(size => !size.trim() || size !== size.trim()))) {
+    return blocked('PREPARATION_CATALOG_VARIANTS', 'Review the exact price and available sizes for each approved Mockupify color.');
+  }
+
+  // A catalog scan can take long enough for the local files to be replaced.
+  await verifyPreparationArtwork(art);
+  verifiedSource(await evidence.readSource(), item, input);
+  if (mockupifyDigest(registry) !== mockupifyDigest(evidence.readRegistry())) {
+    return blocked('PREPARATION_REGISTRY_CHANGED', 'Execution evidence changed during preparation. Review the journals and run again.');
+  }
+  const current = evidence.readQueue();
+  const queueIssue = discoveryIssue(current, clock());
+  if (queueIssue) return blocked(queueIssue, 'A current complete production discovery scan is required.');
+  if (current.scan?.run !== snapshot.scan.run || current.scan?.shopId !== snapshot.scan.shopId ||
+      !current.items.some(value => value.id === item.id && mockupifyDigest(value) === mockupifyDigest(item))) {
+    return blocked('PREPARATION_QUEUE_CHANGED', 'The production queue changed during preparation. Review the latest scan and run again.');
+  }
+
+  const plan = {
+    schemaVersion: 1, mode: 'read_only', executionAuthorized: false, source: row, sourceReference: item.source!.reference,
+    sourceDigest: item.source!.digest, artwork: { ...parsed.png, bytes: png.length, designerAttribution: input.designerAttribution },
+    mappings: { revision: evidence.approved.revision, fingerprint: evidence.approved.approval.fingerprint,
+      template: { id: template.id, title: template.title, type: template.type } },
+    colors: parsed.colors.map((color, index) => ({ ...color, sizes: selections[index]!.sizes, price: selections[index]!.price })),
+    mockupify: { correlation: report.correlation, requestPreview: report.requestPreview, observedBatch: report.observedBatch,
+      proposedDesign: { title: row.title, description: row.description, vendor, sourceTags: row.tags } },
+    expectedShopify: {
+      shopId: shop.id, domain: shop.domain, productId: null, title: input.expectedShopifyTitle, vendor,
+      variants: selections.flatMap(color => color.sizes.map(size => ({ options: { Color: color.name, Size: size }, price: color.price }))),
+      identityEvidenceRequired: ['verified Mockupify export, batch, and design IDs', 'explicit Shopify Product GID from export provenance',
+        'independent Shopify readback of metadata, publication state, and exact variant identities', 'owner-approved assignment binding'],
+    },
+    catalogEvidenceDigest: mockupifyDigest([...products.entries()].sort(([a], [b]) => a.localeCompare(b))
+      .map(([id, value]) => [id, value.digest])),
+  };
+  let writeDeferral = null as { code: string; until: string | null } | null;
+  try {
+    assertExportWindow(clock(), evidence.exportMarginMinutes);
+  } catch (error) {
+    if (!(error instanceof ProductionWriteDeferred)) throw error;
+    writeDeferral = { code: error.code, until: error.code === 'EXPORT_MARGIN_REQUIRED' ? null : new Date(error.retryAt).toISOString() };
+  }
+  return {
+    mode: 'read_only', executionAuthorized: false, state: 'AWAITING_OWNER_REVIEW', plan, planDigest: mockupifyDigest(plan),
+    coverage, discoveryRun: snapshot.scan.run, writeDeferral, dispatchEvidenceMustBeRefreshed: true,
+    pending: [...report.pending, 'Independently confirm the Mockupify account is connected to the expected Shopify shop.',
+      'Confirm the exact Shopify title, Color and Size option names, and publication behavior.',
+      'Run fresh authoritative duplicate and journal checks immediately before any separately authorized future dispatch.',
+      'Verify the designer attribution against the original artwork record and confirm that it is visible in the final product description.'],
+  };
+}
+
+export function preparationStatus(snapshot: Snapshot, registry: ProductionRegistry, inputs: Map<string, PreparationEvidence>,
+  approved: ApprovedMappings, now: number, sources: Map<string, SupervisedSourceRow[]>, detailLimit?: number) {
+  const published = new Map(snapshot.items.map(item => [item.id, item]));
+  for (const item of pendingProductionItems(snapshot.pending)) {
+    if (!published.has(item.id)) published.set(item.id, item);
+  }
+  const assignments = [...published.values()].filter(item => item.productSku !== null);
+  const counts = Object.fromEntries(preparationStates.map(state => [state, 0])) as Record<PreparationState, number>;
+  const details: { productSku: string; state: PreparationState; reason: string }[] = [];
+  for (const item of assignments) {
+    const rows = item.source ? sources.get(item.source.digest) : undefined;
+    const row = rows?.length === 1 ? rows[0] : undefined;
+    const result = eligibility(item, snapshot, registry, inputs.get(item.productSku!), approved, now, row);
+    counts[result.state] += 1;
+    if (detailLimit !== undefined && details.length < detailLimit) details.push({ productSku: item.productSku!, ...result });
+  }
+  return { mode: 'read_only', executionAuthorized: false, scope: 'local_preflight', scan: snapshot.scan, total: assignments.length, discoveryIssue: discoveryIssue(snapshot, now), preparationCounts: counts,
+    ...(detailLimit === undefined ? {} : { details, truncated: assignments.length > detailLimit }) };
+}
+
+export function preparationDetailLimit(value: unknown) {
+  return value === undefined ? undefined : integer(typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : NaN,
+    'Preparation detail limit', 1, 50);
+}
