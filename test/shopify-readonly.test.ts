@@ -130,9 +130,69 @@ test('distinguishes inaccessible products from permission errors and rejects rep
   await assert.rejects(absent.client.product(id), { code: 'SHOPIFY_PRODUCT_NOT_FOUND' });
   const denied = mocked([...auth(), response({ errors: [{ extensions: { code: 'ACCESS_DENIED' } }] })]);
   await assert.rejects(denied.client.product(id), { code: 'SHOPIFY_PERMISSION' });
-  const cursor = mocked([...auth(), response({ data: { product: product([], 'again') } }),
-    response({ data: { product: product([], 'again') } })]);
+  const cursor = mocked([...auth(), response({ data: { product: product([variant(1)], 'again') } }),
+    response({ data: { product: product([variant(2)], 'again') } })]);
   await assert.rejects(cursor.client.product(id), { code: 'SHOPIFY_PAGINATION' });
+});
+
+test('catalog pagination rejects repeating cursors and duplicate or unordered GIDs', async () => {
+  const page = (id: string, hasNextPage: boolean, endCursor: string) => response({ data: { products: {
+    nodes: [{ id, updatedAt: '2026-10-03T12:00:00Z' }], pageInfo: { hasNextPage, endCursor },
+  } } });
+  const second = 'gid://shopify/Product/3';
+  const stalled = mocked([response(grant), response({ data: identity }), page(id, true, 'same'), page(second, true, 'same')]);
+  await assert.rejects(stalled.client.catalog(), { code: 'SHOPIFY_PAGINATION' });
+  const unordered = mocked([response(grant), response({ data: identity }), page(second, true, 'page-2'), page(id, false, 'end')]);
+  await assert.rejects(unordered.client.catalog(), { code: 'SHOPIFY_CATALOG_ORDER' });
+  const duplicate = mocked([response(grant), response({ data: identity }), page(id, true, 'page-2'), page(id, false, 'end')]);
+  await assert.rejects(duplicate.client.catalog(), { code: 'SHOPIFY_CATALOG_ORDER' });
+});
+
+test('empty successor pages cannot complete a catalog or variant inventory', async () => {
+  const start = response({ data: { products: { nodes: [{ id, updatedAt: '2026-10-03T12:00:00Z' }],
+    pageInfo: { hasNextPage: true, endCursor: 'next' } } } });
+  const end = response({ data: { products: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } });
+  const catalog = mocked([response(grant), response({ data: identity }), start, end]);
+  await assert.rejects(catalog.client.catalog(), { code: 'SHOPIFY_PAGINATION' });
+  const variants = mocked([response(grant), response({ data: identity }),
+    response({ data: { product: product([variant(1)], 'next') } }), response({ data: { product: product([]) } })]);
+  await assert.rejects(variants.client.product(id), { code: 'SHOPIFY_PAGINATION' });
+});
+
+test('a terminal catalog page at the 25,000-product boundary still fails closed', async () => {
+  const pages = Array.from({ length: 250 }, (_, page) => response({ data: { products: {
+    nodes: Array.from({ length: 100 }, (_, index) => ({
+      id: `gid://shopify/Product/${page * 100 + index + 1}`, updatedAt: '2026-10-03T12:00:00Z',
+    })),
+    pageInfo: { hasNextPage: page < 249, endCursor: `page-${page + 1}` },
+  } } }));
+  const { calls, client } = mocked([response(grant), response({ data: identity }), ...pages]);
+  let progress: number[] = [];
+  await assert.rejects(client.catalog((page, count) => { progress = [page, count]; }), { code: 'SHOPIFY_PAGINATION' });
+  assert.deepEqual(progress, [250, 25_000]);
+  assert.equal(calls.length, 252);
+});
+
+test('honors throttling while retrying the same catalog cursor', async () => {
+  const page = (productId: string, hasNextPage: boolean) => response({ data: { products: {
+    nodes: [{ id: productId, updatedAt: '2026-10-03T12:00:00Z' }],
+    pageInfo: { hasNextPage, endCursor: hasNextPage ? 'next' : null },
+  } } });
+  const waits: number[] = [];
+  const other = 'gid://shopify/Product/3';
+  const throttled = response({
+    errors: [{ extensions: { code: 'THROTTLED' } }],
+    extensions: { cost: { requestedQueryCost: 100, throttleStatus: { currentlyAvailable: 25, restoreRate: 25 } } },
+  });
+  const { calls, client } = mocked([response(grant), response({ data: identity }), page(id, true),
+    response({}, 429, { 'Retry-After': '2' }), throttled, page(other, false)], waits);
+  assert.deepEqual((await client.catalog()).map(product => product.id), [id, other]);
+  assert.deepEqual(waits, [2000, 3000]);
+  for (const call of calls.slice(3)) {
+    const body = await call.json();
+    assert.match(body.query, /^query Tees4ReadCatalog/);
+    assert.deepEqual(body.variables, { first: 100, after: 'next' });
+  }
 });
 
 test('rejects variant pagination that exceeds the request budget without returning an incomplete product', async () => {

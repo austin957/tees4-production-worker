@@ -1,0 +1,84 @@
+import { isDeepStrictEqual } from 'node:util';
+import { mockupifyDigest } from './mockupify-writer-model.js';
+import { WorkerError } from './model.js';
+import { adjustTag, readStableShopifyProduct } from './shopify-readonly.js';
+import type { ProductRead, ShopifyReadonlyClient } from './shopify-readonly.js';
+
+export type CatalogCoverage = {
+  complete: boolean;
+  initialPages: number;
+  catalogProducts: number;
+  inspectedProducts: number;
+  verificationPages: number;
+  verificationProducts: number;
+  knownProductsOutsideCatalog: number;
+  issue: string | null;
+};
+
+export interface ProductObservation {
+  productId: string;
+  digest: string | null;
+  title: string | null;
+  hasExactAdjustTag: boolean | null;
+  lastError: string | null;
+}
+
+export type ReadProduct = ProductObservation & { snapshot: ProductRead | null; observedAt: number };
+
+export function emptyCoverage(): CatalogCoverage {
+  return { complete: false, initialPages: 0, catalogProducts: 0, inspectedProducts: 0, verificationPages: 0,
+    verificationProducts: 0, knownProductsOutsideCatalog: 0, issue: null };
+}
+
+export async function observeCatalog(
+  shopify: Pick<ShopifyReadonlyClient, 'verifyShop' | 'catalog' | 'product'>,
+  shopId: string, knownIds: string[], approvedIds: Set<string>, coverage: CatalogCoverage, clock: () => number,
+) {
+  if ((await shopify.verifyShop()).id !== shopId) {
+    throw new WorkerError('SHOPIFY_SHOP_MISMATCH', 'The discovery connection returned a different Shopify shop.');
+  }
+  const initial = await shopify.catalog((pages, count) => {
+    coverage.initialPages = pages;
+    coverage.catalogProducts = count;
+  });
+  const byId = new Map(initial.map(product => [product.id, product.updatedAt]));
+  const products = new Map<string, ReadProduct>();
+  for (const productId of new Set([...byId.keys(), ...knownIds])) {
+    const listed = byId.has(productId);
+    if (!listed) coverage.knownProductsOutsideCatalog += 1;
+    let snapshot: ProductRead | null = null;
+    let lastError: string | null = null;
+    try {
+      snapshot = approvedIds.has(productId)
+        ? await readStableShopifyProduct(shopify, productId)
+        : await shopify.product(productId);
+      if (!snapshot) lastError = 'SHOPIFY_PRODUCT_CHANGED';
+      else if (snapshot.id !== productId) lastError = 'SHOPIFY_PRODUCT_MISMATCH';
+      else if (!listed || snapshot.updatedAt !== byId.get(productId)) lastError = 'SHOPIFY_CATALOG_CHANGED';
+      else {
+        const ids = snapshot.variants.map(variant => variant.id);
+        if (!ids.length || ids.includes(null) || new Set(ids).size !== ids.length) lastError = 'SHOPIFY_VARIANT_INVENTORY_INVALID';
+      }
+    } catch (error) {
+      if (!(error instanceof WorkerError) || !['SHOPIFY_PRODUCT_NOT_FOUND', 'SHOPIFY_PRODUCT_CHANGED'].includes(error.code)) throw error;
+      lastError = error.code;
+    }
+    if (lastError) {
+      if (listed || lastError !== 'SHOPIFY_PRODUCT_NOT_FOUND') coverage.issue ??= lastError;
+      snapshot = null;
+    } else if (listed) {
+      coverage.inspectedProducts += 1;
+    }
+    products.set(productId, { productId, snapshot, lastError, observedAt: clock(), digest: snapshot && mockupifyDigest(snapshot),
+      title: snapshot?.title ?? null, hasExactAdjustTag: snapshot ? snapshot.tags.includes(adjustTag) : null });
+  }
+  const final = await shopify.catalog((pages, count) => {
+    coverage.verificationPages = pages;
+    coverage.verificationProducts = count;
+  });
+  if (!isDeepStrictEqual(initial, final)) {
+    throw new WorkerError('SHOPIFY_CATALOG_CHANGED', 'Shopify catalog IDs or timestamps changed during discovery.');
+  }
+  coverage.complete = coverage.issue === null && coverage.inspectedProducts === initial.length;
+  return products;
+}

@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { mockupifyDigest } from './mockupify-writer-model.js';
 import type { SupervisedSourceRow } from './mockupify-writer-model.js';
 import { asWorkerError, WorkerError } from './model.js';
+import type { CatalogCoverage } from './production-catalog.js';
 import type { ProductionItem } from './production-discovery.js';
 import { masterInput } from './sheets.js';
 
@@ -35,6 +36,21 @@ const schema = `
   ) STRICT;
 `;
 
+const catalogSchema = `
+  CREATE TABLE IF NOT EXISTS production_catalog_scan (
+    run INTEGER PRIMARY KEY,
+    coverage TEXT,
+    unresolved_source_digest TEXT REFERENCES production_source_evidence(digest)
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS production_queue_history (
+    id TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    replaced_at INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    PRIMARY KEY (id, digest)
+  ) STRICT;
+`;
+
 export type SourceObservation = { digest: string; rows: SupervisedSourceRow[] };
 
 export function fileIdentity(path: string): string | undefined {
@@ -42,10 +58,37 @@ export function fileIdentity(path: string): string | undefined {
   return stat && `${stat.dev}:${stat.ino}`;
 }
 
-function validateQueue(db: DatabaseSync) {
-  if (db.prepare('PRAGMA application_id').get()?.application_id !== applicationId ||
-      db.prepare('PRAGMA user_version').get()?.user_version !== 1) {
-    throw new WorkerError('PRODUCTION_QUEUE_FILE', 'Use a dedicated Phase A queue database or a fresh queue path.');
+function queueVersion(db: DatabaseSync): 1 | 2 {
+  const version = db.prepare('PRAGMA user_version').get()?.user_version;
+  if (db.prepare('PRAGMA application_id').get()?.application_id !== applicationId || (version !== 1 && version !== 2)) {
+    throw new WorkerError('PRODUCTION_QUEUE_FILE', 'Use a dedicated production queue database or a fresh queue path.');
+  }
+  return version;
+}
+
+function validateQueueSchema(db: DatabaseSync, version: 1 | 2) {
+  // SQLite strips IF NOT EXISTS from stored CREATE TABLE statements.
+  const normalize = (sql: string) => sql.trim().replace(/\s+/gu, ' ');
+  const expected = (schema + (version === 2 ? catalogSchema : '')).split(';')
+    .map(statement => normalize(statement.replace('IF NOT EXISTS ', ''))).filter(Boolean).sort();
+  const actual = db.prepare("SELECT sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'").all()
+    .map(row => typeof row.sql === 'string' ? normalize(row.sql) : '').sort();
+  if (actual.length !== expected.length || actual.some((statement, index) => statement !== expected[index])) {
+    throw new WorkerError('PRODUCTION_QUEUE_SCHEMA', 'The queue schema does not match its version. Use a verified queue backup.');
+  }
+}
+
+function validateMigrationData(db: DatabaseSync) {
+  const quickCheck = db.prepare('PRAGMA quick_check').all();
+  const invalidSource = db.prepare(`SELECT 1 FROM production_source_evidence WHERE
+    CASE WHEN json_valid(rows) THEN json_type(rows) <> 'array' OR json_array_length(rows) = 0 ELSE 1 END LIMIT 1`).get();
+  const invalidItem = db.prepare(`SELECT 1 FROM production_queue WHERE
+    CASE WHEN json_valid(body) THEN json_type(body) <> 'object' OR json_extract(body, '$.id') IS NOT id ELSE 1 END LIMIT 1`).get();
+  const inconsistentSource = db.prepare(`SELECT 1 FROM production_source_latest l
+    JOIN production_source_evidence e ON l.digest = e.digest WHERE l.product_sku IS NOT e.product_sku LIMIT 1`).get();
+  if (quickCheck.length !== 1 || quickCheck[0]?.quick_check !== 'ok' || db.prepare('PRAGMA foreign_key_check').get() ||
+      invalidSource || invalidItem || inconsistentSource) {
+    throw new WorkerError('PRODUCTION_QUEUE_INTEGRITY', 'Queue evidence failed integrity validation. Use a verified queue backup.');
   }
 }
 
@@ -58,7 +101,9 @@ export class ProductionQueue {
     if (readOnly) {
       const reader = new DatabaseSync(url, { readOnly: true, timeout: 5000 });
       try {
-        validateQueue(reader);
+        reader.exec('BEGIN');
+        validateQueueSchema(reader, queueVersion(reader));
+        reader.exec('COMMIT');
         this.db = reader;
         return;
       } catch (error) {
@@ -82,8 +127,19 @@ export class ProductionQueue {
     this.db = db;
     try {
       db.exec('PRAGMA synchronous = FULL');
-      if (created) this.transaction(() => db.exec(`${schema} PRAGMA application_id = ${applicationId}; PRAGMA user_version = 1;`));
-      validateQueue(db);
+      this.transaction(() => {
+        if (created) {
+          db.exec(`${schema} ${catalogSchema} PRAGMA application_id = ${applicationId}; PRAGMA user_version = 2;`);
+          return;
+        }
+        const version = queueVersion(db);
+        validateQueueSchema(db, version);
+        if (version === 1) {
+          validateMigrationData(db);
+          db.exec(`${catalogSchema} PRAGMA user_version = 2;`);
+          validateQueueSchema(db, 2);
+        }
+      });
     } catch (error) {
       db.close();
       throw error;
@@ -131,6 +187,8 @@ export class ProductionQueue {
         const digest = mockupifyDigest([masterInput, rows]);
         insert.run(digest, sku, now, JSON.stringify(rows));
         if (sku !== null) update.run(sku, digest);
+        else this.db.prepare(`INSERT INTO production_catalog_scan(run, unresolved_source_digest) VALUES (?, ?)
+          ON CONFLICT(run) DO UPDATE SET unresolved_source_digest = excluded.unresolved_source_digest`).run(run, digest);
       }
       const latest = new Map<string, SourceObservation>();
       for (const row of this.db.prepare(`SELECT l.product_sku, e.digest, e.rows FROM production_source_latest l
@@ -151,25 +209,40 @@ export class ProductionQueue {
     });
   }
 
-  publish(run: number, items: ProductionItem[], now: number) {
+  publish(run: number, items: ProductionItem[], now: number, coverage: CatalogCoverage) {
     this.transaction(() => {
       this.assertCurrent(run);
       const save = this.db.prepare(`INSERT INTO production_queue VALUES (?, ?)
         ON CONFLICT(id) DO UPDATE SET body = excluded.body`);
       const remove = this.db.prepare('DELETE FROM production_queue WHERE id = ?');
-      const currentIds = new Set(items.map(item => item.id));
-      for (const row of this.db.prepare('SELECT id FROM production_queue').all()) {
-        if (!currentIds.has(row.id as string)) remove.run(row.id!);
+      const current = new Map(items.map(item => [item.id, item]));
+      const archive = this.db.prepare('INSERT OR IGNORE INTO production_queue_history VALUES (?, ?, ?, ?)');
+      const dataDigest = ({ lastVerifiedAt, ...item }: ProductionItem) => mockupifyDigest(item);
+      for (const row of this.db.prepare('SELECT id, body FROM production_queue').all()) {
+        const prior = JSON.parse(row.body as string) as ProductionItem;
+        const next = current.get(prior.id);
+        const digest = dataDigest(prior);
+        if (!next || dataDigest(next) !== digest) archive.run(prior.id, digest, now, row.body!);
+        if (!next) remove.run(prior.id);
       }
       for (const item of items) save.run(item.id, JSON.stringify(item));
+      this.saveCoverage(run, coverage);
       this.db.prepare(`UPDATE production_scan SET status = 'complete', finished_at = ?, last_complete_at = ? WHERE run = ?`)
         .run(now, now, run);
     });
   }
 
-  fail(run: number, error: unknown, now: number) {
-    this.db.prepare(`UPDATE production_scan SET status = 'failed', finished_at = ?, last_error = ?
-      WHERE run = ? AND status = 'running'`).run(now, asWorkerError(error).code, run);
+  private saveCoverage(run: number, coverage: CatalogCoverage) {
+    this.db.prepare(`INSERT INTO production_catalog_scan(run, coverage) VALUES (?, ?)
+      ON CONFLICT(run) DO UPDATE SET coverage = excluded.coverage`).run(run, JSON.stringify(coverage));
+  }
+
+  fail(run: number, error: unknown, now: number, coverage: CatalogCoverage) {
+    this.transaction(() => {
+      const { changes } = this.db.prepare(`UPDATE production_scan SET status = 'failed', finished_at = ?, last_error = ?
+        WHERE run = ? AND status = 'running'`).run(now, asWorkerError(error).code, run);
+      if (changes) this.saveCoverage(run, coverage);
+    });
   }
 
   snapshot() {
@@ -178,7 +251,19 @@ export class ProductionQueue {
         last_complete_at AS lastCompleteAt, last_error AS lastError FROM production_scan`).get();
       const items = this.db.prepare('SELECT body FROM production_queue ORDER BY id').all()
         .map(row => JSON.parse(row.body as string) as ProductionItem);
-      return { scan: scan ?? null, items };
+      const catalog = scan && queueVersion(this.db) === 2 && this.db.prepare(
+        'SELECT coverage, unresolved_source_digest FROM production_catalog_scan WHERE run = ?',
+      ).get(scan.run!);
+      const coverage = catalog && catalog.coverage ? JSON.parse(catalog.coverage as string) as CatalogCoverage : null;
+      const pending: SourceObservation[] = [];
+      if (scan && scan.status !== 'complete') {
+        const unresolved = catalog && catalog.unresolved_source_digest || null;
+        for (const row of this.db.prepare(`SELECT e.digest, e.rows FROM production_source_evidence e
+          WHERE e.digest = ? OR e.digest IN (SELECT digest FROM production_source_latest) ORDER BY e.product_sku`).all(unresolved)) {
+          pending.push({ digest: row.digest as string, rows: JSON.parse(row.rows as string) as SupervisedSourceRow[] });
+        }
+      }
+      return { scan: scan ?? null, items, coverage, pending };
     }, true);
   }
 }

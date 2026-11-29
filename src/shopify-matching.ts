@@ -87,7 +87,7 @@ function skuSignal(row: MasterInputMatchRow, product: ProductRead): SkuSignal {
   return verification.status === 'VERIFIED_COMPLETE' ? 'transformed_pattern_match' : 'conflict';
 }
 
-function evidence(row: MasterInputMatchRow, product: ProductRead) {
+export function shopifyMetadataSignals(row: Pick<MasterInputMatchRow, 'title' | 'vendor' | 'garment' | 'colors' | 'tags'>, product: ProductRead) {
   const title = normalized(row.title);
   const vendor = normalized(row.vendor);
   const garment = normalized(row.garment);
@@ -144,7 +144,7 @@ export function matchShopifyProducts(
 
   const ranked = products.filter(product => product.tags.includes(adjustTag)).map(product => {
     const candidates = rows.flatMap(row => {
-      const signals = evidence(row, product);
+      const signals = shopifyMetadataSignals(row, product);
       const codes = signals.map(signal => signal.code);
       const hasExactSku = row.productSku !== null && discoveredSkuOwners.get(row.productSku)?.has(product.id);
       if (!hasExactSku && !codes.includes('TITLE_MATCH') && !(codes.includes('GARMENT_MATCH')

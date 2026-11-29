@@ -31,8 +31,10 @@ const help = `Tees-4 Production Worker
   inspect <job-id>
   approve <job-id> <stage-id> --by <approver>
   effects
-  production-discover [--header-row <number>] [--garment-header <name>]
-  production-status
+  production-discover [--header-row <number>] [--garment-header <name>] [--summary]
+  production-status [--summary]
+  production-coverage
+  production-candidates [--assessment <state>] [--sku <product-sku>] [--duplicates] [--limit <count>]
   production-next
   binding-list
   binding-inspect <binding-id>

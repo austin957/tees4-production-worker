@@ -72,6 +72,13 @@ const productsQuery = `query Tees4ReadProducts($first: Int!, $after: String) {
   }
 }`;
 
+const catalogQuery = `query Tees4ReadCatalog($first: Int!, $after: String) {
+  products(first: $first, after: $after, sortKey: ID) {
+    nodes { id updatedAt }
+    pageInfo { hasNextPage endCursor }
+  }
+}`;
+
 const adjustCandidatesQuery = `query Tees4ReadAdjustCandidates($first: Int!, $after: String, $search: String!) {
   products(first: $first, after: $after, query: $search, sortKey: ID) {
     nodes { id title status tags }
@@ -120,10 +127,11 @@ const provenanceQuery = `query Tees4ReadProvenance($id: ID!) {
 
 const queries = {
   identity: shopQuery, writeIdentity: writeIdentityQuery, products: productsQuery, adjustCandidates: adjustCandidatesQuery,
-  product: productReadQuery(false), exportProduct: productReadQuery(true), provenance: provenanceQuery,
+  catalog: catalogQuery, product: productReadQuery(false), exportProduct: productReadQuery(true), provenance: provenanceQuery,
   checkPublicationRead: checkPublicationReadQuery,
 };
 
+export interface CatalogProduct { id: string; updatedAt: string }
 export interface ProductSummary { id: string; title: string }
 export interface TaggedProduct extends ProductSummary { status: string; tags: string[] }
 export interface ShopIdentity { id: string; domain: string; scopes: string[]; apiVersion: string }
@@ -401,6 +409,42 @@ export class ShopifyReadonlyClient {
     return products;
   }
 
+  async catalog(progress?: (pages: number, products: number) => void): Promise<CatalogProduct[]> {
+    const products: CatalogProduct[] = [];
+    const cursors = new Set<string>();
+    let after: string | null = null;
+    let previousId = 0n;
+    for (let page = 1; page <= maxConnectionPages; page += 1) {
+      const connection = record((await this.verifiedQuery('catalog', { first: pageSize, after })).products);
+      const nodes = array(connection.nodes);
+      if (nodes.length > pageSize) return invalidResponse();
+      for (const value of nodes) {
+        const node = record(value);
+        const id = shopifyGid(node.id, 'Product');
+        const number = BigInt(id.slice(id.lastIndexOf('/') + 1));
+        if (number <= previousId) {
+          throw new WorkerError('SHOPIFY_CATALOG_ORDER', 'Shopify returned duplicate or unordered product IDs.');
+        }
+        previousId = number;
+        products.push({ id, updatedAt: string(node.updatedAt) });
+      }
+      progress?.(page, products.length);
+      // Shopify caps a connection at 25,000 objects. A terminal page at that boundary cannot prove coverage.
+      if (products.length >= maxConnectionPages * pageSize) break;
+      const next = record(connection.pageInfo);
+      if (!nodes.length && (after !== null || next.hasNextPage === true)) {
+        throw new WorkerError('SHOPIFY_PAGINATION', 'Shopify returned an empty catalog page before the expected end.');
+      }
+      if (next.hasNextPage === false) return products;
+      if (next.hasNextPage !== true || typeof next.endCursor !== 'string' || !next.endCursor || cursors.has(next.endCursor)) {
+        throw new WorkerError('SHOPIFY_PAGINATION', 'Shopify returned an invalid or repeated catalog cursor.');
+      }
+      cursors.add(next.endCursor);
+      after = next.endCursor;
+    }
+    throw new WorkerError('SHOPIFY_PAGINATION', 'The Shopify catalog reached its pagination limit. Coverage is incomplete.');
+  }
+
   async adjustCandidates(): Promise<TaggedProduct[]> {
     const products = new Map<string, TaggedProduct>();
     const cursors = new Set<string>();
@@ -521,6 +565,10 @@ export class ShopifyReadonlyClient {
         });
       }
       const page = record(connection.pageInfo);
+      if (!nodes.length && (after !== null || page.hasNextPage === true)) {
+        throw new WorkerError('SHOPIFY_PAGINATION', 'Shopify returned an empty variant page before the expected end.');
+      }
+      if (result.variants.length >= maxConnectionPages * pageSize) break;
       if (page.hasNextPage === false) return result;
       if (page.hasNextPage !== true || typeof page.endCursor !== 'string' || !page.endCursor || cursors.has(page.endCursor)) {
         throw new WorkerError('SHOPIFY_PAGINATION', 'Shopify returned an invalid or repeated variant pagination cursor.');

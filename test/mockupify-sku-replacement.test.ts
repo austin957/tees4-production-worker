@@ -828,7 +828,10 @@ test('Phase A recognizes the pilot’s validated original and repeated supplier 
       async readSource() { return source; },
       shopify: {
         async verifyShop() { return { ...shop, scopes: ['read_products'], apiVersion: '2026-10' }; },
-        async adjustCandidates() { return current.tags.includes('adjust') ? [current] : []; },
+        async catalog(progress) {
+          progress?.(1, 1);
+          return [{ id: current.id, updatedAt: current.updatedAt }];
+        },
         async product() { return current; },
       },
     }, () => initialTime);

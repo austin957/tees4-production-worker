@@ -3,12 +3,14 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, linkSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { backup, DatabaseSync } from 'node:sqlite';
+import { mockupifyDigest } from '../src/mockupify-writer-model.js';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { SupervisedSourceRow } from '../src/mockupify-writer-model.js';
 import { WorkerError } from '../src/model.js';
+import { emptyCoverage } from '../src/production-catalog.js';
 import { runProductionCommand } from '../src/production-cli.js';
 import { discoverProduction } from '../src/production-discovery.js';
 import { ProductionQueue } from '../src/production-queue.js';
@@ -17,7 +19,7 @@ import type { ProductionRegistry } from '../src/production-registry.js';
 import type { ProductBinding } from '../src/product-bindings.js';
 import { masterInput } from '../src/sheets.js';
 import { ShopifyReadonlyClient } from '../src/shopify-readonly.js';
-import type { ProductRead, TaggedProduct } from '../src/shopify-readonly.js';
+import type { ProductRead } from '../src/shopify-readonly.js';
 import { shopifyRecoverySchema, shopifySkuSchema } from '../src/store-schema.js';
 import { Store } from '../src/store.js';
 
@@ -56,7 +58,7 @@ function fixture(t: TestContext) {
   const env = { TEES4_PRODUCTION_QUEUE_DATABASE: path, TEES4_DATABASE: worker, TEES4_MOCKUPIFY_EXPORT_MARGIN_MINUTES: '10' };
   const state = {
     now: date, rows: [sourceRow()], registry: { bindings: [], exports: [], dispatches: [] } as ProductionRegistry,
-    listed: [] as TaggedProduct[], products: new Map<string, ProductRead>(), calls: [] as string[],
+    products: new Map<string, ProductRead>(), calls: [] as string[],
   };
   const evidence = {
     shopId,
@@ -64,7 +66,11 @@ function fixture(t: TestContext) {
     readRegistry() { return structuredClone(state.registry); },
     shopify: {
       async verifyShop() { return { id: shopId, domain: 'fixture.myshopify.com', scopes: ['read_products'], apiVersion: '2026-10' }; },
-      async adjustCandidates() { return structuredClone(state.listed); },
+      async catalog(progress?: (pages: number, products: number) => void) {
+        const index = [...state.products.values()].map(({ id, updatedAt }) => ({ id, updatedAt }));
+        progress?.(1, index.length);
+        return index;
+      },
       async product(id: string) {
         state.calls.push(id);
         const current = state.products.get(id);
@@ -102,7 +108,7 @@ test('retains source evidence when rows disappear and recovers it after a failed
   const { state, evidence, run, path } = fixture(t);
   const sibling = '00017-G2';
   state.rows.push(sourceRow(3, sibling));
-  const offline = { ...evidence.shopify, async adjustCandidates() { throw new WorkerError('FIXTURE_THROTTLED', 'Fixture'); } };
+  const offline = { ...evidence.shopify, async catalog() { throw new WorkerError('FIXTURE_THROTTLED', 'Fixture'); } };
   await assert.rejects(run({ shopify: offline }), { code: 'FIXTURE_THROTTLED' });
   state.rows = [];
   state.registry.bindings = [binding()];
@@ -124,32 +130,30 @@ test('classifies duplicates, conflicting approved bindings, and metadata-only ca
   const { state, run } = fixture(t);
   const first = product();
   const second = product([base, base], ['adjust'], duplicateId);
-  const upper = product([base, base], ['ADJUST'], otherId);
-  state.listed = [first, first, second, upper];
   state.products.set(first.id, first).set(second.id, second);
   let items = await run();
   assert.equal(items.length, 1);
   assert.equal(items[0]?.state, 'MANUAL_REVIEW');
   assert.deepEqual(items[0]?.observations.map(observation => observation.productId), [first.id, second.id]);
   assert.equal(items[0]?.shopifyProductId, null);
-  assert.deepEqual(state.calls, [first.id, first.id, second.id, second.id]);
+  assert.deepEqual(state.calls, [first.id, second.id]);
   state.registry.bindings = [binding(first), binding(second)];
   items = await run();
   assert.deepEqual(items[0]?.issues, ['AMBIGUOUS_SHOPIFY_BINDING']);
   state.registry.bindings = [];
   state.rows = [{ ...sourceRow(), vendor: 'Different vendor', productSku: 'NEW-SKU' }];
   const titleOnly = { ...product(['supplier-blue', 'supplier-green'], ['adjust'], otherId), vendor: 'Unrelated vendor' };
-  state.listed = [titleOnly];
   state.products.set(otherId, titleOnly);
   items = await run();
-  assert.equal(items.find(item => item.productSku === 'NEW-SKU')?.state, 'AWAITING_EXPORT');
-  assert.ok(items.some(item => item.productSku === null && item.observations[0]?.productId === otherId && item.state === 'AWAITING_SOURCE'));
+  const proposed = items.find(item => item.productSku === 'NEW-SKU');
+  assert.equal(proposed?.state, 'MANUAL_REVIEW');
+  assert.equal(proposed?.shopifyProductId, null);
+  assert.ok(proposed?.candidates?.[0]?.reasons.includes('TITLE_MATCH'));
 });
 
 test('a proposed binding or an exact title and vendor only queues independent owner review', async t => {
   const { state, run } = fixture(t);
   const candidate = product(['supplier-blue', 'supplier-green']);
-  state.listed = [candidate];
   state.products.set(productId, candidate);
   let item = (await run())[0]!;
   assert.equal(item.state, 'AWAITING_BINDING');
@@ -324,7 +328,7 @@ test('interrupted and concurrent scans preserve the last complete snapshot and s
   const recovered = new ProductionQueue(path);
   t.after(() => recovered.close());
   assert.deepEqual(await run(), baseline);
-  assert.throws(() => recovered.publish(abandonedRun, [], date), { code: 'PRODUCTION_SCAN_SUPERSEDED' });
+  assert.throws(() => recovered.publish(abandonedRun, [], date, emptyCoverage()), { code: 'PRODUCTION_SCAN_SUPERSEDED' });
   let sheetsReads = 0;
   await assert.rejects(run({ async readSource() { return ++sheetsReads === 1 ? state.rows : []; } }), { code: 'PRODUCTION_SOURCE_CHANGED' });
   assert.deepEqual(recovered.snapshot().items, baseline);
@@ -390,10 +394,10 @@ test('discovery uses bounded Shopify cursor pages and complete detail reads beyo
     let data;
     if (body.query.includes('Tees4ReadIdentity')) {
       data = { shop: { id: shopId, myshopifyDomain: 'fixture.myshopify.com' }, currentAppInstallation: { accessScopes: [{ handle: 'read_products' }] } };
-    } else if (body.query.includes('Tees4ReadAdjustCandidates')) {
+    } else if (body.query.includes('Tees4ReadCatalog')) {
       variables.push(body.variables);
       const firstPage = body.variables.after === null;
-      const nodes = firstPage ? [first] : [{ ...first, tags: ['ADJUST'] }, second];
+      const nodes = firstPage ? [first] : [second];
       data = { products: { nodes, pageInfo: { hasNextPage: firstPage, endCursor: 'second' } } };
     } else {
       const current = lists.find(value => value.id === body.variables.id)!;
@@ -407,5 +411,305 @@ test('discovery uses bounded Shopify cursor pages and complete detail reads beyo
   const result = await run({ shopify });
   assert.equal(result[0]?.state, 'MANUAL_REVIEW');
   assert.deepEqual(result[0]?.observations.map(row => row.productId), [productId, duplicateId]);
-  assert.deepEqual(variables, [{ first: 100, after: null, search: 'tag:adjust' }, { first: 100, after: 'second', search: 'tag:adjust' }]);
+  const pages = [{ first: 100, after: null }, { first: 100, after: 'second' }];
+  assert.deepEqual(variables, [...pages, ...pages]);
+});
+
+test('locates untagged inactive and outside-Mockupify products using SKU and option evidence', async t => {
+  const { state, run, env } = fixture(t);
+  state.products.set(productId, { ...product(finals, []), title: 'Renamed listing', handle: 'renamed',
+    vendor: 'Outside vendor', status: 'ARCHIVED' });
+  const item = (await run())[0]!;
+  assert.equal(item.state, 'AWAITING_BINDING');
+  assert.equal(item.exportAssessment, 'POSSIBLE_EXISTING_PRODUCT');
+  assert.equal(item.shopifyProductId, null);
+  assert.equal(item.bindingId, null);
+  assert.equal(item.mockupifyCorrelationId, null);
+  assert.deepEqual(item.candidates?.[0]?.reasons, ['PRODUCT_SKU_COLOR_SIZE']);
+  assert.equal(item.candidates?.[0]?.product?.status, 'ARCHIVED');
+  assert.equal(item.candidates?.[0]?.matchingVariants.length, 2);
+  assert.equal(item.candidates?.[0]?.options[0]?.name, 'Color');
+
+  const summary = await runProductionCommand('production-candidates', [], {}, env);
+  assert.ok('counts' in summary);
+  assert.equal(summary.counts.POSSIBLE_EXISTING_PRODUCT, 1);
+  assert.equal('results' in summary, false);
+  const detail = await runProductionCommand('production-candidates', [], { sku: base }, env);
+  assert.ok('counts' in detail && 'results' in detail);
+  assert.deepEqual(detail.results?.[0]?.candidates, item.candidates);
+});
+
+test('reports duplicate titles with missing vendors and distinguishes insufficient evidence from a complete negative search', async t => {
+  const { state, env, run } = fixture(t);
+  state.rows[0]!.vendor = null;
+  const noCandidate = (await run())[0]!;
+  assert.equal(noCandidate.exportAssessment, 'INSUFFICIENT_EVIDENCE');
+  state.rows.push({ ...sourceRow(3, 'UNMATCHED', 'SEPARATE-ART'), title: 'Different title', garment: 'Beanie' });
+  const left = { ...product(['vendor-sku-a', null], []), vendor: '', status: 'DRAFT' };
+  const right = { ...product(['vendor-sku-b', null], ['ADJUST'], duplicateId), vendor: '' };
+  state.products.set(left.id, left).set(right.id, right);
+  const items = await run();
+  const duplicate = items.find(item => item.productSku === base)!;
+  assert.equal(duplicate.state, 'MANUAL_REVIEW');
+  assert.equal(duplicate.potentialDuplicate, true);
+  assert.equal(duplicate.candidates?.length, 2);
+  assert.ok(duplicate.candidates?.every(candidate => candidate.confidence === 'METADATA_SIGNAL' &&
+    candidate.reasons.includes('TITLE_MATCH') && !candidate.reasons.includes('VENDOR_MATCH')));
+  assert.equal(items.find(item => item.productSku === 'UNMATCHED')?.exportAssessment, 'NO_MATCH_IN_COMPLETE_SCAN');
+  const review = await runProductionCommand('production-candidates', [], { duplicates: true, limit: '1' }, env);
+  assert.ok('counts' in review && 'results' in review);
+  assert.equal(review.potentialDuplicates, 1);
+  assert.equal(review.results?.[0]?.productSku, base);
+});
+
+test('matches archived source rows and exact Artwork SKU clues while retaining restored history', async t => {
+  const { state, run, path } = fixture(t);
+  const original = (await run())[0]!;
+  state.rows = [];
+  state.products.set(productId, { ...product(['00017', null], []), title: 'Unrelated title', handle: 'different-name' });
+  const archived = (await run())[0]!;
+  assert.equal(archived.id, original.id);
+  assert.equal(archived.source?.kind, 'archived');
+  assert.equal(archived.exportAssessment, 'POSSIBLE_EXISTING_PRODUCT');
+  assert.equal(archived.state, 'AWAITING_SOURCE');
+  assert.ok(archived.candidates?.[0]?.reasons.includes('EXACT_ARTWORK_SKU'));
+  assert.deepEqual(await run(), [archived]);
+  const db = new DatabaseSync(path, { readOnly: true });
+  t.after(() => db.close());
+  assert.equal(db.prepare('SELECT count(*) AS n FROM production_queue_history WHERE id = ?').get(original.id)?.n, 1);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM production_source_evidence').get()?.n, 1);
+});
+
+test('flags both assignments and preserves independently completed products on cross-product SKU collisions', async t => {
+  const { state, run } = fixture(t);
+  state.rows.push({ ...sourceRow(3, 'OTHER-SKU', 'OTHER-ART'), garment: 'Beanie', title: 'Sibling assignment' });
+  state.registry.bindings = [binding()];
+  state.products.set(productId, product(finals, []));
+  state.products.set(duplicateId, product([base, 'OTHER-SKU'], [], duplicateId));
+  const items = await run();
+  const approved = items.find(item => item.productSku === base)!;
+  assert.equal(approved.state, 'COMPLETED');
+  assert.equal(approved.shopifyProductId, productId);
+  assert.equal(approved.exportAssessment, 'EXISTING_PRODUCT_VERIFIED');
+  assert.equal(approved.potentialDuplicate, true);
+  assert.deepEqual(state.calls, [productId, productId, duplicateId]);
+  const unbound = items.find(item => item.productSku === 'OTHER-SKU')!;
+  assert.equal(unbound.state, 'MANUAL_REVIEW');
+  assert.equal(unbound.exportAssessment, 'POSSIBLE_EXISTING_PRODUCT');
+  assert.equal(unbound.shopifyProductId, null);
+});
+
+test('incomplete pages and provider errors expose coverage and block absent assessments across restarts', async t => {
+  const { state, evidence, env, run } = fixture(t);
+  state.rows.push(sourceRow(3, 'OTHER-SKU', 'OTHER-ART'));
+  const broken = { ...evidence.shopify, async catalog(progress?: (pages: number, products: number) => void) {
+    progress?.(1, 100);
+    throw new WorkerError('SHOPIFY_PAGINATION', 'Fixture cursor failure');
+  } };
+  await assert.rejects(run({ shopify: broken }), { code: 'SHOPIFY_PAGINATION' });
+  const coverage = await runProductionCommand('production-coverage', [], {}, env);
+  assert.ok('complete' in coverage);
+  assert.equal(coverage.complete, false);
+  assert.equal(coverage.coverage?.initialPages, 1);
+  assert.equal(coverage.coverage?.catalogProducts, 100);
+  const pending = await runProductionCommand('production-candidates', [], { assessment: 'SCAN_INCOMPLETE' }, env);
+  assert.ok('counts' in pending && 'results' in pending);
+  assert.equal(pending.counts.SCAN_INCOMPLETE, 2);
+  assert.equal(pending.results?.length, 2);
+
+  const recovered = await run();
+  assert.ok(recovered.every(item => item.exportAssessment === 'NO_MATCH_IN_COMPLETE_SCAN'));
+  state.products.set(productId, product(finals, []));
+  const unavailable = { ...evidence.shopify, async product(): Promise<ProductRead> {
+    throw new WorkerError('SHOPIFY_TRANSIENT', 'Fixture request failure');
+  } };
+  await assert.rejects(run({ shopify: unavailable }), { code: 'SHOPIFY_TRANSIENT' });
+  const blocked = await runProductionCommand('production-next', [], {}, env);
+  assert.ok('protectedUntil' in blocked);
+  assert.ok(blocked.items.every(item => item.state === 'MANUAL_REVIEW' && item.exportAssessment === 'SCAN_INCOMPLETE' &&
+    /Refresh discovery/.test(item.nextAction)));
+});
+
+test('rejects a catalog that changes between index passes and isolates shops', async t => {
+  const { state, evidence, env, run } = fixture(t);
+  const otherShop = 'gid://shopify/Shop/9';
+  const foreignProduct = product([base, base], [], otherId);
+  state.registry.bindings = [{ ...binding(foreignProduct), shopId: otherShop }];
+  const item = (await run())[0]!;
+  assert.equal(item.exportAssessment, 'INSUFFICIENT_EVIDENCE');
+  assert.deepEqual(item.candidates, []);
+  assert.equal(state.calls.length, 0);
+  await assert.rejects(run({ shopId: otherShop }), { code: 'PRODUCTION_QUEUE_SHOP' });
+  state.registry.bindings = [];
+  let passes = 0;
+  const changing = { ...evidence.shopify, async catalog(progress?: (pages: number, products: number) => void) {
+    const rows = ++passes === 1 ? [] : [foreignProduct];
+    progress?.(1, rows.length);
+    return rows.map(({ id, updatedAt }) => ({ id, updatedAt }));
+  } };
+  await assert.rejects(run({ shopify: changing }), { code: 'SHOPIFY_CATALOG_CHANGED' });
+  const report = await runProductionCommand('production-coverage', [], {}, env);
+  assert.ok('complete' in report);
+  assert.equal(report.complete, false);
+  assert.equal(report.coverage?.verificationProducts, 1);
+  const wrongIdentity = { ...evidence.shopify, async verifyShop() {
+    return { ...await evidence.shopify.verifyShop(), id: otherShop };
+  } };
+  await assert.rejects(run({ shopify: wrongIdentity }), { code: 'SHOPIFY_SHOP_MISMATCH' });
+  assert.equal(state.calls.length, 0);
+});
+
+function createPhaseAQueue(path: string) {
+  using db = new DatabaseSync(path);
+  // The original Phase A schema, including its strict tables and foreign key.
+  db.exec(`
+    CREATE TABLE production_scan (
+      singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+      shop_id TEXT NOT NULL,
+      run INTEGER NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('running', 'failed', 'complete')),
+      finished_at INTEGER,
+      last_complete_at INTEGER,
+      last_error TEXT
+    ) STRICT;
+    CREATE TABLE production_source_evidence (
+      digest TEXT PRIMARY KEY,
+      product_sku TEXT,
+      first_seen_at INTEGER NOT NULL,
+      rows TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE production_source_latest (
+      product_sku TEXT PRIMARY KEY,
+      digest TEXT NOT NULL REFERENCES production_source_evidence(digest)
+    ) STRICT;
+    CREATE TABLE production_queue (
+      id TEXT PRIMARY KEY,
+      body TEXT NOT NULL
+    ) STRICT;
+    PRAGMA application_id = 0x54455334;
+    PRAGMA user_version = 1;
+  `);
+  const oldRow = { ...sourceRow(), vendor: 'Prior attribution' };
+  const row = sourceRow();
+  const addSource = db.prepare('INSERT INTO production_source_evidence VALUES (?, ?, ?, ?)');
+  for (const [index, value] of [oldRow, row].entries()) {
+    addSource.run(mockupifyDigest([masterInput, [value]]), value.productSku, date - 2000 + index * 1000, JSON.stringify([value]));
+  }
+  const digest = mockupifyDigest([masterInput, [row]]);
+  const id = `assignment:${mockupifyDigest([masterInput.spreadsheetId, base])}`;
+  db.prepare('INSERT INTO production_source_latest VALUES (?, ?)').run(base, digest);
+  db.prepare('INSERT INTO production_scan VALUES (1, ?, 8, ?, ?, ?, ?)').run(shopId, 'complete', date, date, null);
+  db.prepare('INSERT INTO production_queue VALUES (?, ?)').run(id, JSON.stringify({
+    id, productSku: base, artworkSku: row.artworkSku, source: { kind: 'live', reference: `master-input:${digest}`,
+      digest, rowNumbers: [2], columnI: null }, state: 'AWAITING_EXPORT', issues: [],
+    requiredNextAction: 'Prepare a read-only Mockupify plan and verify export provenance before any dispatch.',
+    bindingId: null, shopifyProductId: null, shopifyVariantIds: [], variants: [], observations: [], dispatches: [],
+    mockupifyCorrelationId: null, productEvidenceDigest: null, lastVerifiedAt: null, lastError: null, operatorApprovalRequired: true,
+  }));
+  return { id, digest };
+}
+
+function legacyRows(db: DatabaseSync) {
+  return [
+    db.prepare('SELECT * FROM production_scan ORDER BY singleton').all(),
+    db.prepare('SELECT * FROM production_source_evidence ORDER BY digest').all(),
+    db.prepare('SELECT * FROM production_source_latest ORDER BY product_sku').all(),
+    db.prepare('SELECT * FROM production_queue ORDER BY id').all(),
+  ];
+}
+
+test('migrates a populated Phase A queue without changing legacy records and keeps its backup readable', async t => {
+  const { dir, path, env, worker, run } = fixture(t);
+  const before = createPhaseAQueue(path);
+  new Store(worker).close();
+  const workerBytes = readFileSync(worker);
+  const backupPath = join(dir, 'queue-v1-backup.sqlite');
+  using db = new DatabaseSync(path);
+  await backup(db, backupPath);
+  const original = legacyRows(db);
+  const review = await runProductionCommand('production-candidates', [], {}, env);
+  assert.ok('counts' in review);
+  assert.equal(review.counts.SCAN_INCOMPLETE, 1);
+  assert.equal(db.prepare('PRAGMA user_version').get()?.user_version, 1);
+  new ProductionQueue(path).close();
+  assert.equal(db.prepare('PRAGMA user_version').get()?.user_version, 2);
+  assert.deepEqual(legacyRows(db), original);
+  using restored = new DatabaseSync(backupPath, { readOnly: true });
+  assert.equal(restored.prepare('PRAGMA user_version').get()?.user_version, 1);
+  assert.deepEqual(legacyRows(restored), original);
+  new ProductionQueue(backupPath, true).close();
+  const after = (await run())[0]!;
+  assert.equal(after.id, before.id);
+  assert.equal(after.source?.digest, before.digest);
+  assert.equal(after.exportAssessment, 'NO_MATCH_IN_COMPLETE_SCAN');
+  assert.equal(db.prepare('SELECT count(*) AS n FROM production_queue_history').get()?.n, 1);
+  assert.deepEqual(readFileSync(worker), workerBytes);
+});
+
+test('an interrupted queue migration rolls back schema, version and data and can be retried', t => {
+  const { path } = fixture(t);
+  createPhaseAQueue(path);
+  using db = new DatabaseSync(path);
+  const original = legacyRows(db);
+  const child = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', '--input-type=module', '-e', `
+    import { DatabaseSync } from 'node:sqlite';
+    const execute = DatabaseSync.prototype.exec;
+    DatabaseSync.prototype.exec = function (sql) {
+      const result = execute.call(this, sql);
+      if (sql.includes('PRAGMA user_version = 2;')) process.exit(17);
+      return result;
+    };
+    const { ProductionQueue } = await import(process.argv[1]);
+    new ProductionQueue(process.argv[2]);
+  `, new URL('../src/production-queue.js', import.meta.url).href, path], { encoding: 'utf8' });
+  assert.equal(child.status, 17, child.stderr);
+  assert.equal(db.prepare('PRAGMA user_version').get()?.user_version, 1);
+  assert.equal(db.prepare("SELECT name FROM sqlite_schema WHERE name = 'production_catalog_scan'").get(), undefined);
+  assert.deepEqual(legacyRows(db), original);
+  new ProductionQueue(path).close();
+  assert.equal(db.prepare('PRAGMA user_version').get()?.user_version, 2);
+  assert.deepEqual(legacyRows(db), original);
+});
+
+test('rejects unsupported versions, inconsistent schemas and malformed migration evidence', t => {
+  const { dir } = fixture(t);
+  const cases = [
+    ['unknown-version', 'PRAGMA user_version = 17', 'PRODUCTION_QUEUE_FILE'],
+    ['missing-table', 'DROP TABLE production_queue', 'PRODUCTION_QUEUE_SCHEMA'],
+    ['premature-version', 'PRAGMA user_version = 2', 'PRODUCTION_QUEUE_SCHEMA'],
+    ['bad-item', "UPDATE production_queue SET body = '{}'", 'PRODUCTION_QUEUE_INTEGRITY'],
+    ['bad-source', "UPDATE production_source_evidence SET rows = '[]'", 'PRODUCTION_QUEUE_INTEGRITY'],
+  ] as const;
+  for (const [name, change, code] of cases) {
+    const path = join(dir, `${name}.sqlite`);
+    createPhaseAQueue(path);
+    using db = new DatabaseSync(path);
+    db.exec(change);
+    const before = readFileSync(path);
+    assert.throws(() => new ProductionQueue(path), { code });
+    assert.deepEqual(readFileSync(path), before);
+  }
+});
+
+test('operator summary commands stay concise for a 191-assignment queue', async t => {
+  const { run, state, env } = fixture(t);
+  state.rows = Array.from({ length: 191 }, (_, index) => sourceRow(index + 2, `TEST-${index + 1}`));
+  await run();
+  const calls = [
+    ['production-coverage'],
+    ['production-candidates'],
+    ['production-status', '--summary'],
+  ];
+  for (const args of calls) {
+    const report = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning',
+      fileURLToPath(new URL('../src/cli.js', import.meta.url)), ...args], { env, encoding: 'utf8' });
+    assert.equal(report.status, 0, report.stderr);
+    assert.ok(report.stdout.length < 2000);
+    const data = JSON.parse(report.stdout);
+    assert.equal(data.executionAuthorized, false);
+    assert.equal(data.coverage.complete, true);
+    assert.equal('items' in data || 'results' in data, false);
+    if (args[0] === 'production-status') assert.equal(data.summary.total, 191);
+    if (args[0] === 'production-candidates') assert.equal(data.counts.NO_MATCH_IN_COMPLETE_SCAN, 191);
+  }
 });

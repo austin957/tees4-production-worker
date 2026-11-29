@@ -1,6 +1,6 @@
-# Phase A production discovery
+# Production discovery and duplicate prevention
 
-Phase A inventories production work and records its latest evidence in a dedicated local SQLite queue. Discovery reads the authoritative **Master Input** tab of Design Input Master with the existing read-only Google ADC adapter. It uses the existing Shopify credentials and validates the Shopify shop GID and domain through the read client. It opens the existing worker database in read-only mode to inspect explicit product bindings, supervised Mockupify export records, and original and recovery SKU dispatch claims. Mockupify evidence comes from the journal. No additional provider connection is required.
+Production discovery inventories work and records its latest evidence in a dedicated local SQLite queue. Discovery reads the authoritative **Master Input** tab of Design Input Master with the existing read-only Google ADC adapter. It uses the existing Shopify credentials and validates the Shopify shop GID and domain through the read client. It opens the existing worker database in read-only mode to inspect explicit product bindings, supervised Mockupify export records, and original and recovery SKU dispatch claims. Mockupify evidence comes from the journal. No additional provider connection is required.
 
 ## Commands
 
@@ -8,29 +8,70 @@ Phase A inventories production work and records its latest evidence in a dedicat
 npm run build
 export TEES4_DATABASE=/secure/path/worker.sqlite
 export TEES4_PRODUCTION_QUEUE_DATABASE=/secure/path/production-queue.sqlite
-npm run worker -- production-discover
-npm run worker -- production-status
+npm run worker -- production-discover --summary
+npm run worker -- production-status --summary
+npm run worker -- production-coverage
+npm run worker -- production-candidates
+npm run worker -- production-candidates --duplicates --limit 20
+npm run worker -- production-candidates --assessment NO_MATCH_IN_COMPLETE_SCAN --limit 20
+npm run worker -- production-candidates --assessment SCAN_INCOMPLETE --limit 20
+npm run worker -- production-candidates --assessment INSUFFICIENT_EVIDENCE --limit 20
 npm run worker -- production-next
 ```
 
-- `production-discover` reads source rows and stores their evidence before querying Shopify. It then pages the `tag:adjust` search at up to 100 products per request and rechecks the tag with exact case. It also reads eligible GIDs already known through bindings, export records, claims or a prior scan, even when the tag has disappeared. Each product gets two complete paginated reads. The existing Shopify client's throttle handling applies. Each connection allows up to 250 pages, with failure if another page is still required. A pagination failure stops the scan without publishing incomplete results. Use `--header-row` or `--garment-header` for a verified alternate sheet layout. Defaults are row 1 and `Product` for column E.
-- `production-status` reports mutually exclusive counts and detailed work items from the last published scan, including source references, binding and claim IDs, candidate evidence, and exact Shopify variant SKU findings where verified. It reports the latest scan state separately from the published snapshot.
-- `production-next` reports one operator action per item. It checks the current America/Chicago clock. Future Mockupify exports and SKU writes are deferred during the protected window from **4:20 PM inclusive to 9:10 PM exclusive**, with daylight saving handled by the existing schedule. Export planning also checks `TEES4_MOCKUPIFY_EXPORT_MARGIN_MINUTES` against the next cutoff. Read-only review remains available during the window. A failed or interrupted scan makes rediscovery the next action for the prior snapshot.
+- `production-discover` saves Master Input evidence before making Shopify requests. Use `--summary` for counts and coverage without work-item detail. Use `--header-row` or `--garment-header` for a verified alternate sheet layout. Defaults are row 1 and `Product` for column E.
+- `production-status` reports the nine workflow states and the last published work items. Use `--summary` for counts alone. `production-coverage` reports the latest attempt, including initial and verification pages, indexed and inspected products, known GIDs outside the index, and the failure reason if applicable.
+- `production-candidates` returns counts by export assessment and a count of potential duplicates by default. Filter details with `--sku <exact-product-sku>`, `--assessment <assessment>`, or `--duplicates`. Details default to 25 assignments with a filter. Use `--limit` from 1 to 250 for bounded details, including details without a filter.
+- `production-next` reports an operator action and any write deferral. It uses **4:20 PM inclusive to 9:10 PM exclusive America/Chicago**, including daylight saving. It also applies `TEES4_MOCKUPIFY_EXPORT_MARGIN_MINUTES` to future export planning. Reviews remain available throughout the window.
 
-`TEES4_DATABASE` identifies the existing worker database, which is required for discovery. All three commands require an explicit `TEES4_PRODUCTION_QUEUE_DATABASE` path. Use a new destination or an existing Phase A queue. The command rejects aliases of the worker database and its SQLite sidecars. The queue belongs to one Shopify shop. Status and next actions only read the queue and return an empty report before it exists. Every command reports `executionAuthorized: false`. Adding a binding, creating a production approval, or dispatching a live operation remains outside these commands.
+`TEES4_DATABASE` identifies the existing execution database for read-only discovery evidence. All Phase A and B commands require `TEES4_PRODUCTION_QUEUE_DATABASE` to identify a separate queue file. The queue belongs to one Shopify shop and rejects aliases of the execution database and its SQLite sidecars. Only discovery contacts providers. Every command reports `executionAuthorized: false`. Product creation and export are unavailable through these commands. The separately gated supervised pilot commands retain their existing controls.
+
+## Shopify catalog coverage
+
+1. Verify the configured Shopify shop GID and domain with the existing authenticated client. Walk the unfiltered product connection in numeric Product GID order. This includes active, draft, archived, and other returned statuses, regardless of tag or creation source.
+2. Read complete variant pages for each product. Collect title, handle, vendor, tags, status, product type, option definitions, and variant GIDs, SKUs, and option values. Reuse the existing two complete reads for each approved binding as that product's catalog detail. Other products use one detail read. Check known same-shop GIDs missing from the index separately, including existing journal references and prior observations.
+3. Compare each listed product's detail timestamp with the index. Repeat the index and compare the ordered GIDs and timestamps before publishing. Check Master Input and the execution registry again before committing a queue snapshot.
+
+The product index and each variant connection use pages of up to 100, with at most 250 pages per connection. The index fails closed at the Shopify 25,000-object boundary even if the API reports a terminal page there. Repeated cursors, unordered or duplicate index IDs, request failures, index changes, and incomplete listed product details block negative assessments. Transport failures preserve the last published queue and report progress from the failed attempt. A product-level gap can publish review findings with incomplete coverage. An interrupted run leaves the last published queue intact. The read client applies its existing request retry and throttling limits.
+
+Coverage describes the catalog visible to that Shopify installation during the scan. The two index passes detect observed changes but cannot make Shopify reads atomic or detect every concurrent edit with an unchanged timestamp. Very large stores need a separately verified catalog export or another complete ingestion method before producing negative assessments. The exact lowercase `adjust` tag still matters for Hextom classification.
+
+## Candidate evidence
+
+Candidate reasons are ordered deterministically. Several assignments can share one Artwork SKU. The same product can therefore be a candidate for several assignments, and each assignment can have several products. A duplicate flag covers either case. An independently verified binding keeps its product identity and can retain its completed state while a competing candidate is flagged.
+
+| Confidence | Evidence |
+| --- | --- |
+| `OWNER_APPROVED` | An owner-approved binding in the correct registry and shop. Product and variant verification is reported separately. |
+| `RECORDED_LINK` | A proposed or stale binding or a same-shop Mockupify journal that names the GID. Its status and provenance still need review. |
+| `SKU_SIGNAL` | An exact Product or Artwork SKU on a variant, including a base recovered by removing one exact suffix from verified Color and Size option positions. Matched variants and their option values are included. |
+| `METADATA_SIGNAL` | Normalized title or title-derived handle equality, an exact Artwork SKU tag, or matching garment type and color set with shared vendor or tags. Vendor, garment, color, and tag overlap can support another clue. |
+| `PRIOR_OBSERVATION` | A candidate previously observed for this assignment and retained for review when the current evidence no longer supplies a clue. |
+
+Product SKU clues and explicit same-shop registry links take priority over weaker shared metadata and Artwork SKU clues for that product. Historical source evidence is used when a row is deleted. Missing vendor information never dismisses a title or SKU candidate. Metadata comparisons normalize case and whitespace while SKU comparisons preserve the exact strings. Unrelated untagged products count toward coverage without becoming queue items. A new binding still requires independent provenance and owner approval. Candidate scores, metadata, SKU patterns, and tags cannot establish provenance.
+
+## Export assessments
+
+| Assessment | Meaning |
+| --- | --- |
+| `EXISTING_PRODUCT_VERIFIED` | A current Shopify product and its variant identities were independently verified against an approved binding. |
+| `POSSIBLE_EXISTING_PRODUCT` | Current catalog evidence points to one or more products and requires operator review. |
+| `NO_MATCH_IN_COMPLETE_SCAN` | A complete catalog scan found no candidate for a sufficient live assignment with no other export evidence blocking review. |
+| `INSUFFICIENT_EVIDENCE` | Source, binding, or journal evidence prevents a negative finding despite complete catalog coverage. |
+| `SCAN_INCOMPLETE` | The latest scan is missing, failed, interrupted, or incomplete and cannot support an absence finding. Previously verified workflow states are retained after a failed run. Prior export findings are shown as manual review until coverage is restored. |
+
+A `NO_MATCH_IN_COMPLETE_SCAN` result is an input to operator review. No assessment authorizes a dispatch.
 
 ## Evidence and states
 
 A valid Product SKU is an exact, nonblank column H string. Each garment assignment has its own Product SKU. Several garments can share Artwork SKU K. A duplicate Product SKU, a conflicting Artwork SKU recorded for the same Product SKU, a changed physical binding row, or competing candidate products requires review. The queue keeps original strings and physical row numbers. A missing row uses the last captured group of rows for that SKU, or the recorded owner-approved binding if no row was captured. A live conflicting row takes precedence. A binding alone does not provide a column I value. A new export plan or binding review requires a live row.
 
-Only an approved binding with recorded owner confirmation, the correct shop and sheet, and the matching assignment establishes a Shopify product identity. Exact SKU clues, an exact title and vendor pair, proposed bindings, and journaled export observations can surface candidates for review. A title, vendor, handle, or tag alone cannot link a candidate to a garment. Untagged products outside the known GIDs are outside the inventory. `AWAITING_EXPORT` means the scan found no relevant export evidence in that scope. Independent export and artwork checks are still required before dispatch.
-
-For bound products, Shopify must return the complete approved set of variant GIDs and their exact Color and Size pairs. Color must be option 1 and Size option 2. A final SKU is exactly `ProductSKU-Color-Size` with all three values used verbatim. A candidate whose read changes, a missing product, or a tag that disappears between search and detail reads requires review. Pending classification uses the exact column I value `Yes`. Phase A observes Shopify outcomes without asserting how Hextom matched its rule or what caused the observed changes.
+For bound products, Shopify must return the complete approved set of variant GIDs and their exact Color and Size pairs. Color must be option 1 and Size option 2. A final SKU is exactly `ProductSKU-Color-Size` with all three values used verbatim. A candidate whose read changes, or a missing known product requires review. Tag absence is determined from the product detail. Pending classification uses the exact column I value `Yes`. Discovery observes Shopify outcomes without asserting how Hextom matched its rule or what caused the observed changes.
 
 | State | Required evidence | Operator action |
 | --- | --- | --- |
 | `AWAITING_SOURCE` | A missing or invalid SKU, missing artwork or garment inputs, an unbound Shopify candidate with no authoritative assignment, or a deleted unbound row. The row-based identity of an incomplete record is provisional. | Resolve the listed source evidence. |
-| `AWAITING_EXPORT` | Unique live assignment with both SKUs, artwork name, title, garment and colors. Column I is blank. No Shopify candidate or active binding is known, and no unresolved Mockupify operation or recorded export requires reconciliation. | Prepare a read-only Mockupify plan or review the existing preparation. |
+| `AWAITING_EXPORT` | Unique live assignment with both SKUs, artwork name, title, vendor, garment and colors. Column I is blank. A complete scan found no Shopify candidate, no active binding is known, and no unresolved Mockupify operation or recorded export requires reconciliation. | Prepare a read-only Mockupify plan or review the existing preparation. |
 | `AWAITING_BINDING` | Unique live assignment and one Shopify candidate or proposed binding. Shopify evidence is stable and there are no unresolved claims or source conflicts. | Verify independent export provenance and review the exact assignment for owner confirmation. |
 | `PRE_HEXTOM` | Approved active product, unchanged variant identities, exact `adjust`, live source with blank I, and no unsettled or prior SKU dispatch. All SKUs are the exact base or blank, or all match the exact initial SKUs from an independently validated Mockupify journal. | Review variant preparation and any required operator approval. |
 | `HEXTOM_PENDING` | Approved active product with intact variant identities, exact `adjust`, and I marked `Yes` in live or retained evidence. All variants are either exact base or exact final SKUs, and at least one still has the base. | Wait for Hextom and run discovery again. |
@@ -39,7 +80,7 @@ For bound products, Shopify must return the complete approved set of variant GID
 | `COMPLETED` | Approved binding, intact variant GIDs and pairs, every exact final SKU present and unique, exact `adjust` absent, and no unresolved dispatch or evidence conflict. The SKU result can be verified even if column I is unavailable. | Rediscover for independent Shopify verification as needed. |
 | `MANUAL_REVIEW` | Conflicts or evidence insufficient to assign a lifecycle stage, such as multiple candidates, an invalid confirmation or source row, active claims without a settled outcome, variant changes, or an unexpected product state. | Resolve the listed evidence conflicts and reconcile any known dispatch. |
 
-Precedence is conservative. Source, binding, and claim conflicts are evaluated before advancing a bound item's status. An unresolved original or recovery claim blocks a completion finding until independently reconciled in the existing journal. A settled original claim still fences a new initial attempt. Any existing recovery claim fences another recovery. Phase A does not alter the Bold Arrow Emblem pilot's operation identities, installation checks, approvals, Hextom holds, operating hours, durability checks, or readback requirements.
+Precedence is conservative. Source, binding, and claim conflicts are evaluated before advancing a bound item's status. An unresolved original or recovery claim blocks a completion finding until independently reconciled in the existing journal. A settled original claim still fences a new initial attempt. Any existing recovery claim fences another recovery. Discovery does not alter the Bold Arrow Emblem pilot's operation identities, installation checks, approvals, Hextom holds, operating hours, durability checks, or readback requirements.
 
 ## Queue schema and recovery
 
@@ -48,12 +89,14 @@ Precedence is conservative. Source, binding, and claim conflicts are evaluated b
 | `production_scan` | One row for the pinned shop, monotonic run number, latest scan status and error, and last successful publication time. |
 | `production_source_evidence` | Deduplicated source row groups keyed by SHA-256, with exact observed cells, physical rows, and first-seen time. |
 | `production_source_latest` | Most recent observed group for each exact Product SKU. Missing rows do not erase the reference or its history. |
+| `production_catalog_scan` | Coverage per attempt and the durable reference for rows missing a valid Product SKU. |
+| `production_queue_history` | Prior item versions when their evidence changes or the item is retired, deduplicated by work ID and evidence digest. |
 | `production_queue` | One item per assignment or unresolved row/candidate. The JSON body contains the verified Shopify product and variant GIDs when available, source and product digests, stage, next action, last verified timestamp, error, and operator approval flag. |
 
 Work IDs use the spreadsheet and exact Product SKU, the physical row for an unresolved row, or the shop and Product GID for a product-only candidate. When evidence connects a product-only candidate to an assignment, its observation is represented under that assignment. Source captures are durable before Shopify reads start. Discovery rechecks Sheets and the worker registry before publishing the queue atomically at SQLite `synchronous=FULL`. A newer scan fences older scans. A restart leaves the last published snapshot intact and the next scan resumes from the immutable source observations. Repeated scans reuse work and source identities while refreshing verification and scan timestamps. Keep the queue and other production data in access-controlled storage outside the checkout or in the ignored `.tees4/` directory. Keep credentials, SQLite files and backups, and Hextom attestations there even when they use custom filenames. The recovery fence depends on retaining the original execution journal and its claims across restarts and restores.
 
-## Evidence needed for later phases
+An existing Phase A queue is upgraded from schema version 1 to 2 automatically on the first writable discovery open. It retains its source observations, work IDs, and published snapshot. Offline review reads version 1 without upgrading it and treats its export assessments as `SCAN_INCOMPLETE` until Phase B discovery runs. The upgrade applies only to the queue. It validates the application ID, schema, SQLite integrity, source references, and stored evidence formats before installing the new schema in a single transaction. An interrupted upgrade rolls back. For rollback after a failed validation or a completed upgrade, stop queue users and restore a verified pre-upgrade SQLite backup to a separate path. Point `TEES4_PRODUCTION_QUEUE_DATABASE` at that copy and reopen it with the Phase A version. Keep the original queue and its sidecars together for diagnosis. Leave the execution database at its existing `TEES4_DATABASE` path.
 
-- **Phase B, supervised export.** Verify artwork file identity, designer attribution, garment/template/color mappings, the exact request and owner approval, and a safe publication window. Use a supported Mockupify export response or corroborating record that explicitly links the finished export to the Shopify Product GID. Record it before considering binding review or another export.
-- **Phase C, supervised initial SKU preparation.** Require a live authoritative row, independently verified export provenance, an owner-approved binding, exact Shopify shop and app installation identity, an immutable variant-level plan, fresh owner approval, a product-specific Hextom hold, a durable one-time claim, and independent Shopify readback. A change to column I would need separate authorization and a live Sheets writer with exact-row and concurrency protections.
-- **Phase D, Hextom reconciliation and any unattended operation.** Verify the actual Hextom rule, tag matching, operational controls or run evidence, the full post-run Shopify variant matrix, and a supervised recovery procedure. Any unattended scheduling or dispatch needs separate approval, with explicit handling for stale evidence, ambiguous outcomes, alerts and recovery. Preserve current pilot restrictions until separately authorized.
+## Preparing subsequent Mockupify work
+
+Start operator review with `NO_MATCH_IN_COMPLETE_SCAN` assignments. Recheck the live source and recent catalog evidence, inspect previous export claims, and resolve possible matches, duplicates, and incomplete coverage before preparing a plan. Verify artwork file identity and designer attribution, garment/template/color mappings, the proposed request, and a safe publication window. Obtain separate fresh owner approval before any supervised dispatch. Record the finished export's verified Shopify GID before considering a binding or another export. Independent product and variant verification, the product-specific Hextom hold, the one-time claim, and Shopify readback remain prerequisites for existing SKU writers.
