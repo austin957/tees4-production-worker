@@ -43,6 +43,7 @@ const help = `Tees-4 Production Worker
   binding-review <binding-id> reject --by <operator> --reason <reason>
   binding-review <binding-id> recheck --by <operator> [--header-row <number>]
   shopify-post-hextom <binding-id>
+  shopify-post-hextom-recovery-plan <binding-id> [--header-row <number>]
   mockupify-auth
   mockupify-batches
   mockupify-designs [batch-id]
@@ -180,9 +181,10 @@ async function main(): Promise<void> {
   const skuReplacement = command.startsWith('mockupify-sku-replacement-');
   const skuJournalWrites = ['mockupify-sku-replacement-approve', 'mockupify-sku-replacement-reconcile'].includes(command) ||
     (command === 'mockupify-sku-replacement-run' && values.execute === true);
+  const recoveryPlan = command === 'shopify-post-hextom-recovery-plan';
   const store = new Store(databasePath, {
-    readOnly: skuReplacement && !skuJournalWrites,
-    existing: skuReplacement,
+    readOnly: recoveryPlan || (skuReplacement && !skuJournalWrites),
+    existing: skuReplacement || recoveryPlan,
   });
   try {
     if (Object.hasOwn(bindingCommands, command)) {

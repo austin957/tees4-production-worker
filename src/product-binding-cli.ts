@@ -4,6 +4,7 @@ import { previewMockupifySkuReplacement } from './mockupify-sku-replacement.js';
 import { mockupifyReadOnly } from './mockupify-readonly.js';
 import { WorkerError } from './model.js';
 import { parseBindingAssignment, proposeProductBinding, reviewProductBinding } from './product-bindings.js';
+import { planPostHextomSkuRecovery } from './shopify-post-hextom-recovery.js';
 import { reportPostHextom } from './shopify-post-hextom.js';
 import { shopifyReadConfig, ShopifyReadonlyClient } from './shopify-readonly.js';
 import { approveSkuReplacement, dryRunSkuReplacement, executeSkuReplacement, reconcileSkuReplacement } from './shopify-sku-execution.js';
@@ -16,6 +17,7 @@ export const bindingCommands = {
   'binding-list': {},
   'binding-inspect': {},
   'shopify-post-hextom': {},
+  'shopify-post-hextom-recovery-plan': { 'header-row': { type: 'string' } },
   'mockupify-sku-replacement-preview': { 'header-row': { type: 'string' } },
   'mockupify-sku-replacement-dry-run': { 'header-row': { type: 'string' } },
   'mockupify-sku-replacement-run': {
@@ -102,6 +104,10 @@ export async function runBindingCommand(store: Store, command: string, args: str
     if (values['for-live'] === true) assertLiveSkuPilot(store, args[0]!);
     return approveSkuReplacement(store, args[0]!, args[1]!, requiredText(values.by, 'Approver supplied with --by'),
       requiredText(values.source, 'Execution approval evidence supplied with --source'), evidence, Date.now, values['for-live'] === true);
+  }
+  if (command === 'shopify-post-hextom-recovery-plan') {
+    const headerRow = masterInputHeaderRow(values['header-row']);
+    return planPostHextomSkuRecovery(store, args[0]!, shopifyEvidence().shopify, () => readMasterInputSkuRows(headerRow));
   }
   if (command === 'shopify-post-hextom') {
     const { shopId, shopify } = shopifyEvidence();
