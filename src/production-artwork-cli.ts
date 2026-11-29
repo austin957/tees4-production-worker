@@ -38,7 +38,7 @@ function summarize(report: Report, current: boolean, limit?: number) {
       assignments: items.length, skippedAssignments: report.skippedAssignments,
       verifiedArtwork: count(item => item.state === 'VERIFIED_ARTWORK'),
       possibleMatchesRequiringReview: count(item => item.state !== 'VERIFIED_ARTWORK' &&
-        item.originalCandidates.length + item.productionCandidates.length > 0),
+        item.originalCandidates.length + item.productionCandidates.length + (item.ambiguousCandidates?.length ?? 0) > 0),
       missingArtwork: count(item => has(item, 'MISSING_ORIGINAL_ARTWORK', 'MISSING_PRODUCTION_ARTWORK')),
       conflictingRevisions: count(item => item.state === 'CONFLICTING_REVISION'),
       missingAttribution: count(item => has(item, 'MISSING_DESIGNER_ATTRIBUTION')),

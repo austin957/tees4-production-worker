@@ -60,8 +60,8 @@ function asset(id: string, folderId: string, name = artSku + '.png', bytes = png
   } };
 }
 
-function pin(file: ReturnType<typeof asset>, folderId = file.raw.parents[0]!) {
-  return { artworkSku: artSku, folderId, fileId: file.raw.id, version: file.raw.version, revisionId: file.raw.headRevisionId,
+function pin(file: ReturnType<typeof asset>, folderId = file.raw.parents[0]!, slot?: 'original' | typeof artworkVariations[number]) {
+  return { ...(slot ? { slot } : {}), artworkSku: artSku, folderId, fileId: file.raw.id, version: file.raw.version, revisionId: file.raw.headRevisionId,
     sha256: sha(file.bytes), ownerEmail: owner as string | null, approvedBy: 'Fixture owner', evidence: 'Existing fixture source review' };
 }
 
@@ -97,7 +97,7 @@ function fake(files: ReturnType<typeof asset>[], hooks: {
   onStat?: (raw: ReturnType<typeof asset>['raw'], count: number) => unknown;
   onMedia?: (file: ReturnType<typeof asset>) => Readable;
   onFolder?: (id: string) => object;
-} = {}) {
+} = {}, folderIds = folders.map(folder => folder.id)) {
   const requests: URL[] = [];
   const counters = new Map<string, number>();
   const read: DriveRead = async (url, type) => {
@@ -106,14 +106,14 @@ function fake(files: ReturnType<typeof asset>[], hooks: {
     const fileId = url.pathname.match(/^\/drive\/v3\/files\/([^/]+)$/)?.[1];
     if (url.pathname === '/drive/v3/files') {
       const folderId = /^'([^']+)' in parents/u.exec(url.searchParams.get('q') ?? '')?.[1];
-      assert.ok(folders.some(folder => folder.id === folderId));
+      assert.ok(folderIds.includes(folderId!));
       const children = files.filter(file => file.raw.parents.includes(folderId!));
       // Exercise real cursor handling, even on very small catalogs.
       return url.searchParams.has('pageToken') ? { files: children.slice(1).map(file => file.raw) }
         : { files: children.slice(0, 1).map(file => file.raw), ...(children.length > 1 ? { nextPageToken: 'page-two' } : {}) };
     }
     assert.ok(fileId);
-    if (folders.some(folder => folder.id === fileId)) {
+    if (folderIds.includes(fileId)) {
       return { id: fileId, name: fileId, mimeType: folderMime, trashed: false, ...hooks.onFolder?.(fileId) };
     }
     const file = files.find(file => file.raw.id === fileId)!;
@@ -132,7 +132,7 @@ function fake(files: ReturnType<typeof asset>[], hooks: {
 function synthetic(files: ReturnType<typeof asset>[], pins: ReturnType<typeof pin>[], hooks?: Parameters<typeof fake>[1],
   assignments = [assignment()], configOverrides = {}) {
   const config = parseArtworkConfig({ ...baseConfig, approvedLinks: pins, ...configOverrides });
-  const { read, requests } = fake(files, hooks);
+  const { read, requests } = fake(files, hooks, config.folders.map(folder => folder.id));
   const snapshot = { scan: { shopId: shop, run: 1, status: 'complete', finishedAt: now }, items: assignments.map(value => value.item),
     coverage: { ...emptyCoverage(), complete: true }, pending: [] };
   const phaseCInputs = new Map<string, PreparationEvidence>([[assignments[0]!.row.productSku!, {
@@ -394,4 +394,135 @@ test('rejects traversal, symlinked ancestors, SQLite paths and declared backup o
   }
   const dedicated = join(temp, 'dedicated');
   assert.equal((await command(dedicated)).status, 'no_scan');
+});
+
+const mixedFolder = { id: 'unified', role: 'mixed', variations: [...artworkVariations], classificationRules: [
+  { slot: 'Adult', nameSuffix: '-Adult' },
+  { slot: 'Youth', dimensions: { width: 6, height: 3 } },
+] };
+
+test('resolves a mixed folder using reviewed links, metadata, filename suffixes and PNG dimensions with one download per file', async () => {
+  const original = asset('original', 'unified', 'Fixture Artwork.png', png(), {
+    properties: { artworkSku: artSku, artworkRole: 'original' },
+  });
+  const adult = asset('adult-file', 'unified', 'Fixture Artwork-Adult.png', png(5, 3), { properties: {} });
+  const youth = asset('youth-file', 'unified', artSku + '-other.png', png(6, 3), { properties: {} });
+  const toddler = asset('toddler-file', 'unified', artSku + '-small.png', png(7, 3), {
+    appProperties: { artworkRole: 'production', artworkVariation: 'Toddler' },
+  });
+  const infant = asset('infant-file', 'unified', artSku + '-smallest.png', png(8, 3));
+  const files = [original, adult, youth, toddler, infant];
+  const assignments = artworkVariations.map((variation, index) => assignment(variation, 9 + index));
+  const { options, requests } = synthetic(files, files.map((file, index) =>
+    pin(file, 'unified', (['original', ...artworkVariations] as const)[index]!)), {}, assignments, { folders: [mixedFolder] });
+  const report = await discoverProductionArtwork(options);
+  assert.ok(report.assignments.every(item => item.state === 'VERIFIED_ARTWORK'));
+  assert.equal(report.manifest.assignments.length, 1);
+  assert.equal(report.manifest.assignments[0]?.driveProvenance.production.slot, 'Adult');
+  const byId = new Map(report.candidates.map(candidate => [candidate.file.id, candidate]));
+  assert.ok(byId.get(adult.raw.id)?.reasons.includes('EXACT_SOURCE_ARTWORK_NAME_WITH_SUFFIX'));
+  const classified = [original, adult, youth, toddler, infant].map(file => byId.get(file.raw.id)!.classification);
+  assert.deepEqual(classified.map(entry => entry.slot), ['original', ...artworkVariations]);
+  assert.deepEqual(classified.map(entry => entry.signals.map(signal => signal.source)), [
+    ['reviewed_link', 'drive_metadata'], ['reviewed_link', 'filename_suffix'], ['reviewed_link', 'verified_dimensions'],
+    ['reviewed_link', 'drive_metadata'], ['reviewed_link'],
+  ]);
+  const media = requests.filter(url => url.searchParams.get('alt') === 'media');
+  assert.equal(media.length, 5);
+  assert.equal(new Set(media.map(url => url.pathname)).size, 5);
+  assert.equal(requests.filter(url => url.pathname.endsWith('/unified')).length, 1);
+});
+
+test('a duplicate candidate in the mixed production slot blocks even a reviewed pin', async () => {
+  const original = asset('original', 'unified');
+  const production = asset('first', 'unified', artSku + '-Adult.png');
+  const duplicate = asset('second', 'unified', production.raw.name);
+  const { options, staged } = synthetic([original, production, duplicate],
+    [pin(original, 'unified', 'original'), pin(production, 'unified', 'Adult')], {}, [assignment()], { folders: [mixedFolder] });
+  const report = await discoverProductionArtwork(options);
+  assert.equal(report.assignments[0]?.state, 'CANDIDATE_REVIEW');
+  assert.ok(report.assignments[0]?.issues.includes('DUPLICATE_ARTWORK_SKU_PRODUCTION'));
+  assert.equal(report.manifest.assignments.length, 0);
+  assert.equal(report.candidates.find(candidate => candidate.file.id === 'second')?.linkVerified, false);
+  assert.equal(staged.size, 1); // The two independently pinned files have identical bytes in this fixture.
+});
+
+test('holds conflicting or unresolved mixed variations for review even when the exact Artwork SKU is known', async () => {
+  const original = asset('original', 'unified');
+  const conflict = asset('conflict', 'unified', artSku + '-Adult.png', png(6, 3));
+  const unknown = asset('unknown', 'unified', artSku + '-undocumented.png', png(9, 3), {
+    properties: { artworkSku: artSku, artworkRole: 'production' },
+    imageMediaMetadata: { width: 9, height: 3 },
+  });
+  const { options } = synthetic([original, conflict, unknown], [pin(original, 'unified', 'original'), pin(conflict, 'unified', 'Adult')],
+    {}, [assignment()], { folders: [mixedFolder] });
+  const report = await discoverProductionArtwork(options);
+  assert.deepEqual(report.assignments[0]?.ambiguousCandidates, ['conflict', 'unknown']);
+  assert.equal(report.assignments[0]?.state, 'CANDIDATE_REVIEW');
+  assert.ok(report.assignments[0]?.issues.includes('ARTWORK_VARIATION_CONFLICT'));
+  assert.ok(report.assignments[0]?.issues.includes('ARTWORK_VARIATION_UNRESOLVED'));
+  assert.ok(!report.assignments[0]?.issues.includes('MISSING_PRODUCTION_ARTWORK'));
+  assert.equal(report.manifest.assignments.length, 0);
+  assert.equal(report.candidates.find(candidate => candidate.file.id === 'conflict')?.linkVerified, false);
+});
+
+test('a revised mixed-folder sibling cannot be excluded as a competing variation', async () => {
+  const original = asset('original', 'unified');
+  const adult = asset('adult-file', 'unified', artSku + '-Adult.png');
+  const sibling = asset('youth-file', 'unified', artSku + '-Youth.png', png(6, 3), {
+    appProperties: { artworkVariation: 'Youth' },
+  });
+  const { options } = synthetic([original, adult, sibling], [pin(original, 'unified', 'original'), pin(adult, 'unified', 'Adult')], {
+    onStat: (file, count) => file.id === sibling.raw.id && count === 2 ? { ...file, version: '8' } : file,
+  }, [assignment()], { folders: [mixedFolder] });
+  const report = await discoverProductionArtwork(options);
+  assert.equal(report.assignments[0]?.state, 'CONFLICTING_REVISION');
+  assert.deepEqual(report.assignments[0]?.ambiguousCandidates, ['youth-file']);
+  assert.equal(report.manifest.assignments.length, 0);
+});
+
+test('agreeing filename and pixel rules classify a candidate without establishing a reviewed link', async () => {
+  const original = asset('original', 'unified');
+  const adult = asset('adult-file', 'unified', artSku + '-Adult.png', png(5, 3));
+  const { options, staged } = synthetic([original, adult], [pin(original, 'unified', 'original')], {}, [assignment()], {
+    folders: [{ ...mixedFolder, classificationRules: [...mixedFolder.classificationRules,
+      { slot: 'Adult', dimensions: { width: 5, height: 3 } }] }],
+  });
+  const report = await discoverProductionArtwork(options);
+  const candidate = report.candidates.find(item => item.file.id === 'adult-file');
+  assert.equal(candidate?.classification.slot, 'Adult');
+  assert.equal(candidate?.sha256, sha(adult.bytes));
+  assert.equal(candidate?.linkVerified, false);
+  assert.equal(staged.has(sha(adult.bytes)), false);
+  assert.equal(report.assignments[0]?.state, 'MISSING_PROVENANCE');
+  assert.equal(report.manifest.assignments.length, 0);
+});
+
+test('deduplicates an unchanged file ID across pages and fails closed on contradictory repeated metadata', async () => {
+  const original = asset('original', 'unified');
+  const production = asset('render', 'unified', artSku + '-Adult.png');
+  const pins = [pin(original, 'unified', 'original'), pin(production, 'unified', 'Adult')];
+  const config = { folders: [mixedFolder] };
+  const repeated = synthetic([original, production, original], pins, {}, [assignment()], config);
+  const result = await discoverProductionArtwork(repeated.options);
+  assert.equal(result.candidates.length, 2);
+  assert.equal(result.manifest.assignments.length, 1);
+  assert.equal(repeated.requests.filter(url => url.searchParams.get('alt') === 'media').length, 2);
+
+  const changed = { ...original, raw: { ...original.raw, version: '8' } };
+  const inconsistent = synthetic([original, production, changed], pins, {}, [assignment()], config);
+  await assert.rejects(discoverProductionArtwork(inconsistent.options), { code: 'DRIVE_ARTWORK_FILE_CONFLICT' });
+  assert.equal(inconsistent.requests.filter(url => url.searchParams.get('alt') === 'media').length, 0);
+});
+
+test('keeps legacy folder slots and requires explicit allowed slots on reviewed links for mixed folders', () => {
+  const original = pin(asset('original', 'originals'));
+  assert.equal(parseArtworkConfig({ ...baseConfig, approvedLinks: [original] }).approvedLinks[0]?.slot, 'original');
+  const mixed = pin(asset('original', 'unified'));
+  for (const approvedLinks of [[mixed], [{ ...mixed, slot: 'Youth' }]]) {
+    assert.throws(() => parseArtworkConfig({ ...baseConfig, folders: [{ ...mixedFolder, variations: ['Adult'], classificationRules: [] }],
+      approvedLinks }), { code: 'ARTWORK_CONFIGURATION' });
+  }
+  assert.throws(() => parseArtworkConfig({ ...baseConfig, folders: [mixedFolder, { id: mixedFolder.id, role: 'original' }] }),
+    { code: 'ARTWORK_CONFIGURATION' });
 });

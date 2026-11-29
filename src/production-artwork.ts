@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { artworkName, classifyArtwork } from './artwork-classification.js';
+import type { ArtworkClassification } from './artwork-classification.js';
 import { inspectArtworkPng } from './artwork-png.js';
 import type { DriveArtworkFile, googleDriveArtwork } from './google-drive-artwork.js';
 import { assertMockupifyPng, parseMockupifyPreparationInput } from './mockupify-preparation.js';
@@ -22,6 +24,7 @@ interface Candidate {
   folder: ArtworkFolder;
   file: DriveArtworkFile;
   reasons: string[];
+  classification: ArtworkClassification;
   sha256: string | null;
   dimensions: { width: number; height: number } | null;
   verifiedAt: string | null;
@@ -42,6 +45,7 @@ export interface ArtworkAssignment {
   attribution: ArtworkAttribution | null;
   originalCandidates: string[];
   productionCandidates: string[];
+  ambiguousCandidates?: string[];
   manifestIncluded: boolean;
 }
 
@@ -50,6 +54,7 @@ type ManifestRow = { productSku: string; driveProvenance: ReturnType<typeof prov
 function provenance(original: Candidate, production: Candidate, attribution: ArtworkAttribution) {
   const asset = (candidate: Candidate) => ({
     fileId: candidate.file.id, folderId: candidate.folder.id, driveId: candidate.file.driveId,
+    ...(candidate.folder.role === 'mixed' ? { slot: candidate.classification.slot } : {}),
     version: candidate.file.version, revisionId: candidate.file.revisionId, sha256: candidate.sha256,
     owners: candidate.file.owners, evidence: candidate.existingApprovedLink!.evidence,
     approvedBy: candidate.existingApprovedLink!.approvedBy,
@@ -78,10 +83,6 @@ function candidateKey(folderId: string, fileId: string) {
   return folderId + '/' + fileId;
 }
 
-function artworkName(value: string) {
-  return value.replace(/\.(?:png|jpe?g|psd|tiff?|gif|webp|svg|pdf|ai|eps)$/i, '');
-}
-
 function skuToken(sku: string) {
   const escaped = sku.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return new RegExp(`(?:^|[^\\p{L}\\p{N}])${escaped}(?:$|[^\\p{L}\\p{N}])`, 'u');
@@ -98,7 +99,7 @@ function checkLink(candidate: Candidate, link: ApprovedArtworkLink): string | nu
 }
 
 async function inspectCandidate(candidate: Candidate, drive: Drive, clock: () => number) {
-  const { file, folder, existingApprovedLink } = candidate;
+  const { file, folder } = candidate;
   if (!file.version && !file.revisionId) {
     candidate.issue = 'ARTWORK_REVISION_UNAVAILABLE';
     return null;
@@ -120,11 +121,6 @@ async function inspectCandidate(candidate: Candidate, drive: Drive, clock: () =>
       candidate.issue = 'ARTWORK_DIMENSION_CONFLICT';
       return null;
     }
-    if (!existingApprovedLink) return null;
-    candidate.issue = checkLink(candidate, existingApprovedLink);
-    if (candidate.issue) return null;
-    if (folder.role === 'production') assertMockupifyPng(bytes, existingApprovedLink.sha256);
-    candidate.linkVerified = true;
     return bytes;
   } catch (error) {
     if (!(error instanceof WorkerError)) throw error;
@@ -133,18 +129,34 @@ async function inspectCandidate(candidate: Candidate, drive: Drive, clock: () =>
   }
 }
 
+async function verifyCandidateLink(candidate: Candidate, bytes: Buffer, stage: (digest: string, bytes: Buffer) => Promise<string>) {
+  const pin = candidate.existingApprovedLink;
+  if (!pin || candidate.issue || candidate.classification.slot !== pin.slot) return;
+  if (pin.slot !== 'original') {
+    try {
+      assertMockupifyPng(bytes, pin.sha256);
+    } catch (error) {
+      if (!(error instanceof WorkerError)) throw error;
+      candidate.issue = error.code;
+      return;
+    }
+  }
+  candidate.stagedPath = await stage(pin.sha256, bytes);
+  candidate.linkVerified = true;
+}
+
 const revisionIssues = new Set([
   'ARTWORK_REVISION_CHANGED', 'ARTWORK_APPROVED_REVISION_MISMATCH', 'ARTWORK_APPROVED_CHECKSUM_MISMATCH', 'DRIVE_ARTWORK_UNAUTHORIZED_FILE',
 ]);
 
-function selectEvidence(matches: Candidate[], pins: ApprovedArtworkLink[], issues: Set<string>, label: 'ORIGINAL' | 'PRODUCTION') {
+function selectEvidence(matches: Candidate[], pins: ApprovedArtworkLink[], issues: Set<string>, label: 'ORIGINAL' | 'PRODUCTION', ambiguous: boolean) {
   if (matches.length > 1) issues.add(`DUPLICATE_ARTWORK_SKU_${label}`);
   if (new Set(matches.map(candidate => candidate.file.name)).size < matches.length) issues.add(`DUPLICATE_FILENAME_${label}`);
   if (pins.length > 1) issues.add(`CONFLICTING_APPROVED_LINKS_${label}`);
-  if (!matches.length) issues.add(`MISSING_${label}_ARTWORK`);
+  if (!matches.length && !ambiguous) issues.add(`MISSING_${label}_ARTWORK`);
   if (!pins.length) issues.add(`MISSING_${label}_PROVENANCE`);
   const verified = matches.filter(candidate => candidate.linkVerified);
-  return matches.length === 1 && pins.length === 1 && verified.length === 1 ? verified[0] : undefined;
+  return !ambiguous && matches.length === 1 && pins.length === 1 && verified.length === 1 ? verified[0] : undefined;
 }
 
 function phaseCEntry(assignment: Pending, original: Candidate, production: Candidate, attribution: ArtworkAttribution,
@@ -210,25 +222,37 @@ export async function discoverProductionArtwork(options: {
 
   // Inventory all authorized folders before making any media requests.
   const inventories = [];
+  const listedIds = new Set<string>();
   for (const folder of [...config.folders].sort((a, b) => a.id.localeCompare(b.id))) {
     const files = artwork.size ? await drive.list(folder.id) : [];
+    for (const file of files) {
+      if (listedIds.has(file.id)) {
+        throw new WorkerError('DRIVE_ARTWORK_FILE_CONFLICT', 'A Drive file ID appeared in more than one authorized folder inventory.');
+      }
+      listedIds.add(file.id);
+    }
     inventories.push({ folder, files: files.sort((a, b) => a.id.localeCompare(b.id)) });
   }
   for (const { folder, files } of inventories) {
     for (const file of files) {
       const pins = pinnedByFile.get(candidateKey(folder.id, file.id)) ?? [];
       const matches: Candidate[] = [];
+      const stem = artworkName(file.name);
+      const sourceStems = folder.classificationRules.flatMap(rule => rule.nameSuffix && stem.endsWith(rule.nameSuffix) ?
+        [stem.slice(0, -rule.nameSuffix.length)] : []);
       for (const [artworkSku, identity] of artwork) {
         const pin = pins.find(link => link.artworkSku === artworkSku) ?? null;
         const reasons = [
           ...(pin ? ['EXISTING_APPROVED_LINK'] : []),
           ...(file.artworkSkus.includes(artworkSku) ? ['EXACT_ARTWORK_SKU_METADATA'] : []),
-          ...(identity.token.test(artworkName(file.name)) ? ['EXACT_ARTWORK_SKU_TOKEN'] : []),
-          ...(identity.names.has(artworkName(file.name)) ? ['EXACT_SOURCE_ARTWORK_NAME'] : []),
+          ...(identity.token.test(stem) ? ['EXACT_ARTWORK_SKU_TOKEN'] : []),
+          ...(identity.names.has(stem) ? ['EXACT_SOURCE_ARTWORK_NAME'] : []),
+          ...(sourceStems.some(name => identity.names.has(name)) ? ['EXACT_SOURCE_ARTWORK_NAME_WITH_SUFFIX'] : []),
         ];
         if (!reasons.length) continue;
         const candidate: Candidate = {
-          artworkSku, folder, file, reasons, existingApprovedLink: pin, linkVerified: false, sha256: null,
+          artworkSku, folder, file, reasons, classification: classifyArtwork(folder, file, pin, null),
+          existingApprovedLink: pin, linkVerified: false, sha256: null,
           dimensions: null, verifiedAt: null, stagedPath: null, issue: null,
         };
         const candidates = bySku.get(artworkSku) ?? [];
@@ -237,45 +261,53 @@ export async function discoverProductionArtwork(options: {
         matches.push(candidate);
       }
       if (!matches.length) continue;
-      // A file shared by several candidates is downloaded once. Only a unique reviewed pin can qualify it for staging.
+      // Inspect one physical file once, then apply the evidence to each matching SKU.
       const inspected = matches.find(candidate => candidate.existingApprovedLink) ?? matches[0]!;
+      let bytes: Buffer | null = null;
       if (pins.length > 1 || file.artworkSkus.length > 1) {
         inspected.issue = pins.length > 1 ? 'ARTWORK_APPROVED_LINK_CONFLICT' : 'ARTWORK_SKU_METADATA_CONFLICT';
       } else {
-        const bytes = await inspectCandidate(inspected, drive, clock);
-        if (bytes) inspected.stagedPath = await stage(inspected.sha256!, bytes);
+        bytes = await inspectCandidate(inspected, drive, clock);
       }
+      const { sha256, dimensions, verifiedAt, issue } = inspected;
       for (const candidate of matches) {
-        if (candidate === inspected) continue;
-        candidate.sha256 = inspected.sha256;
-        candidate.dimensions = inspected.dimensions;
-        candidate.verifiedAt = inspected.verifiedAt;
-        candidate.issue = inspected.issue;
+        candidate.sha256 = sha256;
+        candidate.dimensions = dimensions;
+        candidate.verifiedAt = verifiedAt;
+        const pin = candidate.existingApprovedLink;
+        candidate.issue = issue ?? (pin ? checkLink(candidate, pin) : null);
+        if (folder.role === 'mixed' && (candidate.issue || dimensions && folder.classificationRules.some(rule => rule.dimensions))) {
+          candidate.classification = classifyArtwork(folder, file, pin, dimensions, candidate.issue !== null);
+        }
       }
+      if (bytes) await verifyCandidateLink(inspected, bytes, stage);
     }
   }
 
   const scanAge = typeof snapshot.scan?.finishedAt === 'number' ? clock() - snapshot.scan.finishedAt : Infinity;
   const queueComplete = snapshot.scan?.status === 'complete' && snapshot.coverage?.complete === true && scanAge >= 0 &&
     scanAge < maxDiscoveryAgeMs;
-  const folders = new Map(config.folders.map(folder => [folder.id, folder]));
   const assignments: ArtworkAssignment[] = [];
   const manifest: ManifestRow[] = [];
   for (const assignment of pending) {
     const { item, productSku, row, variation } = assignment;
     const all = bySku.get(item.artworkSku ?? '') ?? [];
     const pins = config.approvedLinks.filter(link => link.artworkSku === item.artworkSku);
-    const expectedProduction = (folder: ArtworkFolder) => folder.role === 'production' && variation !== null && folder.variation === variation;
-    const originals = all.filter(candidate => candidate.folder.role === 'original');
-    const production = all.filter(candidate => expectedProduction(candidate.folder));
+    const originals = all.filter(candidate => candidate.classification.slot === 'original');
+    const production = variation ? all.filter(candidate => candidate.classification.slot === variation) : [];
+    const ambiguous = all.filter(candidate => candidate.classification.issue && candidate.classification.possibleSlots
+      .some(slot => slot === 'original' || slot === variation));
     const issues = new Set<string>();
-    const original = selectEvidence(originals, pins.filter(pin => folders.get(pin.folderId)?.role === 'original'), issues, 'ORIGINAL');
-    const prepared = selectEvidence(production, pins.filter(pin => expectedProduction(folders.get(pin.folderId)!)), issues, 'PRODUCTION');
+    for (const candidate of ambiguous) issues.add(candidate.classification.issue!);
+    const original = selectEvidence(originals, pins.filter(pin => pin.slot === 'original'), issues, 'ORIGINAL',
+      ambiguous.some(candidate => candidate.classification.possibleSlots.includes('original')));
+    const prepared = selectEvidence(production, pins.filter(pin => pin.slot === variation), issues, 'PRODUCTION',
+      ambiguous.some(candidate => variation !== null && candidate.classification.possibleSlots.includes(variation)));
     if (!variation) issues.add('MISSING_GARMENT_VARIATION');
     if (!row) issues.add('MASTER_INPUT_SOURCE_UNVERIFIED');
     if ((artwork.get(item.artworkSku ?? '')?.names.size ?? 0) > 1) issues.add('CONFLICTING_SHEET_ARTWORK_NAMES');
     if ((productSkuCounts.get(productSku) ?? 0) > 1) issues.add('AMBIGUOUS_PRODUCT_SKU');
-    const relevant = [...originals, ...production];
+    const relevant = [...originals, ...production, ...ambiguous];
     for (const candidate of relevant) if (candidate.issue) issues.add(candidate.issue);
     const attributed = config.attributions.filter(entry => entry.artworkSku === item.artworkSku);
     const attribution = attributed.length === 1 ? attributed[0]! : null;
@@ -292,6 +324,7 @@ export async function discoverProductionArtwork(options: {
     let state: ArtworkAssignment['state'];
     if (revisionConflict) state = 'CONFLICTING_REVISION';
     else if (conflictingAttribution) state = 'CONFLICTING_ATTRIBUTION';
+    else if (ambiguous.length) state = 'CANDIDATE_REVIEW';
     else if (!originals.length) state = 'MISSING_ORIGINAL';
     else if (!production.length) state = 'MISSING_PRODUCTION';
     else if (missingAttribution) state = 'MISSING_ATTRIBUTION';
@@ -302,7 +335,8 @@ export async function discoverProductionArtwork(options: {
     const entry = state === 'VERIFIED_ARTWORK' && !issues.has('AMBIGUOUS_PRODUCT_SKU') ?
       phaseCEntry(assignment, original!, prepared!, attribution!, phaseCInputs, approvedGarments, issues, queueComplete) : undefined;
     if (entry) manifest.push(entry);
-    assignments.push({ workId: item.id, productSku, artworkSku: item.artworkSku, variation, state, issues: [...issues].sort(), attribution,
+    assignments.push({ ...(ambiguous.length ? { ambiguousCandidates: ambiguous.map(candidate => candidate.file.id) } : {}),
+      workId: item.id, productSku, artworkSku: item.artworkSku, variation, state, issues: [...issues].sort(), attribution,
       originalCandidates: originals.map(candidate => candidate.file.id), productionCandidates: production.map(candidate => candidate.file.id),
       manifestIncluded: !!entry });
   }

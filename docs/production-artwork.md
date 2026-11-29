@@ -58,6 +58,28 @@ Each configured folder is verified against its expected ID and shared-drive scop
 
 When a candidate can be downloaded, discovery compares its metadata before and after download, checks its byte count, and records the SHA-256 and observation time. The report carries file and parent IDs, name, MIME type, size, version and head revision when available, owner or shared-drive evidence, Drive attribution properties, and dimensions. PNG dimensions come from the inspected bytes. The inspection checks structure, chunk checksums, bounded decompression, and scanline layout. Other file types may have Drive-reported dimensions for review and require an independently prepared PNG for Phase C. Downloads are limited to 25,000,000 bytes per file and inspected PNG data to 128,000,000 decoded bytes. The worker compares the current accessible revision across the download and holds drift. It does not retrieve historical revisions or resize, crop, or modify source artwork.
 
+## Use one folder for all artwork
+
+A folder can hold originals and several production variations. Configure its ID once with `role: "mixed"`. The `variations` array lists the permitted production slots. The original slot is included automatically. The version 1 config and existing `original` or `production` folder entries remain supported.
+
+```json
+{
+  "id": "fixture-unified-folder",
+  "role": "mixed",
+  "variations": ["Adult", "Youth", "Toddler", "Infant"]
+}
+```
+
+Add this object to `folders` and retain the exact Master Input garment-to-variation map. Add `driveId` when the folder belongs to a shared drive. For a mixed-folder entry in `approvedLinks`, specify `slot: "original"` or its exact production variation. The existing file ID, version or revision, SHA-256, ownership, reviewer and evidence requirements still apply.
+
+Mixed-folder classification uses these signals for an existing SKU or artwork-name candidate:
+
+- An explicit slot on an independently reviewed link.
+- Exact `artworkRole` metadata of `original` or `production`, and `artworkVariation` metadata of an allowed production variation. The worker reads these values from Drive `properties` and `appProperties`.
+- Optional `classificationRules` on the folder. Each rule specifies a `slot` and an exact `nameSuffix`, an exact `dimensions` object with `width` and `height` in pixels, or both. Each match supplies a signal. Filename suffix rules apply to the stem without its extension and can also help match that stem to the Master Input artwork name. Dimension rules use inspected PNG bytes.
+
+Supply filename and pixel rules only for documented conventions. Files with missing or conflicting classification evidence appear in the report for review. Any unresolved candidate that could compete for the original or requested production slot blocks the Phase C handoff. A file with uncertain bytes, revision, or link integrity can still compete for any slot allowed in that mixed folder. One repeated Drive ID with unchanged metadata is inspected once. Contradictory metadata for a repeated ID invalidates the scan.
+
 ## Use the draft with Phase C
 
 The local `report.json` distinguishes verified artwork, candidate matches, missing original or production variations, revision conflicts, missing provenance, conflicting or missing attribution, and missing supplier mappings. Missing-evidence counts can overlap. A downloaded checksum establishes byte identity. Independent source-to-SKU and attribution evidence establishes provenance.

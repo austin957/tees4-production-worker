@@ -1,5 +1,6 @@
 import { GoogleAuth } from 'google-auth-library';
 import { Readable } from 'node:stream';
+import { isDeepStrictEqual } from 'node:util';
 import { WorkerError } from './model.js';
 
 export const driveArtworkScope = 'https://www.googleapis.com/auth/drive.readonly';
@@ -23,6 +24,8 @@ export interface DriveArtworkFile {
   owners: { email: string | null; name: string | null }[];
   canDownload: boolean;
   artworkSkus: string[];
+  artworkRoles: string[];
+  artworkVariations: string[];
   attributions: string[];
   reportedDimensions: { width: number; height: number } | null;
 }
@@ -71,7 +74,8 @@ function metadata(raw: unknown): DriveArtworkFile {
       return { email: nullableText(entry.emailAddress), name: nullableText(entry.displayName) };
     }).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
     canDownload: value.capabilities != null && record(value.capabilities).canDownload === true,
-    artworkSkus: property('artworkSku'), attributions: property('designerAttribution'),
+    artworkSkus: property('artworkSku'), artworkRoles: property('artworkRole'), artworkVariations: property('artworkVariation'),
+    attributions: property('designerAttribution'),
     reportedDimensions: dimensions && typeof dimensions.width === 'number' && typeof dimensions.height === 'number' &&
       Number.isSafeInteger(dimensions.width) && Number.isSafeInteger(dimensions.height) && dimensions.width > 0 && dimensions.height > 0
       ? { width: dimensions.width, height: dimensions.height } : null,
@@ -165,8 +169,11 @@ export function googleDriveArtwork(authorized: readonly AuthorizedArtworkFolder[
         for (const raw of body.files) {
           const file = metadata(raw);
           assertChild(file, file.id, scope);
-          if (all.has(file.id)) return invalid();
-          all.set(file.id, file);
+          const previous = all.get(file.id);
+          if (previous && !isDeepStrictEqual(previous, file)) {
+            throw new WorkerError('DRIVE_ARTWORK_FILE_CONFLICT', 'A repeated Drive file ID returned different metadata during listing.');
+          }
+          if (!previous) all.set(file.id, file);
         }
         if (body.nextPageToken == null) {
           checked.add(folderId);
