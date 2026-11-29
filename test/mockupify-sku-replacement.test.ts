@@ -8,6 +8,9 @@ import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import type { parseExportDetail } from '../src/mockupify-readonly.js';
 import { previewMockupifySkuReplacement } from '../src/mockupify-sku-replacement.js';
+import { discoverProduction } from '../src/production-discovery.js';
+import { ProductionQueue } from '../src/production-queue.js';
+import { readProductionRegistry } from '../src/production-registry.js';
 import { mockupifyOperations } from '../src/mockupify-writer-model.js';
 import { masterInput } from '../src/sheets.js';
 import { approveSkuReplacement, dryRunSkuReplacement, executeSkuReplacement, reconcileSkuReplacement, simulateSkuReplacement } from '../src/shopify-sku-execution.js';
@@ -806,4 +809,41 @@ test('acknowledged live mutation with interrupted readback requires read-only re
   assert.equal(f.store.shopifySkuJournal.inspect(f.plan.id).events.at(-1)?.event, 'readback_error');
   assert.equal((await reconcileSkuReplacement(f.store, f.plan.id, f.evidence, f.clock)).status, 'HELD_HEXTOM_PAUSE_UNVERIFIED');
   assert.equal(f.requests.length, 1);
+});
+
+
+test('Phase A recognizes the pilot’s validated original and repeated supplier SKUs using the same journal evidence', async t => {
+  const path = databasePath(t);
+  const store = new Store(path);
+  t.after(() => store.close());
+  const { id, correlationId, snapshot } = await seed(store);
+  const before = [store.inspectProductBinding(id), store.inspectMockupifyJournal(correlationId)];
+  const queue = new ProductionQueue(join(dirname(path), 'phase-a.sqlite'));
+  t.after(() => queue.close());
+  const source = new FakeMockupify().rows;
+  const run = async (current: ProductRead) => {
+    const scan = await discoverProduction(queue, {
+      shopId: shop.id,
+      readRegistry: () => readProductionRegistry(path, shop.id),
+      async readSource() { return source; },
+      shopify: {
+        async verifyShop() { return { ...shop, scopes: ['read_products'], apiVersion: '2026-10' }; },
+        async adjustCandidates() { return current.tags.includes('adjust') ? [current] : []; },
+        async product() { return current; },
+      },
+    }, () => initialTime);
+    assert.equal(scan.items.length, 1);
+    return scan.items[0]!;
+  };
+  const beforeHextom = await run(snapshot);
+  assert.equal(beforeHextom.state, 'PRE_HEXTOM');
+  assert.deepEqual(beforeHextom.issues, ['VERIFIED_MOCKUPIFY_INITIAL_SKUS']);
+  const repeated = { ...snapshot, tags: [], variants: snapshot.variants.map(variant => ({ ...variant,
+    sku: `${variant.sku}-${variant.selectedOptions[0]!.value}-${variant.selectedOptions[1]!.value}`,
+  })) };
+  const afterHextom = await run(repeated);
+  assert.equal(afterHextom.state, 'SKU_RECOVERY_REQUIRED');
+  assert.ok(afterHextom.issues.includes('REPEATED_MOCKUPIFY_SUFFIX'));
+  assert.equal(afterHextom.shopifyVariantIds.length, 14);
+  assert.deepEqual([store.inspectProductBinding(id), store.inspectMockupifyJournal(correlationId)], before);
 });

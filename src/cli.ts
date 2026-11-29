@@ -8,6 +8,7 @@ import { mockupifyCommands, previewMockupifyPlan, previewMockupifyPreparation, r
 import { mockupifyWriterCommands, runMockupifyWriterCommand } from './mockupify-writer-cli.js';
 import { planMockupifyExport, simulatedMockupifyExports } from './mockupify.js';
 import { asWorkerError, WorkerError } from './model.js';
+import { productionCommands, runProductionCommand } from './production-cli.js';
 import { bindingCommands, runBindingCommand } from './product-binding-cli.js';
 import { readProductionArtwork, simulatedSheets } from './sheets.js';
 import { runShopifyCommand, shopifyCommands } from './shopify-cli.js';
@@ -30,6 +31,9 @@ const help = `Tees-4 Production Worker
   inspect <job-id>
   approve <job-id> <stage-id> --by <approver>
   effects
+  production-discover [--header-row <number>] [--garment-header <name>]
+  production-status
+  production-next
   binding-list
   binding-inspect <binding-id>
   mockupify-sku-replacement-preview <binding-id> [--header-row <number>]
@@ -95,6 +99,7 @@ const help = `Tees-4 Production Worker
   help
 
 Run from the project root. TEES4_CONFIG and TEES4_DATABASE override the local file paths.
+Production commands require a separate TEES4_PRODUCTION_QUEUE_DATABASE path.
 Dry-run is the default. The simulate mode only writes to local SQLite.`;
 
 function positional(values: string[], count: number): void {
@@ -115,6 +120,7 @@ async function main(): Promise<void> {
     ...mockupifyCommands,
     ...mockupifyWriterCommands,
     ...bindingCommands,
+    ...productionCommands,
     submit: { mode: { type: 'string' } },
     'submit-sheet': { mode: { type: 'string' } },
     'preview-google-sheet': {},
@@ -138,6 +144,10 @@ async function main(): Promise<void> {
     throw new WorkerError('CLI_USAGE', error instanceof Error ? error.message : 'Invalid command options.');
   }
   const { positionals, values } = parsed;
+  if (Object.hasOwn(productionCommands, command)) {
+    console.log(JSON.stringify(await runProductionCommand(command, positionals, values), null, 2));
+    return;
+  }
   if (Object.hasOwn(shopifyCommands, command)) {
     const result = await runShopifyCommand(command, positionals, values);
     console.log(JSON.stringify(result, null, 2));

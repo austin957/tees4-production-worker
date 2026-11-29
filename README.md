@@ -2,6 +2,8 @@
 
 The TypeScript and Node.js worker exercises artwork intake, product processing, manual publication approval, and initial variant SKU assignment with simulated services. All job and simulated effect records are stored in local SQLite.
 
+Phase A adds read-only production discovery, queue status, and operator next actions. See the [production discovery guide](docs/production-discovery.md).
+
 ## Setup
 
 Use Node.js 24 and npm. Run these commands from the repository root.

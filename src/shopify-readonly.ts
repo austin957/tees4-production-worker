@@ -5,7 +5,7 @@ import { WorkerError } from './model.js';
 const targetVersion = '2026-10';
 const pageSize = 100;
 const discoveryLimit = 5;
-const maxTagPages = 250;
+const maxConnectionPages = 250;
 export const adjustTag = 'adjust';
 const attempts = 4;
 const maxDelayMs = 30_000;
@@ -405,13 +405,17 @@ export class ShopifyReadonlyClient {
     const products = new Map<string, TaggedProduct>();
     const cursors = new Set<string>();
     let after: string | null = null;
-    for (let page = 0; page < maxTagPages; page += 1) {
+    for (let page = 0; page < maxConnectionPages; page += 1) {
       const data = await this.verifiedQuery('adjustCandidates', { first: pageSize, after, search: `tag:${adjustTag}` });
       const connection = record(data.products);
-      for (const value of array(connection.nodes)) {
+      const nodes = array(connection.nodes);
+      if (nodes.length > pageSize) return invalidResponse();
+      for (const value of nodes) {
         const node = record(value);
         const id = shopifyGid(node.id, 'Product');
-        products.set(id, { id, title: string(node.title), status: string(node.status), tags: array(node.tags).map(string) });
+        const candidate = { id, title: string(node.title), status: string(node.status), tags: array(node.tags).map(string) };
+        // A repeated GID must not hide an exact-tag observation. Consumers verify it on the product.
+        if (!products.get(id)?.tags.includes(adjustTag) || candidate.tags.includes(adjustTag)) products.set(id, candidate);
       }
       const next = record(connection.pageInfo);
       if (next.hasNextPage === false) return [...products.values()];
@@ -474,7 +478,7 @@ export class ShopifyReadonlyClient {
     let result: ProductRead | undefined;
     let after: string | null = null;
     const cursors = new Set<string>();
-    for (;;) {
+    for (let pageNumber = 0; pageNumber < maxConnectionPages; pageNumber += 1) {
       const data = await this.verifiedQuery(operation, { id, first: pageSize, after });
       const product = this.productRecord(data, id);
       const updatedAt = string(product.updatedAt);
@@ -502,7 +506,9 @@ export class ShopifyReadonlyClient {
         variants: [],
       };
       const connection = record(product.variants);
-      for (const value of array(connection.nodes)) {
+      const nodes = array(connection.nodes);
+      if (nodes.length > pageSize) return invalidResponse();
+      for (const value of nodes) {
         const variant = record(value);
         result.variants.push({
           id: variant.id === undefined || variant.id === null || variant.id === '' ? null : shopifyGid(variant.id, 'ProductVariant'),
@@ -522,6 +528,7 @@ export class ShopifyReadonlyClient {
       cursors.add(page.endCursor);
       after = page.endCursor;
     }
+    throw new WorkerError('SHOPIFY_PAGINATION', 'Variant pagination exceeded its page limit. No complete product snapshot is available.');
   }
 }
 

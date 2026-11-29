@@ -135,6 +135,14 @@ test('distinguishes inaccessible products from permission errors and rejects rep
   await assert.rejects(cursor.client.product(id), { code: 'SHOPIFY_PAGINATION' });
 });
 
+test('rejects variant pagination that exceeds the request budget without returning an incomplete product', async () => {
+  const pages = Array.from({ length: 250 }, (_, index) =>
+    response({ data: { product: product([variant(index + 1)], `page-${index + 1}`) } }));
+  const { calls, client } = mocked([response(grant), response({ data: identity }), ...pages]);
+  await assert.rejects(client.product(id), { code: 'SHOPIFY_PAGINATION' });
+  assert.equal(calls.length, 252);
+});
+
 test('honors throttling and retries network interruptions without sending mutations', async () => {
   const waits: number[] = [];
   const { client } = mocked([

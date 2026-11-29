@@ -19,7 +19,7 @@ function settled(claim: MockupifyClaim | undefined) {
   return claim?.state === 'acknowledged' || claim?.state === 'recovered';
 }
 
-function verifiedExport(binding: ProductBinding, { journal, history }: ReturnType<Store['inspectMockupifyJournal']>,
+export function verifiedExport(binding: ProductBinding, { journal, history }: ReturnType<Store['inspectMockupifyJournal']>,
   { batchName, designReference, correlationId }: ReturnType<typeof mockupifyCorrelation>) {
   const { plan, claims, batchId, designId, exportId } = journal;
   const { correlation, source, review } = plan;
