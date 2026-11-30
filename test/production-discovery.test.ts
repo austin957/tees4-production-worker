@@ -579,7 +579,7 @@ test('incomplete pages and provider errors expose coverage and block absent asse
     /Refresh discovery/.test(item.nextAction)));
 });
 
-test('rejects a catalog that changes between index passes and isolates shops', async t => {
+test('rejects a listed product that is still absent after reconciliation and isolates shops', async t => {
   const { state, evidence, env, run } = fixture(t);
   const otherShop = 'gid://shopify/Shop/9';
   const foreignProduct = product([base, base], [], otherId);
@@ -601,6 +601,7 @@ test('rejects a catalog that changes between index passes and isolates shops', a
   assert.ok('complete' in report);
   assert.equal(report.complete, false);
   assert.equal(report.coverage?.verificationProducts, 1);
+  assert.deepEqual(report.coverage?.reconciliation, { rounds: 1, attemptedProducts: 1, verifiedProducts: 0 });
   assert.deepEqual(report.coverage?.drift, {
     appeared: { count: 1, sampleProductIds: [otherId] },
     disappeared: { count: 0, sampleProductIds: [] },
@@ -610,15 +611,15 @@ test('rejects a catalog that changes between index passes and isolates shops', a
     return { ...await evidence.shopify.verifyShop(), id: otherShop };
   } };
   await assert.rejects(run({ shopify: wrongIdentity }), { code: 'SHOPIFY_SHOP_MISMATCH' });
-  assert.equal(state.calls.length, 0);
+  assert.deepEqual(state.calls, [otherId]);
 });
 
-test('reports bounded samples of membership and timestamp drift and requires a fresh discovery', async t => {
+test('holds the previous snapshot when membership and timestamp drift exceeds the product budget', async t => {
   const { state, evidence, env, run } = fixture(t);
   const [prior] = await run();
   const initial = [product(), product(['unrelated', 'unrelated'], [], duplicateId)];
   state.products = new Map(initial.map(snapshot => [snapshot.id, snapshot]));
-  const appeared = Array.from({ length: 12 }, (_, i) => `gid://shopify/Product/${20 + i}`);
+  const appeared = Array.from({ length: 51 }, (_, i) => `gid://shopify/Product/${20 + i}`);
   const changed = { ...initial[0]!, updatedAt: '2026-07-03T00:00:00Z' };
   const final = [changed, ...appeared.map(id => product([], [], id))];
   let passes = 0;
@@ -635,6 +636,7 @@ test('reports bounded samples of membership and timestamp drift and requires a f
   assert.equal(status.complete, false);
   assert.equal(status.scan?.lastCompleteAt, date);
   assert.equal(status.coverage?.inspectedProducts, 2);
+  assert.deepEqual(status.coverage?.reconciliation, { rounds: 0, attemptedProducts: 0, verifiedProducts: 0 });
   assert.deepEqual(status.coverage?.drift, {
     appeared: { count: appeared.length, sampleProductIds: appeared.slice(0, 10) },
     disappeared: { count: 1, sampleProductIds: [duplicateId] },
@@ -647,6 +649,113 @@ test('reports bounded samples of membership and timestamp drift and requires a f
   const [current] = await run();
   assert.equal(current?.exportAssessment, 'POSSIBLE_EXISTING_PRODUCT');
   assert.equal(current?.source?.digest, prior?.source?.digest);
+});
+
+test('reconciles creation, deletion, and variant updates and flags manual Shopify duplicates', async t => {
+  const { state, evidence, env, run } = fixture(t);
+  const first = product(['old', 'old'], []);
+  const removed = product(['removed', 'removed'], [], duplicateId);
+  const stableId = 'gid://shopify/Product/9';
+  const stable = { ...product(['stable', 'stable'], [], stableId), title: 'Unrelated', handle: 'unrelated', vendor: 'Other' };
+  state.products.set(stableId, stable).set(productId, first).set(duplicateId, removed);
+  let passes = 0;
+  const shopify = { ...evidence.shopify, async catalog(progress?: (pages: number, products: number) => void) {
+    if (++passes === 2) {
+      state.products.set(productId, { ...first, variants: product(finals).variants, updatedAt: '2026-07-03T00:00:00Z' });
+      state.products.delete(duplicateId);
+      state.products.set(otherId, product([base, base], [], otherId));
+    }
+    return evidence.shopify.catalog(progress);
+  } };
+  const [item] = await run({ shopify });
+  assert.equal(passes, 3);
+  assert.equal(item?.exportAssessment, 'POSSIBLE_EXISTING_PRODUCT');
+  assert.equal(item?.potentialDuplicate, true);
+  assert.deepEqual(item?.candidates?.map(candidate => candidate.productId).sort(), [productId, otherId]);
+  assert.equal(item?.bindingId, null);
+  assert.deepEqual(state.calls, [stableId, productId, duplicateId, productId, otherId, duplicateId]);
+  const report = await runProductionCommand('production-coverage', [], {}, env);
+  assert.ok('complete' in report);
+  assert.equal(report.complete, true);
+  assert.deepEqual(report.coverage?.reconciliation, { rounds: 1, attemptedProducts: 3, verifiedProducts: 3 });
+});
+
+test('rechecks another catalog change during reconciliation and fails if drift continues beyond two rounds', async t => {
+  const { state, evidence } = fixture(t);
+  const initial = product();
+  for (const settles of [true, false]) {
+    let passes = 0;
+    const shopify = { ...evidence.shopify, async catalog(progress?: (pages: number, products: number) => void) {
+      passes += 1;
+      const version = settles ? Math.min(passes, 3) : passes;
+      state.products.set(productId, { ...initial, updatedAt: `2026-07-0${version}T00:00:00Z` });
+      return evidence.shopify.catalog(progress);
+    } };
+    const coverage = emptyCoverage();
+    const result = observeCatalog(shopify, shopId, [], new Set(), coverage, () => date);
+    if (settles) assert.equal((await result).get(productId)?.snapshot?.updatedAt, '2026-07-03T00:00:00Z');
+    else await assert.rejects(result, { code: 'SHOPIFY_CATALOG_CHANGED' });
+    assert.equal(passes, 4);
+    assert.equal(coverage.complete, settles);
+    assert.deepEqual(coverage.reconciliation, { rounds: 2, attemptedProducts: 2, verifiedProducts: settles ? 1 : 0 });
+  }
+});
+
+test('an apparently removed product that is still readable keeps reconciliation incomplete', async t => {
+  const { state, evidence } = fixture(t);
+  state.products.set(productId, product());
+  let passes = 0;
+  const shopify = { ...evidence.shopify, async catalog(progress?: (pages: number, products: number) => void) {
+    if (++passes === 1) return evidence.shopify.catalog(progress);
+    progress?.(1, 0);
+    return [];
+  } };
+  const coverage = emptyCoverage();
+  await assert.rejects(observeCatalog(shopify, shopId, [], new Set(), coverage, () => date), { code: 'SHOPIFY_CATALOG_CHANGED' });
+  assert.equal(coverage.complete, false);
+  assert.deepEqual(state.calls, [productId, productId]);
+});
+
+test('a repeated cursor in the final reconciliation pass cannot replace a complete queue', async t => {
+  const { env, run } = fixture(t);
+  const [prior] = await run();
+  assert.equal(prior?.exportAssessment, 'NO_MATCH_IN_COMPLETE_SCAN');
+  const added = product();
+  const later = product([], [], duplicateId);
+  const headers = { 'X-Shopify-API-Version': '2026-10' };
+  let passes = 0;
+  const page = (nodes: ProductRead[], hasNextPage: boolean) =>
+    Response.json({ data: { products: { nodes, pageInfo: { hasNextPage, endCursor: 'repeated' } } } }, { headers });
+  const fetcher: typeof fetch = async (url, init) => {
+    if (String(url).endsWith('/access_token')) return Response.json({ access_token: 'fixture', expires_in: 86400 });
+    const body = JSON.parse(String(init?.body));
+    if (body.query.includes('Tees4ReadIdentity')) {
+      return Response.json({ data: { shop: { id: shopId, myshopifyDomain: 'fixture.myshopify.com' },
+        currentAppInstallation: { accessScopes: [{ handle: 'read_products' }] } } }, { headers });
+    }
+    if (body.query.includes('Tees4ReadCatalog')) {
+      if (body.variables.after) return page([later], true);
+      passes += 1;
+      return page(passes === 1 ? [] : [added], passes > 2);
+    }
+    assert.equal(body.variables.id, added.id);
+    return Response.json({ data: { product: { ...added, options: [], variants: {
+      nodes: added.variants, pageInfo: { hasNextPage: false },
+    } } } }, { headers });
+  };
+  const shopify = new ShopifyReadonlyClient({ shopId, domain: 'fixture.myshopify.com', version: '2026-10',
+    clientId: 'fixture', clientSecret: 'fixture' }, fetcher);
+  await assert.rejects(run({ shopify }), { code: 'SHOPIFY_PAGINATION' });
+  assert.equal(passes, 3);
+  const report = await runProductionCommand('production-coverage', [], {}, env);
+  assert.ok('complete' in report);
+  assert.equal(report.complete, false);
+  assert.equal(report.scan?.lastCompleteAt, date);
+  assert.equal(report.coverage?.verificationPages, 2);
+  const candidate = await runProductionCommand('production-candidates', [], { sku: base }, env);
+  assert.ok('counts' in candidate);
+  assert.equal(candidate.results?.[0]?.assessment, 'SCAN_INCOMPLETE');
+  assert.equal(candidate.results?.[0]?.source?.digest, prior?.source?.digest);
 });
 
 test('bounds concurrent detail reads and waits for them before verifying the index', async t => {

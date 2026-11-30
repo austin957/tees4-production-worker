@@ -6,6 +6,8 @@ import type { CatalogProduct, ProductRead, ShopifyReadonlyClient } from './shopi
 
 const detailConcurrency = 3;
 const driftSampleLimit = 10;
+const maxReconciliationRounds = 2;
+const maxReconciliationProducts = 50;
 
 type DriftGroup = { count: number; sampleProductIds: string[] };
 
@@ -19,6 +21,7 @@ export type CatalogCoverage = {
   knownProductsOutsideCatalog: number;
   issue: string | null;
   drift?: { appeared: DriftGroup; disappeared: DriftGroup; updatedAtChanged: DriftGroup };
+  reconciliation?: { rounds: number; attemptedProducts: number; verifiedProducts: number };
 };
 
 export interface ProductObservation {
@@ -40,7 +43,9 @@ function catalogDrift(initial: Map<string, string>, final: CatalogProduct[]) {
   const appeared: DriftGroup = { count: 0, sampleProductIds: [] };
   const disappeared: DriftGroup = { count: 0, sampleProductIds: [] };
   const updatedAtChanged: DriftGroup = { count: 0, sampleProductIds: [] };
+  const changedIds: string[] = [];
   const record = (group: DriftGroup, id: string) => {
+    changedIds.push(id);
     group.count += 1;
     if (group.sampleProductIds.length < driftSampleLimit) group.sampleProductIds.push(id);
   };
@@ -53,7 +58,7 @@ function catalogDrift(initial: Map<string, string>, final: CatalogProduct[]) {
   for (const id of initial.keys()) {
     if (!finalIds.has(id)) record(disappeared, id);
   }
-  return { appeared, disappeared, updatedAtChanged };
+  return { changedIds, drift: { appeared, disappeared, updatedAtChanged } };
 }
 
 export async function observeCatalog(
@@ -67,12 +72,13 @@ export async function observeCatalog(
     coverage.initialPages = pages;
     coverage.catalogProducts = count;
   });
-  const byId = new Map(initial.map(product => [product.id, product.updatedAt]));
-  const productIds = [...new Set([...byId.keys(), ...knownIds])];
+  let indexed = initial;
+  let byId = new Map(indexed.map(product => [product.id, product.updatedAt]));
+  const known = new Set(knownIds);
   const observations = new Map<string, ReadProduct>();
-  const inspect = async (productId: string) => {
+  const inspect = async (productId: string, initialRead: boolean) => {
     const listed = byId.has(productId);
-    if (!listed) coverage.knownProductsOutsideCatalog += 1;
+    if (initialRead && !listed) coverage.knownProductsOutsideCatalog += 1;
     let snapshot: ProductRead | null = null;
     let lastError: string | null = null;
     try {
@@ -92,45 +98,82 @@ export async function observeCatalog(
     }
     if (lastError) {
       snapshot = null;
-    } else if (listed) {
+    } else if (initialRead && listed) {
       coverage.inspectedProducts += 1;
     }
     observations.set(productId, { productId, snapshot, lastError, observedAt: clock(), digest: snapshot && mockupifyDigest(snapshot),
       title: snapshot?.title ?? null, hasExactAdjustTag: snapshot ? snapshot.tags.includes(adjustTag) : null });
   };
-  let nextProduct = 0;
-  let stopped = false;
-  const readDetails = async () => {
-    try {
-      while (!stopped && nextProduct < productIds.length) {
-        await inspect(productIds[nextProduct++]!);
+  const inspectDetails = async (productIds: string[], initialRead: boolean) => {
+    let nextProduct = 0;
+    let stopped = false;
+    const readDetails = async () => {
+      try {
+        while (!stopped && nextProduct < productIds.length) {
+          await inspect(productIds[nextProduct++]!, initialRead);
+        }
+      } catch (error) {
+        stopped = true;
+        throw error;
       }
-    } catch (error) {
-      stopped = true;
-      throw error;
+    };
+    // Drain in-flight reads before returning a failure or starting the verification index.
+    const readers = await Promise.allSettled(Array.from({ length: detailConcurrency }, readDetails));
+    for (const result of readers) {
+      if (result.status === 'rejected') throw result.reason;
     }
   };
-  // Drain in-flight reads before returning a failure or starting the verification index.
-  const readers = await Promise.allSettled(Array.from({ length: detailConcurrency }, readDetails));
-  for (const result of readers) {
-    if (result.status === 'rejected') throw result.reason;
-  }
-  const products = new Map<string, ReadProduct>();
-  for (const id of productIds) {
-    const observation = observations.get(id)!;
-    if (observation.lastError && (byId.has(id) || observation.lastError !== 'SHOPIFY_PRODUCT_NOT_FOUND')) {
-      coverage.issue ??= observation.lastError;
+  const verifyIndex = () => {
+    coverage.verificationPages = 0;
+    coverage.verificationProducts = 0;
+    return shopify.catalog((pages, count) => {
+      coverage.verificationPages = pages;
+      coverage.verificationProducts = count;
+    });
+  };
+  await inspectDetails([...new Set([...byId.keys(), ...known])], true);
+  let verified = await verifyIndex();
+  while (!isDeepStrictEqual(indexed, verified)) {
+    const { changedIds, drift } = catalogDrift(byId, verified);
+    coverage.drift ??= drift;
+    const progress = coverage.reconciliation ??= { rounds: 0, attemptedProducts: 0, verifiedProducts: 0 };
+    if (!changedIds.length || progress.rounds >= maxReconciliationRounds ||
+        progress.attemptedProducts + changedIds.length > maxReconciliationProducts) {
+      throw new WorkerError('SHOPIFY_CATALOG_CHANGED', 'Shopify catalog changes exceeded the reconciliation budget.');
     }
-    products.set(id, observation);
+    // Only membership or version drift is reconcilable. Contradictory identity or variant inventory stays a failure.
+    for (const id of changedIds) {
+      const issue = observations.get(id)?.lastError;
+      if (issue === 'SHOPIFY_PRODUCT_MISMATCH' || issue === 'SHOPIFY_VARIANT_INVENTORY_INVALID') {
+        throw new WorkerError(issue, 'Shopify returned conflicting product or variant identities.');
+      }
+    }
+    progress.rounds += 1;
+    progress.attemptedProducts += changedIds.length;
+    indexed = verified;
+    byId = new Map(indexed.map(product => [product.id, product.updatedAt]));
+    await inspectDetails(changedIds, false);
+    verified = await verifyIndex();
   }
-  const final = await shopify.catalog((pages, count) => {
-    coverage.verificationPages = pages;
-    coverage.verificationProducts = count;
-  });
-  if (!isDeepStrictEqual(initial, final)) {
-    coverage.drift = catalogDrift(byId, final);
-    throw new WorkerError('SHOPIFY_CATALOG_CHANGED', 'Shopify catalog IDs or timestamps changed during discovery.');
+
+  let verifiedProducts = 0;
+  for (const [id, observation] of observations) {
+    if (byId.has(id)) {
+      if (observation.snapshot?.updatedAt === byId.get(id)) verifiedProducts += 1;
+      else coverage.issue ??= observation.lastError ?? 'SHOPIFY_CATALOG_CHANGED';
+    } else if (observation.lastError !== 'SHOPIFY_PRODUCT_NOT_FOUND') {
+      coverage.issue ??= observation.lastError ?? 'SHOPIFY_CATALOG_CHANGED';
+    }
   }
-  coverage.complete = coverage.issue === null && coverage.inspectedProducts === initial.length;
+  if (coverage.reconciliation) coverage.reconciliation.verifiedProducts = verifiedProducts;
+  coverage.knownProductsOutsideCatalog = [...known].filter(id => !byId.has(id)).length;
+  const products = new Map<string, ReadProduct>();
+  for (const id of new Set([...byId.keys(), ...known])) {
+    products.set(id, observations.get(id)!);
+  }
+  if (coverage.reconciliation && coverage.issue) {
+    throw new WorkerError('SHOPIFY_CATALOG_CHANGED', 'Shopify catalog details still conflict after reconciliation.');
+  }
+  coverage.complete = coverage.issue === null && verifiedProducts === indexed.length;
   return products;
 }
