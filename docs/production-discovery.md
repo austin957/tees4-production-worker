@@ -45,6 +45,8 @@ The planner reuses discovery’s Shopify, duplicate, and Hextom findings and che
 
 The versioned JSON includes `summary.byStatus`, `summary.byBlocker`, `summary.missingArtworkByVariation`, scan coverage, and evidence diagnostics. Detailed rows contain `status`, `nextAction`, `blockers`, `ownerApprovals`, and the supporting source, artwork, Shopify, and claim evidence. `matchingAssignments` counts matches before the detail cap. `executionAuthorized` is always false.
 
+Use [read-only bulk artwork inventory](production-artwork.md#read-only-artwork-inventory-for-the-smart-production-queue) to discover Drive candidates and supply their observations with `--artwork-inventory <inventory.json>`. The planner still uses its existing Phase C and visual approval checks.
+
 ### Validate the reviewed garment variations on Windows
 
 The [reviewed mapping update](../config/production-artwork-variations.json) adds three Adult garment names and two Youth garment names to the existing `garmentVariations` configuration. Keys match Master Input exactly. `Adult Shirt` retains its `Adult` mapping.

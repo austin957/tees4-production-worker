@@ -3,7 +3,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { integer, requiredText, settings } from './config.js';
 import { readMasterInputSupervisedRows } from './google-sheets.js';
 import { asWorkerError, WorkerError } from './model.js';
-import { configuredArtworkOutput, readLatestArtworkReport, readQueueArtworkReview, runArtworkCommand, runLocalArtworkApproval, runLocalArtworkOptimization, runLocalArtworkReview } from './production-artwork-cli.js';
+import { configuredArtworkOutput, readCurrentArtworkInventory, readLatestArtworkReport, readQueueArtworkReview, runArtworkCommand, runArtworkInventory, runLocalArtworkApproval, runLocalArtworkOptimization, runLocalArtworkReview } from './production-artwork-cli.js';
 import { readArtworkConfig } from './production-artwork-config.js';
 import { planProductionQueue } from './production-queue-plan.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
@@ -28,11 +28,12 @@ export const productionCommands = {
   },
   'production-queue-plan': { sku: { type: 'string' }, 'artwork-sku': { type: 'string' }, status: { type: 'string' },
     blocker: { type: 'string' }, limit: { type: 'string' }, details: { type: 'boolean' }, json: { type: 'boolean' },
-    evidence: { type: 'string' }, 'artwork-output': { type: 'string' }, config: { type: 'string' },
+    evidence: { type: 'string' }, 'artwork-output': { type: 'string' }, 'artwork-inventory': { type: 'string' }, config: { type: 'string' },
     review: { type: 'string', multiple: true }, 'header-row': { type: 'string' }, 'garment-header': { type: 'string' } },
   'production-next': {},
   'production-prepare': { 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, evidence: { type: 'string' } },
   'production-artwork-discover': { config: { type: 'string' }, evidence: { type: 'string' }, output: { type: 'string' }, limit: { type: 'string' } },
+  'production-artwork-inventory': { config: { type: 'string' }, output: { type: 'string' }, 'artwork-sku': { type: 'string' } },
   'production-artwork-status': { output: { type: 'string' }, limit: { type: 'string' } },
   'production-artwork-review': { config: { type: 'string' }, output: { type: 'string' }, row: { type: 'string' },
     'product-sku': { type: 'string' }, 'artwork-sku': { type: 'string' }, 'file-id': { type: 'string' },
@@ -207,6 +208,8 @@ async function queuePlan(snapshot: Snapshot, queue: ProductionQueue | undefined,
   const output = values['artwork-output'] ?? env.TEES4_PRODUCTION_ARTWORK_OUTPUT_DIRECTORY;
   const artworkScan = output === undefined ? null : await read('artwork_scan', () =>
     readLatestArtworkReport(configuredArtworkOutput({ output }, env), snapshot, now));
+  const inventory = values['artwork-inventory'] === undefined ? undefined : await read('artwork_inventory', () =>
+    readCurrentArtworkInventory(requiredText(values['artwork-inventory'], 'Inventory report path'), snapshot, config, now));
   const evidence = values.evidence ?? env.TEES4_PRODUCTION_PREPARATION_EVIDENCE ??
     (artworkScan?.status === 'complete' ? artworkScan.manifestPath : undefined);
   const preparation = await read('phase_c_evidence', () =>
@@ -216,7 +219,7 @@ async function queuePlan(snapshot: Snapshot, queue: ProductionQueue | undefined,
     const review = await read(path, () => readQueueArtworkReview(path, values, env, readConfiguredSource(values), clock));
     if (review) reviews.push(review);
   }
-  const result = await planProductionQueue({ snapshot, sources, registry, config, artworkScan,
+  const result = await planProductionQueue({ snapshot, sources, registry, config, artworkScan, artworkInventory: inventory,
     preparation: preparation ?? new Map(), approved: readApprovedMockupifyConfig(), reviews, diagnostics, now }, values);
   if ((queue && mockupifyDigest(snapshot) !== mockupifyDigest(queue.snapshot())) ||
       (registry && mockupifyDigest(registry) !== mockupifyDigest(await readRegistry()))) {
@@ -252,6 +255,7 @@ export async function runProductionCommand(command: string, positionals: string[
   if (!discover) {
     const queue = queueIdentity ? new ProductionQueue(path, true) : undefined;
     try {
+      if (command === 'production-artwork-inventory') return await runArtworkInventory(values, env, queue, clock);
       if (command === 'production-artwork-discover' || command === 'production-artwork-status') {
         return await runArtworkCommand(command, values, env, queue, clock);
       }

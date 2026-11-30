@@ -6,7 +6,7 @@ import { mockupifyDesignPngMaxBytes } from './mockupify-preparation.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
 import type { SupervisedSourceRow } from './mockupify-writer-model.js';
 import { asWorkerError } from './model.js';
-import type { readLatestArtworkReport, readQueueArtworkReview } from './production-artwork-cli.js';
+import type { readCurrentArtworkInventory, readLatestArtworkReport, readQueueArtworkReview } from './production-artwork-cli.js';
 import { artworkVariations } from './production-artwork-config.js';
 import type { ArtworkConfig, ArtworkVariation } from './production-artwork-config.js';
 import { pendingProductionItems } from './production-discovery.js';
@@ -27,6 +27,7 @@ type Input = {
   sources: Map<string, SupervisedSourceRow[]>;
   config: ArtworkConfig | null;
   artworkScan: ArtworkScan | null;
+  artworkInventory?: ReturnType<typeof readCurrentArtworkInventory> | null | undefined;
   preparation: Map<string, PreparationEvidence>;
   approved: Parameters<typeof preparationEligibility>[4];
   reviews: Review[];
@@ -108,16 +109,21 @@ function queueFinding(item: ProductionItem, row: SupervisedSourceRow | undefined
 
 function assessArtwork(input: Input, item: ProductionItem, row: SupervisedSourceRow | undefined, snapshotDigest: string) {
   const scan = input.artworkScan?.status === 'complete' ? input.artworkScan : null;
-  const observation = scan?.report?.assignments.find(entry => entry.workId === item.id && entry.productSku === item.productSku &&
-    entry.artworkSku === item.artworkSku);
+  const isAssignment = (entry: { workId: string; productSku: string; artworkSku: string | null }) =>
+    entry.workId === item.id && entry.productSku === item.productSku && entry.artworkSku === item.artworkSku;
+  const inventory = input.artworkInventory?.assignments.find(isAssignment);
+  const managed = scan?.report?.assignments.find(isAssignment);
+  const observation = inventory ?? managed;
   const variation = row?.garment ? input.config ? input.config.garmentVariations.get(row.garment) ?? null :
     observation?.variation ?? null : null;
   const matched = variation && observation?.variation === variation ? observation : null;
-  const candidates = (scan?.report?.candidates ?? []).filter(candidate => matched && candidate.artworkSku === item.artworkSku &&
-    [...matched.originalCandidates, ...matched.productionCandidates, ...(matched.ambiguousCandidates ?? [])].includes(candidate.file.id));
+  const relevant = new Set([...(matched?.originalCandidates ?? []), ...(matched?.productionCandidates ?? []),
+    ...(matched?.ambiguousCandidates ?? [])]);
+  const candidates = (inventory ? input.artworkInventory?.candidates : scan?.report?.candidates ?? [])?.filter(candidate =>
+    candidate.artworkSku === item.artworkSku && relevant.has(candidate.file.id)) ?? [];
   const production = candidates.filter(candidate => matched?.productionCandidates.includes(candidate.file.id));
-  const generated = matched && scan?.report?.automaticProduction?.results.find(result =>
-    result.artworkSku === item.artworkSku && result.variation === variation);
+  const generated = managed && variation === managed.variation ? scan?.report?.automaticProduction?.results.find(result =>
+    result.artworkSku === item.artworkSku && result.variation === variation) : undefined;
   const staged = generated && generated.generated && scan?.reportPath &&
     /^[a-f0-9]{64}\.png$/u.test(generated.generated.stagedPath) ? generated.generated : null;
   const stagedSize = staged && scan?.reportPath ? fileSize(join(dirname(scan.reportPath), staged.stagedPath)) : null;
@@ -142,7 +148,7 @@ function assessArtwork(input: Input, item: ProductionItem, row: SupervisedSource
   const selectedDrive = evidenceCurrent && art && approvedOriginal && approvedProduction.some(candidate => candidate.sha256 === art.preparedSha256) &&
     approvedOriginal.sha256 === art.originalSha256 && art.originalRef === `drive:${approvedOriginal.file.id}@${approvedOriginal.file.revisionId ?
       'revision:' + approvedOriginal.file.revisionId : 'version:' + approvedOriginal.file.version}` &&
-    (!entry?.driveArtwork || entry.driveArtwork.manifestPath === scan?.manifestPath && !!matched?.manifestIncluded);
+    (!entry?.driveArtwork || entry.driveArtwork.manifestPath === scan?.manifestPath && !!managed?.manifestIncluded);
   const recordedApproval = !!selectedDrive || !!selectedReview;
   const approvedDrive = !!approvedOriginal && approvedProduction.length > 0;
   const verifiedSizes = [...currentReviews.map(review => review.sizeBytes),
@@ -156,13 +162,14 @@ function assessArtwork(input: Input, item: ProductionItem, row: SupervisedSource
     !!matched?.issues.includes('MISSING_ORIGINAL_ARTWORK');
   const variationObservable = !input.config || !!variation && input.config.folders.some(folder => folder.slots.includes(variation));
   const variationMissing = variationObservable && sizeBytes === null && !reviews.length && !!matched?.issues.includes('MISSING_PRODUCTION_ARTWORK') &&
-    !matched.productionCandidates.length && !matched.ambiguousCandidates?.length && !generated?.existingFileIds.length;
+    !matched.productionCandidates.length && !matched.ambiguousCandidates?.length && !staged && !generated?.existingFileIds.length;
   const exists = sizeBytes !== null || knownSizes.length > 0 || !!matched?.productionCandidates.length ||
     !!generated?.existingFileIds.length;
   const candidateConflict = !!matched && (matched.state === 'CONFLICTING_REVISION' || matched.state === 'CONFLICTING_ATTRIBUTION' ||
     !!matched.ambiguousCandidates?.length || matched.productionCandidates.length > 1 || matched.originalCandidates.length > 1 ||
-    matched.issues.some(issue => issue.startsWith('CONFLICTING_') || issue === 'ARTWORK_OUTPUT_NAME_DUPLICATE'));
-  const evidence = { variation, discoveryState: matched?.state ?? null, discoveryIssues: matched?.issues ?? [],
+    matched.issues.some(issue => issue.startsWith('CONFLICTING_') || issue === 'ARTWORK_OUTPUT_NAME_DUPLICATE') ||
+    (inventory && candidates.some(candidate => candidate.issue !== null)));
+  const evidence = { variation, inventoried: !!inventory, attribution: matched?.attribution ?? null, discoveryState: matched?.state ?? null, discoveryIssues: matched?.issues ?? [],
     approvalStatus: recordedApproval || approvedDrive || currentReviews.length ? 'current' : exists ? 'not_current' : 'unverified',
     originalMissing, variationMissing,
     mockupifyMaxBytes: mockupifyDesignPngMaxBytes, oversized,
@@ -171,7 +178,9 @@ function assessArtwork(input: Input, item: ProductionItem, row: SupervisedSource
       originalRef: art?.originalRef ?? null, sizeBytes, provenance: entry?.driveArtwork?.provenance ?? null },
     candidates: candidates.map(candidate => ({ fileId: candidate.file.id, name: candidate.file.name,
       slot: candidate.classification.slot, sizeBytes: candidate.file.size, version: candidate.file.version,
-      revisionId: candidate.file.revisionId, sha256: candidate.sha256, pinnedApproval: candidate.existingApprovedLink,
+      revisionId: candidate.file.revisionId, previousRevision: candidate.previousRevision ?? null, sha256: candidate.sha256,
+      verifiedAt: candidate.verifiedAt, inspectionReused: candidate.inspectionReused ?? false, dimensions: candidate.dimensions,
+      driveAttributions: candidate.file.attributions, pinnedApproval: candidate.existingApprovedLink,
       linkVerified: candidate.linkVerified, issue: candidate.issue })),
     generated: generated ? { output: generated.generated, original: generated.original, issues: generated.issues } : null,
     reviews: reviews.map(({ checked, ...review }) => ({ ...review, approval: checked?.approval ?? null,
@@ -186,7 +195,7 @@ async function artworkFinding(input: Input, item: ProductionItem, row: Supervise
   const variation = evidence.variation;
   if (!variation) return finding('GARMENT_MAPPING_REQUIRED', 'Record the exact Master Input garment-to-artwork variation mapping.',
     ['ARTWORK_GARMENT_VARIATION_UNMAPPED'], ['CONFIRM_GARMENT_VARIATION']);
-  if (candidateConflict) return finding('ARTWORK_EVIDENCE_REVIEW', `Resolve the competing or conflicting ${variation} artwork evidence.`,
+  if (candidateConflict && !(evidence.oversized && currentReviews.length)) return finding('ARTWORK_EVIDENCE_REVIEW', `Resolve the competing or conflicting ${variation} artwork evidence.`,
     ['ARTWORK_EVIDENCE_CONFLICT'], ['CONFIRM_EXACT_ARTWORK_PROVENANCE']);
   if (evidence.oversized) {
     if (currentReviews.some(review => review.sizeBytes !== null && review.sizeBytes <= mockupifyDesignPngMaxBytes)) {
@@ -211,6 +220,9 @@ async function artworkFinding(input: Input, item: ProductionItem, row: Supervise
     return finding('ARTWORK_APPROVAL_REQUIRED', 'Record reviewed designer attribution that matches the Master Input description.',
       ['MISSING_DESIGNER_ATTRIBUTION'], ['APPROVE_DESIGNER_ATTRIBUTION']);
   }
+  const missingFolder = artwork.issues.find(issue => issue === 'ARTWORK_VARIATION_FOLDER_REQUIRED' || issue === 'ARTWORK_ORIGINAL_FOLDER_REQUIRED');
+  if (!exists && missingFolder) return finding('ARTWORK_DISCOVERY_REQUIRED', 'Configure the reviewed folder for the missing artwork scope and rerun inventory.',
+    [missingFolder]);
   if (!exists) return finding('ARTWORK_DISCOVERY_REQUIRED', `Supply a current artwork scan or local review report for the ${variation} variation.`,
     ['ARTWORK_PRESENCE_UNVERIFIED']);
   if (!recordedApproval && !approvedDrive && !currentReviews.length) {
@@ -256,6 +268,9 @@ async function assessAssignment(input: Input, item: ProductionItem, scanIssue: s
   const primary = queueFinding(item, row, scanIssue, registry, existing) ?? await artworkFinding(input, item, row!, artwork);
   const blockers = primary.status === 'COMPLETED' ? [] :
     [...new Set([...primary.blockers, ...item.issues,
+      ...(artwork.evidence.inventoried ? artwork.issues.filter(issue => !artwork.currentReviews.length ||
+        !['MISSING_ORIGINAL_ARTWORK', 'MISSING_PRODUCTION_ARTWORK', 'MISSING_ORIGINAL_PROVENANCE', 'MISSING_PRODUCTION_PROVENANCE',
+          'MISSING_DESIGNER_ATTRIBUTION', 'ARTWORK_VARIATION_FOLDER_REQUIRED', 'ARTWORK_ORIGINAL_FOLDER_REQUIRED'].includes(issue)) : []),
       ...(artwork.evidence.oversized ? ['MOCKUPIFY_ARTWORK_TOO_LARGE'] : []),
       ...(artwork.evidence.variationMissing ? ['MISSING_REQUIRED_ARTWORK_VARIATION'] : []),
       ...(artwork.evidence.originalMissing ? ['MISSING_ORIGINAL_ARTWORK'] : [])])];
@@ -302,6 +317,9 @@ export async function planProductionQueue(input: Input, filters: Record<string, 
   return {
     schemaVersion: 1, mode: 'read_only', executionAuthorized: false, scan: snapshot.scan, coverage: snapshot.coverage,
     discoveryIssue: scanIssue, registry: registry ? 'read' : 'unverified', artworkScan: input.artworkScan?.status ?? 'not_configured',
+    ...(input.artworkInventory !== undefined ? { artworkInventory: input.artworkInventory ?
+      { status: 'complete', artworkSku: input.artworkInventory.artworkSku, verifiedAt: input.artworkInventory.verifiedAt } :
+      { status: 'unavailable' } } : {}),
     diagnostics: input.diagnostics,
     summary: { total: details.length, assignments: details.filter(item => item.source || item.productSku !== null).length,
       byStatus: counts(details.map(item => item.status)),

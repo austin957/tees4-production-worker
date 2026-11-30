@@ -6,7 +6,7 @@ import { inspectArtworkPng } from './artwork-png.js';
 import { isDriveArtworkEntry, maxArtworkBytes } from './google-drive-artwork.js';
 import type { DriveArtworkFile, googleDriveArtwork } from './google-drive-artwork.js';
 import { destinationArtworkUpload, driveArtworkNameKey } from './google-drive-artwork-upload.js';
-import { assertMockupifyPng, parseMockupifyPreparationInput } from './mockupify-preparation.js';
+import { assertMockupifyPng, mockupifyDesignPngMaxBytes, parseMockupifyPreparationInput } from './mockupify-preparation.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
 import type { SupervisedSourceRow } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
@@ -36,6 +36,8 @@ export interface Candidate {
   linkVerified: boolean;
   stagedPath: string | null;
   issue: string | null;
+  inspectionReused?: true;
+  previousRevision?: { version: string | null; revisionId: string | null };
 }
 
 export interface ArtworkAssignment {
@@ -159,15 +161,16 @@ async function inspectCandidate(candidate: Candidate, drive: Drive, clock: () =>
     return bytes;
   } catch (error) {
     if (!(error instanceof WorkerError)) throw error;
+    if (error.code === 'DRIVE_ARTWORK_RATE_LIMIT') throw error;
     candidate.issue = error.code;
     return null;
   }
 }
 
-async function verifyCandidateLink(candidate: Candidate, bytes: Buffer, stage: (digest: string, bytes: Buffer) => Promise<string>) {
+async function verifyCandidateLink(candidate: Candidate, bytes: Buffer | null, stage?: (digest: string, bytes: Buffer) => Promise<string>) {
   const pin = candidate.existingApprovedLink;
   if (!pin || candidate.issue || candidate.classification.slot !== pin.slot) return;
-  if (pin.slot !== 'original') {
+  if (stage && bytes && pin.slot !== 'original') {
     try {
       assertMockupifyPng(bytes, pin.sha256);
     } catch (error) {
@@ -176,7 +179,7 @@ async function verifyCandidateLink(candidate: Candidate, bytes: Buffer, stage: (
       return;
     }
   }
-  candidate.stagedPath = await stage(pin.sha256, bytes);
+  if (stage && bytes) candidate.stagedPath = await stage(pin.sha256, bytes);
   candidate.linkVerified = true;
 }
 
@@ -294,7 +297,7 @@ export async function reviewProductionArtwork(...args: Parameters<typeof verifyL
 }
 
 const revisionIssues = new Set([
-  'ARTWORK_REVISION_CHANGED', 'ARTWORK_APPROVED_REVISION_MISMATCH', 'ARTWORK_APPROVED_CHECKSUM_MISMATCH', 'DRIVE_ARTWORK_UNAUTHORIZED_FILE',
+  'ARTWORK_REVISION_CHANGED', 'ARTWORK_REVISION_CHANGED_SINCE_INVENTORY', 'ARTWORK_APPROVED_REVISION_MISMATCH', 'ARTWORK_APPROVED_CHECKSUM_MISMATCH', 'DRIVE_ARTWORK_UNAUTHORIZED_FILE',
 ]);
 
 function selectEvidence(matches: Candidate[], pins: ApprovedArtworkLink[], issues: Set<string>, label: 'ORIGINAL' | 'PRODUCTION', ambiguous: boolean) {
@@ -407,21 +410,45 @@ function phaseCEntry(assignment: Pending, original: Candidate, production: Candi
     supplierColors: input!.supplierColors, expectedShopifyTitle: input!.expectedShopifyTitle };
 }
 
-export async function discoverProductionArtwork(options: {
-  snapshot: Snapshot; sources: Map<string, SupervisedSourceRow[]>; config: ArtworkConfig; drive: Drive;
+type DiscoveryOptions = {
+  snapshot: Snapshot; sources: Map<string, SupervisedSourceRow[]>; config: ArtworkConfig; drive: Drive; clock?: () => number;
+} & ({
   phaseCInputs: Map<string, PreparationEvidence>; approvedGarments: Set<string>;
-  stage: (digest: string, bytes: Buffer) => Promise<string>; clock?: () => number;
+  stage: (digest: string, bytes: Buffer) => Promise<string>;
   readStaged?: (path: string) => Promise<Buffer>;
-}) {
-  const { snapshot, sources, config, drive, phaseCInputs, approvedGarments, stage, clock = Date.now } = options;
-  const pending = pendingAssignments(snapshot, sources, config);
+  inventory?: never;
+} | {
+  inventory: { artworkSku: string | null; previous: Candidate[] };
+  phaseCInputs?: never; approvedGarments?: never; stage?: never; readStaged?: never;
+});
+
+export async function discoverProductionArtwork(options: DiscoveryOptions) {
+  const { snapshot, sources, config, drive, inventory, phaseCInputs, approvedGarments, stage, clock = Date.now } = options;
+  const allPending = pendingAssignments(snapshot, sources, config);
+  const pending = inventory ? allPending.filter(({ item, row }) => item.state === 'AWAITING_EXPORT' &&
+    item.exportAssessment === 'NO_MATCH_IN_COMPLETE_SCAN' && !item.potentialDuplicate && !!item.artworkSku &&
+    item.source?.kind === 'live' && row?.sourceRow === item.source.rowNumbers[0] && item.source.rowNumbers.length === 1 &&
+    row?.completion === null && (!inventory.artworkSku || item.artworkSku === inventory.artworkSku)) : allPending;
+  const previousFiles = new Map<string, Candidate>();
+  for (const previous of inventory?.previous ?? []) {
+    const key = candidateKey(previous.folder.id, previous.file.id);
+    if (!previousFiles.has(key) || previousFiles.get(key)!.issue !== null) previousFiles.set(key, previous);
+  }
+  let downloads = 0;
+  let reusedInspections = 0;
+  const inspectionDrive: Drive = inventory ? { ...drive, async download(folderId, file) {
+    if (file.canDownload && file.size !== null && file.size > 0 && file.size <= maxArtworkBytes) downloads++;
+    return drive.download(folderId, file);
+  } } : drive;
   const productSkuCounts = new Map<string, number>();
   for (const { productSku } of pending) productSkuCounts.set(productSku, (productSkuCounts.get(productSku) ?? 0) + 1);
-  const artwork = new Map<string, { names: Set<string>; token: RegExp }>();
-  for (const { item, row } of pending) {
+  const artwork = new Map<string, { names: Set<string>; token: RegExp; variations: Set<ArtworkVariation> }>();
+  for (const { item, row, variation } of pending) {
     if (!item.artworkSku) continue;
-    if (!artwork.has(item.artworkSku)) artwork.set(item.artworkSku, { names: new Set(), token: skuToken(item.artworkSku) });
-    if (row?.sheetArtworkName) artwork.get(item.artworkSku)!.names.add(artworkName(row.sheetArtworkName));
+    if (!artwork.has(item.artworkSku)) artwork.set(item.artworkSku, { names: new Set(), token: skuToken(item.artworkSku), variations: new Set() });
+    const identity = artwork.get(item.artworkSku)!;
+    if (row?.sheetArtworkName) identity.names.add(artworkName(row.sheetArtworkName));
+    if (variation) identity.variations.add(variation);
   }
   const pinnedByFile = new Map<string, ApprovedArtworkLink[]>();
   for (const link of config.approvedLinks) {
@@ -475,6 +502,7 @@ export async function discoverProductionArtwork(options: {
       const sourceStems = folder.classificationRules.flatMap(rule => rule.nameSuffix && stem.endsWith(rule.nameSuffix) ?
         [stem.slice(0, -rule.nameSuffix.length)] : []);
       for (const [artworkSku, identity] of artwork) {
+        if (inventory && !folder.slots.some(slot => slot === 'original' || identity.variations.has(slot))) continue;
         const pin = pins.find(link => link.artworkSku === artworkSku) ?? null;
         const filenameSlot = automatic && folder.role === 'finished' ? artworkVariations.find(size => {
           const name = productionArtworkName(automatic, artworkSku, size);
@@ -508,7 +536,32 @@ export async function discoverProductionArtwork(options: {
       } else if (file.artworkSkus.length > 1) {
         inspected.issue = 'ARTWORK_SKU_METADATA_CONFLICT';
       } else {
-        bytes = await inspectCandidate(inspected, drive, clock);
+        const previous = previousFiles.get(candidateKey(folder.id, file.id));
+        if (previous?.sha256 && previous.dimensions && previous.verifiedAt && isDeepStrictEqual(previous.file, file)) {
+          try {
+            const current = await drive.stat(folder.id, file.id);
+            if (!isDeepStrictEqual(current, file)) {
+              throw new WorkerError('ARTWORK_REVISION_CHANGED', 'Drive file changed after listing.');
+            }
+            inspected.sha256 = previous.sha256;
+            inspected.dimensions = previous.dimensions;
+            inspected.verifiedAt = previous.verifiedAt;
+            inspected.inspectionReused = true;
+            if (file.reportedDimensions && !isDeepStrictEqual(file.reportedDimensions, previous.dimensions)) {
+              inspected.issue = 'ARTWORK_DIMENSION_CONFLICT';
+            }
+            reusedInspections++;
+          } catch (error) {
+            if (!(error instanceof WorkerError) || error.code === 'DRIVE_ARTWORK_RATE_LIMIT') throw error;
+            inspected.issue = error.code;
+          }
+        } else {
+          bytes = await inspectCandidate(inspected, inspectionDrive, clock);
+        }
+        if (previous && (previous.file.version !== file.version || previous.file.revisionId !== file.revisionId)) {
+          inspected.previousRevision = { version: previous.file.version, revisionId: previous.file.revisionId };
+          inspected.issue ??= 'ARTWORK_REVISION_CHANGED_SINCE_INVENTORY';
+        }
       }
       const sharedSkus = new Set(pins.map(pin => pin.artworkSku));
       const conflictingSharedAttribution = sharedSkus.size > 1 &&
@@ -520,6 +573,11 @@ export async function discoverProductionArtwork(options: {
         candidate.verifiedAt = verifiedAt;
         const pin = candidate.existingApprovedLink;
         candidate.issue = issue ?? (pin ? checkLink(candidate, pin) : null);
+        if (inspected.previousRevision) candidate.previousRevision = inspected.previousRevision;
+        if (inspected.inspectionReused) candidate.inspectionReused = true;
+        if (inventory && !candidate.issue && file.artworkSkus.length && !file.artworkSkus.includes(candidate.artworkSku)) {
+          candidate.issue = 'ARTWORK_SKU_METADATA_CONFLICT';
+        }
         if (!candidate.issue && pin && conflictingSharedAttribution) candidate.issue = 'CONFLICTING_DESIGNER_ATTRIBUTION';
         if (!candidate.issue && folder.id === automatic?.sourceFolderId &&
             (file.artworkRoles.some(role => role !== 'original') || file.artworkVariations.length)) {
@@ -529,7 +587,16 @@ export async function discoverProductionArtwork(options: {
           const filenameSlot = candidate.classification.signals.find(signal => signal.source === 'production_filename')?.slot;
           candidate.classification = classifyArtwork(folder, file, pin, dimensions, candidate.issue !== null, filenameSlot);
         }
-        if (bytes) await verifyCandidateLink(candidate, bytes, stage);
+        if (inventory && !candidate.issue && candidate.classification.slot) {
+          const slot = candidate.classification.slot;
+          if (file.artworkRoles.some(role => role !== (slot === 'original' ? 'original' : 'production')) ||
+              file.artworkVariations.some(variation => slot === 'original' || variation !== slot)) {
+            candidate.issue = 'ARTWORK_VARIATION_CONFLICT';
+          } else if (slot !== 'original' && dimensions && dimensions.width !== productionWidths[slot]) {
+            candidate.issue = 'ARTWORK_PRODUCTION_DIMENSION_MISMATCH';
+          }
+        }
+        if (bytes || inventory && sha256 && dimensions) await verifyCandidateLink(candidate, bytes, stage);
       }
     }
   }
@@ -570,9 +637,20 @@ export async function discoverProductionArtwork(options: {
     const missingAttribution = !attribution || !row?.description;
     if (conflictingAttribution) issues.add('CONFLICTING_DESIGNER_ATTRIBUTION');
     if (missingAttribution) issues.add('MISSING_DESIGNER_ATTRIBUTION');
-    if (!phaseCInputs.get(productSku)?.supplierColors.length) issues.add('MISSING_SUPPLIER_COLOR_MAPPING');
+    if (!inventory && !phaseCInputs?.get(productSku)?.supplierColors.length) issues.add('MISSING_SUPPLIER_COLOR_MAPPING');
+    if (inventory && production.some(candidate => candidate.file.size !== null && candidate.file.size > mockupifyDesignPngMaxBytes)) {
+      issues.add('MOCKUPIFY_ARTWORK_TOO_LARGE');
+    }
+    if (inventory && variation && !config.folders.some(folder => folder.slots.includes(variation))) {
+      issues.delete('MISSING_PRODUCTION_ARTWORK');
+      issues.add('ARTWORK_VARIATION_FOLDER_REQUIRED');
+    }
+    if (inventory && !config.folders.some(folder => folder.slots.includes('original'))) {
+      issues.delete('MISSING_ORIGINAL_ARTWORK');
+      issues.add('ARTWORK_ORIGINAL_FOLDER_REQUIRED');
+    }
     const sku = item.artworkSku;
-    if (automatic && sku && original?.folder.id === automatic.sourceFolderId && variation && row?.sheetArtworkName &&
+    if (!inventory && automatic && sku && original?.folder.id === automatic.sourceFolderId && variation && row?.sheetArtworkName &&
         item.source?.kind === 'live' && item.source.rowNumbers.length === 1 && item.source.rowNumbers[0] === row.sourceRow &&
         item.source.columnI === null && row.completion === null &&
         !issues.has('CONFLICTING_SHEET_ARTWORK_NAMES') && !issues.has('AMBIGUOUS_PRODUCT_SKU') &&
@@ -580,7 +658,7 @@ export async function discoverProductionArtwork(options: {
         item.exportAssessment === 'NO_MATCH_IN_COMPLETE_SCAN' && !item.potentialDuplicate && !results.has(sku)) {
       if (!options.readStaged) throw new WorkerError('ARTWORK_STAGED_SOURCE_UNAVAILABLE', 'Automatic production requires access to the staged original.');
       results.set(sku, await generateProductionArtwork({ config: automatic, original, attribution: attribution!, candidates: all, pins,
-        names, destinationFiles, readStaged: options.readStaged, stage }));
+        names, destinationFiles, readStaged: options.readStaged, stage: stage! }));
     }
     const generated = !prepared && sku ? results.get(sku)?.find(result => result.variation === variation) : undefined;
     if (generated) {
@@ -590,9 +668,10 @@ export async function discoverProductionArtwork(options: {
         issues.delete('MISSING_PRODUCTION_PROVENANCE');
       }
     }
-    const finishedNameKey = prepared?.folder.role === 'finished' ? driveArtworkNameKey(prepared.file.name) : null;
-    const finishedNameCollision = finishedNameKey !== null &&
-      ((destinationFiles.get(finishedNameKey)?.length ?? 0) > 1 || (names.get(finishedNameKey) ?? 0) > 1);
+    const finishedNameCollision = (inventory ? production : prepared ? [prepared] : []).some(candidate => {
+      const key = driveArtworkNameKey(candidate.file.name);
+      return candidate.folder.role === 'finished' && ((destinationFiles.get(key)?.length ?? 0) > 1 || (names.get(key) ?? 0) > 1);
+    });
     if (finishedNameCollision) issues.add('ARTWORK_OUTPUT_NAME_DUPLICATE');
     const productionEvidence = finishedNameCollision ? undefined : prepared ??
       (generated?.generated && !generated.issues.length ? generated : undefined);
@@ -608,8 +687,8 @@ export async function discoverProductionArtwork(options: {
       state = issues.has('MISSING_ORIGINAL_PROVENANCE') || issues.has('MISSING_PRODUCTION_PROVENANCE') ? 'MISSING_PROVENANCE' : 'CANDIDATE_REVIEW';
     } else state = 'VERIFIED_ARTWORK';
 
-    const entry = state === 'VERIFIED_ARTWORK' && !issues.has('AMBIGUOUS_PRODUCT_SKU') ?
-      phaseCEntry(assignment, original!, productionEvidence!, attribution!, phaseCInputs, approvedGarments, issues, queueComplete) : undefined;
+    const entry = !inventory && state === 'VERIFIED_ARTWORK' && !issues.has('AMBIGUOUS_PRODUCT_SKU') ?
+      phaseCEntry(assignment, original!, productionEvidence!, attribution!, phaseCInputs!, approvedGarments!, issues, queueComplete) : undefined;
     if (entry) manifest.push(entry);
     assignments.push({ ...(ambiguous.length ? { ambiguousCandidates: ambiguous.map(candidate => candidate.file.id) } : {}),
       workId: item.id, productSku, artworkSku: item.artworkSku, variation, state, issues: [...issues].sort(), attribution,
@@ -618,7 +697,8 @@ export async function discoverProductionArtwork(options: {
       manifestIncluded: !!entry });
   }
   return { assignments, candidates: [...bySku.values()].flat(), manifest: { schemaVersion: 1, assignments: manifest },
-    ...(automatic ? { automaticProduction: { destination: automatic.destination, filenameTemplate: automatic.filenameTemplate,
+    ...(inventory ? { inventory: { downloads, reusedInspections, skippedAssignments: snapshot.items.length - pending.length } } : {}),
+    ...(!inventory && automatic ? { automaticProduction: { destination: automatic.destination, filenameTemplate: automatic.filenameTemplate,
       results: [...results.values()].flat() } } : {}),
     skippedAssignments: snapshot.items.filter(item => item.productSku !== null && (item.state === 'COMPLETED' ||
       item.exportAssessment === 'EXISTING_PRODUCT_VERIFIED' || item.shopifyProductId || item.dispatches.length)).length };

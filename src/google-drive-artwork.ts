@@ -1,5 +1,6 @@
 import { GoogleAuth } from 'google-auth-library';
 import { Readable } from 'node:stream';
+import { setTimeout as wait } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { WorkerError } from './model.js';
 
@@ -101,15 +102,29 @@ function authenticatedRead(): DriveRead {
   return async (url, type) => {
     try {
       const headers = await auth.getRequestHeaders(url);
-      const response = await fetch(url, { headers, method: 'GET', redirect: 'error', signal: AbortSignal.timeout(60_000) });
-      if (!response.ok) {
-        await response.body?.cancel();
-        throw new Error('Drive rejected the request');
+      for (let attempt = 0; ; attempt++) {
+        const response = await fetch(url, { headers, method: 'GET', redirect: 'error', signal: AbortSignal.timeout(60_000) });
+        if (response.ok) {
+          if (type === 'json') return await response.json();
+          if (!response.body) throw new Error('Drive returned no response body');
+          return Readable.from(responseBytes(response.body));
+        }
+        const retryAfter = response.headers.get('retry-after');
+        const errorBody = response.status === 403 ? await response.json().catch(() => null) : null;
+        if (response.status !== 403) await response.body?.cancel();
+        const reasons: unknown = errorBody?.error?.errors;
+        const quota = response.status === 403 && (retryAfter !== null || Array.isArray(reasons) &&
+          reasons.some(error => ['rateLimitExceeded', 'userRateLimitExceeded'].includes(error?.reason)));
+        if (response.status !== 429 && response.status !== 503 && !quota) throw new Error('Drive rejected the request');
+        const requested = retryAfter && (/^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now());
+        const delay = Math.max(requested || 0, 1000 * 2 ** attempt);
+        if (attempt >= 2 || delay > 30_000) {
+          throw new WorkerError('DRIVE_ARTWORK_RATE_LIMIT', 'Drive is throttling artwork reads. Retry the inventory later.');
+        }
+        await wait(delay);
       }
-      if (type === 'json') return await response.json();
-      if (!response.body) throw new Error('Drive returned no response body');
-      return Readable.from(responseBytes(response.body));
-    } catch {
+    } catch (error) {
+      if (error instanceof WorkerError) throw error;
       throw new WorkerError('DRIVE_ARTWORK_ACCESS', 'Drive read access failed. Check ADC, the read-only scope, folder membership, and connectivity.');
     }
   };

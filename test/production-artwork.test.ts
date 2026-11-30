@@ -15,7 +15,7 @@ import type { DriveRead } from '../src/google-drive-artwork.js';
 import { destinationArtworkUpload } from '../src/google-drive-artwork-upload.js';
 import { mockupifyDigest } from '../src/mockupify-writer-model.js';
 import type { SupervisedSourceRow } from '../src/mockupify-writer-model.js';
-import { runArtworkCommand, runLocalArtworkApproval, runLocalArtworkOptimization, runLocalArtworkReview } from '../src/production-artwork-cli.js';
+import { readCurrentArtworkInventory, runArtworkCommand, runArtworkInventory, runLocalArtworkApproval, runLocalArtworkOptimization, runLocalArtworkReview } from '../src/production-artwork-cli.js';
 import { runProductionCommand } from '../src/production-cli.js';
 import { artworkVariations, parseArtworkConfig } from '../src/production-artwork-config.js';
 import { discoverProductionArtwork } from '../src/production-artwork.js';
@@ -26,6 +26,8 @@ import { currentDrivePreparation, readPreparationEvidence, verifyPreparationArtw
 import type { PreparationEvidence } from '../src/production-preparation-input.js';
 import { ProductionQueue } from '../src/production-queue.js';
 import { masterInput } from '../src/sheets.js';
+import { WorkerError } from '../src/model.js';
+import { Store } from '../src/store.js';
 
 const now = Date.parse('2026-01-02T18:00:00Z');
 const shop = 'gid://shopify/Shop/9';
@@ -80,10 +82,10 @@ const baseConfig = {
   attributions: [{ artworkSku: artSku, value: attribution, evidence: 'Fixture attribution record' }],
 };
 
-function assignment(variation: typeof artworkVariations[number] = 'Adult', rowNumber = 9, artworkSku = artSku, rawColors = '50') {
+function assignment(variation: typeof artworkVariations[number] = 'Adult', rowNumber = 9, artworkSku = artSku, rawColors = '50', productSku = `${artworkSku}-${variation}`) {
   const row: SupervisedSourceRow = {
     sourceRow: rowNumber, sheetArtworkName: 'Fixture Artwork', title: 'Fixture title', description: attribution, vendor: 'Fixture',
-    tags: '', garment: garmentByVariation[variation], rawColors, productSku: `${artworkSku}-${variation}`,
+    tags: '', garment: garmentByVariation[variation], rawColors, productSku,
     artworkSku, completion: null,
   };
   const digest = mockupifyDigest([masterInput, [row]]);
@@ -1053,4 +1055,141 @@ test('requires a distinct visual review for the optimized PNG and keeps an overs
   assert.deepEqual(readFileSync(originalReceipt.receiptPath), originalReceiptBytes);
   writeFileSync(staged.pngPath, source);
   await assert.rejects(derive('production-artwork-optimization-status', { report }), { code: 'ARTWORK_OPTIMIZATION_MISMATCH' });
+});
+
+test('inventories shared artwork by exact variation, reuses verified revisions, and feeds readiness without Phase C writes', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'tees4-artwork-inventory-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const queuePath = join(root, 'queue.sqlite');
+  const workerPath = join(root, 'worker.sqlite');
+  const config = join(root, 'artwork-config.json');
+  const output = join(root, 'inventory');
+  const legacy = join(root, 'existing-evidence');
+  const env = { TEES4_PRODUCTION_QUEUE_DATABASE: queuePath, TEES4_DATABASE: workerPath, TEES4_PRODUCTION_ARTWORK_OUTPUT_DIRECTORY: legacy };
+  mkdirSync(legacy);
+  writeFileSync(join(legacy, 'local-artwork-approval.json'), 'existing visual approval');
+  const original = asset('inventory-source', 'originals', 'source-000123.png');
+  const production = asset('inventory-adult', 'adult', '000123-Adult.png', png(3300), { properties: {} });
+  const wrong = asset('wrong-infant', 'infant', '000987-Infant.png', png(100), { properties: {} });
+  const duplicate = asset('duplicate-infant', 'infant', wrong.raw.name, png(110), { properties: { artworkSku: '000111' } });
+  const ambiguous = asset('mixed-infant', 'mixed', '000987.png', png(), { properties: {} });
+  const unused = asset('unused-toddler', 'toddler', '000123-Toddler.png', png(1800));
+  const files = [original, production, wrong, duplicate, ambiguous, unused];
+  const settings = { ...baseConfig, approvedLinks: [pin(original)],
+    folders: [...folders, { id: 'mixed', role: 'mixed', variations: ['Infant'] }] };
+  writeFileSync(config, JSON.stringify(settings));
+  const parsed = parseArtworkConfig(settings);
+  const adult = assignment();
+  const shared = assignment('Adult', 10, artSku, '50', 'fixture-shared-adult');
+  const youth = assignment('Youth', 11);
+  const infant = assignment('Infant', 12, '000987');
+  const completed = assignment('Toddler', 13);
+  completed.item.state = 'COMPLETED';
+  const manual = assignment('Youth', 38, '000654', '50', '#REF!');
+  manual.item.state = 'MANUAL_REVIEW';
+  manual.item.source!.kind = 'archived';
+  const assignments = [adult, shared, youth, infant, completed, manual];
+  const seed = new ProductionQueue(queuePath);
+  const run = seed.begin(shop);
+  seed.captureSource(run, new Map(assignments.map(entry => [entry.row.productSku, [entry.row]])), now);
+  seed.publish(run, assignments.map(entry => entry.item), now, { ...emptyCoverage(), complete: true });
+  seed.close();
+  new Store(workerPath).close();
+  const queue = new ProductionQueue(queuePath, true);
+  const before = [readFileSync(queuePath), readFileSync(workerPath)];
+  const provider = fake(files, {}, parsed.folders.map(folder => folder.id));
+  const drive: typeof googleDriveArtwork = authorized => googleDriveArtwork(authorized, provider.read);
+  const values = { output, config };
+  try {
+    await assert.rejects(runArtworkInventory({ ...values, output: legacy }, env, queue, () => now, drive),
+      { code: 'ARTWORK_OUTPUT_DIRECTORY' });
+    await assert.rejects(runArtworkInventory({ ...values, output: join(legacy, 'nested') },
+      { TEES4_DATABASE: workerPath, TEES4_PRODUCTION_QUEUE_DATABASE: queuePath }, queue, () => now, drive),
+    { code: 'ARTWORK_OUTPUT_DIRECTORY' });
+    assert.equal(provider.requests.length, 0);
+    const targeted = await runArtworkInventory({ ...values, 'artwork-sku': artSku }, env, queue, () => now, drive);
+    assert.equal(targeted.summary.assignments, 3);
+    assert.equal(targeted.summary.artworkSkus, 1);
+    assert.equal(targeted.summary.downloads, 2);
+    assert.equal(targeted.summary.byVariation.Adult?.assignments, 2);
+    assert.equal(targeted.summary.byVariation.Youth?.byBlocker.MISSING_PRODUCTION_ARTWORK, 1);
+    assert.deepEqual(readdirSync(join(targeted.reportPath, '..')), ['inventory.json']);
+    assert.throws(() => readPreparationEvidence(targeted.reportPath), { code: 'INVALID_INPUT' });
+    const report = readCurrentArtworkInventory(targeted.reportPath, queue.snapshot(), parsed, now);
+    const candidate = report.candidates.find(entry => entry.file.id === production.raw.id)!;
+    assert.equal(candidate.file.revisionId, 'rev7');
+    assert.equal(candidate.sha256, sha(production.bytes));
+    assert.equal(candidate.linkVerified, false);
+    assert.equal(candidate.stagedPath, null);
+    assert.equal(report.assignments[0]?.attribution?.value, attribution);
+
+    const plan = async (reportPath: string) => {
+      const result = await runProductionCommand('production-queue-plan', [], { config, 'artwork-inventory': reportPath, details: true },
+        { TEES4_PRODUCTION_QUEUE_DATABASE: queuePath, TEES4_DATABASE: workerPath }, () => now);
+      assert.ok('schemaVersion' in result && 'matchingAssignments' in result);
+      return result;
+    };
+    const targetPlan = await plan(targeted.reportPath);
+    assert.equal(targetPlan.summary.assignments, 6);
+    assert.equal(targetPlan.summary.byStatus.ARTWORK_APPROVAL_REQUIRED, 2);
+    assert.equal(targetPlan.summary.byStatus.MISSING_ARTWORK, 1);
+    assert.equal(targetPlan.summary.byStatus.ARTWORK_DISCOVERY_REQUIRED, 1);
+
+    const full = await runArtworkInventory(values, env, queue, () => now, drive);
+    assert.equal(full.summary.assignments, 4);
+    assert.equal(full.summary.reusedInspections, 2);
+    assert.equal(full.summary.downloads, 3);
+    assert.equal(full.summary.byVariation.Infant?.byBlocker.DUPLICATE_FILENAME_PRODUCTION, 1);
+    assert.equal(full.summary.byVariation.Infant?.byBlocker.ARTWORK_PRODUCTION_DIMENSION_MISMATCH, 1);
+    assert.equal(full.summary.byVariation.Infant?.byBlocker.ARTWORK_VARIATION_UNRESOLVED, 1);
+    assert.equal(full.summary.byVariation.Infant?.byBlocker.ARTWORK_SKU_METADATA_CONFLICT, 1);
+    assert.ok(!provider.requests.some(url => url.pathname.endsWith('/unused-toddler')));
+    const fullPlan = await plan(full.reportPath);
+    assert.equal(fullPlan.summary.byStatus.ARTWORK_EVIDENCE_REVIEW, 1);
+    assert.equal(fullPlan.summary.byStatus.COMPLETED, 1);
+    assert.equal(fullPlan.summary.byStatus.MANUAL_REVIEW, 1);
+
+    const repeated = await runArtworkInventory(values, env, queue, () => now, drive);
+    assert.equal(repeated.summary.downloads, 0);
+    assert.equal(repeated.summary.reusedInspections, 5);
+
+    production.raw.version = '8';
+    production.raw.headRevisionId = 'rev8';
+    const changed = await runArtworkInventory(values, env, queue, () => now, drive);
+    assert.equal(changed.summary.downloads, 1);
+    assert.equal(changed.summary.byBlocker.ARTWORK_REVISION_CHANGED_SINCE_INVENTORY, 2);
+    const changedReport = readCurrentArtworkInventory(changed.reportPath, queue.snapshot(), parsed, now);
+    assert.deepEqual(changedReport.candidates.find(entry => entry.file.id === production.raw.id)?.previousRevision,
+      { version: '7', revisionId: 'rev7' });
+    assert.throws(() => readCurrentArtworkInventory(changed.reportPath, queue.snapshot(), parsed, now + 86_400_000),
+      { code: 'ARTWORK_INVENTORY_STALE' });
+    assert.throws(() => readCurrentArtworkInventory(changed.reportPath, queue.snapshot(),
+      parseArtworkConfig({ ...settings, approvedLinks: [] }), now), { code: 'ARTWORK_INVENTORY_STALE' });
+
+    const throttled = fake(files, { onMedia() { throw new WorkerError('DRIVE_ARTWORK_RATE_LIMIT', 'Fixture throttle'); } },
+      parsed.folders.map(folder => folder.id));
+    const throttledOutput = join(root, 'throttled');
+    await assert.rejects(runArtworkInventory({ ...values, output: throttledOutput }, env, queue, () => now,
+      authorized => googleDriveArtwork(authorized, throttled.read)), { code: 'DRIVE_ARTWORK_RATE_LIMIT' });
+    assert.equal(existsSync(throttledOutput), false);
+    assert.deepEqual([readFileSync(queuePath), readFileSync(workerPath)], before);
+    assert.equal(readFileSync(join(legacy, 'local-artwork-approval.json'), 'utf8'), 'existing visual approval');
+  } finally {
+    queue.close();
+  }
+});
+
+test('inventory verifies reviewed Drive pins independently of the Mockupify ceiling', async () => {
+  const bytes = await sharp({ create: { width: 3300, height: 150, channels: 4, background: '#aabbcc80' } })
+    .png({ compressionLevel: 0 }).toBuffer();
+  assert.ok(bytes.length > 1_500_000);
+  const original = asset('large-source', 'originals');
+  const prepared = asset('large-production', 'adult', '000123-Adult.png', bytes);
+  const { options } = synthetic([original, prepared], [pin(original), pin(prepared)]);
+  const { snapshot, sources, config, drive, clock } = options;
+  const inventory = await discoverProductionArtwork({ snapshot, sources, config, drive, clock, inventory: { artworkSku: artSku, previous: [] } });
+  assert.ok(inventory.assignments[0]?.issues.includes('MOCKUPIFY_ARTWORK_TOO_LARGE'));
+  assert.equal(inventory.candidates.find(candidate => candidate.file.id === 'large-production')?.linkVerified, true);
+  assert.ok(inventory.candidates.every(candidate => candidate.stagedPath === null));
+  assert.deepEqual(inventory.manifest.assignments, []);
 });

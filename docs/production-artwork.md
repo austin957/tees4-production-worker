@@ -20,6 +20,48 @@ npm run worker -- production-artwork-status --limit 10
 
 Use `--config` and `--output` to select explicit local paths. Choose a dedicated empty directory or an existing scan directory root, with no symlink or junction components. The filesystem must support exclusive file creation and hard links for report publication. Keep this root separate from the queue, execution database, and their SQLite sidecars. Declare the actual backup locations as a JSON array in `TEES4_PRODUCTION_ARTWORK_BACKUP_DIRECTORIES` when backups exist. Discovery checks the configured paths for overlap. Restrict the directory to trusted operators and keep it outside the checkout or inside the ignored `.tees4/` directory. Output defaults to counts with optional detail capped at 50. Each attempt has its own local directory. A completed report lists the applicable manifest path. A failed or interrupted attempt cannot make an older report appear current. Status withholds drafts when the queue has changed, its Shopify scan has expired, or a newer artwork scan is incomplete. Phase C also checks that the generated draft is in the latest completed scan directory and matches its published report and current queue. Files staged for a managed draft must remain regular files in that directory. Treat saved report contents as operational evidence because they include artwork names, owner information, and local paths.
 
+## Read-only artwork inventory for the Smart Production Queue
+
+`production-artwork-inventory` checks the files for active assignments in the current, complete Shopify scratch snapshot. It uses the cached, exact Master Input rows, the reviewed garment-to-variation mapping, and the authorized Drive folders. It reads Drive with the existing read-only ADC identity. Completed assignments and records held for manual source, Shopify, or dispatch review stay in the planner with their existing evidence.
+
+The inventory checks the configured folder role, approved link, filename convention, Drive metadata, dimensions, and exact Artwork SKU or source-name signals. A matching filename identifies a candidate. An independently approved link still requires matching identity and byte evidence. A production candidate’s verified width is checked against its required Adult, Youth, Toddler, or Infant variation. Mixed folders need reviewed classification evidence to distinguish originals from production artwork. The inventory reports unresolved classification, duplicate candidates, metadata and dimension mismatches, and revision changes. It includes file and folder IDs, version, head revision, SHA-256 and designer attribution where available. Files over 1,500,000 bytes remain subject to the separate Mockupify ceiling.
+
+### Validate one Artwork SKU on Windows
+
+Use the existing isolated scratch queue and worker registry paths in `TEES4_PRODUCTION_QUEUE_DATABASE` and `TEES4_DATABASE`. Set `TEES4_PRODUCTION_ARTWORK_CONFIG` to the reviewed configuration that includes the five garment mappings. The queue's complete discovery must still be current. Choose a dedicated output directory alongside the scratch queue and keep it separate from scan evidence, local visual approvals, and backups.
+
+```powershell
+function Invoke-WorkerJson {
+    $json = npm.cmd run --silent worker -- @args
+    if ($LASTEXITCODE -ne 0) { throw "Worker command failed." }
+    ($json -join "`n") | ConvertFrom-Json
+}
+$cfg = $env:TEES4_PRODUCTION_ARTWORK_CONFIG
+$out = Join-Path (Get-Item -LiteralPath $env:TEES4_PRODUCTION_QUEUE_DATABASE).DirectoryName 'bulk-artwork-inventory'
+$pending = Invoke-WorkerJson production-queue-plan --config $cfg --status ARTWORK_DISCOVERY_REQUIRED --limit 1
+$sku = $pending.results[0].artworkSku
+if (-not $sku) { throw "Select an active Artwork SKU for the targeted check." }
+$target = Invoke-WorkerJson production-artwork-inventory --config $cfg --output $out --artwork-sku $sku
+$target.summary | ConvertTo-Json -Depth 8
+(Invoke-WorkerJson production-queue-plan --config $cfg --artwork-inventory $target.reportPath --artwork-sku $sku).results
+```
+
+Check the exact Artwork SKU, each corresponding Product SKU and garment variation, candidate file IDs and revisions, dimensions, checksums, and attribution. Confirm that candidate-only matches still need review and that the planner lists the expected next actions. The targeted inventory lists authorized folders and downloads matching files for that Artwork SKU only.
+
+### Run the full inventory after the targeted check
+
+```powershell
+$full = Invoke-WorkerJson production-artwork-inventory --config $cfg --output $out
+$full.summary | ConvertTo-Json -Depth 8
+$plan = Invoke-WorkerJson production-queue-plan --config $cfg --artwork-inventory $full.reportPath
+$plan.summary | ConvertTo-Json -Depth 8
+(Invoke-WorkerJson production-queue-plan --config $cfg --artwork-inventory $full.reportPath --artwork-sku 9632629052).results
+```
+
+Check that the queue still has 191 assignments, including the completed record and the historical hold. If the original Row 2 review was supplied to the planner before inventory, pass the same `--review` report when comparing its approval and size status. The summary counts assignments and distinct Artwork SKUs by variation and reports blocker counts. The inventory creates only a new local `inventory.json`. Phase C continues to use its existing evidence workflow.
+
+Each scan inventories the authorized direct children again. It inspects a physical file once across matching assignments. Repeated runs in the same output root reuse successful byte inspection from the latest report when a fresh Drive metadata read verifies the same identity, revision, and other metadata. Changed revisions are reinspected. Drive reads are sequential with bounded retries for throttling, and an exhausted throttle publishes no new inventory. The planner accepts inventory for the exact queue snapshot and reviewed configuration within the freshness window. A targeted report leaves other Artwork SKUs at their existing readiness states.
+
 ## Authorize folders and supply provenance
 
 This synthetic example illustrates the version 1 configuration. Configure each permitted folder ID explicitly. Use `driveId` for shared-drive folders and an exact reviewed owner email on each approved My Drive link. The garment map uses exact displayed Master Input garment names.

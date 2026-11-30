@@ -3,9 +3,9 @@ import { lstatSync } from 'node:fs';
 import { link, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { assertLosslessArtworkPng, inspectArtworkPng, optimizeArtworkPng } from './artwork-png.js';
-import { artworkOutputRoot, artworkSnapshotDigest, checkArtworkDirectory, checkArtworkFile, latestArtworkScan,
+import { artworkOutputRoot, artworkSnapshotDigest, checkArtworkDirectory, checkArtworkFile, inventoryName, latestArtworkScan,
   managedArtworkCurrent, managedArtworkManifest } from './artwork-evidence-storage.js';
-import { integer, object, requiredText } from './config.js';
+import { integer, object, readJson, requiredText } from './config.js';
 import { googleDriveArtwork, maxArtworkBytes } from './google-drive-artwork.js';
 import { mockupifyDesignPngMaxBytes, readApprovedMockupifyConfig } from './mockupify-preparation.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
@@ -14,7 +14,7 @@ import { artworkVariations, productionArtworkName, readArtworkConfig } from './p
 import { discoverProductionArtwork, reviewProductionArtwork, verifyLocalArtworkSource } from './production-artwork.js';
 import type { ArtworkAssignment, Candidate } from './production-artwork.js';
 import { productionWidths } from './production-artwork-resize.js';
-import { maxDiscoveryAgeMs } from './production-preparation.js';
+import { discoveryIssue, maxDiscoveryAgeMs } from './production-preparation.js';
 import { readPreparationEvidence } from './production-preparation-input.js';
 import type { ProductionQueue } from './production-queue.js';
 
@@ -94,10 +94,10 @@ async function status(root: string, snapshot: Snapshot, now: number, limit?: num
     reportPath: saved.reportPath };
 }
 
-async function createScanDirectory(root: string, now: number) {
+async function createScanDirectory(root: string, now: number, prefix = 'scan') {
   const started = String(now).padStart(13, '0');
   for (let sequence = 0; sequence <= 999_999; sequence++) {
-    const directory = join(root, `scan-${started}-${String(sequence).padStart(6, '0')}`);
+    const directory = join(root, `${prefix}-${started}-${String(sequence).padStart(6, '0')}`);
     try {
       await mkdir(directory, { mode: 0o700 });
       return directory;
@@ -116,7 +116,7 @@ async function publishReport(path: string, value: unknown) {
   finally { await unlink(temporary); }
 }
 
-export function configuredArtworkOutput(values: Record<string, unknown>, env: NodeJS.ProcessEnv) {
+export function configuredArtworkOutput(values: Record<string, unknown>, env: NodeJS.ProcessEnv, inventory = false) {
   const databases = [env.TEES4_PRODUCTION_QUEUE_DATABASE, env.TEES4_DATABASE ?? '.tees4/worker.sqlite']
     .flatMap(path => path ? [path, ...['-wal', '-shm', '-journal'].map(suffix => path + suffix)] : []);
   const backups: unknown = env.TEES4_PRODUCTION_ARTWORK_BACKUP_DIRECTORIES === undefined ? [] :
@@ -124,8 +124,12 @@ export function configuredArtworkOutput(values: Record<string, unknown>, env: No
   if (!Array.isArray(backups) || !backups.every(path => typeof path === 'string' && path.trim())) {
     throw new WorkerError('ARTWORK_BACKUP_DIRECTORIES', 'Configure backup locations as a JSON array of local directory paths.');
   }
-  return artworkOutputRoot(requiredText(values.output ?? env.TEES4_PRODUCTION_ARTWORK_OUTPUT_DIRECTORY,
-    'TEES4_PRODUCTION_ARTWORK_OUTPUT_DIRECTORY or --output'), [...databases, ...backups]);
+  const protectedEvidence = inventory ? [env.TEES4_PRODUCTION_ARTWORK_OUTPUT_DIRECTORY,
+    env.TEES4_PRODUCTION_PREPARATION_EVIDENCE, values.config ?? env.TEES4_PRODUCTION_ARTWORK_CONFIG]
+    .filter((path): path is string => typeof path === 'string') : [];
+  return artworkOutputRoot(requiredText(values.output ?? (inventory ? undefined : env.TEES4_PRODUCTION_ARTWORK_OUTPUT_DIRECTORY),
+    inventory ? 'Dedicated inventory --output directory' : 'TEES4_PRODUCTION_ARTWORK_OUTPUT_DIRECTORY or --output'),
+  [...databases, ...backups, ...protectedEvidence], inventory ? inventoryName : undefined);
 }
 
 function localArtworkRequest(request: Record<string, unknown>) {
@@ -416,6 +420,98 @@ export async function readQueueArtworkReview(path: string, values: Record<string
   return { productSku, artworkSku, variation, reportPath, pngPath, sizeBytes, optimized, issue, checked,
     derivedFromSha256: typeof parent?.sha256 === 'string' ? parent.sha256 : null,
     reportedSha256: typeof png.sha256 === 'string' ? png.sha256 : null };
+}
+
+const inventoryReportName = 'inventory.json';
+const inventoryReportLimit = 64_000_000;
+
+type ArtworkInventoryReport = {
+  schemaVersion: 1;
+  mode: 'artwork_inventory';
+  executionAuthorized: false;
+  snapshot: string;
+  configDigest: string;
+  verifiedAt: number;
+  artworkSku: string | null;
+  assignments: ArtworkAssignment[];
+  candidates: Candidate[];
+};
+
+function inventoryConfigDigest(config: ReturnType<typeof readArtworkConfig>) {
+  return mockupifyDigest({ ...config, garmentVariations: [...config.garmentVariations] });
+}
+
+function readInventoryReport(path: string) {
+  const invalid = () => { throw new WorkerError('ARTWORK_INVENTORY_REPORT', 'Use a complete inventory.json in its dedicated inventory directory.'); };
+  if (basename(path) !== inventoryReportName || !inventoryName.test(basename(dirname(path))) ||
+      !checkArtworkDirectory(dirname(path)) || !checkArtworkFile(path, inventoryReportLimit)) return invalid();
+  const envelope = object(readJson(path, 'artwork inventory report'), 'Artwork inventory report');
+  const report = envelope.report as ArtworkInventoryReport;
+  if (report?.schemaVersion !== 1 || report.mode !== 'artwork_inventory' || report.executionAuthorized !== false ||
+      !Number.isSafeInteger(report.verifiedAt) || !Array.isArray(report.assignments) || !Array.isArray(report.candidates) ||
+      report.assignments.some(entry => entry.manifestIncluded !== false || entry.generatedArtwork !== undefined) ||
+      report.candidates.some(candidate => candidate.stagedPath !== null) || envelope.digest !== mockupifyDigest(report)) return invalid();
+  return report;
+}
+
+export function readCurrentArtworkInventory(path: string, snapshot: Snapshot, config: ReturnType<typeof readArtworkConfig> | null, now: number) {
+  const report = readInventoryReport(resolve(path));
+  if (!config || report.configDigest !== inventoryConfigDigest(config) || report.snapshot !== artworkSnapshotDigest(snapshot) ||
+      discoveryIssue(snapshot, now) || now < report.verifiedAt || now - report.verifiedAt >= maxDiscoveryAgeMs) {
+    throw new WorkerError('ARTWORK_INVENTORY_STALE', 'Use an inventory for the current queue snapshot and the exact reviewed artwork configuration.');
+  }
+  return report;
+}
+
+export async function runArtworkInventory(values: Record<string, unknown>, env: NodeJS.ProcessEnv, queue: ProductionQueue | undefined,
+  clock: () => number, createDrive = googleDriveArtwork) {
+  const output = configuredArtworkOutput(values, env, true);
+  const snapshot = queue?.snapshot();
+  if (!queue || !snapshot || discoveryIssue(snapshot, clock())) {
+    throw new WorkerError('ARTWORK_INVENTORY_QUEUE_REQUIRED', 'Use an existing queue with current, complete Shopify coverage.');
+  }
+  const config = readArtworkConfig(requiredText(values.config ?? env.TEES4_PRODUCTION_ARTWORK_CONFIG,
+    'TEES4_PRODUCTION_ARTWORK_CONFIG or --config'));
+  const artworkSku = values['artwork-sku'] === undefined ? null : requiredText(values['artwork-sku'], 'Exact Artwork SKU');
+  const sources = queue.readSourceObservations(snapshot.items.flatMap(item => item.source ? [item.source.digest] : []));
+  const snapshotId = artworkSnapshotDigest(snapshot);
+  const latest = latestArtworkScan(output, inventoryName);
+  const previousPath = latest && join(latest, inventoryReportName);
+  const previous = previousPath && checkArtworkFile(previousPath) ? readInventoryReport(previousPath).candidates : [];
+  const result = await discoverProductionArtwork({ snapshot, sources, config, drive: createDrive(config.folders), clock,
+    inventory: { artworkSku, previous } });
+  if (artworkSku && !result.assignments.length) {
+    throw new WorkerError('ARTWORK_INVENTORY_ASSIGNMENT', 'No active assignment matches that exact Artwork SKU in this queue.');
+  }
+  const counts = (items: ArtworkAssignment[]) => {
+    const blockers = new Map<string, number>();
+    for (const item of items) for (const issue of item.issues) blockers.set(issue, (blockers.get(issue) ?? 0) + 1);
+    return { assignments: items.length, artworkSkus: new Set(items.map(item => item.artworkSku)).size,
+      byBlocker: Object.fromEntries([...blockers].sort(([a], [b]) => a.localeCompare(b))) };
+  };
+  const summary = { ...counts(result.assignments), ...result.inventory!,
+    byVariation: Object.fromEntries([...artworkVariations, null].map(variation => [variation ?? 'Unmapped',
+      counts(result.assignments.filter(item => item.variation === variation))])) };
+  const verifiedAt = clock();
+  if (artworkSnapshotDigest(queue.snapshot()) !== snapshotId || discoveryIssue(snapshot, verifiedAt)) {
+    throw new WorkerError('ARTWORK_QUEUE_CHANGED', 'The queue changed or expired during inventory.');
+  }
+  const report: ArtworkInventoryReport = { schemaVersion: 1, mode: 'artwork_inventory', executionAuthorized: false,
+    snapshot: snapshotId, configDigest: inventoryConfigDigest(config), verifiedAt, artworkSku,
+    assignments: result.assignments, candidates: result.candidates };
+  const envelope = { digest: mockupifyDigest(report), report, summary };
+  if (Buffer.byteLength(JSON.stringify(envelope, null, 2)) > inventoryReportLimit) {
+    throw new WorkerError('ARTWORK_INVENTORY_REPORT_LIMIT', 'The inventory report exceeds the local report size limit.');
+  }
+  configuredArtworkOutput(values, env, true);
+  const rootIdentity = checkArtworkDirectory(output, true);
+  const directory = await createScanDirectory(output, verifiedAt, 'inventory');
+  if (checkArtworkDirectory(output) !== rootIdentity || !checkArtworkDirectory(directory)) {
+    throw new WorkerError('ARTWORK_OUTPUT_DIRECTORY', 'The inventory directory changed during discovery.');
+  }
+  const reportPath = join(directory, inventoryReportName);
+  await publishReport(reportPath, envelope);
+  return { mode: report.mode, executionAuthorized: false, artworkSku, summary, reportPath };
 }
 
 export async function runArtworkCommand(command: 'production-artwork-discover' | 'production-artwork-status',

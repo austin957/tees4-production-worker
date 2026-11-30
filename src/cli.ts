@@ -38,11 +38,12 @@ const help = `Tees-4 Production Worker
   production-next
   production-queue-plan [--details] [--sku <product-sku>] [--artwork-sku <artwork-sku>] [--status <status>]
     [--blocker <code>] [--limit <count>] [--json] [--config <file>] [--artwork-output <directory>]
-    [--evidence <phase-c-file>] [--review <local-report>] [--header-row <number>] [--garment-header <name>]
+    [--artwork-inventory <inventory.json>] [--evidence <phase-c-file>] [--review <local-report>] [--header-row <number>] [--garment-header <name>]
   production-prepare <product-sku> [--evidence <file>] [--header-row <number>] [--garment-header <name>]
   production-preparation-status [--evidence <file>] [--sku <product-sku>] [--limit <count>]
   production-artwork-discover [--config <file>] [--evidence <file>] [--output <directory>] [--limit <count>]
   production-artwork-status [--output <directory>] [--limit <count>]
+  production-artwork-inventory --output <inventory-directory> [--config <file>] [--artwork-sku <sku>]
   production-artwork-review --row <number> --product-sku <sku> --artwork-sku <sku> --file-id <id> --source-name <name>
     --attribution <text> --variation <size> --output <new-directory> [--config <file>] [--header-row <number>] [--garment-header <name>]
   production-artwork-approve --report <file> --approved-by <owner> --approved-on <YYYY-MM-DD> --worker-commit <sha> --sha256 <sha> [--config <file>]
