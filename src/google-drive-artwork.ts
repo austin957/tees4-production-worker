@@ -132,9 +132,9 @@ export function googleDriveArtwork(authorized: readonly AuthorizedArtworkFolder[
     }
     return entry;
   }
-  function assertChild(file: DriveArtworkFile, id: string, scope: AuthorizedArtworkFolder) {
+  function assertChild(file: DriveArtworkFile, id: string, scope: AuthorizedArtworkFolder, includeContainers = false) {
     if (file.id !== id || file.driveId !== scope.driveId || file.parents.length !== 1 || file.parents[0] !== scope.id ||
-        file.mimeType === folderMime || file.mimeType === 'application/vnd.google-apps.shortcut') {
+        (!includeContainers && !isDriveArtworkEntry(file))) {
       throw new WorkerError('DRIVE_ARTWORK_UNAUTHORIZED_FILE', 'Drive file no longer belongs to the authorized folder.');
     }
   }
@@ -147,7 +147,7 @@ export function googleDriveArtwork(authorized: readonly AuthorizedArtworkFolder[
   }
 
   return {
-    async list(folderId: string): Promise<DriveArtworkFile[]> {
+    async list(folderId: string, includeContainers = false): Promise<DriveArtworkFile[]> {
       const scope = folder(folderId);
       checked.delete(folderId);
       seen.delete(folderId);
@@ -160,7 +160,8 @@ export function googleDriveArtwork(authorized: readonly AuthorizedArtworkFolder[
       let pageToken: string | undefined;
       for (let page = 0; page < maxPages; page++) {
         const body = record(await read(url('files', {
-          q: `'${scope.id}' in parents and trashed = false and mimeType != '${folderMime}' and mimeType != 'application/vnd.google-apps.shortcut'`,
+          q: `'${scope.id}' in parents and trashed = false` + (includeContainers ? '' :
+            ` and mimeType != '${folderMime}' and mimeType != 'application/vnd.google-apps.shortcut'`),
           fields: `nextPageToken,incompleteSearch,files(${fields})`, pageSize: '1000', includeItemsFromAllDrives: 'true',
           ...(scope.driveId ? { corpora: 'drive', driveId: scope.driveId } : { corpora: 'user' }),
           ...(pageToken ? { pageToken } : {}),
@@ -168,7 +169,7 @@ export function googleDriveArtwork(authorized: readonly AuthorizedArtworkFolder[
         if (body.incompleteSearch !== undefined && body.incompleteSearch !== false || !Array.isArray(body.files)) return invalid();
         for (const raw of body.files) {
           const file = metadata(raw);
-          assertChild(file, file.id, scope);
+          assertChild(file, file.id, scope, includeContainers);
           const previous = all.get(file.id);
           if (previous && !isDeepStrictEqual(previous, file)) {
             throw new WorkerError('DRIVE_ARTWORK_FILE_CONFLICT', 'A repeated Drive file ID returned different metadata during listing.');
@@ -221,4 +222,8 @@ export function googleDriveArtwork(authorized: readonly AuthorizedArtworkFolder[
       return Buffer.concat(parts, length);
     },
   };
+}
+
+export function isDriveArtworkEntry(file: DriveArtworkFile) {
+  return file.mimeType !== folderMime && file.mimeType !== 'application/vnd.google-apps.shortcut';
 }

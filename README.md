@@ -2,7 +2,7 @@
 
 The TypeScript and Node.js worker exercises artwork intake, product processing, manual publication approval, and initial variant SKU assignment with simulated services. All job and simulated effect records are stored in local SQLite.
 
-The production queue supports read-only Shopify catalog discovery, duplicate review, and operator next actions. The [Phase C preparation guide](docs/production-preparation.md) covers assembling a read-only Mockupify review packet for an assignment. The [Phase D artwork guide](docs/production-artwork.md) covers read-only Google Drive discovery and compatible evidence drafts. See the [production discovery guide](docs/production-discovery.md).
+The production queue supports read-only Shopify catalog discovery, duplicate review, and operator next actions. The [Phase C preparation guide](docs/production-preparation.md) covers assembling a read-only Mockupify review packet for an assignment. The [Phase D artwork guide](docs/production-artwork.md) covers read-only Google Drive discovery and compatible evidence drafts. The [Phase E artwork guide](docs/production-artwork-automatic.md) covers automatic PNG sizing, local review and the upload plan. See the [production discovery guide](docs/production-discovery.md).
 
 ## Setup
 

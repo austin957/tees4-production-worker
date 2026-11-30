@@ -1,16 +1,22 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { Readable } from 'node:stream';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import sharp from 'sharp';
+import { inspectArtworkPng } from '../src/artwork-png.js';
+import { googleDriveArtwork } from '../src/google-drive-artwork.js';
 import { mockupifyCorrelation, readApprovedMockupifyConfig } from '../src/mockupify-preparation.js';
 import { mockupifyReadOnly } from '../src/mockupify-readonly.js';
 import { WorkerError } from '../src/model.js';
 import { runProductionCommand } from '../src/production-cli.js';
+import { runArtworkCommand } from '../src/production-artwork-cli.js';
 import { discoverProduction } from '../src/production-discovery.js';
 import { maxDiscoveryAgeMs, prepareProduction, preparationStatus } from '../src/production-preparation.js';
 import { readPreparationEvidence } from '../src/production-preparation-input.js';
@@ -338,4 +344,61 @@ test('counts newly captured assignments blocked by an incomplete first scan and 
   assert.equal(detail.details?.length, 50);
   assert.equal(detail.truncated, true);
   assert.deepEqual(readFileSync(workerPath), before);
+});
+
+test('prepares generated Phase E artwork through the managed Phase C handoff without dispatch or database changes', async t => {
+  const { api, root, queue, state, env, queuePath, workerPath, prepare, discover } = fixture(t);
+  await discover();
+  const original = await sharp({ create: { width: 3400, height: 300, channels: 4, background: '#aa228880' } }).png().toBuffer();
+  const sha256 = createHash('sha256').update(original).digest('hex');
+  const config = join(root, 'artwork.json');
+  const output = join(root, 'artwork-reports');
+  writeFileSync(config, JSON.stringify({ schemaVersion: 1,
+    automaticProduction: { sourceFolderId: 'source', destinationFolderId: 'destination', sharedDriveId: 'drive',
+      filenameTemplate: '{ArtworkSKU}-{Variation}.png',
+      namingApproval: { filenameTemplate: '{ArtworkSKU}-{Variation}.png', approvedBy: 'Fixture owner', evidence: 'Fixture naming review' } },
+    garmentVariations: { [input.source.garment!]: 'Adult' },
+    approvedLinks: [{ artworkSku: input.source.artworkSku, folderId: 'source', fileId: 'original', version: '3', revisionId: 'rev',
+      sha256, approvedBy: 'Fixture owner', evidence: 'Fixture original review' }],
+    attributions: [{ artworkSku: input.source.artworkSku, value: review.designerAttribution, evidence: 'Fixture attribution review' }],
+  }));
+  const file = { id: 'original', name: 'Fixture Original.png', mimeType: 'image/png', parents: ['source'], driveId: 'drive',
+    version: '3', headRevisionId: 'rev', trashed: false, size: String(original.length), capabilities: { canDownload: true } };
+  const createDrive: typeof googleDriveArtwork = folders => googleDriveArtwork(folders, async (url, type) => {
+    const id = url.pathname.split('/').at(-1)!;
+    if (id === 'files') return { files: url.searchParams.get('q')?.startsWith("'source'") ? [file] : [] };
+    if (id === 'original') return type === 'stream' ? Readable.from([original]) : file;
+    assert.ok(id === 'source' || id === 'destination');
+    return { id, name: id, mimeType: 'application/vnd.google-apps.folder', driveId: 'drive', trashed: false };
+  });
+  const before = [readFileSync(queuePath), readFileSync(workerPath)];
+  const args = { config, output, evidence: env.TEES4_PRODUCTION_PREPARATION_EVIDENCE };
+  const first = await runArtworkCommand('production-artwork-discover', args, env, queue, () => state.now, createDrive);
+  assert.ok('totals' in first);
+  assert.equal(first.totals.draftManifestAssignments, 1);
+  const inputs = readPreparationEvidence(first.manifestPath!);
+  const art = inputs.get(sku)!.artwork!;
+  const prepared = await prepare({ inputs });
+  assert.equal(prepared.state, 'AWAITING_OWNER_REVIEW');
+  assert.equal(prepared.executionAuthorized, false);
+  assert.equal(prepared.plan.artwork.originalSha256, sha256);
+  assert.equal(prepared.plan.artwork.preparedSha256, art.preparedSha256);
+  assert.equal(prepared.plan.artwork.designerAttribution, review.designerAttribution);
+  assert.deepEqual(inspectArtworkPng(readFileSync(art.preparedPath), { expectedDpi: 300 }), { width: 3300, height: 291 });
+  assert.deepEqual(readFileSync(art.originalPath), original);
+  assert.equal((prepared.plan.driveProvenance?.production as { name: string }).name, input.source.artworkSku + '-Adult.png');
+  assert.ok(api.requests.every(request => request.startsWith('GET ')));
+  assert.equal(api.posts.length, 0);
+  assert.deepEqual([readFileSync(queuePath), readFileSync(workerPath)], before);
+
+  const rerun = await runArtworkCommand('production-artwork-discover', args, env, queue, () => state.now, createDrive);
+  assert.equal(readFileSync(rerun.manifestPath!, 'utf8'), readFileSync(first.manifestPath!, 'utf8'));
+  assert.throws(() => readPreparationEvidence(first.manifestPath!), { code: 'PREPARATION_DRIVE_EVIDENCE_STALE' });
+  const current = readPreparationEvidence(rerun.manifestPath!);
+  assert.equal((await prepare({ inputs: current })).planDigest, prepared.planDigest);
+  const path = current.get(sku)!.artwork!.preparedPath;
+  const tampered = readFileSync(path);
+  tampered[tampered.length - 1] = tampered[tampered.length - 1]! ^ 1;
+  writeFileSync(path, tampered);
+  await assert.rejects(prepare({ inputs: current }), { code: 'MOCKUPIFY_PNG_EVIDENCE_MISMATCH' });
 });

@@ -71,8 +71,9 @@ export function latestArtworkScan(root: string) {
   return directory;
 }
 
-export function checkArtworkFile(path: string) {
-  return lstatSync(path, { throwIfNoEntry: false })?.isFile() === true;
+export function checkArtworkFile(path: string, maxBytes = Infinity) {
+  const info = lstatSync(path, { throwIfNoEntry: false });
+  return !!info?.isFile() && info.size <= maxBytes;
 }
 
 export function managedArtworkCurrent(path: string, digest: string, snapshot: string) {

@@ -1,9 +1,10 @@
+import { createHash } from 'node:crypto';
 import { link, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { artworkOutputRoot, artworkSnapshotDigest, checkArtworkDirectory, checkArtworkFile, latestArtworkScan,
   managedArtworkCurrent, managedArtworkManifest } from './artwork-evidence-storage.js';
 import { integer, requiredText } from './config.js';
-import { googleDriveArtwork } from './google-drive-artwork.js';
+import { googleDriveArtwork, maxArtworkBytes } from './google-drive-artwork.js';
 import { readApprovedMockupifyConfig } from './mockupify-preparation.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
 import { asWorkerError, WorkerError } from './model.js';
@@ -24,6 +25,7 @@ type Report = {
   manifestDigest?: string;
   skippedAssignments: number;
   assignments: ArtworkAssignment[];
+  automaticProduction?: NonNullable<Awaited<ReturnType<typeof discoverProductionArtwork>>['automaticProduction']>;
   error?: string;
 };
 
@@ -48,6 +50,11 @@ function summarize(report: Report, current: boolean, limit?: number) {
       draftManifestAssignments: count(item => item.manifestIncluded),
     },
     ...(report.error ? { error: report.error } : {}),
+    ...(report.automaticProduction ? { automaticProduction: {
+      generated: report.automaticProduction.results.filter(result => result.generated).length,
+      plannedUploads: report.automaticProduction.results.filter(result => result.uploadPlan).length,
+      uploadAuthorized: false,
+    } } : {}),
     ...(limit === undefined ? {} : { details: items.slice(0, limit), truncated: items.length > limit }),
   };
 }
@@ -139,12 +146,25 @@ export async function runArtworkCommand(command: 'production-artwork-discover' |
     const result = await discoverProductionArtwork({
       snapshot, sources, config, phaseCInputs, approvedGarments, clock,
       drive: createDrive(config.folders),
+      async readStaged(name) {
+        assertLocation();
+        const path = join(directory, name);
+        if (!/^[a-f0-9]{64}\.png$/.test(name) || !checkArtworkFile(path, maxArtworkBytes)) {
+          throw new WorkerError('ARTWORK_STAGED_SOURCE_UNAVAILABLE', 'The staged original must be a regular PNG inside the scan directory.');
+        }
+        return readFile(path);
+      },
       async stage(digest, bytes) {
         const saved = staged.get(digest);
         if (saved) return saved;
         const name = `${digest}.png`;
         assertLocation();
-        await writeFile(join(directory, name), bytes, fileOptions);
+        const path = join(directory, name);
+        await writeFile(path, bytes, fileOptions);
+        const savedBytes = await readFile(path);
+        if (createHash('sha256').update(savedBytes).digest('hex') !== digest) {
+          throw new WorkerError('ARTWORK_STAGED_CHECKSUM', 'The staged file did not match its SHA-256 after writing.');
+        }
         staged.set(digest, name);
         return name;
       },
@@ -158,7 +178,8 @@ export async function runArtworkCommand(command: 'production-artwork-discover' |
     await writeFile(manifestPath, JSON.stringify(manifest, null, 2), fileOptions);
     candidates = result.candidates;
     report = { schemaVersion: 1, snapshot: snapshotId, verifiedAt: new Date(clock()).toISOString(), status: 'complete', manifestPath, manifestDigest: mockupifyDigest(manifest),
-      skippedAssignments: result.skippedAssignments, assignments: result.assignments };
+      skippedAssignments: result.skippedAssignments, assignments: result.assignments,
+      ...(result.automaticProduction ? { automaticProduction: result.automaticProduction } : {}) };
   } catch (error) {
     report = { schemaVersion: 1, snapshot: snapshotId, verifiedAt: new Date(clock()).toISOString(), status: 'failed', manifestPath: null,
       skippedAssignments: 0, assignments: [], error: asWorkerError(error).code };

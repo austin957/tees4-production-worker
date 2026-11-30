@@ -75,7 +75,7 @@ Phase C reads the existing queue schema version 2 and the existing execution tab
 
 ## Google Drive source verification
 
-The [Phase D artwork workflow](production-artwork.md) verifies reviewed Drive file links and produces a managed draft compatible with this schema. Use it in place. Preparation checks the latest published artwork report, draft integrity, and current queue before using the staged files. The following requirements govern the source verification.
+The [Phase D artwork workflow](production-artwork.md) verifies reviewed Drive file links and produces a managed draft compatible with this schema. Use it in place. Preparation checks the latest published artwork report, draft integrity, and current queue before using the staged files. The [Phase E workflow](production-artwork-automatic.md) can also stage a generated PNG and include its derivation and upload plan in the managed draft. The following requirements govern the source verification.
 
 - Establish an owner-approved link from the exact Artwork SKU and Master Input assignment to an immutable Drive file ID and an approved revision. Resolve duplicate names, shortcuts, and ownership discrepancies before import. A name match alone is candidate evidence.
 - Use an approved Google identity with read-only access limited to the authorized files or shared drives. Verify the file ID, revision or version, owner or shared-drive location, expected file type, and authorized download before accepting bytes.

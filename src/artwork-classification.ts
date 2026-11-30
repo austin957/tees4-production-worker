@@ -1,7 +1,7 @@
 import type { DriveArtworkFile } from './google-drive-artwork.js';
 import type { ApprovedArtworkLink, ArtworkFolder, ArtworkSlot } from './production-artwork-config.js';
 
-type Signal = { source: 'folder' | 'reviewed_link' | 'drive_metadata' | 'filename_suffix' | 'verified_dimensions'; slot: ArtworkSlot };
+type Signal = { source: 'folder' | 'reviewed_link' | 'drive_metadata' | 'filename_suffix' | 'verified_dimensions' | 'production_filename'; slot: ArtworkSlot };
 
 export interface ArtworkClassification {
   slot: ArtworkSlot | null;
@@ -15,19 +15,21 @@ export function artworkName(value: string) {
 }
 
 export function classifyArtwork(folder: ArtworkFolder, file: DriveArtworkFile, pin: ApprovedArtworkLink | null,
-  dimensions: { width: number; height: number } | null, inspectionUncertain = false): ArtworkClassification {
-  if (folder.role !== 'mixed') {
+  dimensions: { width: number; height: number } | null, inspectionUncertain = false, filenameSlot?: ArtworkSlot): ArtworkClassification {
+  if (folder.role !== 'mixed' && folder.role !== 'finished') {
     const slot = folder.slots[0]!;
     return { slot, possibleSlots: [slot], signals: [{ source: 'folder', slot }], issue: null };
   }
 
   const signals: Signal[] = [];
   if (pin) signals.push({ source: 'reviewed_link', slot: pin.slot });
+  if (filenameSlot) signals.push({ source: 'production_filename', slot: filenameSlot });
   const roles = file.artworkRoles;
   const variations = file.artworkVariations;
   let invalidMetadata = roles.some(role => role !== 'original' && role !== 'production') || roles.length > 1 ||
     (roles.includes('original') && variations.length > 0);
   if (roles.includes('original')) signals.push({ source: 'drive_metadata', slot: 'original' });
+  if (folder.role === 'finished' && roles.includes('original')) invalidMetadata = true;
   for (const value of variations) {
     const variation = folder.slots.find(slot => slot !== 'original' && slot === value);
     if (variation) signals.push({ source: 'drive_metadata', slot: variation });

@@ -7,15 +7,18 @@ import { Readable } from 'node:stream';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import { crc32, deflateSync } from 'node:zlib';
+import sharp from 'sharp';
 import { artworkSnapshotDigest } from '../src/artwork-evidence-storage.js';
 import { inspectArtworkPng } from '../src/artwork-png.js';
 import { googleDriveArtwork } from '../src/google-drive-artwork.js';
 import type { DriveRead } from '../src/google-drive-artwork.js';
+import { destinationArtworkUpload } from '../src/google-drive-artwork-upload.js';
 import { mockupifyDigest } from '../src/mockupify-writer-model.js';
 import type { SupervisedSourceRow } from '../src/mockupify-writer-model.js';
 import { runArtworkCommand } from '../src/production-artwork-cli.js';
 import { artworkVariations, parseArtworkConfig } from '../src/production-artwork-config.js';
 import { discoverProductionArtwork } from '../src/production-artwork.js';
+import { resizeProductionArtwork } from '../src/production-artwork-resize.js';
 import { emptyCoverage } from '../src/production-catalog.js';
 import type { ProductionItem } from '../src/production-discovery.js';
 import { currentDrivePreparation, readPreparationEvidence, verifyPreparationArtwork } from '../src/production-preparation-input.js';
@@ -52,7 +55,7 @@ function png(width = 3, height = 2) {
   ]);
 }
 
-function asset(id: string, folderId: string, name = artSku + '.png', bytes = png(), extra = {}) {
+function asset(id: string, folderId: string, name = artSku + '.png', bytes: Buffer = png(), extra = {}) {
   return { bytes, raw: {
     id, name, mimeType: 'image/png', parents: [folderId], trashed: false, size: String(bytes.length), version: '7',
     headRevisionId: 'rev7', owners: [{ emailAddress: owner, displayName: 'Fixture' }],
@@ -75,11 +78,11 @@ const baseConfig = {
   attributions: [{ artworkSku: artSku, value: attribution, evidence: 'Fixture attribution record' }],
 };
 
-function assignment(variation: typeof artworkVariations[number] = 'Adult', rowNumber = 9) {
+function assignment(variation: typeof artworkVariations[number] = 'Adult', rowNumber = 9, artworkSku = artSku) {
   const row: SupervisedSourceRow = {
     sourceRow: rowNumber, sheetArtworkName: 'Fixture Artwork', title: 'Fixture title', description: attribution, vendor: 'Fixture',
-    tags: '', garment: garmentByVariation[variation], rawColors: '50', productSku: `${artSku}-${variation}`,
-    artworkSku: artSku, completion: null,
+    tags: '', garment: garmentByVariation[variation], rawColors: '50', productSku: `${artworkSku}-${variation}`,
+    artworkSku, completion: null,
   };
   const digest = mockupifyDigest([masterInput, [row]]);
   const item: ProductionItem = {
@@ -145,6 +148,7 @@ function synthetic(files: ReturnType<typeof asset>[], pins: ReturnType<typeof pi
     snapshot, config, sources: new Map(assignments.map(value => [value.digest, [value.row]])),
     drive: googleDriveArtwork(config.folders, read), phaseCInputs, approvedGarments: new Set(['Adult Tank Top', 'Youth Shirt']),
     async stage(digest: string, bytes: Buffer) { staged.set(digest, bytes); return digest + '.png'; },
+    async readStaged(name: string) { return staged.get(name.slice(0, -4))!; },
     clock: () => now,
   };
   return { options, staged, requests };
@@ -525,4 +529,144 @@ test('keeps legacy folder slots and requires explicit allowed slots on reviewed 
   }
   assert.throws(() => parseArtworkConfig({ ...baseConfig, folders: [mixedFolder, { id: mixedFolder.id, role: 'original' }] }),
     { code: 'ARTWORK_CONFIGURATION' });
+});
+
+const automaticProduction = {
+  sourceFolderId: 'source-shared', destinationFolderId: 'finished-shared', sharedDriveId: 'shared-drive',
+  filenameTemplate: '{ArtworkSKU}-{Variation}.png',
+  namingApproval: { filenameTemplate: '{ArtworkSKU}-{Variation}.png', approvedBy: 'Fixture owner', evidence: 'Fixture name review' },
+};
+const shared = { driveId: automaticProduction.sharedDriveId };
+const sharedHooks = { onFolder: () => shared };
+const automaticConfig = { folders: [], automaticProduction };
+const sharedSource = (bytes: Buffer, extra = {}) => asset('source-file', automaticProduction.sourceFolderId, 'Fixture Artwork.png', bytes, { ...shared, ...extra });
+const sharedFinished = (id: string, name: string, bytes: Buffer, extra = {}) => asset(id, automaticProduction.destinationFolderId, name, bytes, { ...shared, ...extra });
+
+async function transparentOriginal() {
+  return sharp({ create: { width: 3501, height: 307, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } } })
+    .composite([{ input: { create: { width: 101, height: 101, channels: 4, background: '#cc3355' } }, left: 1700, top: 103 }])
+    .png().toBuffer();
+}
+
+test('generates and validates four 300 DPI PNGs with rounded proportional heights and transparent pixels', async () => {
+  const source = await transparentOriginal();
+  const sourceSha = sha(source);
+  for (const [size, width] of [['Adult', 3300], ['Youth', 2700], ['Toddler', 1800], ['Infant', 1200]] as const) {
+    const resized = await resizeProductionArtwork(source, size, false);
+    const height = Math.round(307 * width / 3501);
+    assert.deepEqual(inspectArtworkPng(resized.bytes, { staticOnly: true, expectedDpi: 300 }), { width, height });
+    assert.equal(resized.sha256, sha(resized.bytes));
+    assert.equal(resized.upscaled, false);
+    const { data, info } = await sharp(resized.bytes).raw().toBuffer({ resolveWithObject: true });
+    assert.equal(info.channels, 4);
+    assert.equal(data[3], 0);
+    const center = 4 * (Math.floor(height / 2) * width + Math.floor(width / 2));
+    assert.equal(data[center + 3], 255);
+    assert.equal(data[center], 0xcc);
+  }
+  assert.equal(sha(source), sourceSha);
+});
+
+test('rejects invalid PNGs and requires revision-bound variation-specific approval before upscaling', async () => {
+  await assert.rejects(resizeProductionArtwork(Buffer.from('not a PNG'), 'Infant', false), { code: 'ARTWORK_PNG_INVALID' });
+  const original = sharedSource(png(1250, 21));
+  const approved = { ...pin(original), upscaleApproval: { approvedBy: 'Fixture owner', evidence: 'Reviewed exact low-resolution original', variations: ['Toddler'] } };
+  const { options } = synthetic([original], [approved], sharedHooks, [assignment()], automaticConfig);
+  const { automaticProduction: report } = await discoverProductionArtwork(options);
+  assert.ok(report);
+  assert.deepEqual(report.results.map(result => [result.variation, result.generated?.upscaled ?? null, result.issues]), [
+    ['Adult', null, ['ARTWORK_UPSCALE_APPROVAL_REQUIRED']], ['Youth', null, ['ARTWORK_UPSCALE_APPROVAL_REQUIRED']],
+    ['Toddler', true, []], ['Infant', false, []],
+  ]);
+  assert.equal(report.results[2]?.upscaleApproval?.evidence, approved.upscaleApproval.evidence);
+});
+
+test('requires a pinned source, exact verified sheet SKU and attribution before generation', async () => {
+  const original = sharedSource(png(3400, 15));
+  const cases = [
+    synthetic([original], [], sharedHooks, [assignment()], automaticConfig),
+    synthetic([original], [{ ...pin(original), artworkSku: 'other-sku' }], sharedHooks, [assignment()], automaticConfig),
+    synthetic([original], [{ ...pin(original), version: '8' }], sharedHooks, [assignment()], automaticConfig),
+    synthetic([sharedSource(original.bytes, { properties: { artworkSku: 'other-sku' } })], [pin(original)], sharedHooks, [assignment()], automaticConfig),
+    synthetic([sharedSource(original.bytes, { properties: { artworkRole: 'production' } })], [pin(original)], sharedHooks, [assignment()], automaticConfig),
+    synthetic([sharedSource(Buffer.from('broken PNG'))], [pin(original)], sharedHooks, [assignment()], automaticConfig),
+    synthetic([original], [pin(original)], sharedHooks, [assignment()], { ...automaticConfig, attributions: [] }),
+    synthetic([], [pin(original)], sharedHooks, [assignment()], automaticConfig),
+    synthetic([original], [pin(original)], sharedHooks, [assignment()], automaticConfig),
+  ];
+  cases.at(-1)!.options.sources.clear();
+  for (const { options } of cases) {
+    const report = await discoverProductionArtwork(options);
+    assert.deepEqual(report.automaticProduction?.results, []);
+    assert.deepEqual(report.manifest.assignments, []);
+  }
+});
+
+test('holds unnamed policy, planned-name collisions, and existing finished entries without replacing them', async () => {
+  const original = sharedSource(png(3400, 15));
+  const unapproved = synthetic([original], [pin(original)], sharedHooks, [assignment()], {
+    ...automaticConfig, automaticProduction: { ...automaticProduction, namingApproval: null },
+  });
+  const preview = await discoverProductionArtwork(unapproved.options);
+  assert.equal(preview.automaticProduction?.results.filter(result => result.generated).length, 4);
+  assert.ok(preview.automaticProduction?.results.every(result => !result.uploadPlan && result.issues.includes('ARTWORK_NAMING_APPROVAL_REQUIRED')));
+  assert.equal(preview.manifest.assignments.length, 0);
+
+  const finished = sharedFinished('old-adult', artSku + '-Adult.png', png(3300, 15));
+  const shortcut = sharedFinished('old-shortcut', artSku + '-adult.PNG', png(), { mimeType: 'application/vnd.google-apps.shortcut' });
+  const existing = synthetic([original, finished, shortcut], [pin(original)], sharedHooks, [assignment()], automaticConfig);
+  const collision = await discoverProductionArtwork(existing.options);
+  const held = collision.automaticProduction?.results.find(result => result.variation === 'Adult');
+  assert.deepEqual(held?.existingFileIds, ['old-adult', 'old-shortcut']);
+  assert.ok(held?.issues.includes('ARTWORK_OUTPUT_NAME_DUPLICATE'));
+  assert.equal(held?.uploadPlan, null);
+  assert.equal(held?.generated, null);
+  assert.equal(collision.manifest.assignments.length, 0);
+  assert.equal(existing.requests.some(url => url.pathname.endsWith('/old-shortcut')), false);
+
+  const reviewed = synthetic([original, finished], [pin(original), pin(finished, automaticProduction.destinationFolderId, 'Adult')],
+    sharedHooks, [assignment()], automaticConfig);
+  const reused = await discoverProductionArtwork(reviewed.options);
+  assert.equal(reused.manifest.assignments[0]?.artwork?.preparedSha256, sha(finished.bytes));
+  assert.equal(reused.automaticProduction?.results.find(result => result.variation === 'Adult')?.uploadPlan, null);
+
+  const namedOriginal = sharedSource(original.bytes, { properties: { artworkSku: 'SKU' } });
+  const planned = synthetic([namedOriginal], [{ ...pin(namedOriginal), artworkSku: 'SKU' }], sharedHooks,
+    [assignment('Adult', 9, 'SKU'), assignment('Adult', 10, 'sku')], { ...automaticConfig,
+      attributions: [{ artworkSku: 'SKU', value: attribution, evidence: 'Fixture attribution record' }] });
+  const duplicate = await discoverProductionArtwork(planned.options);
+  assert.equal(duplicate.automaticProduction?.results.length, 4);
+  assert.ok(duplicate.automaticProduction?.results.every(result => !result.generated && result.issues.includes('ARTWORK_OUTPUT_NAME_DUPLICATE')));
+});
+
+test('scopes both folders to the configured shared drive and keeps upload execution disabled', async () => {
+  const original = sharedSource(png(3400, 15));
+  const { options, requests } = synthetic([original], [pin(original)], sharedHooks, [assignment()], automaticConfig);
+  const report = await discoverProductionArtwork(options);
+  const again = await discoverProductionArtwork(options);
+  assert.deepEqual(again, report);
+  assert.equal(report.automaticProduction?.results.filter(result => result.uploadPlan).length, 4);
+  const plan = report.automaticProduction?.results[0]?.uploadPlan;
+  assert.equal(plan?.status, 'UPLOAD_DISABLED');
+  assert.equal(plan?.executionAuthorized, false);
+  assert.equal(plan?.request.path, '/upload/drive/v3/files');
+  assert.deepEqual(plan?.request.metadata.parents, [automaticProduction.destinationFolderId]);
+  assert.equal(plan?.sourceSha256, sha(original.bytes));
+  assert.equal(plan?.request.metadata.appProperties.outputSha256, report.automaticProduction?.results[0]?.generated?.sha256);
+  assert.ok(requests.every(url => url.searchParams.get('supportsAllDrives') === 'true'));
+  assert.ok(requests.filter(url => url.pathname === '/drive/v3/files').every(url =>
+    url.searchParams.get('driveId') === shared.driveId && url.searchParams.get('corpora') === 'drive' &&
+    url.searchParams.get('includeItemsFromAllDrives') === 'true'));
+  assert.equal(requests.filter(url => url.searchParams.get('alt') === 'media').length, 2);
+  assert.equal(requests.some(url => url.pathname.startsWith('/upload')), false);
+  await assert.rejects(destinationArtworkUpload(automaticProduction.sourceFolderId, options.config.automaticProduction!.destination).upload(),
+    { code: 'ARTWORK_UPLOAD_DISABLED' });
+
+  const wrong = synthetic([original], [pin(original)], { onFolder: () => ({ driveId: 'wrong-drive' }) }, [assignment()], automaticConfig);
+  await assert.rejects(discoverProductionArtwork(wrong.options), { code: 'DRIVE_ARTWORK_UNAUTHORIZED_FOLDER' });
+  for (const conflict of [{ destinationFolderId: automaticProduction.sourceFolderId }, { filenameTemplate: '../{ArtworkSKU}-{Variation}.png' },
+    { filenameTemplate: '{ArtworkSKU}.png' }, { filenameTemplate: '{Variation}_{ArtworkSKU}.png' }]) {
+    assert.throws(() => parseArtworkConfig({ ...baseConfig, ...automaticConfig, automaticProduction: { ...automaticProduction, ...conflict } }),
+      { code: 'ARTWORK_CONFIGURATION' });
+  }
 });

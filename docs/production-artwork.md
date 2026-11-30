@@ -1,5 +1,7 @@
 # Phase D Google Drive artwork discovery
 
+For automatic sizing of approved originals, see [Phase E automatic artwork production](production-artwork-automatic.md).
+
 `production-artwork-discover` reads the existing production queue and inspects Google Drive artwork for pending assignments. It skips completed assignments, verified Shopify products and assignments with known SKU dispatch claims. It can inspect artwork for an incomplete queue, while the Phase C handoff requires a complete, current discovery snapshot. The command writes a local review report, content-addressed copies of eligible existing PNGs, and a draft Phase C evidence manifest. `production-artwork-status` reads the latest report locally.
 
 ## Configure access and run

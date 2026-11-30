@@ -1,0 +1,41 @@
+# Phase E automatic artwork production
+
+Phase E extends `production-artwork-discover` with local PNG sizing and a create-only Drive upload plan. The command still uses the Phase D read-only Drive client and can still prepare independently reviewed existing production artwork. No new credential, service, write command, or database migration is needed.
+
+## Configuration
+
+Add the following optional block to the [version 1 artwork configuration](production-artwork.md). Use the verified Source Artwork folder ID, Finished Production Artwork folder ID, and shared-drive ID supplied for this workflow. The IDs below are synthetic. Keep the operational config and its approval references in protected, ignored storage.
+
+```json
+{
+  "automaticProduction": {
+    "sourceFolderId": "fixture-source-folder",
+    "destinationFolderId": "fixture-finished-folder",
+    "sharedDriveId": "fixture-shared-drive",
+    "filenameTemplate": "{ArtworkSKU}-{Variation}.png"
+  }
+}
+```
+
+The shared-drive ID applies to both folder IDs. The worker verifies both folders and inventories direct children with `supportsAllDrives`, `includeItemsFromAllDrives`, and `corpora=drive`. The two IDs must differ. The block adds these folders to the allowlist. The source may also appear in `folders` if its role is `original` and its Drive ID agrees. The destination comes from this block. Keep `folders` for any legacy artwork locations. Use an explicit `slot` on a reviewed finished-folder link.
+
+The template needs one `{ArtworkSKU}`, one `{Variation}`, and a `.png` extension. Use letters, digits, periods, underscores, and hyphens around the placeholders. The worker keeps the exact column K SKU, including leading zeroes and case. SKUs outside the supported filename character set require a naming decision. `Adult`, `Youth`, `Toddler`, and `Infant` are the variation values. The example is a proposed convention pending owner review. Once the owner confirms the exact template against current production practice, set `namingApproval` inside `automaticProduction` with the approved `filenameTemplate`, `approvedBy`, and `evidence`. Until then, the worker can stage previews and record the proposed name. Upload planning and Phase C handoff for those new files stay on hold.
+
+## Source and output checks
+
+Column K of Design Input Master's Master Input tab supplies Artwork SKU. Column H identifies the Product SKU. The exact displayed garment from the verified row maps through `garmentVariations`. Keep independent source approval in `approvedLinks` with the exact SKU, source folder and file IDs, current version or head revision, SHA-256, approver and evidence. Provide a separate `attributions` record that agrees with the Master Input description. Filename and Drive metadata matches help locate candidates. Only a verified, unambiguous link establishes source provenance. The worker compares Drive metadata across download and rechecks the staged source hash before resizing. Completed assignments, existing verified Shopify products and known dispatch claims remain fenced.
+
+Each eligible original is processed once per scan for its missing production variations. The staged static PNGs preserve transparency and aspect ratio to the nearest whole pixel. They carry 300 DPI metadata in both axes. The Adult, Youth, Toddler, and Infant widths are 3300, 2700, 1800, and 1200 px respectively. A variation requiring enlargement is held unless the pin for that exact source revision has an `upscaleApproval` object containing `approvedBy`, `evidence` and a `variations` array with the expressly approved sizes. This records the owner’s decision to accept lower native resolution. Other variations continue independently. Malformed and animated PNGs and files above the bounded processing limits are held for review. The original is retained byte-for-byte.
+
+Each completed `report.json` lists Phase E results under `automaticProduction.results`. Review the source pin, attribution, proposed name, dimensions, DPI, byte count, SHA-256, and any blocking issue. Open the PNG named in `generated.stagedPath` relative to the report directory. The local filename is the verified SHA-256, and `name` is the intended destination filename. Repeating a scan against the same inputs produces the same PNG hashes and operation IDs for the same worker build. Each attempt records separate local evidence and only the latest completed scan can supply Phase C evidence. A partially written or superseded scan cannot authorize a handoff.
+
+The worker holds case-folded and normalized name collisions across queued output names and destination entries, including shortcuts and folders. Existing candidates or pinned production evidence prevent an automatic replacement. A single independently approved existing file can still follow the Phase D route if its evidence verifies. A generated PNG above the existing 1,500,000-byte Mockupify limit stays available for local inspection and is held from the assignment draft. Unsupported garment templates and supplier colors remain subject to Phase C review.
+
+## Supervised one-design pilot
+
+1. Confirm a single current, incomplete Master Input design and exact Product SKU, its column K Artwork SKU and garment, and a complete Phase B discovery snapshot less than 24 hours old. Confirm independent attribution, one approved original file ID and revision, and the original SHA-256. Resolve competing source versions and finished artwork names.
+2. Use a local pilot config with just that design's approved source link and attribution. Set the verified folder and shared-drive IDs, garment map and reviewed filename template. Use read-only credentials and supply the existing Phase C supplier color evidence for the selected Product SKU. Keep the linked queue and a dedicated local evidence directory separate from execution journals and backups.
+3. Run `npm run worker -- production-artwork-discover --config <pilot-config> --evidence <supplier-evidence> --output <evidence-directory>`. Check `report.json`, open the staged variants, and compare the artwork, full design bounds, transparency, dimensions, printed size and checksum. Confirm no destination conflict and no outstanding approval issue for the selected variation.
+4. Run `npm run worker -- production-prepare <product-sku> --evidence <current-phase-c-evidence>`. Review the assigned garment, attribution, selected colors, Drive provenance, generated hash, and plan digest. This produces an `AWAITING_OWNER_REVIEW` packet. The read-only pilot ends there.
+5. For a later live pilot, obtain separate owner authorization for the exact upload and any subsequent export. Use a separately authorized, destination-scoped writer identity with only the necessary create access to Finished Production Artwork, and retain the existing read-only credentials for discovery. Before enabling a writer, implement and test an exclusive destination claim, fresh source and destination rechecks, a durable create identity for retries, and read-back verification of the created file ID and digest. Drive permits duplicate names, so a listing alone cannot reserve one. Reconcile uncertain outcomes before any retry. The Phase E adapter prepares a multipart create request for the shared-drive destination and its execution method is disabled. No credential change or upload is part of the read-only pilot.
+6. Before any separately authorized future Mockupify dispatch, refresh the catalog and journal checks, confirm shop linkage, exact product metadata and publication behavior, and obtain approval for the exact registered operation and digest. Keep the existing dispatch claim and preserve the **4:20 PM inclusive to 9:10 PM exclusive America/Chicago** protected window and required export safety margin. Phase E does not authorize Shopify writes.

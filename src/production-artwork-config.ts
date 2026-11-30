@@ -12,7 +12,7 @@ export interface ArtworkClassificationRule {
   dimensions: { width: number; height: number } | null;
 }
 export type ArtworkFolder = AuthorizedArtworkFolder & {
-  role: 'original' | 'production' | 'mixed';
+  role: 'original' | 'production' | 'mixed' | 'finished';
   variation: ArtworkVariation | null;
   slots: ArtworkSlot[];
   classificationRules: ArtworkClassificationRule[];
@@ -20,13 +20,22 @@ export type ArtworkFolder = AuthorizedArtworkFolder & {
 export type ApprovedArtworkLink = {
   artworkSku: string; folderId: string; fileId: string; slot: ArtworkSlot; version: string | null; revisionId: string | null;
   sha256: string; approvedBy: string; evidence: string; ownerEmail: string | null;
+  upscaleApproval?: Review & { variations: ArtworkVariation[] };
 };
 export type ArtworkAttribution = { artworkSku: string; value: string; evidence: string };
+type Review = { approvedBy: string; evidence: string };
+export interface AutomaticArtworkConfig {
+  sourceFolderId: string;
+  destination: AuthorizedArtworkFolder;
+  filenameTemplate: string;
+  namingApproval: (Review & { filenameTemplate: string }) | null;
+}
 export interface ArtworkConfig {
   folders: ArtworkFolder[];
   garmentVariations: Map<string, ArtworkVariation>;
   approvedLinks: ApprovedArtworkLink[];
   attributions: ArtworkAttribution[];
+  automaticProduction: AutomaticArtworkConfig | null;
 }
 
 function invalid(message: string): never { throw new WorkerError('ARTWORK_CONFIGURATION', message); }
@@ -51,11 +60,42 @@ function records(value: unknown, label: string) {
   return value.map(entry => object(entry, label));
 }
 
+function parseAutomaticProduction(value: unknown): AutomaticArtworkConfig | null {
+  if (value === undefined) return null;
+  const entry = object(value, 'Automatic artwork production');
+  onlyKeys(entry, ['sourceFolderId', 'destinationFolderId', 'sharedDriveId', 'filenameTemplate', 'namingApproval'], 'Automatic artwork production');
+  const sourceFolderId = id(entry.sourceFolderId);
+  const destination = { id: id(entry.destinationFolderId), driveId: id(entry.sharedDriveId) };
+  if (sourceFolderId === destination.id) return invalid('Automatic production requires separate source and finished folders.');
+  const filenameTemplate = requiredText(entry.filenameTemplate, 'Production filename template');
+  if (filenameTemplate.split('{ArtworkSKU}').length !== 2 || filenameTemplate.split('{Variation}').length !== 2 ||
+      !/^[A-Za-z0-9][A-Za-z0-9._-]*\.png$/.test(filenameTemplate.replace('{ArtworkSKU}', 'sku').replace('{Variation}', 'Adult'))) {
+    return invalid('Use one {ArtworkSKU} and one {Variation} in a safe filename ending in .png.');
+  }
+  const approval = entry.namingApproval == null ? null : object(entry.namingApproval, 'Production filename approval');
+  if (approval) {
+    onlyKeys(approval, ['filenameTemplate', 'approvedBy', 'evidence'], 'Production filename approval');
+    if (approval.filenameTemplate !== filenameTemplate) return invalid('The naming approval must identify the exact filename template.');
+  }
+  return { sourceFolderId, destination, filenameTemplate, namingApproval: approval && {
+    filenameTemplate,
+    approvedBy: requiredText(approval.approvedBy, 'Filename convention approver'),
+    evidence: requiredText(approval.evidence, 'Owner approval for this exact filename template'),
+  } };
+}
+
+export function productionArtworkName(config: AutomaticArtworkConfig, sku: string, size: ArtworkVariation): string | null {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(sku)) return null;
+  const name = config.filenameTemplate.replace('{ArtworkSKU}', sku).replace('{Variation}', size);
+  return name.length <= 255 ? name : null;
+}
+
 export function parseArtworkConfig(value: unknown): ArtworkConfig {
   const input = object(value, 'Production artwork configuration');
-  onlyKeys(input, ['schemaVersion', 'folders', 'garmentVariations', 'approvedLinks', 'attributions'], 'Production artwork configuration');
+  onlyKeys(input, ['schemaVersion', 'folders', 'garmentVariations', 'approvedLinks', 'attributions', 'automaticProduction'], 'Production artwork configuration');
   if (input.schemaVersion !== 1) return invalid('Use version 1 of the production artwork configuration.');
-  const folders = records(input.folders, 'authorized artwork folders').map((entry): ArtworkFolder => {
+  const automaticProduction = parseAutomaticProduction(input.automaticProduction);
+  const folders = records(input.folders ?? (automaticProduction ? [] : undefined), 'authorized artwork folders').map((entry): ArtworkFolder => {
     onlyKeys(entry, ['id', 'driveId', 'role', 'variation', 'variations', 'classificationRules'], 'Authorized artwork folder');
     const folder = { id: id(entry.id), driveId: entry.driveId == null ? null : id(entry.driveId) };
     if (entry.role === 'mixed') {
@@ -87,16 +127,27 @@ export function parseArtworkConfig(value: unknown): ArtworkConfig {
     const size = entry.role === 'production' ? variation(entry.variation) : null;
     return { ...folder, role: entry.role, variation: size, slots: [size ?? 'original'], classificationRules: [] };
   });
+  if (automaticProduction) {
+    const { sourceFolderId, destination } = automaticProduction;
+    const source = folders.find(folder => folder.id === sourceFolderId);
+    if (source && (source.role !== 'original' || source.driveId !== destination.driveId)) {
+      return invalid('The automatic source must be original-only and use the configured shared drive.');
+    }
+    if (!source) folders.push({ id: sourceFolderId, driveId: destination.driveId, role: 'original',
+      variation: null, slots: ['original'], classificationRules: [] });
+    folders.push({ ...destination, role: 'finished', variation: null, slots: [...artworkVariations], classificationRules: [] });
+  }
   const authorized = new Set(folders.map(folder => folder.id));
   if (!folders.length || folders.length !== authorized.size) return invalid('Configure at least one authorized folder and list each folder ID once.');
   const garmentVariations = new Map(Object.entries(object(input.garmentVariations, 'Artwork garment variations')).map(([key, value]) =>
     [requiredText(key, 'Exact Master Input garment'), variation(value)]));
   const approvedLinks = records(input.approvedLinks ?? [], 'existing approved artwork links').map((entry): ApprovedArtworkLink => {
-    onlyKeys(entry, ['artworkSku', 'folderId', 'fileId', 'version', 'revisionId', 'sha256', 'approvedBy', 'evidence', 'ownerEmail', 'slot'], 'Approved artwork link');
+    onlyKeys(entry, ['artworkSku', 'folderId', 'fileId', 'version', 'revisionId', 'sha256', 'approvedBy', 'evidence', 'ownerEmail', 'slot',
+      'upscaleApproval'], 'Approved artwork link');
     const folderId = id(entry.folderId);
     const scope = folders.find(folder => folder.id === folderId);
     if (!scope) return invalid('An approved artwork link refers to a folder outside the allowlist.');
-    const approvedSlot = entry.slot === undefined && scope.role !== 'mixed' ? scope.slots[0]! : slot(entry.slot);
+    const approvedSlot = entry.slot === undefined && scope.slots.length === 1 ? scope.slots[0]! : slot(entry.slot);
     if (!scope.slots.includes(approvedSlot)) return invalid('An approved artwork link must name a slot allowed for its folder.');
     const ownerEmail = entry.ownerEmail == null ? null : requiredText(entry.ownerEmail, 'Reviewed Drive file owner email');
     if (scope.driveId === null && !ownerEmail) return invalid('Pin a reviewed owner email for every approved My Drive file.');
@@ -106,15 +157,23 @@ export function parseArtworkConfig(value: unknown): ArtworkConfig {
     if ((!version && !revisionId) || (version && !/^\d+$/.test(version)) || !/^[a-f0-9]{64}$/.test(sha256)) {
       return invalid('Pin every approved artwork link to an exact Drive version or revision and a lowercase SHA-256 checksum.');
     }
+    const review = entry.upscaleApproval === undefined ? null : object(entry.upscaleApproval, 'Owner approval to upscale');
+    if (review) onlyKeys(review, ['approvedBy', 'evidence', 'variations'], 'Owner approval to upscale');
+    const variations = review && Array.isArray(review.variations) ? review.variations.map(variation) : [];
+    if (review && (approvedSlot !== 'original' || !variations.length || new Set(variations).size !== variations.length)) {
+      return invalid('An upscale approval must list distinct variations on the exact approved original.');
+    }
     return { artworkSku: requiredText(entry.artworkSku, 'Artwork SKU'), folderId, fileId: id(entry.fileId), slot: approvedSlot, version, revisionId, sha256,
-      ownerEmail, approvedBy: requiredText(entry.approvedBy, 'Existing source-link approver'), evidence: requiredText(entry.evidence, 'Existing source-link evidence') };
+      ownerEmail, approvedBy: requiredText(entry.approvedBy, 'Existing source-link approver'), evidence: requiredText(entry.evidence, 'Existing source-link evidence'),
+      ...(review ? { upscaleApproval: { variations, approvedBy: requiredText(review.approvedBy, 'Upscale approver'),
+        evidence: requiredText(review.evidence, 'Owner approval for upscaling this source revision') } } : {}) };
   });
   const attributions = records(input.attributions ?? [], 'artwork attributions').map((entry): ArtworkAttribution => {
     onlyKeys(entry, ['artworkSku', 'value', 'evidence'], 'Artwork attribution');
     return { artworkSku: requiredText(entry.artworkSku, 'Artwork SKU'), value: requiredText(entry.value, 'Designer attribution'),
       evidence: requiredText(entry.evidence, 'Attribution evidence') };
   });
-  return { folders, garmentVariations, approvedLinks, attributions };
+  return { folders, garmentVariations, approvedLinks, attributions, automaticProduction };
 }
 
 export function readArtworkConfig(path: string) {
