@@ -36,6 +36,9 @@ const help = `Tees-4 Production Worker
   production-coverage
   production-candidates [--assessment <state>] [--sku <product-sku>] [--duplicates] [--limit <count>]
   production-next
+  production-queue-plan [--details] [--sku <product-sku>] [--artwork-sku <artwork-sku>] [--status <status>]
+    [--blocker <code>] [--limit <count>] [--json] [--config <file>] [--artwork-output <directory>]
+    [--evidence <phase-c-file>] [--review <local-report>] [--header-row <number>] [--garment-header <name>]
   production-prepare <product-sku> [--evidence <file>] [--header-row <number>] [--garment-header <name>]
   production-preparation-status [--evidence <file>] [--sku <product-sku>] [--limit <count>]
   production-artwork-discover [--config <file>] [--evidence <file>] [--output <directory>] [--limit <count>]

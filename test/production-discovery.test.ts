@@ -246,7 +246,7 @@ test('detail drift fails the scan and preserves the prior complete queue and sou
   assert.equal(candidates.results?.[0]?.assessment, 'SCAN_INCOMPLETE');
   assert.equal(candidates.results?.[0]?.source?.digest, complete?.source?.digest);
   const status = await runProductionCommand('production-status', [], {}, env);
-  assert.ok('summary' in status);
+  assert.ok('items' in status);
   assert.deepEqual(status.items, [{ ...complete, exportAssessment: 'SCAN_INCOMPLETE' }]);
   assert.equal((await run())[0]?.lastVerifiedAt, date + 1000);
 });
@@ -297,7 +297,7 @@ test('status and next actions are offline and defer future writes at the Chicago
   await run();
   const before = readFileSync(path);
   const status = await runProductionCommand('production-status', [], {}, env);
-  assert.ok('summary' in status);
+  assert.ok('summary' in status && !('schemaVersion' in status));
   assert.deepEqual(status.summary, { total: 2, awaitingExport: 1, awaitingBinding: 0, awaitingHextom: 0,
     readyForReview: 1, recoveryRequired: 0, completed: 0, blockedOrAmbiguous: 0 });
   const at = async (iso: string) => {

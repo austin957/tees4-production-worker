@@ -34,28 +34,42 @@ type Finding = { state: PreparationState; reason: string };
 const finding = (state: PreparationState, reason: string): Finding => ({ state, reason });
 const blocked = (code: string, message: string): never => { throw new WorkerError(code, message); };
 
-function discoveryIssue(snapshot: Snapshot, now: number) {
+export function discoveryIssue(snapshot: Snapshot, now: number) {
   if (snapshot.scan?.status !== 'complete' || snapshot.coverage?.complete !== true) return 'PREPARATION_SCAN_INCOMPLETE';
   const completed = snapshot.scan.finishedAt;
   if (typeof completed !== 'number' || !Number.isSafeInteger(completed) || now < completed || now - completed >= maxDiscoveryAgeMs) return 'PREPARATION_SCAN_STALE';
   return null;
 }
 
-function nearbyEvidence(item: ProductionItem, registry: ProductionRegistry) {
-  const reference = mockupifyCorrelation(masterInput.spreadsheetId, item.productSku!);
+export function nearbyEvidence(item: ProductionItem, registry: ProductionRegistry) {
+  const reference = item.productSku === null ? null : mockupifyCorrelation(masterInput.spreadsheetId, item.productSku);
   const bindings = registry.bindings.filter(binding => binding.spreadsheetId === masterInput.spreadsheetId &&
     binding.status !== 'rejected' && (binding.productSku === item.productSku || item.source?.rowNumbers.includes(binding.rowNumber)));
   const journals = registry.exports.map(entry => entry.journal).filter(journal =>
-    journal.plan.correlation.correlationId === reference.correlationId ||
+    journal.plan.correlation.correlationId === reference?.correlationId ||
     (journal.plan.correlation.spreadsheetId === masterInput.spreadsheetId && journal.plan.correlation.productSku === item.productSku));
   const ids = new Set([item.shopifyProductId, ...item.observations.map(value => value.productId),
     ...(item.candidates ?? []).map(value => value.productId), ...bindings.map(binding => binding.productId),
     ...journals.flatMap(journal => [journal.shopifyProductGid, ...journal.observedProductGids])]);
+  const dispatches = [...new Map([...item.dispatches, ...registry.dispatches.filter(dispatch => ids.has(dispatch.productId))]
+    .map(dispatch => [dispatch.kind + ':' + dispatch.id, dispatch])).values()];
   return {
-    bindings, journals, claimedSkuWrite: item.dispatches.length > 0 || registry.dispatches.some(dispatch => ids.has(dispatch.productId)),
+    bindings, journals, dispatches,
     savedDraft: registry.preparations?.some(record => record.spreadsheetId === masterInput.spreadsheetId &&
       (record.productSku === item.productSku || item.source?.rowNumbers.includes(record.sourceRow))) ?? false,
   };
+}
+
+export function hasRecordedMockupifyOperation(journals: ReturnType<typeof nearbyEvidence>['journals']) {
+  return journals.some(journal => Object.keys(journal.claims).length || journal.batchId !== null ||
+    journal.designId !== null || journal.exportId !== null || journal.shopifyProductGid !== null ||
+    journal.observedProductGids.length || journal.exportStatus !== 'unobserved');
+}
+
+export function hasNearbyShopifyEvidence(item: ProductionItem, existing: ReturnType<typeof nearbyEvidence>) {
+  return existing.bindings.length > 0 || !!item.bindingId || !!item.shopifyProductId || !!item.potentialDuplicate ||
+    item.observations.length > 0 || !!item.candidates?.length ||
+    item.exportAssessment === 'EXISTING_PRODUCT_VERIFIED' || item.exportAssessment === 'POSSIBLE_EXISTING_PRODUCT';
 }
 
 function fileExists(path: string) {
@@ -74,20 +88,16 @@ function preparationInput(row: SupervisedSourceRow, input: PreparationEvidence, 
   });
 }
 
-function eligibility(item: ProductionItem, snapshot: Snapshot, registry: ProductionRegistry, input: PreparationEvidence | undefined,
+export function preparationEligibility(item: ProductionItem, snapshot: Snapshot, registry: ProductionRegistry, input: PreparationEvidence | undefined,
   approved: ApprovedMappings, now: number, source?: SupervisedSourceRow): Finding {
   const existing = nearbyEvidence(item, registry);
-  if (existing.claimedSkuWrite) return finding('BLOCKED_BY_SHOPIFY_EVIDENCE', 'PREPARATION_EXISTING_SKU_CLAIM');
-  if (existing.journals.some(journal => Object.keys(journal.claims).length || journal.batchId !== null ||
-      journal.designId !== null || journal.exportId !== null || journal.shopifyProductGid !== null ||
-      journal.observedProductGids.length || journal.exportStatus !== 'unobserved')) {
+  if (existing.dispatches.length) return finding('BLOCKED_BY_SHOPIFY_EVIDENCE', 'PREPARATION_EXISTING_SKU_CLAIM');
+  if (hasRecordedMockupifyOperation(existing.journals)) {
     return finding('BLOCKED_BY_MOCKUPIFY_OPERATIONS', 'PREPARATION_EXISTING_MOCKUPIFY_OPERATION');
   }
   const scanIssue = discoveryIssue(snapshot, now);
   if (scanIssue) return finding('BLOCKED_BY_SHOPIFY_EVIDENCE', scanIssue);
-  if (existing.bindings.length || item.bindingId || item.shopifyProductId || item.potentialDuplicate ||
-      item.observations.length || item.candidates?.length ||
-      item.exportAssessment === 'EXISTING_PRODUCT_VERIFIED' || item.exportAssessment === 'POSSIBLE_EXISTING_PRODUCT') {
+  if (hasNearbyShopifyEvidence(item, existing)) {
     return finding('BLOCKED_BY_SHOPIFY_EVIDENCE', 'PREPARATION_SHOPIFY_CONFLICT');
   }
   if (existing.journals.length || existing.savedDraft) return finding('AWAITING_OWNER_REVIEW', 'PREPARATION_EXISTING_REVIEW');
@@ -161,7 +171,7 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
   const item = matching[0]!;
   const registry = evidence.readRegistry();
   const local = evidence.inputs.get(productSku);
-  const readiness = eligibility(item, snapshot, registry, local, evidence.approved, clock());
+  const readiness = preparationEligibility(item, snapshot, registry, local, evidence.approved, clock());
   if (readiness.state !== 'READY_FOR_PREPARATION') {
     return blocked(readiness.reason, `Preparation is blocked for this assignment (${readiness.state}).`);
   }
@@ -285,7 +295,7 @@ export function preparationStatus(snapshot: Snapshot, registry: ProductionRegist
   for (const item of assignments) {
     const rows = item.source ? sources.get(item.source.digest) : undefined;
     const row = rows?.length === 1 ? rows[0] : undefined;
-    const result = eligibility(item, snapshot, registry, inputs.get(item.productSku!), approved, now, row);
+    const result = preparationEligibility(item, snapshot, registry, inputs.get(item.productSku!), approved, now, row);
     counts[result.state] += 1;
     if (limit !== undefined && details.length < limit) details.push({ productSku: item.productSku!, ...result });
   }

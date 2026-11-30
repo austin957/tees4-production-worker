@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { lstatSync } from 'node:fs';
 import { link, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { assertLosslessArtworkPng, inspectArtworkPng, optimizeArtworkPng } from './artwork-png.js';
@@ -9,16 +10,16 @@ import { googleDriveArtwork, maxArtworkBytes } from './google-drive-artwork.js';
 import { mockupifyDesignPngMaxBytes, readApprovedMockupifyConfig } from './mockupify-preparation.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
 import { asWorkerError, WorkerError } from './model.js';
-import { artworkVariations, readArtworkConfig } from './production-artwork-config.js';
+import { artworkVariations, productionArtworkName, readArtworkConfig } from './production-artwork-config.js';
 import { discoverProductionArtwork, reviewProductionArtwork, verifyLocalArtworkSource } from './production-artwork.js';
-import type { ArtworkAssignment } from './production-artwork.js';
+import type { ArtworkAssignment, Candidate } from './production-artwork.js';
 import { productionWidths } from './production-artwork-resize.js';
 import { maxDiscoveryAgeMs } from './production-preparation.js';
 import { readPreparationEvidence } from './production-preparation-input.js';
 import type { ProductionQueue } from './production-queue.js';
 
 type Snapshot = ReturnType<ProductionQueue['snapshot']>;
-type Report = {
+export type ArtworkScanReport = {
   schemaVersion: 1;
   snapshot: string;
   verifiedAt: string;
@@ -26,12 +27,13 @@ type Report = {
   manifestPath: string | null;
   manifestDigest?: string;
   skippedAssignments: number;
+  candidates?: Candidate[];
   assignments: ArtworkAssignment[];
   automaticProduction?: NonNullable<Awaited<ReturnType<typeof discoverProductionArtwork>>['automaticProduction']>;
   error?: string;
 };
 
-function summarize(report: Report, current: boolean, limit?: number) {
+function summarize(report: ArtworkScanReport, current: boolean, limit?: number) {
   const items = report.assignments;
   const has = (item: ArtworkAssignment, ...issues: string[]) => issues.some(issue => item.issues.includes(issue));
   const count = (predicate: (item: ArtworkAssignment) => boolean) => items.filter(predicate).length;
@@ -63,25 +65,33 @@ function summarize(report: Report, current: boolean, limit?: number) {
 
 const emptyStatus = (status: 'no_scan' | 'interrupted') => ({ mode: 'read_only', executionAuthorized: false, status, manifestPath: null });
 
-async function status(root: string, snapshot: Snapshot, now: number, limit?: number) {
+export async function readLatestArtworkReport(root: string, snapshot: Snapshot, now: number) {
   const latest = latestArtworkScan(root);
-  if (!latest) return emptyStatus('no_scan');
-  const path = join(latest, 'report.json');
-  if (!checkArtworkFile(path)) return emptyStatus('interrupted');
+  if (!latest) return { status: 'no_scan' as const };
+  const reportPath = join(latest, 'report.json');
+  if (!checkArtworkFile(reportPath)) return { status: 'interrupted' as const };
   try {
-    const report = JSON.parse(await readFile(path, 'utf8')) as Report;
+    const report = JSON.parse(await readFile(reportPath, 'utf8')) as ArtworkScanReport;
     if (report.schemaVersion !== 1 || !Array.isArray(report.assignments) || !['complete', 'failed'].includes(report.status)) {
       throw new WorkerError('ARTWORK_REPORT_INVALID', 'The saved artwork report is invalid.');
     }
     const age = typeof snapshot.scan?.finishedAt === 'number' ? now - snapshot.scan.finishedAt : Infinity;
-    const current = report.snapshot === artworkSnapshotDigest(snapshot) && age >= 0 && age < maxDiscoveryAgeMs && (report.status === 'failed' ||
-      typeof report.manifestDigest === 'string' && managedArtworkCurrent(join(latest, managedArtworkManifest),
-        report.manifestDigest, report.snapshot));
-    return { ...summarize({ ...report, manifestPath: join(latest, managedArtworkManifest) }, current, limit), reportPath: path };
+    const manifestPath = join(latest, managedArtworkManifest);
+    const current = report.snapshot === artworkSnapshotDigest(snapshot) && age >= 0 && age < maxDiscoveryAgeMs &&
+      (report.status === 'failed' || typeof report.manifestDigest === 'string' &&
+        managedArtworkCurrent(manifestPath, report.manifestDigest, report.snapshot));
+    return { status: current ? report.status : 'stale' as const, report, reportPath, manifestPath };
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return emptyStatus('interrupted');
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { status: 'interrupted' as const };
     throw error;
   }
+}
+
+async function status(root: string, snapshot: Snapshot, now: number, limit?: number) {
+  const saved = await readLatestArtworkReport(root, snapshot, now);
+  if (!saved.report) return emptyStatus(saved.status);
+  return { ...summarize({ ...saved.report, manifestPath: saved.manifestPath }, saved.status !== 'stale', limit),
+    reportPath: saved.reportPath };
 }
 
 async function createScanDirectory(root: string, now: number) {
@@ -106,7 +116,7 @@ async function publishReport(path: string, value: unknown) {
   finally { await unlink(temporary); }
 }
 
-function configuredArtworkOutput(values: Record<string, unknown>, env: NodeJS.ProcessEnv) {
+export function configuredArtworkOutput(values: Record<string, unknown>, env: NodeJS.ProcessEnv) {
   const databases = [env.TEES4_PRODUCTION_QUEUE_DATABASE, env.TEES4_DATABASE ?? '.tees4/worker.sqlite']
     .flatMap(path => path ? [path, ...['-wal', '-shm', '-journal'].map(suffix => path + suffix)] : []);
   const backups: unknown = env.TEES4_PRODUCTION_ARTWORK_BACKUP_DIRECTORIES === undefined ? [] :
@@ -349,7 +359,63 @@ export async function runLocalArtworkOptimization(command: OptimizationCommand, 
       throw new WorkerError('ARTWORK_VISUAL_APPROVAL_EXISTS', 'This derived PNG already has an approval receipt. Use optimization status to verify it.');
     }
   }
-  return { ...report, status: 'derived_visual_approval_current', pngPath, reportPath, receiptPath };
+  return { ...report, status: 'derived_visual_approval_current', pngPath, reportPath, receiptPath,
+    approval, sourceDigest: current.sourceDigest, pinnedOriginal: current.original };
+}
+
+// Explicit report inputs use the same approval verification as the standalone status commands.
+export async function readQueueArtworkReview(path: string, values: Record<string, unknown>, env: NodeJS.ProcessEnv,
+  readSource: Parameters<typeof verifyLocalArtworkSource>[3], clock: () => number, createDrive = googleDriveArtwork) {
+  const reportPath = resolve(path);
+  const directory = dirname(reportPath);
+  const optimized = basename(reportPath) === optimizationReportName;
+  if ((!optimized && basename(reportPath) !== 'local-artwork-review.json') ||
+      !checkArtworkDirectory(directory) || !checkArtworkFile(reportPath, 256_000)) {
+    throw new WorkerError('ARTWORK_REPORT_INVALID', 'Use a regular local artwork review or optimization report.');
+  }
+  const report = object(JSON.parse(await readFile(reportPath, 'utf8')), 'Artwork review report');
+  if (report.mode !== (optimized ? 'local_artwork_optimization' : 'local_artwork_review') || report.executionAuthorized !== false) {
+    throw new WorkerError('ARTWORK_REPORT_INVALID', 'Use the original worker-generated local review report.');
+  }
+  const request = optimized ? report : object(report.request, 'Artwork review assignment');
+  const productSku = requiredText(request.productSku, 'Product SKU');
+  const artworkSku = requiredText(request.artworkSku, 'Artwork SKU');
+  const variation = artworkVariations.find(entry => entry === request.variation);
+  const name = variation && productionArtworkName({ filenameTemplate: '{ArtworkSKU}-{Variation}.png' }, artworkSku, variation);
+  if (!variation || !name) throw new WorkerError('ARTWORK_REPORT_INVALID', 'The review is missing an exact artwork assignment.');
+  const pngPath = join(directory, optimized ? name.replace(/\.png$/u, '.mockupify-lossless.png') : name);
+  const info = lstatSync(pngPath, { throwIfNoEntry: false });
+  const sizeBytes = info?.isFile() ? info.size : null;
+  const receiptPath = join(directory, optimized ? optimizationReceiptName : 'local-artwork-approval.json');
+  const png = object(optimized ? report.derived : report.generated, 'Artwork review PNG');
+
+  let issue: string | null = sizeBytes === null ? 'ARTWORK_REVIEW_FILE_UNAVAILABLE' : 'ARTWORK_VISUAL_APPROVAL_REQUIRED';
+  let checked: { sourceDigest: string; approval: ReturnType<typeof approvalDetails>;
+    original: Awaited<ReturnType<typeof verifyLocalArtworkSource>>['original'] } | null = null;
+  if (sizeBytes !== null && lstatSync(receiptPath, { throwIfNoEntry: false })) {
+    try {
+      if (optimized) {
+        const result = await runLocalArtworkOptimization('production-artwork-optimization-status',
+          { ...values, report: reportPath }, env, readSource, clock, createDrive);
+        if ('approval' in result && result.approval && result.pinnedOriginal && result.sourceDigest &&
+            result.productSku === productSku && result.artworkSku === artworkSku && result.variation === variation &&
+            result.derived.sha256 === png.sha256) {
+          checked = { sourceDigest: result.sourceDigest, approval: result.approval, original: result.pinnedOriginal };
+        }
+      } else {
+        const result = await runLocalArtworkApproval(false, { ...values, report: reportPath }, env, readSource, clock, createDrive);
+        if (result.request.productSku === productSku && result.request.artworkSku === artworkSku && result.request.variation === variation &&
+            result.approval.sha256 === png.sha256) checked = result;
+      }
+      issue = checked ? null : 'ARTWORK_VISUAL_APPROVAL_INVALID';
+    } catch (error) {
+      issue = asWorkerError(error).code;
+    }
+  }
+  const parent = optimized ? object(report.original, 'Approved production PNG') : null;
+  return { productSku, artworkSku, variation, reportPath, pngPath, sizeBytes, optimized, issue, checked,
+    derivedFromSha256: typeof parent?.sha256 === 'string' ? parent.sha256 : null,
+    reportedSha256: typeof png.sha256 === 'string' ? png.sha256 : null };
 }
 
 export async function runArtworkCommand(command: 'production-artwork-discover' | 'production-artwork-status',
@@ -380,7 +446,7 @@ export async function runArtworkCommand(command: 'production-artwork-discover' |
   const fileOptions = { mode: 0o600, flag: 'wx' };
   const staged = new Map<string, string>();
   const snapshotId = artworkSnapshotDigest(snapshot);
-  let report: Report;
+  let report: ArtworkScanReport;
   let candidates: Awaited<ReturnType<typeof discoverProductionArtwork>>['candidates'];
   try {
     const result = await discoverProductionArtwork({

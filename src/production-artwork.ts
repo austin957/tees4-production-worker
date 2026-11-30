@@ -23,7 +23,7 @@ import { masterInput } from './sheets.js';
 type Snapshot = ReturnType<ProductionQueue['snapshot']>;
 type Drive = ReturnType<typeof googleDriveArtwork>;
 
-interface Candidate {
+export interface Candidate {
   artworkSku: string;
   folder: ArtworkFolder;
   file: DriveArtworkFile;

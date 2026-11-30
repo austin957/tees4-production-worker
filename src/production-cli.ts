@@ -2,8 +2,11 @@ import { lstatSync, realpathSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { integer, requiredText, settings } from './config.js';
 import { readMasterInputSupervisedRows } from './google-sheets.js';
-import { WorkerError } from './model.js';
-import { runArtworkCommand, runLocalArtworkApproval, runLocalArtworkOptimization, runLocalArtworkReview } from './production-artwork-cli.js';
+import { asWorkerError, WorkerError } from './model.js';
+import { configuredArtworkOutput, readLatestArtworkReport, readQueueArtworkReview, runArtworkCommand, runLocalArtworkApproval, runLocalArtworkOptimization, runLocalArtworkReview } from './production-artwork-cli.js';
+import { readArtworkConfig } from './production-artwork-config.js';
+import { planProductionQueue } from './production-queue-plan.js';
+import { mockupifyDigest } from './mockupify-writer-model.js';
 import { readApprovedMockupifyConfig } from './mockupify-preparation.js';
 import { mockupifyReadOnly } from './mockupify-readonly.js';
 import { discoverProduction, pendingProductionItems } from './production-discovery.js';
@@ -23,6 +26,10 @@ export const productionCommands = {
   'production-candidates': {
     assessment: { type: 'string' }, sku: { type: 'string' }, limit: { type: 'string' }, duplicates: { type: 'boolean' },
   },
+  'production-queue-plan': { sku: { type: 'string' }, 'artwork-sku': { type: 'string' }, status: { type: 'string' },
+    blocker: { type: 'string' }, limit: { type: 'string' }, details: { type: 'boolean' }, json: { type: 'boolean' },
+    evidence: { type: 'string' }, 'artwork-output': { type: 'string' }, config: { type: 'string' },
+    review: { type: 'string', multiple: true }, 'header-row': { type: 'string' }, 'garment-header': { type: 'string' } },
   'production-next': {},
   'production-prepare': { 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, evidence: { type: 'string' } },
   'production-artwork-discover': { config: { type: 'string' }, evidence: { type: 'string' }, output: { type: 'string' }, limit: { type: 'string' } },
@@ -177,6 +184,47 @@ function readConfiguredSource(values: Record<string, unknown>) {
   return () => readMasterInputSupervisedRows(headerRow, garmentHeader);
 }
 
+async function queuePlan(snapshot: Snapshot, queue: ProductionQueue | undefined, workerPath: string,
+  values: Record<string, unknown>, env: NodeJS.ProcessEnv, clock: () => number) {
+  const diagnostics: { input: string; code: string }[] = [];
+  const read = async <T>(label: string, operation: () => T | Promise<T>) => {
+    try { return await operation(); }
+    catch (error) {
+      diagnostics.push({ input: label, code: asWorkerError(error).code });
+      return null;
+    }
+  };
+  const now = clock();
+  const shopId = snapshot.scan?.shopId;
+  const readRegistry = () => typeof shopId === 'string' ?
+    read('production_registry', () => readProductionRegistry(workerPath, shopId, true)) : null;
+  const registry = await readRegistry();
+  const sources = queue?.readSourceObservations([...snapshot.items.flatMap(item => item.source ? [item.source.digest] : []),
+    ...snapshot.pending.map(source => source.digest)]) ?? new Map();
+  const configPath = values.config ?? env.TEES4_PRODUCTION_ARTWORK_CONFIG;
+  const config = configPath === undefined ? null : await read('artwork_config', () =>
+    readArtworkConfig(requiredText(configPath, 'Artwork configuration path')));
+  const output = values['artwork-output'] ?? env.TEES4_PRODUCTION_ARTWORK_OUTPUT_DIRECTORY;
+  const artworkScan = output === undefined ? null : await read('artwork_scan', () =>
+    readLatestArtworkReport(configuredArtworkOutput({ output }, env), snapshot, now));
+  const evidence = values.evidence ?? env.TEES4_PRODUCTION_PREPARATION_EVIDENCE ??
+    (artworkScan?.status === 'complete' ? artworkScan.manifestPath : undefined);
+  const preparation = await read('phase_c_evidence', () =>
+    readPreparationEvidence(evidence === undefined ? undefined : requiredText(evidence, 'Phase C evidence path')));
+  const reviews = [];
+  for (const path of new Set((values.review ?? []) as string[])) {
+    const review = await read(path, () => readQueueArtworkReview(path, values, env, readConfiguredSource(values), clock));
+    if (review) reviews.push(review);
+  }
+  const result = await planProductionQueue({ snapshot, sources, registry, config, artworkScan,
+    preparation: preparation ?? new Map(), approved: readApprovedMockupifyConfig(), reviews, diagnostics, now }, values);
+  if ((queue && mockupifyDigest(snapshot) !== mockupifyDigest(queue.snapshot())) ||
+      (registry && mockupifyDigest(registry) !== mockupifyDigest(await readRegistry()))) {
+    throw new WorkerError('PRODUCTION_QUEUE_PLAN_CHANGED', 'The queue or production registry changed during assessment. Run the planner again.');
+  }
+  return result;
+}
+
 export async function runProductionCommand(command: string, positionals: string[], values: Record<string, unknown>,
   env = process.env, clock = Date.now) {
   const prepare = command === 'production-prepare';
@@ -208,6 +256,7 @@ export async function runProductionCommand(command: string, positionals: string[
         return await runArtworkCommand(command, values, env, queue, clock);
       }
       const snapshot = queue?.snapshot() ?? { scan: null, items: [], coverage: null, pending: [] };
+      if (command === 'production-queue-plan') return await queuePlan(snapshot, queue, workerPath, values, env, clock);
       if (prepare || command === 'production-preparation-status') {
         const evidencePath = values.evidence === undefined ? env.TEES4_PRODUCTION_PREPARATION_EVIDENCE :
           requiredText(values.evidence, 'Production preparation evidence path');

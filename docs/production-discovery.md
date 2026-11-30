@@ -26,6 +26,25 @@ npm run worker -- production-next
 
 `TEES4_DATABASE` identifies the existing execution database for read-only discovery evidence. All Phase A and B commands require `TEES4_PRODUCTION_QUEUE_DATABASE` to identify a separate queue file. The queue belongs to one Shopify shop and rejects aliases of the execution database and its SQLite sidecars. Only discovery contacts providers. Every command reports `executionAuthorized: false`. Product creation and export are unavailable through these commands. The separately gated supervised pilot commands retain their existing controls.
 
+## Smart Production Queue
+
+`production-queue-plan` assesses the saved queue and current local production registry. By default it prints a JSON summary. Add `--details` for all rows or filter by exact Product SKU, Artwork SKU, planner status, or blocker code. Filters combine with AND. `--limit` caps matching detail rows while the summary still covers the whole queue. `--json` explicitly selects the default JSON output. Save operational results in protected local storage because details include artwork revision and approval evidence.
+
+```powershell
+npm.cmd run --silent worker -- production-queue-plan --json
+npm.cmd run --silent worker -- production-queue-plan --sku 5232723433-202 --config "$artworkConfig" --review "$originalReport"
+npm.cmd run --silent worker -- production-queue-plan --artwork-sku 5232723433 --blocker MOCKUPIFY_ARTWORK_TOO_LARGE
+npm.cmd run --silent worker -- production-queue-plan --status MISSING_ARTWORK --details --limit 25
+```
+
+The planner uses the same queue and worker database paths as discovery and preparation. It can use the exact garment mapping from `--config` or `TEES4_PRODUCTION_ARTWORK_CONFIG`, and the latest saved artwork scan from `--artwork-output` or `TEES4_PRODUCTION_ARTWORK_OUTPUT_DIRECTORY`. It reads Phase C evidence from `--evidence`, then `TEES4_PRODUCTION_PREPARATION_EVIDENCE`, then the current managed artwork manifest. A stale or unavailable scan leaves artwork presence unverified. Missing counts are assignment counts by required Adult, Youth, Toddler, or Infant variation. Product-only observations are included in the full queue total. The `assignments` count identifies queue rows with source or Product SKU evidence.
+
+Pass one `--review` per existing local original or optimization report to include independently reviewed production PNGs. A supplied report with a receipt uses the existing read-only Sheets and Drive approval checks. The result must match the saved assignment and required variation to count as current for this snapshot. Without supplied reviews the planner uses local evidence only. A current artwork scan can establish independently pinned and verified Drive links. A generated preview, matching filename, matching SKU, or Phase C file reference alone supplies no visual approval. The planner distinguishes known missing artwork, existing artwork with outstanding approval, PNGs over the 1,500,000-byte Mockupify ceiling, and approved files that still need an explicit Phase C connection. Separate derivative approvals and digests are preserved. When using a local review to verify a Phase C entry, use its original Drive file ID and pinned revision in the `originalRef` format `drive:<fileId>@revision:<revisionId>`, together with both recorded SHA-256 digests.
+
+The planner reuses discovery’s Shopify, duplicate, and Hextom findings and checks the existing registry for relevant claims. Completed rows remain visible. A result of `READY_FOR_PHASE_C` directs the operator to the existing read-only preflight for fresh live checks and owner review. The planner creates no jobs, artwork, manifests, uploads, bindings, or export claims and makes no queue schema changes.
+
+The versioned JSON includes `summary.byStatus`, `summary.byBlocker`, `summary.missingArtworkByVariation`, scan coverage, and evidence diagnostics. Detailed rows contain `status`, `nextAction`, `blockers`, `ownerApprovals`, and the supporting source, artwork, Shopify, and claim evidence. `matchingAssignments` counts matches before the detail cap. `executionAuthorized` is always false.
+
 ## Shopify catalog coverage
 
 1. Verify the configured Shopify shop GID and domain with the existing authenticated client. Walk the unfiltered product connection in numeric Product GID order. This includes active, draft, archived, and other returned statuses, regardless of tag or creation source.
