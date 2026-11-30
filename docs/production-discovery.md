@@ -45,6 +45,40 @@ The planner reuses discovery’s Shopify, duplicate, and Hextom findings and che
 
 The versioned JSON includes `summary.byStatus`, `summary.byBlocker`, `summary.missingArtworkByVariation`, scan coverage, and evidence diagnostics. Detailed rows contain `status`, `nextAction`, `blockers`, `ownerApprovals`, and the supporting source, artwork, Shopify, and claim evidence. `matchingAssignments` counts matches before the detail cap. `executionAuthorized` is always false.
 
+### Validate the reviewed garment variations on Windows
+
+The [reviewed mapping update](../config/production-artwork-variations.json) adds three Adult garment names and two Youth garment names to the existing `garmentVariations` configuration. Keys match Master Input exactly. `Adult Shirt` retains its `Adult` mapping.
+
+From the repository root in PowerShell, use the existing isolated `TEES4_PRODUCTION_QUEUE_DATABASE`, the existing `TEES4_DATABASE` registry, and the current approved Row 2 `TEES4_PRODUCTION_ARTWORK_CONFIG`. Run this after building the checkout.
+
+```powershell
+$resultJson = node .\scripts\validate-production-artwork-variations.mjs
+if ($LASTEXITCODE -ne 0) { throw "Scratch queue mapping validation failed." }
+$result = ($resultJson -join "`n") | ConvertFrom-Json
+$result | Select-Object scan, verifiedShopifyProducts, updatedConfig
+$result.assignments
+$result.counts | Format-Table status, before, after -AutoSize
+```
+
+The script runs the read-only planner twice against the same scratch queue and writes a create-only configuration copy alongside that queue. It preserves folder settings, attribution, original pins and existing mappings, and requires a review if any existing mapping conflicts. The original configuration and visual approval files stay in place. The output field `updatedConfig` identifies the scratch copy for subsequent planner runs.
+
+For the reported scan 7 baseline with 4,149 verified products and the same local evidence, expect 191 assignments before and after.
+
+| Status | Before | Expected after |
+| --- | ---: | ---: |
+| `GARMENT_MAPPING_REQUIRED` | 130 | 0 |
+| `ARTWORK_DISCOVERY_REQUIRED` | 59 | 189 |
+| `COMPLETED` | 1 | 1 |
+| `MANUAL_REVIEW` | 1 | 1 |
+
+The historical Artwork SKU `9632629052` remains blocked in `MANUAL_REVIEW` with its archived source evidence. Check it explicitly with the copied configuration.
+
+```powershell
+npm.cmd run --silent worker -- production-queue-plan --json --artwork-sku 9632629052 --config $result.updatedConfig
+```
+
+The planner’s existing 24-hour discovery freshness check applies. An expired scan returns its actual baseline statuses and stops validation. Mapping a garment supplies only the required artwork variation. Exact source evidence, visual approvals, Phase C checks and the 1,500,000-byte Mockupify ceiling still apply.
+
 ## Shopify catalog coverage
 
 1. Verify the configured Shopify shop GID and domain with the existing authenticated client. Walk the unfiltered product connection in numeric Product GID order. This includes active, draft, archived, and other returned statuses, regardless of tag or creation source.

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
@@ -14,6 +14,7 @@ import { emptyCoverage, observeCatalog } from '../src/production-catalog.js';
 import { runProductionCommand } from '../src/production-cli.js';
 import { discoverProduction } from '../src/production-discovery.js';
 import { ProductionQueue } from '../src/production-queue.js';
+import type { planProductionQueue } from '../src/production-queue-plan.js';
 import { readProductionRegistry } from '../src/production-registry.js';
 import type { ProductionRegistry } from '../src/production-registry.js';
 import type { ProductBinding } from '../src/product-bindings.js';
@@ -985,4 +986,103 @@ test('operator summary commands stay concise for a 191-assignment queue', async 
     if (args[0] === 'production-status') assert.equal(data.summary.total, 191);
     if (args[0] === 'production-candidates') assert.equal(data.counts.NO_MATCH_IN_COMPLETE_SCAN, 191);
   }
+});
+
+test('validates 130 exact garment mappings against 191 assignments while preserving historical Row 38', async t => {
+  const { dir, path, worker, env, state, run } = fixture(t);
+  state.now = Date.now();
+  const config = join(dir, 'artwork-config.json');
+  const baselineConfig = {
+    schemaVersion: 1,
+    folders: [{ id: 'fixture-folder', driveId: 'fixture-drive', role: 'mixed', variations: ['Adult', 'Youth'] }],
+    garmentVariations: { 'Adult Shirt': 'Adult', 'Fixture Infant': 'Infant' },
+    approvedLinks: [{ artworkSku: '00017', folderId: 'fixture-folder', fileId: 'fixture-pin', slot: 'original',
+      revisionId: 'fixture-revision', sha256: 'ab'.repeat(32), approvedBy: 'Fixture owner', evidence: 'Fixture original review' }],
+    attributions: [{ artworkSku: '00017', value: 'Designed by Fixture', evidence: 'Fixture attribution review' }],
+  };
+  const configBytes = JSON.stringify(baselineConfig);
+  writeFileSync(config, configBytes);
+  new Store(worker).close();
+
+  const newGarments = ['Adult LongSleeve Shirt', 'Adult Sweatshirt', "Women's Shirt", 'Youth Shirt', 'Youth Sweatshirt'];
+  const expectedVariation = ['Adult', 'Adult', 'Adult', 'Youth', 'Youth'];
+  const completed = product(finals, []);
+  const historical = { ...sourceRow(38, '#REF!', 'fixture-historical-artwork'), garment: 'Youth Shirt', completion: '#REF!', title: 'Fixture archived assignment' };
+  state.rows = [{ ...sourceRow(), garment: 'Adult Shirt' }, historical,
+    ...Array.from({ length: 188 }, (_, index) => {
+      const sku = 'fixture-sku-' + index;
+      const rowNumber = index < 34 ? index + 3 : index + 4;
+      return { ...sourceRow(rowNumber, sku, 'fixture-artwork-' + index), title: 'Fixture assignment ' + index,
+        garment: newGarments[Math.floor(index / 26)] ?? 'Adult Shirt' };
+    })];
+  // After Row 38 is deleted, an unrelated assignment shifts into its former position.
+  state.rows.push({ ...sourceRow(192, 'fixture-shifted-sku', 'fixture-shifted-artwork'),
+    title: 'Fixture shifted assignment', garment: 'Adult Shirt' });
+  state.products.set(productId, completed);
+  state.registry.bindings = [binding(completed)];
+  const firstScan = await run();
+  const recorded = firstScan.find(item => item.productSku === '#REF!')!;
+  assert.equal(recorded.state, 'MANUAL_REVIEW');
+  state.rows = state.rows.filter(row => row !== historical).map(row => row.sourceRow > 38 ? { ...row, sourceRow: row.sourceRow - 1 } : row);
+  const historicalBinding = { ...binding(product(finals, [], otherId), 'stale', '#REF!'),
+    artworkSku: historical.artworkSku!, rowNumber: 38 };
+  state.registry.bindings.push(historicalBinding);
+  const latest = await run();
+  assert.equal(latest.length, 191);
+  const retained = latest.find(item => item.productSku === '#REF!')!;
+  assert.equal(retained.state, 'MANUAL_REVIEW');
+  assert.deepEqual(retained.source, { ...recorded.source, kind: 'archived' });
+  assert.ok(state.rows.some(row => row.sourceRow === 38 && row.productSku !== '#REF!'));
+
+  const beforeDb = [readFileSync(path), readFileSync(worker)];
+  const childEnv = { ...process.env, ...env, TEES4_PRODUCTION_ARTWORK_CONFIG: config };
+  delete (childEnv as NodeJS.ProcessEnv).TEES4_PRODUCTION_ARTWORK_OUTPUT_DIRECTORY;
+  delete (childEnv as NodeJS.ProcessEnv).TEES4_PRODUCTION_PREPARATION_EVIDENCE;
+  const validation = spawnSync(process.execPath, ['scripts/validate-production-artwork-variations.mjs'], { encoding: 'utf8', env: childEnv });
+  assert.equal(validation.status, 0, validation.stderr);
+  const result = JSON.parse(validation.stdout) as { updatedConfig: string; assignments: unknown; counts: unknown };
+  assert.deepEqual(result.assignments, { before: 191, after: 191 });
+  assert.deepEqual(result.counts, [
+    { status: 'ARTWORK_DISCOVERY_REQUIRED', before: 59, after: 189 },
+    { status: 'COMPLETED', before: 1, after: 1 },
+    { status: 'GARMENT_MAPPING_REQUIRED', before: 130, after: 0 },
+    { status: 'MANUAL_REVIEW', before: 1, after: 1 },
+  ]);
+  const additions = Object.fromEntries(newGarments.map((garment, index) => [garment, expectedVariation[index]]));
+  assert.deepEqual(JSON.parse(readFileSync(result.updatedConfig, 'utf8')), {
+    ...baselineConfig, garmentVariations: { ...baselineConfig.garmentVariations, ...additions },
+  });
+  const planned = await runProductionCommand('production-queue-plan', [], { details: true, config: result.updatedConfig }, env, () => state.now);
+  assert.ok('schemaVersion' in planned && 'matchingAssignments' in planned);
+  const results: NonNullable<Awaited<ReturnType<typeof planProductionQueue>>['results']> = planned.results ?? [];
+  for (const [index, garment] of newGarments.entries()) {
+    const assignments = results.filter(item => item.garment === garment && item.productSku !== '#REF!');
+    assert.equal(assignments.length, 26);
+    assert.ok(assignments.every(item => item.artwork.variation === expectedVariation[index] &&
+      item.artwork.approvalStatus === 'unverified' && item.status === 'ARTWORK_DISCOVERY_REQUIRED'));
+  }
+  const manual = results.find(item => item.productSku === '#REF!')!;
+  assert.equal(manual.status, 'MANUAL_REVIEW');
+  assert.equal(manual.artworkSku, historical.artworkSku);
+  assert.deepEqual(manual.source, retained.source);
+  assert.deepEqual([readFileSync(path), readFileSync(worker)], beforeDb);
+  assert.equal(readFileSync(config, 'utf8'), configBytes);
+
+  state.rows.find(row => row.productSku === 'fixture-sku-0')!.garment = 'Adult Longsleeve Shirt';
+  await run();
+  const unknown = await runProductionCommand('production-queue-plan', [], { sku: 'fixture-sku-0', config: result.updatedConfig }, env, () => state.now);
+  assert.ok('schemaVersion' in unknown && 'matchingAssignments' in unknown);
+  assert.equal(unknown.results?.[0]?.status, 'GARMENT_MAPPING_REQUIRED');
+  assert.equal(unknown.results?.[0]?.artwork.variation, null);
+
+  const shifted = state.rows.find(row => row.productSku === base)!;
+  shifted.sourceRow = 200;
+  shifted.garment = newGarments[0]!;
+  await run();
+  const shiftedPlan = await runProductionCommand('production-queue-plan', [], { sku: base, config: result.updatedConfig }, env, () => state.now);
+  assert.ok('schemaVersion' in shiftedPlan && 'matchingAssignments' in shiftedPlan);
+  assert.deepEqual(shiftedPlan.results?.[0]?.source?.rowNumbers, [200]);
+  assert.equal(shiftedPlan.results?.[0]?.artwork.variation, 'Adult');
+  assert.equal(shiftedPlan.results?.[0]?.status, 'MANUAL_REVIEW');
+  assert.ok(shiftedPlan.results?.[0]?.blockers.includes('BINDING_SOURCE_CONFLICT'));
 });

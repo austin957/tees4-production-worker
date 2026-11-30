@@ -1,0 +1,9 @@
+{
+  "garmentVariations": {
+    "Adult LongSleeve Shirt": "Adult",
+    "Adult Sweatshirt": "Adult",
+    "Women's Shirt": "Adult",
+    "Youth Shirt": "Youth",
+    "Youth Sweatshirt": "Youth"
+  }
+}
