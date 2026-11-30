@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, linkSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
@@ -98,8 +98,7 @@ test('discovers independent garments across artwork, using exact SKU strings and
   assert.equal(first.filter(item => item.state === 'AWAITING_EXPORT').length, 3);
   assert.deepEqual(first.find(item => item.productSku === '00017-G2')?.source?.rowNumbers, [3]);
   assert.equal(first.filter(item => item.state === 'AWAITING_SOURCE').length, 2);
-  const db = new DatabaseSync(path, { readOnly: true });
-  t.after(() => db.close());
+  using db = new DatabaseSync(path, { readOnly: true });
   assert.equal(db.prepare('SELECT count(*) AS total FROM production_source_evidence').get()?.total, 5);
   assert.equal(db.prepare('SELECT count(*) AS total FROM production_queue').get()?.total, 5);
 });
@@ -120,8 +119,7 @@ test('retains source evidence when rows disappear and recovers it after a failed
   assert.deepEqual(completed.source?.rowNumbers, [2]);
   assert.match(completed.source?.reference ?? '', /^master-input:[a-f0-9]{64}$/);
   assert.equal(items.find(item => item.productSku === sibling)?.state, 'AWAITING_SOURCE');
-  const db = new DatabaseSync(path, { readOnly: true });
-  t.after(() => db.close());
+  using db = new DatabaseSync(path, { readOnly: true });
   const stored = db.prepare('SELECT rows FROM production_source_evidence WHERE digest = ?').get(completed.source!.digest);
   assert.deepEqual(JSON.parse(stored!.rows as string), [sourceRow()]);
 });
@@ -250,8 +248,7 @@ test('reads dispatch journals and binding history from SQLite without changing w
   const record = store.createProductBinding(binding(), 'Fixture operator', product(), date - 1000);
   store.recordProductBindingReview(record.id, { event: 'approved', by: 'Fixture owner', source: 'fixture export', at: date });
   store.close();
-  const db = new DatabaseSync(worker);
-  t.after(() => db.close());
+  using db = new DatabaseSync(worker);
   db.exec(shopifySkuSchema + shopifyRecoverySchema);
   db.prepare('INSERT INTO shopify_sku_plans VALUES (?, ?, ?)').run('initial-plan', record.id, '{}');
   db.prepare('INSERT INTO shopify_sku_approvals VALUES (1, ?, ?)').run('initial-plan', '{}');
@@ -325,8 +322,8 @@ test('interrupted and concurrent scans preserve the last complete snapshot and s
   let plan = await runProductionCommand('production-next', [], {}, env, () => date);
   assert.ok('protectedUntil' in plan);
   assert.match(plan.items[0]!.nextAction, /^Refresh discovery/);
-  const recovered = new ProductionQueue(path);
-  t.after(() => recovered.close());
+  using opened = new DisposableStack();
+  const recovered = opened.adopt(new ProductionQueue(path), queue => queue.close());
   assert.deepEqual(await run(), baseline);
   assert.throws(() => recovered.publish(abandonedRun, [], date, emptyCoverage()), { code: 'PRODUCTION_SCAN_SUPERSEDED' });
   let sheetsReads = 0;
@@ -361,15 +358,26 @@ test('rejects queue aliases, sidecar collisions and foreign database files befor
   const alias = join(dir, 'worker-hard-link.sqlite');
   linkSync(worker, alias);
   const symlink = join(dir, 'worker-symbolic-link.sqlite');
-  symlinkSync(worker, symlink);
   const sidecarAlias = join(dir, 'bad-queue.sqlite');
   linkSync(worker, `${sidecarAlias}-journal`);
   const danglingSidecar = join(dir, 'dangling-queue.sqlite');
-  symlinkSync(join(dir, 'missing.sqlite'), `${danglingSidecar}-journal`);
+  if (process.platform === 'win32') {
+    // Junctions exercise the same lstat guard without Windows file-symlink privileges.
+    const aliasTarget = join(dir, 'alias-target');
+    mkdirSync(aliasTarget);
+    symlinkSync(aliasTarget, symlink, 'junction');
+    const target = join(dir, 'sidecar-target');
+    mkdirSync(target);
+    symlinkSync(target, `${danglingSidecar}-journal`, 'junction');
+    rmSync(target, { recursive: true });
+  } else {
+    symlinkSync(worker, symlink, 'file');
+    symlinkSync(join(dir, 'missing.sqlite'), `${danglingSidecar}-journal`, 'file');
+  }
   const workerBytes = readFileSync(worker);
   for (const path of [worker, alias, symlink, `${worker}-journal`, sidecarAlias, danglingSidecar]) {
     await assert.rejects(runProductionCommand('production-discover', [], {}, { ...env, TEES4_PRODUCTION_QUEUE_DATABASE: path }),
-      { code: 'PRODUCTION_QUEUE_FILE' });
+      { code: 'PRODUCTION_QUEUE_FILE', message: /Use a dedicated queue file/ });
   }
   await assert.rejects(runProductionCommand('production-discover', [], {}, { ...env, TEES4_DATABASE: `${env.TEES4_PRODUCTION_QUEUE_DATABASE}-journal` }),
     { code: 'PRODUCTION_QUEUE_FILE' });
@@ -474,8 +482,7 @@ test('matches archived source rows and exact Artwork SKU clues while retaining r
   assert.equal(archived.state, 'AWAITING_SOURCE');
   assert.ok(archived.candidates?.[0]?.reasons.includes('EXACT_ARTWORK_SKU'));
   assert.deepEqual(await run(), [archived]);
-  const db = new DatabaseSync(path, { readOnly: true });
-  t.after(() => db.close());
+  using db = new DatabaseSync(path, { readOnly: true });
   assert.equal(db.prepare('SELECT count(*) AS n FROM production_queue_history WHERE id = ?').get(original.id)?.n, 1);
   assert.equal(db.prepare('SELECT count(*) AS n FROM production_source_evidence').get()?.n, 1);
 });

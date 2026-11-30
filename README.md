@@ -16,6 +16,20 @@ npm run build
 npm run worker -- help
 ```
 
+### Windows test validation
+
+From PowerShell in the checkout, use Node.js 24 and run:
+
+```powershell
+node --version
+npm.cmd ci
+npm.cmd run typecheck
+npm.cmd test
+npm.cmd run build
+```
+
+Use a local NTFS workspace and temporary directory so the filesystem supports the hard-link and junction fixtures. The suite checks directory links, dangling SQLite sidecar links, traversal, and protected database paths without requiring Developer Mode. A dedicated staged-PNG test also checks a native file symlink. On Windows it reports a skip only if the OS denies fixture creation with `EPERM`. To exercise that case as well, enable Windows Developer Mode or run PowerShell with the symbolic-link privilege and rerun `npm.cmd test`. No live service credentials or production databases are needed.
+
 ## Run a dry-run job
 
 ```sh

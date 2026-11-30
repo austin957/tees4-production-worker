@@ -364,9 +364,25 @@ test('CLI writes a Phase C compatible draft, preserves the queue, and reads conc
     const outside = join(temp, 'outside.png');
     writeFileSync(outside, production.bytes);
     rmSync(stagedFile);
-    symlinkSync(outside, stagedFile, 'file');
+    const outsideDirectory = join(temp, 'outside-artwork');
+    mkdirSync(outsideDirectory);
+    symlinkSync(outsideDirectory, stagedFile, 'junction');
     assert.equal(currentDrivePreparation(latestEvidence, artworkSnapshotDigest(queue.snapshot())), false);
     rmSync(stagedFile);
+    await t.test('rejects a staged PNG symlink even when its target has matching bytes', t => {
+      try {
+        symlinkSync(outside, stagedFile, 'file');
+      } catch (error) {
+        if (process.platform !== 'win32' || (error as NodeJS.ErrnoException).code !== 'EPERM') throw error;
+        t.skip('Windows denied file-symlink creation. Enable Developer Mode or run with the symlink privilege.');
+        return;
+      }
+      try {
+        assert.equal(currentDrivePreparation(latestEvidence, artworkSnapshotDigest(queue.snapshot())), false);
+      } finally {
+        rmSync(stagedFile);
+      }
+    });
     writeFileSync(stagedFile, production.bytes);
     mkdirSync(join(output, `scan-${now + 1}-000000`));
     const interrupted = await runArtworkCommand('production-artwork-status', { output }, {}, queue, () => now);
