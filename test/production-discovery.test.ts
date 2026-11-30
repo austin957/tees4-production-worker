@@ -395,12 +395,19 @@ test('rejects queue aliases, sidecar collisions and foreign database files befor
   for (const path of [`${worker}-journal`, sidecarAlias, danglingSidecar]) assert.equal(existsSync(path), false);
 });
 
-test('discovery uses bounded Shopify cursor pages and complete detail reads beyond the first page', async t => {
-  const { run } = fixture(t);
+test('Shopify throttle exhaustion preserves the completed queue and recovery repeats both catalog passes', async t => {
+  const { run, state, env, path } = fixture(t);
+  const prior = await run();
+  assert.equal(prior[0]?.exportAssessment, 'NO_MATCH_IN_COMPLETE_SCAN');
+  state.now += 1000;
   const first = product(['fixture-one', 'fixture-two']);
   const second = product([base, base], ['adjust'], duplicateId);
   const lists = [first, second];
   const variables: { first: number; after: string | null }[] = [];
+  const graphqlHeaders = { 'X-Shopify-API-Version': '2026-10' };
+  let throttled = true;
+  let denied = 0;
+  let clock = date;
   const fetcher: typeof fetch = async (url, init) => {
     const request = new Request(url, init);
     if (new URL(request.url).pathname.endsWith('/access_token')) {
@@ -417,18 +424,44 @@ test('discovery uses bounded Shopify cursor pages and complete detail reads beyo
       const nodes = firstPage ? [first] : [second];
       data = { products: { nodes, pageInfo: { hasNextPage: firstPage, endCursor: 'second' } } };
     } else {
+      if (throttled && body.variables.id === productId) {
+        denied += 1;
+        return Response.json({ errors: [{ extensions: { code: 'THROTTLED' } }] }, { headers: graphqlHeaders });
+      }
       const current = lists.find(value => value.id === body.variables.id)!;
       data = { product: { ...current, options: current.options.map(option => ({ ...option, optionValues: option.values.map(name => ({ name })) })),
         variants: { nodes: current.variants, pageInfo: { hasNextPage: false } } } };
     }
-    return Response.json({ data }, { headers: { 'X-Shopify-API-Version': '2026-10' } });
+    return Response.json({ data }, { headers: graphqlHeaders });
   };
   const shopify = new ShopifyReadonlyClient({ shopId, domain: 'fixture.myshopify.com', version: '2026-10',
-    clientId: 'fixture-id', clientSecret: 'fixture-secret' }, fetcher);
+    clientId: 'fixture-id', clientSecret: 'fixture-secret' }, fetcher, async delay => { clock += delay; }, () => clock);
+  const pages = [{ first: 100, after: null }, { first: 100, after: 'second' }];
+  await assert.rejects(run({ shopify }), { code: 'SHOPIFY_THROTTLED' });
+  assert.equal(denied, 8);
+  assert.deepEqual(variables, pages);
+  const queue = new ProductionQueue(path, true);
+  try {
+    const failed = queue.snapshot();
+    assert.equal(failed.scan?.status, 'failed');
+    assert.equal(failed.scan?.lastCompleteAt, date);
+    assert.equal(failed.coverage?.complete, false);
+    assert.equal(failed.coverage?.verificationPages, 0);
+    assert.deepEqual(failed.items, prior);
+  } finally {
+    queue.close();
+  }
+  const review = await runProductionCommand('production-candidates', [], { sku: base }, env);
+  assert.ok('counts' in review);
+  assert.equal(review.results?.[0]?.assessment, 'SCAN_INCOMPLETE');
+  assert.equal(review.results?.[0]?.source?.digest, prior[0]?.source?.digest);
+  throttled = false;
+  variables.length = 0;
   const result = await run({ shopify });
   assert.equal(result[0]?.state, 'MANUAL_REVIEW');
+  assert.equal(result[0]?.source?.digest, prior[0]?.source?.digest);
+  assert.equal(result[0]?.potentialDuplicate, true);
   assert.deepEqual(result[0]?.observations.map(row => row.productId), [productId, duplicateId]);
-  const pages = [{ first: 100, after: null }, { first: 100, after: 'second' }];
   assert.deepEqual(variables, [...pages, ...pages]);
 });
 
