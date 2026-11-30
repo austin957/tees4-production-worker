@@ -19,7 +19,19 @@ Add the following optional block to the [version 1 artwork configuration](produc
 
 The shared-drive ID applies to both folder IDs. The worker verifies both folders and inventories direct children with `supportsAllDrives`, `includeItemsFromAllDrives`, and `corpora=drive`. The two IDs must differ. The block adds these folders to the allowlist. The source may also appear in `folders` if its role is `original` and its Drive ID agrees. The destination comes from this block. Keep `folders` for any legacy artwork locations. Use an explicit `slot` on a reviewed finished-folder link.
 
-The template needs one `{ArtworkSKU}`, one `{Variation}`, and a `.png` extension. Use letters, digits, periods, underscores, and hyphens around the placeholders. The worker keeps the exact column K SKU, including leading zeroes and case. SKUs outside the supported filename character set require a naming decision. `Adult`, `Youth`, `Toddler`, and `Infant` are the variation values. The example is a proposed convention pending owner review. Once the owner confirms the exact template against current production practice, set `namingApproval` inside `automaticProduction` with the approved `filenameTemplate`, `approvedBy`, and `evidence`. Until then, the worker can stage previews and record the proposed name. Upload planning and Phase C handoff for those new files stay on hold.
+### Owner-approved filenames
+
+The Tees-4 business owner approved `{ArtworkSKU}-{Variation}.png` for `Adult`, `Youth`, `Toddler`, and `Infant`. The worker uses the exact Artwork SKU from column K of Design Input Master's Master Input tab, preserving leading zeroes and case. For the synthetic SKU `000123`, the Adult filename is `000123-Adult.png`. SKUs outside the supported filename character set require a naming decision.
+
+Record the approval under `automaticProduction.namingApproval` in the protected local configuration.
+
+| Field | Value to record |
+| --- | --- |
+| `filenameTemplate` | `{ArtworkSKU}-{Variation}.png`, exactly matching `automaticProduction.filenameTemplate` |
+| `approvedBy` | The approving business owner's identity as documented in the actual approval record |
+| `evidence` | A reference to the actual owner approval that the operator can retrieve for review |
+
+Capture the owner identity and approval reference from the actual record before completing the local entry. Leave `namingApproval` absent if either is unavailable. In that case local previews remain available, while upload planning and Phase C handoff for generated files stay on hold. Naming approval covers filenames only. Independent source approval, version or revision pinning, SHA-256 verification, and attribution are still required. Phase E keeps Google Drive uploads, Mockupify dispatch, and Shopify writes disabled.
 
 ## Source and output checks
 
@@ -34,7 +46,7 @@ The worker holds case-folded and normalized name collisions across queued output
 ## Supervised one-design pilot
 
 1. Confirm a single current, incomplete Master Input design and exact Product SKU, its column K Artwork SKU and garment, and a complete Phase B discovery snapshot less than 24 hours old. Confirm independent attribution, one approved original file ID and revision, and the original SHA-256. Resolve competing source versions and finished artwork names.
-2. Use a local pilot config with just that design's approved source link and attribution. Set the verified folder and shared-drive IDs, garment map and reviewed filename template. Use read-only credentials and supply the existing Phase C supplier color evidence for the selected Product SKU. Keep the linked queue and a dedicated local evidence directory separate from execution journals and backups.
+2. Use a local pilot config with just that design's approved source link and attribution. Set the verified folder and shared-drive IDs, garment map, owner-approved filename template, and the local naming approval record. Use read-only credentials and supply the existing Phase C supplier color evidence for the selected Product SKU. Keep the linked queue and a dedicated local evidence directory separate from execution journals and backups.
 3. Run `npm run worker -- production-artwork-discover --config <pilot-config> --evidence <supplier-evidence> --output <evidence-directory>`. Check `report.json`, open the staged variants, and compare the artwork, full design bounds, transparency, dimensions, printed size and checksum. Confirm no destination conflict and no outstanding approval issue for the selected variation.
 4. Run `npm run worker -- production-prepare <product-sku> --evidence <current-phase-c-evidence>`. Review the assigned garment, attribution, selected colors, Drive provenance, generated hash, and plan digest. This produces an `AWAITING_OWNER_REVIEW` packet. The read-only pilot ends there.
 5. For a later live pilot, obtain separate owner authorization for the exact upload and any subsequent export. Use a separately authorized, destination-scoped writer identity with only the necessary create access to Finished Production Artwork, and retain the existing read-only credentials for discovery. Before enabling a writer, implement and test an exclusive destination claim, fresh source and destination rechecks, a durable create identity for retries, and read-back verification of the created file ID and digest. Drive permits duplicate names, so a listing alone cannot reserve one. Reconcile uncertain outcomes before any retry. The Phase E adapter prepares a multipart create request for the shared-drive destination and its execution method is disabled. No credential change or upload is part of the read-only pilot.
