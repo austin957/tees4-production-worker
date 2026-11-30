@@ -3,7 +3,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { integer, requiredText, settings } from './config.js';
 import { readMasterInputSupervisedRows } from './google-sheets.js';
 import { WorkerError } from './model.js';
-import { runArtworkCommand, runLocalArtworkReview } from './production-artwork-cli.js';
+import { runArtworkCommand, runLocalArtworkApproval, runLocalArtworkReview } from './production-artwork-cli.js';
 import { readApprovedMockupifyConfig } from './mockupify-preparation.js';
 import { mockupifyReadOnly } from './mockupify-readonly.js';
 import { discoverProduction, pendingProductionItems } from './production-discovery.js';
@@ -31,7 +31,12 @@ export const productionCommands = {
     'product-sku': { type: 'string' }, 'artwork-sku': { type: 'string' }, 'file-id': { type: 'string' },
     'source-name': { type: 'string' }, attribution: { type: 'string' }, variation: { type: 'string' },
     'header-row': { type: 'string' }, 'garment-header': { type: 'string' } },
-  'production-preparation-status': { evidence: { type: 'string' }, limit: { type: 'string' } },
+  'production-artwork-approve': { report: { type: 'string' }, config: { type: 'string' },
+    'approved-by': { type: 'string' }, 'approved-on': { type: 'string' }, 'worker-commit': { type: 'string' }, sha256: { type: 'string' },
+    'header-row': { type: 'string' }, 'garment-header': { type: 'string' } },
+  'production-artwork-approval-status': { report: { type: 'string' }, config: { type: 'string' },
+    'header-row': { type: 'string' }, 'garment-header': { type: 'string' } },
+  'production-preparation-status': { evidence: { type: 'string' }, limit: { type: 'string' }, sku: { type: 'string' } },
 } as const;
 
 type Snapshot = ReturnType<ProductionQueue['snapshot']>;
@@ -174,6 +179,9 @@ export async function runProductionCommand(command: string, positionals: string[
   if (command === 'production-artwork-review') {
     return runLocalArtworkReview(values, env, readConfiguredSource(values), clock);
   }
+  if (command === 'production-artwork-approve' || command === 'production-artwork-approval-status') {
+    return runLocalArtworkApproval(command === 'production-artwork-approve', values, env, readConfiguredSource(values), clock);
+  }
   const discover = command === 'production-discover';
   if (env.TEES4_PRODUCTION_QUEUE_DATABASE === undefined) {
     throw new WorkerError('PRODUCTION_QUEUE_PATH_REQUIRED', 'Set TEES4_PRODUCTION_QUEUE_DATABASE to a dedicated production queue SQLite file.');
@@ -209,7 +217,8 @@ export async function runProductionCommand(command: string, positionals: string[
           { bindings: [], exports: [], dispatches: [] };
         const sources = queue?.readSourceObservations(snapshot.items.flatMap(item => item.source?.kind === 'live' ?
           [item.source.digest] : [])) ?? new Map();
-        return preparationStatus(snapshot, registry, inputs, approved, clock(), sources, preparationDetailLimit(values.limit));
+        const sku = values.sku === undefined ? undefined : requiredText(values.sku, 'Exact Product SKU');
+        return preparationStatus(snapshot, registry, inputs, approved, clock(), sources, preparationDetailLimit(values.limit), sku);
       }
       if (command === 'production-coverage') {
         return { mode: 'read_only', executionAuthorized: false, scan: snapshot.scan, coverage: snapshot.coverage,

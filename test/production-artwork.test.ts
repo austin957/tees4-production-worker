@@ -15,7 +15,7 @@ import type { DriveRead } from '../src/google-drive-artwork.js';
 import { destinationArtworkUpload } from '../src/google-drive-artwork-upload.js';
 import { mockupifyDigest } from '../src/mockupify-writer-model.js';
 import type { SupervisedSourceRow } from '../src/mockupify-writer-model.js';
-import { runArtworkCommand, runLocalArtworkReview } from '../src/production-artwork-cli.js';
+import { runArtworkCommand, runLocalArtworkApproval, runLocalArtworkReview } from '../src/production-artwork-cli.js';
 import { runProductionCommand } from '../src/production-cli.js';
 import { artworkVariations, parseArtworkConfig } from '../src/production-artwork-config.js';
 import { discoverProductionArtwork } from '../src/production-artwork.js';
@@ -637,6 +637,41 @@ test('holds the local file on conflicting or changing live row and Drive evidenc
     await assert.rejects(runLocalArtworkReview(values, {}, async () => [row], () => now, createDrive), { code });
   }
   assert.equal(existsSync(output), false);
+});
+
+test('records a create-only visual approval and revalidates the exact PNG, report, original and assignment', async t => {
+  const { original, values, row, createDrive } = localArtworkFixture(t, png(3400, 15));
+  const readSource = async () => [row];
+  const review = await runLocalArtworkReview(values, {}, readSource, () => now, createDrive);
+  const args = { report: review.reportPath, config: values.config, 'approved-by': 'Fixture owner', 'approved-on': '2026-01-02',
+    'worker-commit': 'ab'.repeat(20), sha256: review.generated.sha256 };
+  const run = (record = false, options = args, read = readSource) => runLocalArtworkApproval(record, options, {}, read, () => now, createDrive);
+  await assert.rejects(run(true, { ...args, sha256: '0'.repeat(64) }), { code: 'ARTWORK_VISUAL_APPROVAL_INVALID' });
+  const receipt = await run(true);
+  assert.equal(receipt.scope, 'visual_review_only');
+  assert.equal(receipt.executionAuthorized, false);
+  assert.equal(receipt.approval.workerCommit, args['worker-commit']);
+  assert.equal(receipt.original.revisionId, original.raw.headRevisionId);
+  assert.equal(receipt.reportSha256, sha(readFileSync(review.reportPath)));
+  const receiptBytes = readFileSync(receipt.receiptPath);
+  await assert.rejects(run(true), { code: 'ARTWORK_VISUAL_APPROVAL_EXISTS' });
+  assert.deepEqual(await run(), receipt);
+  assert.deepEqual(readFileSync(receipt.receiptPath), receiptBytes);
+
+  const pngBytes = readFileSync(review.pngPath);
+  writeFileSync(review.pngPath, Buffer.concat([pngBytes, Buffer.from([0])]));
+  await assert.rejects(run(), { code: 'ARTWORK_VISUAL_APPROVAL_INVALID' });
+  writeFileSync(review.pngPath, pngBytes);
+  const reportBytes = readFileSync(review.reportPath);
+  writeFileSync(review.reportPath, Buffer.concat([reportBytes, Buffer.from('\n')]));
+  await assert.rejects(run(), { code: 'ARTWORK_VISUAL_APPROVAL_INVALID' });
+  writeFileSync(review.reportPath, reportBytes);
+  await assert.rejects(run(false, args, async () => [{ ...row, rawColors: 'changed' }]), { code: 'ARTWORK_VISUAL_APPROVAL_INVALID' });
+  const revision = original.raw.headRevisionId;
+  original.raw.headRevisionId = 'changed';
+  await assert.rejects(run(), { code: 'ARTWORK_APPROVED_REVISION_MISMATCH' });
+  original.raw.headRevisionId = revision;
+  assert.deepEqual(await run(), receipt);
 });
 
 test('reviews a pinned mixed-folder original whose Drive filename differs from the live artwork name', async t => {

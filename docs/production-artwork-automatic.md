@@ -59,6 +59,19 @@ Pass an unused local directory as `--output`. It will contain one PNG named `{Ar
 
 This command works while Phase B is incomplete and uses only live Sheets and read-only Drive source access. Its report is for local review. Phase C preparation and other duplicate-sensitive operations still require their existing catalog and journal checks.
 
+## Record the owner's visual approval
+
+After the business owner reviews the exact PNG, run `production-artwork-approve` with the path to `local-artwork-review.json`, the owner's actual name and approval date, the SHA-256 of the PNG the owner reviewed, and the full Git commit used to generate it. The original review report does not attest to the Git checkout. Establish the generating commit from the operator's run record before passing it as `--worker-commit`. Keep the directory under local access controls, together with the approval record.
+
+```powershell
+npm.cmd run worker -- production-artwork-approve --report "$report" --approved-by "$owner" --approved-on 2026-11-30 --worker-commit "$generatingCommit" --sha256 "$reviewedHash"
+npm.cmd run worker -- production-artwork-approval-status --report "$report"
+```
+
+Use the reviewed artwork config for both commands via `--config` or `TEES4_PRODUCTION_ARTWORK_CONFIG`. The first command creates `local-artwork-approval.json` alongside the reviewed report and PNG. It refuses to replace an existing receipt. Both commands verify the current live Master Input row and approved Drive original, hash the reviewed report and PNG, and check output dimensions and DPI. A changed report, PNG, source identity, or assignment fails verification and requires a new review. A valid receipt records visual review only. It supplies no Phase C manifest, destination authorization, upload permission, or dispatch approval.
+
+For read-only readiness on the Windows queue, run `production-coverage`, `production-candidates --sku <product-sku>`, and `production-preparation-status --sku <product-sku>`. Use the existing Phase C evidence and mapping configuration for preparation status. A failed or stale scan continues to block preparation. Resolve product candidates and existing journal claims, verify the exact supplier template and color mappings, and review the independently approved artwork destination and evidence before any further handoff.
+
 ## Supervised one-design pilot
 
 1. Confirm a single current, incomplete Master Input design and exact Product SKU, its column K Artwork SKU and garment, and a complete Phase B discovery snapshot less than 24 hours old. Confirm independent attribution, one approved original file ID and revision, and the original SHA-256. Resolve competing source versions and finished artwork names.

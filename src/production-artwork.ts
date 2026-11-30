@@ -185,7 +185,7 @@ export type LocalArtworkRequest = {
   attribution: string; variation: ArtworkVariation;
 };
 
-export async function reviewProductionArtwork(request: LocalArtworkRequest, config: ArtworkConfig, drive: Drive,
+export async function verifyLocalArtworkSource(request: LocalArtworkRequest, config: ArtworkConfig, drive: Drive,
   readSource: () => Promise<SupervisedSourceRow[]>, clock: () => number) {
   const { rowNumber, productSku, artworkSku, fileId, sourceName, attribution, variation } = request;
   const verifyRow = (rows: SupervisedSourceRow[]) => {
@@ -275,13 +275,22 @@ export async function reviewProductionArtwork(request: LocalArtworkRequest, conf
   if (classifyArtwork(folder, file, pin, candidate.dimensions).slot !== 'original') {
     throw new WorkerError('ARTWORK_VARIATION_CONFLICT', 'The approved original slot conflicts with artwork classification evidence.');
   }
-  const allowUpscale = pin.upscaleApproval?.variations.includes(variation) === true;
-  const { bytes, ...generated } = await resizeProductionArtwork(original, variation, allowUpscale);
-  if (verifyRow(await readSource()).sourceDigest !== sourceDigest) {
-    throw new WorkerError('PRODUCTION_SOURCE_CHANGED', 'Master Input changed during local artwork review.');
-  }
-  return { bytes, name, sourceDigest, original: { ...driveAssetEvidence(candidate), name: file.name, dimensions: candidate.dimensions },
-    attribution: attributions[0], generated, upscaleApproval: generated.upscaled ? pin.upscaleApproval : null };
+  return { originalBytes: original, name, sourceDigest,
+    original: { ...driveAssetEvidence(candidate), name: file.name, dimensions: candidate.dimensions },
+    attribution: attributions[0], upscaleApproval: pin.upscaleApproval?.variations.includes(variation) ? pin.upscaleApproval : null,
+    async assertCurrentSource() {
+      if (verifyRow(await readSource()).sourceDigest !== sourceDigest) {
+        throw new WorkerError('PRODUCTION_SOURCE_CHANGED', 'Master Input changed during local artwork review.');
+      }
+    },
+  };
+}
+
+export async function reviewProductionArtwork(...args: Parameters<typeof verifyLocalArtworkSource>) {
+  const { originalBytes, assertCurrentSource, upscaleApproval, ...evidence } = await verifyLocalArtworkSource(...args);
+  const { bytes, ...generated } = await resizeProductionArtwork(originalBytes, args[0].variation, !!upscaleApproval);
+  await assertCurrentSource();
+  return { bytes, ...evidence, generated, upscaleApproval: generated.upscaled ? upscaleApproval : null };
 }
 
 const revisionIssues = new Set([

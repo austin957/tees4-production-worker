@@ -1,16 +1,18 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { link, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
+import { inspectArtworkPng } from './artwork-png.js';
 import { artworkOutputRoot, artworkSnapshotDigest, checkArtworkDirectory, checkArtworkFile, latestArtworkScan,
   managedArtworkCurrent, managedArtworkManifest } from './artwork-evidence-storage.js';
-import { integer, requiredText } from './config.js';
+import { integer, object, requiredText } from './config.js';
 import { googleDriveArtwork, maxArtworkBytes } from './google-drive-artwork.js';
 import { readApprovedMockupifyConfig } from './mockupify-preparation.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
 import { asWorkerError, WorkerError } from './model.js';
 import { artworkVariations, readArtworkConfig } from './production-artwork-config.js';
-import { discoverProductionArtwork, reviewProductionArtwork } from './production-artwork.js';
+import { discoverProductionArtwork, reviewProductionArtwork, verifyLocalArtworkSource } from './production-artwork.js';
 import type { ArtworkAssignment } from './production-artwork.js';
+import { productionWidths } from './production-artwork-resize.js';
 import { maxDiscoveryAgeMs } from './production-preparation.js';
 import { readPreparationEvidence } from './production-preparation-input.js';
 import type { ProductionQueue } from './production-queue.js';
@@ -97,11 +99,11 @@ async function createScanDirectory(root: string, now: number) {
 }
 
 async function publishReport(path: string, value: unknown) {
-  const temporary = path + '.tmp';
-  await writeFile(temporary, JSON.stringify(value, null, 2), { flag: 'wx', mode: 0o600 });
+  const temporary = path + '.' + randomUUID() + '.tmp';
+  await writeFile(temporary, JSON.stringify(value, null, 2), { flag: 'wx', mode: 0o600, flush: true });
   // Link atomically without replacing an existing report.
-  await link(temporary, path);
-  await unlink(temporary);
+  try { await link(temporary, path); }
+  finally { await unlink(temporary); }
 }
 
 function configuredArtworkOutput(values: Record<string, unknown>, env: NodeJS.ProcessEnv) {
@@ -116,19 +118,27 @@ function configuredArtworkOutput(values: Record<string, unknown>, env: NodeJS.Pr
     'TEES4_PRODUCTION_ARTWORK_OUTPUT_DIRECTORY or --output'), [...databases, ...backups]);
 }
 
-export async function runLocalArtworkReview(values: Record<string, unknown>, env: NodeJS.ProcessEnv,
-  readSource: Parameters<typeof reviewProductionArtwork>[3], clock: () => number, createDrive = googleDriveArtwork) {
-  const variation = artworkVariations.find(entry => entry === values.variation);
+function localArtworkRequest(request: Record<string, unknown>) {
+  const variation = artworkVariations.find(entry => entry === request.variation);
   if (!variation) throw new WorkerError('CLI_USAGE', 'Supply an exact Adult, Youth, Toddler or Infant variation.');
-  const request = {
-    rowNumber: integer(typeof values.row === 'string' && /^\d+$/.test(values.row) ? Number(values.row) : NaN, 'Master Input row', 2, 1_000_000),
-    productSku: requiredText(values['product-sku'], 'Exact Product SKU'),
-    artworkSku: requiredText(values['artwork-sku'], 'Exact Artwork SKU'),
-    fileId: requiredText(values['file-id'], 'Exact approved Drive file ID'),
-    sourceName: requiredText(values['source-name'], 'Exact approved Drive filename'),
-    attribution: requiredText(values.attribution, 'Exact designer attribution'),
+  return {
+    rowNumber: integer(request.rowNumber, 'Master Input row', 2, 1_000_000),
+    productSku: requiredText(request.productSku, 'Exact Product SKU'),
+    artworkSku: requiredText(request.artworkSku, 'Exact Artwork SKU'),
+    fileId: requiredText(request.fileId, 'Exact approved Drive file ID'),
+    sourceName: requiredText(request.sourceName, 'Exact approved Drive filename'),
+    attribution: requiredText(request.attribution, 'Exact designer attribution'),
     variation,
   };
+}
+
+export async function runLocalArtworkReview(values: Record<string, unknown>, env: NodeJS.ProcessEnv,
+  readSource: Parameters<typeof reviewProductionArtwork>[3], clock: () => number, createDrive = googleDriveArtwork) {
+  const request = localArtworkRequest({
+    rowNumber: typeof values.row === 'string' && /^\d+$/.test(values.row) ? Number(values.row) : NaN,
+    productSku: values['product-sku'], artworkSku: values['artwork-sku'], fileId: values['file-id'],
+    sourceName: values['source-name'], attribution: values.attribution, variation: values.variation,
+  });
   const output = configuredArtworkOutput({ output: requiredText(values.output, 'New local review directory') }, env);
   if (checkArtworkDirectory(output) !== null) {
     throw new WorkerError('ARTWORK_LOCAL_OUTPUT_EXISTS', 'Use a new directory for each local artwork review.');
@@ -165,6 +175,94 @@ export async function runLocalArtworkReview(values: Record<string, unknown>, env
   assertLocation();
   await publishReport(reportPath, report);
   return report;
+}
+
+const hash = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+
+function approvalDetails(value: Record<string, unknown>) {
+  const approvedBy = requiredText(value.approvedBy, 'Business owner who visually approved this PNG');
+  const approvedOn = requiredText(value.approvedOn, 'Owner approval date');
+  const workerCommit = requiredText(value.workerCommit, 'Commit used to generate the approved PNG');
+  const sha256 = requiredText(value.sha256, 'Owner-reviewed PNG SHA-256');
+  const date = new Date(approvedOn + 'T00:00:00Z');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(approvedOn) || !Number.isFinite(date.getTime()) ||
+      date.toISOString().slice(0, 10) !== approvedOn || !/^[a-f0-9]{40}$/.test(workerCommit) || !/^[a-f0-9]{64}$/.test(sha256)) {
+    throw new WorkerError('ARTWORK_APPROVAL_INPUT', 'Supply a valid approval date, full worker commit and exact lowercase PNG SHA-256.');
+  }
+  return { approvedBy, approvedOn, workerCommit, sha256 };
+}
+
+export async function runLocalArtworkApproval(record: boolean, values: Record<string, unknown>, env: NodeJS.ProcessEnv,
+  readSource: Parameters<typeof verifyLocalArtworkSource>[3], clock: () => number, createDrive = googleDriveArtwork) {
+  const reportPath = resolve(requiredText(values.report, 'Path to local-artwork-review.json'));
+  const directory = dirname(reportPath);
+  const identity = checkArtworkDirectory(directory);
+  const receiptPath = join(directory, 'local-artwork-approval.json');
+  const invalid = (message: string): never => { throw new WorkerError('ARTWORK_VISUAL_APPROVAL_INVALID', message); };
+  const readReviewFile = async (path: string, maxBytes: number) => {
+    if (!identity || checkArtworkDirectory(directory) !== identity || !checkArtworkFile(path, maxBytes)) {
+      return invalid('Use intact regular files in the original local artwork review directory.');
+    }
+    return readFile(path);
+  };
+  const readJsonFile = async (path: string) => {
+    const bytes = await readReviewFile(path, 256_000);
+    try { return { value: object(JSON.parse(bytes.toString('utf8')), 'Local artwork evidence'), digest: hash(bytes) }; }
+    catch { return invalid('The local artwork evidence file is malformed.'); }
+  };
+  if (basename(reportPath) !== 'local-artwork-review.json') return invalid('Supply the exact local artwork review report.');
+  const { value: report, digest: reportSha256 } = await readJsonFile(reportPath);
+  const savedFile = record ? null : await readJsonFile(receiptPath);
+  const saved = savedFile?.value;
+  const approval = approvalDetails(saved ? object(saved.approval, 'Visual approval') : {
+    approvedBy: values['approved-by'], approvedOn: values['approved-on'], workerCommit: values['worker-commit'], sha256: values.sha256,
+  });
+  const generated = object(report.generated, 'Generated artwork evidence');
+  const reportedOriginal = object(report.original, 'Reviewed original evidence');
+  const reportedAttribution = object(report.attribution, 'Reviewed attribution evidence');
+  if (report.mode !== 'local_artwork_review' || report.executionAuthorized !== false || generated.sha256 !== approval.sha256) {
+    return invalid('The report must describe the exact PNG the owner visually approved.');
+  }
+  if (saved && saved.reportSha256 !== reportSha256) return invalid('The reviewed report changed after approval.');
+  const request = localArtworkRequest(object(report.request, 'Local artwork request'));
+  const config = readArtworkConfig(requiredText(values.config ?? env.TEES4_PRODUCTION_ARTWORK_CONFIG,
+    'TEES4_PRODUCTION_ARTWORK_CONFIG or --config'));
+  const checked = await verifyLocalArtworkSource(request, config, createDrive(config.folders), readSource, clock);
+  const { sourceDigest, original, attribution } = checked;
+  const pngPath = join(directory, checked.name);
+  const width = productionWidths[request.variation];
+  const dimensions = original.dimensions!;
+  const upscaled = width > dimensions.width;
+  const height = Math.max(1, Math.round(dimensions.height * width / dimensions.width));
+  if (report.sourceDigest !== sourceDigest || mockupifyDigest(reportedOriginal) !== mockupifyDigest(original) ||
+      mockupifyDigest(reportedAttribution) !== mockupifyDigest(attribution) || report.upscaleApproval === undefined ||
+      mockupifyDigest(report.upscaleApproval) !== mockupifyDigest(upscaled ? checked.upscaleApproval : null) ||
+      (upscaled && !checked.upscaleApproval) || generated.width !== width || generated.height !== height ||
+      generated.dpi !== 300 || generated.upscaled !== upscaled) {
+    return invalid('The report differs from the current Master Input or approved Drive source evidence.');
+  }
+  const receipt = { schemaVersion: 1, scope: 'visual_review_only', executionAuthorized: false,
+    recordedAt: saved ? requiredText(saved.recordedAt, 'Receipt timestamp') : new Date(clock()).toISOString(),
+    approval, reportSha256, request, sourceDigest, original, output: { name: checked.name, width, height, dpi: 300 } };
+  if (saved && mockupifyDigest(saved) !== mockupifyDigest(receipt)) return invalid('The saved receipt differs from the verified evidence.');
+  await checked.assertCurrentSource();
+  // The maximum generated image is 32 million pixels, including RGBA and 16-bit inputs.
+  const png = await readReviewFile(pngPath, 260_000_000);
+  if (hash(png) !== approval.sha256 || hash(await readReviewFile(reportPath, 256_000)) !== reportSha256) {
+    return invalid('The PNG or local review report changed.');
+  }
+  if (savedFile && hash(await readReviewFile(receiptPath, 256_000)) !== savedFile.digest) return invalid('The approval receipt changed.');
+  const observed = inspectArtworkPng(png, { staticOnly: true, expectedDpi: 300 });
+  if (observed.width !== width || observed.height !== height) return invalid('The approved PNG dimensions differ from the review.');
+  if (record) {
+    if (checkArtworkDirectory(directory) !== identity) return invalid('The local artwork review directory changed.');
+    try { await publishReport(receiptPath, receipt); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      throw new WorkerError('ARTWORK_VISUAL_APPROVAL_EXISTS', 'This review already has an approval receipt. Use approval status to verify it.');
+    }
+  }
+  return { ...receipt, status: 'visual_approval_current', receiptPath };
 }
 
 export async function runArtworkCommand(command: 'production-artwork-discover' | 'production-artwork-status',

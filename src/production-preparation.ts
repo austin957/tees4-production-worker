@@ -273,12 +273,13 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
 }
 
 export function preparationStatus(snapshot: Snapshot, registry: ProductionRegistry, inputs: Map<string, PreparationEvidence>,
-  approved: ApprovedMappings, now: number, sources: Map<string, SupervisedSourceRow[]>, detailLimit?: number) {
+  approved: ApprovedMappings, now: number, sources: Map<string, SupervisedSourceRow[]>, detailLimit?: number, sku?: string) {
   const published = new Map(snapshot.items.map(item => [item.id, item]));
   for (const item of pendingProductionItems(snapshot.pending)) {
     if (!published.has(item.id)) published.set(item.id, item);
   }
-  const assignments = [...published.values()].filter(item => item.productSku !== null);
+  const assignments = [...published.values()].filter(item => item.productSku !== null && (sku === undefined || item.productSku === sku));
+  const limit = detailLimit ?? (sku === undefined ? undefined : 50);
   const counts = Object.fromEntries(preparationStates.map(state => [state, 0])) as Record<PreparationState, number>;
   const details: { productSku: string; state: PreparationState; reason: string }[] = [];
   for (const item of assignments) {
@@ -286,10 +287,10 @@ export function preparationStatus(snapshot: Snapshot, registry: ProductionRegist
     const row = rows?.length === 1 ? rows[0] : undefined;
     const result = eligibility(item, snapshot, registry, inputs.get(item.productSku!), approved, now, row);
     counts[result.state] += 1;
-    if (detailLimit !== undefined && details.length < detailLimit) details.push({ productSku: item.productSku!, ...result });
+    if (limit !== undefined && details.length < limit) details.push({ productSku: item.productSku!, ...result });
   }
   return { mode: 'read_only', executionAuthorized: false, scope: 'local_preflight', scan: snapshot.scan, total: assignments.length, discoveryIssue: discoveryIssue(snapshot, now), preparationCounts: counts,
-    ...(detailLimit === undefined ? {} : { details, truncated: assignments.length > detailLimit }) };
+    ...(limit === undefined ? {} : { details, truncated: assignments.length > limit }) };
 }
 
 export function preparationDetailLimit(value: unknown) {

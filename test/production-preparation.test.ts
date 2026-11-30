@@ -343,6 +343,10 @@ test('counts newly captured assignments blocked by an incomplete first scan and 
   assert.ok('preparationCounts' in detail);
   assert.equal(detail.details?.length, 50);
   assert.equal(detail.truncated, true);
+  const selected = await runProductionCommand('production-preparation-status', [], { sku: 'FIXTURE-190' }, env, () => state.now);
+  assert.ok('preparationCounts' in selected);
+  assert.equal(selected.total, 1);
+  assert.deepEqual(selected.details, [{ productSku: 'FIXTURE-190', state: 'BLOCKED_BY_SHOPIFY_EVIDENCE', reason: 'PREPARATION_SCAN_INCOMPLETE' }]);
   assert.deepEqual(readFileSync(workerPath), before);
 });
 
