@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { fingerprintMockupifyMappings } from '../src/mockupify-planning.js';
-import { parseApprovedMockupifyConfig, parseMockupifyPreparationInput, prepareMockupifyExport } from '../src/mockupify-preparation.js';
+import { assertMockupifyPng, parseApprovedMockupifyConfig, parseMockupifyPreparationInput, prepareMockupifyExport } from '../src/mockupify-preparation.js';
 import { Store } from '../src/store.js';
 
 const configJson = JSON.parse(readFileSync('config/mockupify-approved-v1.json', 'utf8'));
@@ -118,4 +118,13 @@ test('the SQLite preparation reuses an identical record and refuses to replace a
   } finally {
     store.close();
   }
+});
+
+test('enforces the decimal Mockupify PNG ceiling inclusively', () => {
+  const bytes = Buffer.alloc(1_500_001);
+  png.copy(bytes);
+  const exact = bytes.subarray(0, 1_500_000);
+  assert.doesNotThrow(() => assertMockupifyPng(exact, createHash('sha256').update(exact).digest('hex')));
+  assert.throws(() => assertMockupifyPng(bytes, createHash('sha256').update(bytes).digest('hex')),
+    { code: 'MOCKUPIFY_PNG_EVIDENCE_MISMATCH' });
 });

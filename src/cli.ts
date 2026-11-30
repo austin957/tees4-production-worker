@@ -44,6 +44,10 @@ const help = `Tees-4 Production Worker
     --attribution <text> --variation <size> --output <new-directory> [--config <file>] [--header-row <number>] [--garment-header <name>]
   production-artwork-approve --report <file> --approved-by <owner> --approved-on <YYYY-MM-DD> --worker-commit <sha> --sha256 <sha> [--config <file>]
   production-artwork-approval-status --report <file> [--config <file>]
+  production-artwork-optimize --report <original-review.json> --output <new-directory> [--config <file>]
+  production-artwork-optimization-approve --report <optimization.json> --approved-by <owner> --approved-on <YYYY-MM-DD>
+    --worker-commit <sha> --sha256 <derived-sha> [--config <file>]
+  production-artwork-optimization-status --report <optimization.json> [--config <file>]
   binding-list
   binding-inspect <binding-id>
   mockupify-sku-replacement-preview <binding-id> [--header-row <number>]

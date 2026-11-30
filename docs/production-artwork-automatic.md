@@ -43,7 +43,7 @@ For each eligible Artwork SKU, the worker generates its missing production varia
 
 Each completed `report.json` lists Phase E results under `automaticProduction.results`. Review the source pin, attribution, proposed name, dimensions, DPI, byte count, SHA-256, and any blocking issue. Open the PNG named in `generated.stagedPath` relative to the report directory. The local filename is the verified SHA-256, and `name` is the intended destination filename. Repeating a scan against the same inputs produces the same PNG hashes and operation IDs for the same worker build. Each attempt records separate local evidence and only the latest completed scan can supply Phase C evidence. A partially written or superseded scan cannot authorize a handoff.
 
-The worker holds case-folded and normalized name collisions across queued output names and destination entries, including shortcuts and folders. Existing candidates or pinned production evidence prevent an automatic replacement. A single independently approved existing file can still follow the Phase D route if its evidence verifies. A generated PNG above the existing 1,500,000-byte Mockupify limit stays available for local inspection and is held from the assignment draft. Unsupported garment templates and supplier colors remain subject to Phase C review.
+The worker holds case-folded and normalized name collisions across queued output names and destination entries, including shortcuts and folders. Existing candidates or pinned production evidence prevent an automatic replacement. A single independently approved existing file can still follow the Phase D route if its evidence verifies. A generated PNG above the worker’s 1,500,000-byte ceiling for Mockupify design files stays available for local inspection and is held from the assignment draft. Unsupported garment templates and supplier colors remain subject to Phase C review.
 
 ## Review one PNG locally
 
@@ -71,6 +71,34 @@ npm.cmd run worker -- production-artwork-approval-status --report "$report"
 Use the reviewed artwork config for both commands via `--config` or `TEES4_PRODUCTION_ARTWORK_CONFIG`. The first command creates `local-artwork-approval.json` alongside the reviewed report and PNG. It refuses to replace an existing receipt. Both commands verify the current live Master Input row and approved Drive original, hash the reviewed report and PNG, and check output dimensions and DPI. A changed report, PNG, source identity, or assignment fails verification and requires a new review. A valid receipt records visual review only. It supplies no Phase C manifest, destination authorization, upload permission, or dispatch approval.
 
 For read-only readiness on the Windows queue, run `production-coverage`, `production-candidates --sku <product-sku>`, and `production-preparation-status --sku <product-sku>`. Use the existing Phase C evidence and mapping configuration for preparation status. A failed or stale scan continues to block preparation. Resolve product candidates and existing journal claims, verify the exact supplier template and color mappings, and review the independently approved artwork destination and evidence before any further handoff.
+
+## Prepare a lossless Mockupify copy for visual review
+
+Use the existing `local-artwork-review.json` for an approved **production PNG**. The optimizer first rechecks `visual_approval_current` against the recorded PNG, current Master Input row, and pinned Drive source. Its input is the already approved production PNG. From PowerShell on the reviewed Windows checkout, use a new sibling directory under protected local storage. The commands use read-only Sheets and Drive access.
+
+```powershell
+Get-FileHash -Algorithm SHA256 -LiteralPath $approvedPng
+(Get-Item -LiteralPath $approvedPng).Length
+npm.cmd run worker -- production-artwork-approval-status --report "$originalReport" --config "$artworkConfig"
+npm.cmd run worker -- production-artwork-optimize --report "$originalReport" --config "$artworkConfig" --output "$newDirectory"
+Get-FileHash -Algorithm SHA256 -LiteralPath $approvedPng
+```
+
+For Product SKU `5232723433-202`, verify Artwork SKU `5232723433`, filename `5232723433-Adult.png`, size 18,620,600 bytes, 3300 × 3300 px at 300 DPI, and the supplied SHA-256 `d45e2e29f01b010a2be79c4ce2a0219d723f901e9f5016404935ca888e732561`. Confirm the original digest after the run. Reaching 1,500,000 bytes would require a reduction of about 91.9%. Measure the actual file before deciding whether a lossless copy is viable.
+
+The optimizer tries maximum-level DEFLATE on the existing scanlines and on adaptively filtered scanlines. It selects a strictly smaller PNG and verifies equality of the decoded samples and every non-IDAT byte, which includes dimensions, `pHYs` (300 DPI), transparency information and color metadata. It preserves the original file, review report and approval receipt. The operation reports `no_smaller_lossless_png` when neither method produces a smaller file. A candidate gets a distinct `.mockupify-lossless.png` name, SHA-256 and `local-artwork-optimization.json` report. The report records both hashes, byte counts and exact assignment SKUs. `exceeds_worker_ceiling` holds an oversized candidate even after visual approval.
+
+Review the derived image itself, including the transparent background, edge detail, dimensions and DPI. After the owner's actual visual review, record the derivative’s exact SHA-256 and the generating worker commit. This creates a separate, create-only visual receipt. Status rechecks the original approval, both files and their lossless equivalence.
+
+```powershell
+$optimizedReport = Join-Path $newDirectory 'local-artwork-optimization.json'
+npm.cmd run worker -- production-artwork-optimization-approve --report "$optimizedReport" --config "$artworkConfig" --approved-by "$owner" --approved-on "$approvalDate" --worker-commit "$generatingCommit" --sha256 "$derivedSha256"
+npm.cmd run worker -- production-artwork-optimization-status --report "$optimizedReport" --config "$artworkConfig"
+```
+
+The local review package supplies no Phase C manifest or upload approval. Any future integration requires an explicit selection of the derived file and its own current approval and digest. The simulated artwork and service fixtures can exercise this workflow before the real Windows comparison.
+
+[OxiPNG](https://github.com/oxipng/oxipng/blob/master/MANUAL.txt) is an optional offline experiment for a fresh output file. Use Windows `oxipng -o 4 --nx --out "$candidate" "$approvedPng"` with an unused output path and preserve the original. Omit `--strip` and `--alpha`. Treat the result as a separate candidate and verify decoded samples, color and DPI metadata and both hashes before visual review. The worker CLI currently creates its own candidate. Resizing, lossy palette quantization, transparent-pixel rewriting and metadata stripping are outside this workflow. If exact compression still exceeds the ceiling, keep the design held and ask Mockupify for a documented option for larger files.
 
 ## Supervised one-design pilot
 

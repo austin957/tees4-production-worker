@@ -1,4 +1,4 @@
-import { crc32, inflateSync } from 'node:zlib';
+import { constants, crc32, deflateSync, inflateSync } from 'node:zlib';
 import { WorkerError } from './model.js';
 
 const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -11,7 +11,14 @@ function invalid(): never {
   throw new WorkerError('ARTWORK_PNG_INVALID', 'The downloaded file did not pass PNG structure and image-data checks.');
 }
 
-export function inspectArtworkPng(bytes: Buffer, options?: { staticOnly?: boolean; expectedDpi?: number }): { width: number; height: number } {
+type PngInspectionOptions = { staticOnly?: boolean; expectedDpi?: number };
+
+export function inspectArtworkPng(bytes: Buffer, options?: PngInspectionOptions) {
+  const { width, height } = parseArtworkPng(bytes, options);
+  return { width, height };
+}
+
+function parseArtworkPng(bytes: Buffer, options?: PngInspectionOptions) {
   if (bytes.length < 45 || !bytes.subarray(0, 8).equals(signature) || bytes.readUInt32BE(8) !== 13 ||
       bytes.toString('ascii', 12, 16) !== 'IHDR') return invalid();
   const width = bytes.readUInt32BE(16);
@@ -21,6 +28,8 @@ export function inspectArtworkPng(bytes: Buffer, options?: { staticOnly?: boolea
       (interlace !== 0 && interlace !== 1)) return invalid();
 
   const data: Buffer[] = [];
+  let imageStart = 0;
+  let imageEnd = 0;
   let palette = false;
   let imageDataEnded = false;
   let ended = false;
@@ -48,6 +57,8 @@ export function inspectArtworkPng(bytes: Buffer, options?: { staticOnly?: boolea
     }
     if (name === 'IDAT') {
       if (imageDataEnded || (type === 3 && !palette)) return invalid();
+      if (!data.length) imageStart = offset;
+      imageEnd = end;
       data.push(bytes.subarray(offset + 8, end - 4));
     } else if (data.length) imageDataEnded = true;
     if (name === 'IEND') {
@@ -81,5 +92,100 @@ export function inspectArtworkPng(bytes: Buffer, options?: { staticOnly?: boolea
       if (output[offset]! > 4) return invalid();
     }
   }
-  return { width, height };
+  return { width, height, passes, scanlines: output, bytesPerPixel: Math.ceil(channels[type]! * depth / 8),
+    prefix: bytes.subarray(0, imageStart), suffix: bytes.subarray(imageEnd) };
+}
+
+type ParsedPng = ReturnType<typeof parseArtworkPng>;
+
+function predictor(filter: number, left: number, above: number, upperLeft: number): number {
+  switch (filter) {
+    case 1: return left;
+    case 2: return above;
+    case 3: return (left + above) >> 1;
+    case 4: {
+      const estimate = left + above - upperLeft;
+      const a = Math.abs(estimate - left);
+      const b = Math.abs(estimate - above);
+      const c = Math.abs(estimate - upperLeft);
+      return a <= b && a <= c ? left : b <= c ? above : upperLeft;
+    }
+    default: return 0;
+  }
+}
+
+function unfilter({ passes, scanlines, bytesPerPixel }: ParsedPng) {
+  let offset = 0;
+  for (const { stride, rows } of passes) {
+    for (let row = 0; row < rows; row++, offset += stride) {
+      const filter = scanlines[offset]!;
+      scanlines[offset] = 0;
+      if (filter === 0) continue;
+      for (let i = 1; i < stride; i++) {
+        const index = offset + i;
+        const left = i > bytesPerPixel ? scanlines[index - bytesPerPixel]! : 0;
+        const above = row > 0 ? scanlines[index - stride]! : 0;
+        const upperLeft = row > 0 && i > bytesPerPixel ? scanlines[index - stride - bytesPerPixel]! : 0;
+        scanlines[index] = scanlines[index]! + predictor(filter, left, above, upperLeft);
+      }
+    }
+  }
+  return scanlines;
+}
+
+function adaptiveFilters(png: ParsedPng) {
+  const raw = unfilter(png);
+  const output = Buffer.allocUnsafe(raw.length);
+  const bytesPerPixel = png.bytesPerPixel;
+  let offset = 0;
+  for (const { stride, rows } of png.passes) {
+    const candidate = Buffer.allocUnsafe(stride);
+    for (let row = 0; row < rows; row++, offset += stride) {
+      let bestScore = Infinity;
+      for (let filter = 0; filter <= 4; filter++) {
+        candidate[0] = filter;
+        let score = 0;
+        for (let i = 1; i < stride; i++) {
+          const index = offset + i;
+          const left = i > bytesPerPixel ? raw[index - bytesPerPixel]! : 0;
+          const above = row > 0 ? raw[index - stride]! : 0;
+          const upperLeft = row > 0 && i > bytesPerPixel ? raw[index - stride - bytesPerPixel]! : 0;
+          const value = (raw[index]! - predictor(filter, left, above, upperLeft)) & 0xff;
+          candidate[i] = value;
+          score += Math.min(value, 256 - value);
+        }
+        if (score < bestScore) {
+          bestScore = score;
+          candidate.copy(output, offset);
+        }
+      }
+    }
+  }
+  return output;
+}
+
+const optimizationChecks = { staticOnly: true, expectedDpi: 300 };
+
+export function optimizeArtworkPng(bytes: Buffer): Buffer | null {
+  const png = parseArtworkPng(bytes, optimizationChecks);
+  let compressed = deflateSync(png.scanlines, { level: 9 });
+  const adaptive = deflateSync(adaptiveFilters(png), { level: 9, strategy: constants.Z_FILTERED });
+  if (adaptive.length < compressed.length) compressed = adaptive;
+  if (png.prefix.length + compressed.length + 12 + png.suffix.length >= bytes.length) return null;
+
+  const imageData = Buffer.allocUnsafe(compressed.length + 12);
+  imageData.writeUInt32BE(compressed.length);
+  imageData.write('IDAT', 4);
+  compressed.copy(imageData, 8);
+  imageData.writeUInt32BE(crc32(imageData.subarray(4, -4)), imageData.length - 4);
+  return Buffer.concat([png.prefix, imageData, png.suffix]);
+}
+
+export function assertLosslessArtworkPng(original: Buffer, derived: Buffer) {
+  const source = parseArtworkPng(original, optimizationChecks);
+  const output = parseArtworkPng(derived, optimizationChecks);
+  if (derived.length >= original.length || !source.prefix.equals(output.prefix) || !source.suffix.equals(output.suffix) ||
+      !unfilter(source).equals(unfilter(output))) {
+    throw new WorkerError('ARTWORK_OPTIMIZATION_MISMATCH', 'The smaller PNG must preserve all non-IDAT chunks and exact decoded samples.');
+  }
 }

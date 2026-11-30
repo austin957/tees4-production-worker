@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, createCipheriv } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,13 +9,13 @@ import type { TestContext } from 'node:test';
 import { crc32, deflateSync } from 'node:zlib';
 import sharp from 'sharp';
 import { artworkSnapshotDigest } from '../src/artwork-evidence-storage.js';
-import { inspectArtworkPng } from '../src/artwork-png.js';
+import { assertLosslessArtworkPng, inspectArtworkPng, optimizeArtworkPng } from '../src/artwork-png.js';
 import { googleDriveArtwork } from '../src/google-drive-artwork.js';
 import type { DriveRead } from '../src/google-drive-artwork.js';
 import { destinationArtworkUpload } from '../src/google-drive-artwork-upload.js';
 import { mockupifyDigest } from '../src/mockupify-writer-model.js';
 import type { SupervisedSourceRow } from '../src/mockupify-writer-model.js';
-import { runArtworkCommand, runLocalArtworkApproval, runLocalArtworkReview } from '../src/production-artwork-cli.js';
+import { runArtworkCommand, runLocalArtworkApproval, runLocalArtworkOptimization, runLocalArtworkReview } from '../src/production-artwork-cli.js';
 import { runProductionCommand } from '../src/production-cli.js';
 import { artworkVariations, parseArtworkConfig } from '../src/production-artwork-config.js';
 import { discoverProductionArtwork } from '../src/production-artwork.js';
@@ -965,4 +965,92 @@ test('shared original links still fail closed on contradictory pins, Drive metad
   assert.ok(attributionReport.assignments.every(row => row.state === 'CONFLICTING_ATTRIBUTION'));
   assert.equal(attributionReport.manifest.assignments.length, 0);
   assert.deepEqual(attributionReport.automaticProduction?.results, []);
+});
+
+test('optimizes static PNGs with identical decoded RGBA samples and unchanged 300 DPI metadata', async () => {
+  const width = 300;
+  const height = 120;
+  const pixels = Buffer.alloc(width * height * 4);
+  for (let i = 0; i < pixels.length; i += 4) {
+    pixels[i] = i % 239;
+    pixels[i + 1] = i % 181;
+    pixels[i + 2] = i % 131;
+    pixels[i + 3] = (i / 4) % 256;
+  }
+  const encode = (raw: Buffer, density: number) => sharp(raw, { raw: { width, height, channels: 4 } })
+    .withDensity(density).png({ compressionLevel: 0, progressive: true }).toBuffer();
+  const source = await encode(pixels, 300);
+  const optimized = optimizeArtworkPng(source)!;
+  assert.ok(optimized.length < source.length);
+  assert.notEqual(sha(optimized), sha(source));
+  assertLosslessArtworkPng(source, optimized);
+  assert.deepEqual(inspectArtworkPng(optimized, { expectedDpi: 300 }), { width, height });
+  assert.deepEqual(await sharp(optimized).raw().toBuffer(), pixels);
+  assert.throws(() => assertLosslessArtworkPng(source, source), { code: 'ARTWORK_OPTIMIZATION_MISMATCH' });
+  assert.throws(() => optimizeArtworkPng(Buffer.concat([source, Buffer.from([0])])), { code: 'ARTWORK_PNG_INVALID' });
+  assert.throws(() => optimizeArtworkPng(optimized.subarray(0, -1)), { code: 'ARTWORK_PNG_INVALID' });
+  const wrongDpi = await encode(pixels, 299);
+  assert.throws(() => assertLosslessArtworkPng(source, wrongDpi), { code: 'ARTWORK_PNG_INVALID' });
+  pixels[3] = 1;
+  const changed = optimizeArtworkPng(await encode(pixels, 300))!;
+  assert.throws(() => assertLosslessArtworkPng(source, changed), { code: 'ARTWORK_OPTIMIZATION_MISMATCH' });
+});
+
+test('requires a distinct visual review for the optimized PNG and keeps an oversized derivative held', async t => {
+  const width = 3300;
+  const height = 180;
+  const pixels = Buffer.alloc(width * height * 4);
+  const cipher = createCipheriv('aes-128-ctr', Buffer.alloc(16, 1), Buffer.alloc(16));
+  cipher.update(Buffer.alloc(width * 135 * 4)).copy(pixels);
+  const art = (compressionLevel: number, density?: number) => {
+    const image = sharp(pixels, { raw: { width, height, channels: 4 } });
+    return (density === undefined ? image : image.withDensity(density)).png({ compressionLevel }).toBuffer();
+  };
+  const { values, output, row, createDrive } = localArtworkFixture(t, await art(1));
+  const read = async () => [row];
+  const originalReview = await runLocalArtworkReview(values, {}, read, () => now, createDrive);
+  // Use deliberately uncompressed synthetic production bytes for this optimization test.
+  const source = await art(0, 300);
+  originalReview.generated.sha256 = sha(source);
+  writeFileSync(originalReview.pngPath, source);
+  writeFileSync(originalReview.reportPath, JSON.stringify(originalReview));
+  const approval = { 'approved-by': 'Fixture owner', 'approved-on': '2026-01-02', 'worker-commit': 'ab'.repeat(20) };
+  const originalArgs = { report: originalReview.reportPath, config: values.config, ...approval, sha256: sha(source) };
+  const derive = (command: Parameters<typeof runLocalArtworkOptimization>[0], args: Record<string, unknown>) =>
+    runLocalArtworkOptimization(command, { config: values.config, ...args }, {}, read, () => now, createDrive);
+  const outputPath = join(output, '..', 'optimization');
+  const options = { report: originalReview.reportPath, output: outputPath };
+  await assert.rejects(derive('production-artwork-optimize', options), { code: 'ARTWORK_VISUAL_APPROVAL_INVALID' });
+  assert.equal(existsSync(outputPath), false);
+  const originalReceipt = await runLocalArtworkApproval(true, originalArgs, {}, read, () => now, createDrive);
+  const originalReportBytes = readFileSync(originalReview.reportPath);
+  const originalReceiptBytes = readFileSync(originalReceipt.receiptPath);
+  const staged = await derive('production-artwork-optimize', options);
+  assert.equal(staged.status, 'awaiting_derived_visual_review');
+  assert.ok(staged.derived && staged.reportPath && 'pngPath' in staged && typeof staged.pngPath === 'string');
+  assert.equal(staged.original.sha256, sha(source));
+  assert.equal(staged.artworkSku, artSku);
+  assert.equal(staged.productSku, row.productSku);
+  assert.equal(staged.destination.status, 'exceeds_worker_ceiling');
+  assert.equal(staged.destination.maxBytes, 1_500_000);
+  assert.ok(staged.derived.sizeBytes > 1_500_000 && staged.derived.sizeBytes < source.length);
+  assert.equal(staged.derived.sha256, sha(readFileSync(staged.pngPath)));
+  await assert.rejects(derive('production-artwork-optimize', options), { code: 'ARTWORK_OUTPUT_DIRECTORY' });
+  const report = staged.reportPath;
+  await assert.rejects(derive('production-artwork-optimization-status', { report }), { code: 'ARTWORK_OPTIMIZATION_EVIDENCE' });
+  await assert.rejects(derive('production-artwork-optimization-approve', { report, ...approval, sha256: sha(source) }),
+    { code: 'ARTWORK_OPTIMIZATION_EVIDENCE' });
+  const args = { report, ...approval, sha256: staged.derived.sha256 };
+  const approved = await derive('production-artwork-optimization-approve', args);
+  assert.equal(approved.status, 'derived_visual_approval_current');
+  assert.ok('destination' in approved);
+  assert.equal(approved.destination.status, 'exceeds_worker_ceiling');
+  assert.equal(approved.executionAuthorized, false);
+  await assert.rejects(derive('production-artwork-optimization-approve', args), { code: 'ARTWORK_VISUAL_APPROVAL_EXISTS' });
+  assert.deepEqual(await derive('production-artwork-optimization-status', { report }), approved);
+  assert.deepEqual(readFileSync(originalReview.pngPath), source);
+  assert.deepEqual(readFileSync(originalReview.reportPath), originalReportBytes);
+  assert.deepEqual(readFileSync(originalReceipt.receiptPath), originalReceiptBytes);
+  writeFileSync(staged.pngPath, source);
+  await assert.rejects(derive('production-artwork-optimization-status', { report }), { code: 'ARTWORK_OPTIMIZATION_MISMATCH' });
 });

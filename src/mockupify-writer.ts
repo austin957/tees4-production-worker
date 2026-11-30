@@ -7,9 +7,9 @@ import {
   mockupifyOrigin, mockupifyReadOnly, mockupifyRetryDelay,
   parseBatch, parseDesignEvidence, parseExportDetail,
 } from './mockupify-readonly.js';
-import { mockupifyCorrelation, parseMockupifyPreparationInput, prepareMockupifyExport, readApprovedMockupifyConfig } from './mockupify-preparation.js';
+import { assertMockupifyPng, mockupifyCorrelation, parseMockupifyPreparationInput, prepareMockupifyExport, readApprovedMockupifyConfig } from './mockupify-preparation.js';
 import {
-  assertMockupifyOperationReview, hasUploadedDescriptionReview, mockupifyDigest, mockupifyInitialSku, sha256, unresolvedMockupifyReview,
+  assertMockupifyOperationReview, hasUploadedDescriptionReview, mockupifyDigest, mockupifyInitialSku, unresolvedMockupifyReview,
 } from './mockupify-writer-model.js';
 import type {
   MockupifyApproval, MockupifyClaim, MockupifyExportReviewInput, MockupifyJournal, MockupifyOperation, MockupifyPost,
@@ -451,8 +451,8 @@ export class SupervisedMockupifyWriter {
     };
     checkWindow();
     const bytes = png && Buffer.from(png);
-    if (operation === 'upload_design' && (!bytes || sha256(bytes) !== plan.correlation.preparedArtworkSha256)) {
-      stop('MOCKUPIFY_PNG_EVIDENCE_MISMATCH', 'The upload bytes must match the reviewed PNG.');
+    if (operation === 'upload_design') {
+      assertMockupifyPng(bytes ?? Buffer.alloc(0), plan.correlation.preparedArtworkSha256);
     }
     await this.verifyPlanSource(plan);
     await this.verifyCatalog(plan);

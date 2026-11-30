@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -102,6 +103,27 @@ test('finalization fills only missing evidence and keeps owner authorization sep
   await assert.rejects(writer.prepare(input, complete, png, 'finalize'), { code: 'MOCKUPIFY_FINALIZATION_CONFLICT' });
   assert.deepEqual(store.inspectMockupifyJournal(id), claimed);
   assert.deepEqual(api.posts, ['/api/batches/', '/api/designs/', '/api/exports/']);
+});
+
+test('holds a digest-matching oversized upload before HTTP requests and a dispatch claim', async t => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const api = new FakeMockupify();
+  const id = await prepare(store, api);
+  const writer = api.writer(store);
+  await writer.dispatch(id, 'create_batch', api.approve(store, id, 'create_batch'));
+  const journal = store.getMockupifyJournal(id);
+  const oversized = Buffer.alloc(1_500_001);
+  png.copy(oversized);
+  journal.plan.correlation.preparedArtworkSha256 = createHash('sha256').update(oversized).digest('hex');
+  // Emulate a legacy or externally constructed journal that bypassed preparation.
+  const getJournal = t.mock.method(store, 'getMockupifyJournal', () => journal);
+  const approval = api.approve(store, id, 'upload_design');
+  api.requests.length = 0;
+  await assert.rejects(writer.dispatch(id, 'upload_design', approval, oversized), { code: 'MOCKUPIFY_PNG_EVIDENCE_MISMATCH' });
+  assert.deepEqual(api.requests, []);
+  getJournal.mock.restore();
+  assert.equal(store.getMockupifyJournal(id).claims.upload_design, undefined);
 });
 
 test('batch and exact design can be dispatched separately while incomplete export review blocks every claim path', async t => {

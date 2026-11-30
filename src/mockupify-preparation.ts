@@ -129,21 +129,22 @@ export function mockupifyCorrelation(spreadsheetId: string, productSku: string) 
   return { correlationId, batchName: `tees4-${correlationId.slice(0, 32)}`, designReference: `tees4:${correlationId}` };
 }
 
-const maxPngBytes = 1_500_000;
+// OpenAPI 1.0 documents 1.5 MB for the multipart DesignRequest.file.
+export const mockupifyDesignPngMaxBytes = 1_500_000;
 const pngSignature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 
 export function readMockupifyPng(path: string): Buffer {
   try {
     const info = statSync(path);
-    if (!info.isFile() || info.size < pngSignature.length || info.size > maxPngBytes) throw new Error('Invalid PNG size');
+    if (!info.isFile() || info.size < pngSignature.length || info.size > mockupifyDesignPngMaxBytes) throw new Error('Invalid PNG size');
     return readFileSync(path);
   } catch {
-    throw new WorkerError('MOCKUPIFY_PNG_READ', 'Supply a readable local PNG within the documented size limit.');
+    throw new WorkerError('MOCKUPIFY_PNG_READ', 'Supply a readable local PNG within the worker’s 1,500,000-byte Mockupify design limit.');
   }
 }
 
 export function assertMockupifyPng(bytes: Uint8Array, expectedSha256: string): void {
-  if (bytes.length < pngSignature.length || bytes.length > maxPngBytes ||
+  if (bytes.length < pngSignature.length || bytes.length > mockupifyDesignPngMaxBytes ||
     !Buffer.from(bytes.subarray(0, pngSignature.length)).equals(pngSignature) || digest(bytes) !== expectedSha256) {
     throw new WorkerError('MOCKUPIFY_PNG_EVIDENCE_MISMATCH', 'The local PNG must match the reviewed digest and fit within 1,500,000 bytes.');
   }

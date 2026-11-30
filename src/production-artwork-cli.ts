@@ -1,12 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { link, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
-import { inspectArtworkPng } from './artwork-png.js';
+import { assertLosslessArtworkPng, inspectArtworkPng, optimizeArtworkPng } from './artwork-png.js';
 import { artworkOutputRoot, artworkSnapshotDigest, checkArtworkDirectory, checkArtworkFile, latestArtworkScan,
   managedArtworkCurrent, managedArtworkManifest } from './artwork-evidence-storage.js';
 import { integer, object, requiredText } from './config.js';
 import { googleDriveArtwork, maxArtworkBytes } from './google-drive-artwork.js';
-import { readApprovedMockupifyConfig } from './mockupify-preparation.js';
+import { mockupifyDesignPngMaxBytes, readApprovedMockupifyConfig } from './mockupify-preparation.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
 import { asWorkerError, WorkerError } from './model.js';
 import { artworkVariations, readArtworkConfig } from './production-artwork-config.js';
@@ -177,6 +177,7 @@ export async function runLocalArtworkReview(values: Record<string, unknown>, env
   return report;
 }
 
+const maxLocalReviewPngBytes = 260_000_000;
 const hash = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 
 function approvalDetails(value: Record<string, unknown>) {
@@ -247,7 +248,7 @@ export async function runLocalArtworkApproval(record: boolean, values: Record<st
   if (saved && mockupifyDigest(saved) !== mockupifyDigest(receipt)) return invalid('The saved receipt differs from the verified evidence.');
   await checked.assertCurrentSource();
   // The maximum generated image is 32 million pixels, including RGBA and 16-bit inputs.
-  const png = await readReviewFile(pngPath, 260_000_000);
+  const png = await readReviewFile(pngPath, maxLocalReviewPngBytes);
   if (hash(png) !== approval.sha256 || hash(await readReviewFile(reportPath, 256_000)) !== reportSha256) {
     return invalid('The PNG or local review report changed.');
   }
@@ -263,6 +264,92 @@ export async function runLocalArtworkApproval(record: boolean, values: Record<st
     }
   }
   return { ...receipt, status: 'visual_approval_current', receiptPath };
+}
+
+type OptimizationCommand = 'production-artwork-optimize' | 'production-artwork-optimization-approve' |
+  'production-artwork-optimization-status';
+const optimizationReportName = 'local-artwork-optimization.json';
+const optimizationReceiptName = 'local-artwork-optimization-approval.json';
+
+export async function runLocalArtworkOptimization(command: OptimizationCommand, values: Record<string, unknown>,
+  env: NodeJS.ProcessEnv, readSource: Parameters<typeof verifyLocalArtworkSource>[3], clock: () => number,
+  createDrive = googleDriveArtwork) {
+  const generate = command === 'production-artwork-optimize';
+  const record = command === 'production-artwork-optimization-approve';
+  const inputPath = resolve(requiredText(values.report, 'Local artwork report path'));
+  const invalid = (): never => {
+    throw new WorkerError('ARTWORK_OPTIMIZATION_EVIDENCE', 'The optimization requires the intact original approval, derived PNG and review evidence.');
+  };
+  const readLocalFile = async (path: string, limit: number) => {
+    if (!checkArtworkDirectory(dirname(path)) || !checkArtworkFile(path, limit)) return invalid();
+    const bytes = await readFile(path);
+    return bytes.length <= limit ? bytes : invalid();
+  };
+  const readEvidence = async (path: string) => {
+    const bytes = await readLocalFile(path, 256_000);
+    try { return { value: object(JSON.parse(bytes.toString('utf8')), 'Local optimization evidence'), sha256: hash(bytes) }; }
+    catch { return invalid(); }
+  };
+  if (!generate && basename(inputPath) !== optimizationReportName) return invalid();
+  const savedReport = generate ? null : await readEvidence(inputPath);
+  const originalReportPath = generate ? inputPath :
+    requiredText(object(savedReport!.value.original, 'Approved production PNG').reportPath, 'Original approval report path');
+  const current = await runLocalArtworkApproval(false, { ...values, report: originalReportPath }, env, readSource, clock, createDrive);
+  const source = await readLocalFile(join(dirname(current.receiptPath), current.output.name), maxLocalReviewPngBytes);
+  if (hash(source) !== current.approval.sha256) return invalid();
+
+  const directory = generate ? configuredArtworkOutput({ output: requiredText(values.output, 'New optimization directory') }, env) : dirname(inputPath);
+  const pngName = current.output.name.replace(/\.png$/u, '.mockupify-lossless.png');
+  const pngPath = join(directory, pngName);
+  const reportPath = join(directory, optimizationReportName);
+  const receiptPath = join(directory, optimizationReceiptName);
+  const original = { reportPath: resolve(originalReportPath), reportSha256: current.reportSha256,
+    approvalDigest: mockupifyDigest(current), name: current.output.name, sha256: current.approval.sha256, sizeBytes: source.length };
+  const { productSku, artworkSku, variation } = current.request;
+  const base = { schemaVersion: 1, mode: 'local_artwork_optimization', executionAuthorized: false,
+    productSku, artworkSku, variation, original };
+
+  const derived = generate ? optimizeArtworkPng(source) : await readLocalFile(pngPath, maxLocalReviewPngBytes);
+  if (!derived) return { ...base, status: 'no_smaller_lossless_png', derived: null, reportPath: null };
+  assertLosslessArtworkPng(source, derived);
+  const report = { ...base,
+    derived: { name: pngName, sha256: hash(derived), sizeBytes: derived.length, width: current.output.width,
+      height: current.output.height, dpi: current.output.dpi },
+    destination: { endpoint: 'POST /api/designs/', field: 'file', documentedLimit: '1.5 MB', maxBytes: mockupifyDesignPngMaxBytes,
+      status: derived.length > mockupifyDesignPngMaxBytes ? 'exceeds_worker_ceiling' : 'within_worker_ceiling' },
+  };
+  if (generate) {
+    checkArtworkDirectory(dirname(directory), true);
+    try { await mkdir(directory, { mode: 0o700 }); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      throw new WorkerError('ARTWORK_LOCAL_OUTPUT_EXISTS', 'Use a new directory for each local artwork optimization.');
+    }
+    const identity = checkArtworkDirectory(directory);
+    await writeFile(pngPath, derived, { flag: 'wx', mode: 0o600, flush: true });
+    if (hash(await readLocalFile(pngPath, maxLocalReviewPngBytes)) !== report.derived.sha256 ||
+        checkArtworkDirectory(directory) !== identity) return invalid();
+    await publishReport(reportPath, report);
+    return { ...report, status: 'awaiting_derived_visual_review', pngPath, reportPath };
+  }
+
+  if (mockupifyDigest(savedReport!.value) !== mockupifyDigest(report)) return invalid();
+  const savedReceipt = record ? null : (await readEvidence(receiptPath)).value;
+  const approval = approvalDetails(savedReceipt ? object(savedReceipt.approval, 'Derived visual approval') : {
+    approvedBy: values['approved-by'], approvedOn: values['approved-on'], workerCommit: values['worker-commit'], sha256: values.sha256,
+  });
+  if (approval.sha256 !== report.derived.sha256) return invalid();
+  const receipt = { schemaVersion: 1, scope: 'derived_visual_review_only', executionAuthorized: false,
+    reportSha256: savedReport!.sha256, sourceSha256: original.sha256, approval };
+  if (savedReceipt && mockupifyDigest(savedReceipt) !== mockupifyDigest(receipt)) return invalid();
+  if (record) {
+    try { await publishReport(receiptPath, receipt); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      throw new WorkerError('ARTWORK_VISUAL_APPROVAL_EXISTS', 'This derived PNG already has an approval receipt. Use optimization status to verify it.');
+    }
+  }
+  return { ...report, status: 'derived_visual_approval_current', pngPath, reportPath, receiptPath };
 }
 
 export async function runArtworkCommand(command: 'production-artwork-discover' | 'production-artwork-status',
