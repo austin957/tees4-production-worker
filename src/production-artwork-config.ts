@@ -84,7 +84,7 @@ function parseAutomaticProduction(value: unknown): AutomaticArtworkConfig | null
   } };
 }
 
-export function productionArtworkName(config: AutomaticArtworkConfig, sku: string, size: ArtworkVariation): string | null {
+export function productionArtworkName(config: Pick<AutomaticArtworkConfig, 'filenameTemplate'>, sku: string, size: ArtworkVariation): string | null {
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(sku)) return null;
   const name = config.filenameTemplate.replace('{ArtworkSKU}', sku).replace('{Variation}', size);
   return name.length <= 255 ? name : null;

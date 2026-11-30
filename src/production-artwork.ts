@@ -208,30 +208,49 @@ export async function reviewProductionArtwork(request: LocalArtworkRequest, conf
   };
   const sourceDigest = verifyRow(await readSource());
   const automatic = config.automaticProduction;
-  const folder = config.folders.find(entry => entry.id === automatic?.sourceFolderId);
-  const name = automatic && productionArtworkName(automatic, artworkSku, variation);
-  if (!folder || !name || name !== `${artworkSku}-${variation}.png`) {
-    throw new WorkerError('ARTWORK_CONFIGURATION', 'Configure the authorized original folder and the {ArtworkSKU}-{Variation}.png filename template.');
-  }
   const pins = config.approvedLinks.filter(link => link.artworkSku === artworkSku && link.slot === 'original');
   const pin = pins[0];
-  if (pins.length !== 1 || !pin || pin.folderId !== folder.id || pin.fileId !== fileId || !pin.revisionId ||
-      conflictingFileLinks(config.approvedLinks.filter(link => link.folderId === folder.id && link.fileId === fileId))) {
+  const folder = config.folders.find(entry => entry.id === pin?.folderId);
+  if (pins.length !== 1 || !pin || !folder || pin.fileId !== fileId || !pin.revisionId) {
     throw new WorkerError('ARTWORK_LOCAL_PIN_UNVERIFIED', 'Supply one independently approved original link with its exact Drive revision and SHA-256.');
   }
-  const sharedSkus = new Set(config.approvedLinks.filter(link => link.folderId === folder.id && link.fileId === fileId)
-    .map(link => link.artworkSku));
+  const filePins = config.approvedLinks.filter(link => link.folderId === folder.id && link.fileId === fileId);
+  if (conflictingFileLinks(filePins)) {
+    throw new WorkerError('ARTWORK_LOCAL_PIN_UNVERIFIED', 'The exact Drive original has conflicting approval records.');
+  }
+  const mixed = folder.role === 'mixed';
+  const naming = mixed ? { filenameTemplate: '{ArtworkSKU}-{Variation}.png' } : automatic;
+  const name = naming && productionArtworkName(naming, artworkSku, variation);
+  if ((!mixed && (folder.role !== 'original' || folder.id !== automatic?.sourceFolderId)) ||
+      !name || name !== `${artworkSku}-${variation}.png`) {
+    throw new WorkerError('ARTWORK_CONFIGURATION', 'Use an authorized mixed folder or the automatic original folder with the standard local filename.');
+  }
+  const sharedSkus = new Set(filePins.map(link => link.artworkSku));
   const attributions = config.attributions.filter(entry => entry.artworkSku === artworkSku);
   if (attributions.length !== 1 || attributions[0]?.value !== attribution ||
       config.attributions.some(entry => sharedSkus.has(entry.artworkSku) && entry.value !== attribution)) {
     throw new WorkerError('CONFLICTING_DESIGNER_ATTRIBUTION', 'Supply one reviewed attribution matching the requested designer text.');
   }
   const token = skuToken(artworkSku);
+  const sourceStem = artworkName(sourceName);
+  const competingOriginal = (entry: DriveArtworkFile) => {
+    if (entry.id === fileId) return false;
+    const stem = artworkName(entry.name);
+    if (stem === sourceStem) return true;
+    const usesSourceName = folder.classificationRules.some(rule => rule.nameSuffix && stem === sourceStem + rule.nameSuffix);
+    if (!usesSourceName && !entry.artworkSkus.includes(artworkSku) && !token.test(stem)) return false;
+    if (!mixed) return true;
+    const relatedPins = config.approvedLinks.filter(link => link.folderId === folder.id && link.fileId === entry.id);
+    const classification = classifyArtwork(folder, entry, null, null);
+    // Only the pinned original is downloaded. An unverified dimension rule can still make a related file ambiguous.
+    return entry.artworkSkus.some(sku => sku !== artworkSku) || conflictingFileLinks(relatedPins) ||
+      relatedPins.some(link => link.slot === 'original' || (classification.slot !== null && link.slot !== classification.slot)) ||
+      classification.issue === 'ARTWORK_VARIATION_CONFLICT' || classification.possibleSlots.includes('original') ||
+      folder.classificationRules.some(rule => rule.slot === 'original' && rule.dimensions);
+  };
   const files = await drive.list(folder.id);
   const file = files.find(entry => entry.id === fileId);
-  if (!file || file.name !== sourceName || files.some(entry => entry.id !== fileId &&
-      (artworkName(entry.name) === artworkName(sourceName) || entry.artworkSkus.includes(artworkSku) ||
-       token.test(artworkName(entry.name))))) {
+  if (!file || file.name !== sourceName || files.some(competingOriginal)) {
     throw new WorkerError('ARTWORK_LOCAL_ORIGINAL_UNVERIFIED', 'The exact approved original must be identifiable without competing source candidates.');
   }
   if (file.artworkRoles.some(role => role !== 'original') || file.artworkVariations.length ||
@@ -242,11 +261,17 @@ export async function reviewProductionArtwork(request: LocalArtworkRequest, conf
     artworkSku, folder, file, reasons: ['EXISTING_APPROVED_LINK'], classification: classifyArtwork(folder, file, pin, null),
     existingApprovedLink: pin, linkVerified: false, sha256: null, dimensions: null, verifiedAt: null, stagedPath: null, issue: null,
   };
+  if (candidate.classification.slot !== 'original') {
+    throw new WorkerError('ARTWORK_VARIATION_CONFLICT', 'The approved original slot conflicts with artwork classification evidence.');
+  }
   candidate.issue = checkLink(candidate, pin);
   if (candidate.issue) throw new WorkerError(candidate.issue, 'Drive metadata differs from the approved original pin.');
   const original = await inspectCandidate(candidate, drive, clock);
   const issue = candidate.issue ?? checkLink(candidate, pin);
   if (issue || !original) throw new WorkerError(issue ?? 'ARTWORK_LOCAL_ORIGINAL_UNVERIFIED', 'The exact Drive original could not be verified.');
+  if (classifyArtwork(folder, file, pin, candidate.dimensions).slot !== 'original') {
+    throw new WorkerError('ARTWORK_VARIATION_CONFLICT', 'The approved original slot conflicts with artwork classification evidence.');
+  }
   const allowUpscale = pin.upscaleApproval?.variations.includes(variation) === true;
   const { bytes, ...generated } = await resizeProductionArtwork(original, variation, allowUpscale);
   if (verifyRow(await readSource()) !== sourceDigest) {

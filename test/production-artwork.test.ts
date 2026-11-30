@@ -636,6 +636,50 @@ test('holds the local file on conflicting or changing live row and Drive evidenc
   assert.equal(existsSync(output), false);
 });
 
+test('reviews only an explicitly pinned mixed-folder original and holds conflicting or ambiguous files', async t => {
+  const square = await sharp({ create: { width: 4000, height: 4000, channels: 4,
+    background: { r: 40, g: 90, b: 120, alpha: 0.5 } } }).png().toBuffer();
+  const { original, output, row, values, configPath } = localArtworkFixture(t, square);
+  const folder = { ...mixedFolder, ...shared };
+  original.raw.parents = [folder.id];
+  const originalPin = pin(original, folder.id, 'original');
+  const adult = asset('existing-adult', folder.id, 'Fixture Artwork-Adult.png', png(), shared);
+  const production = asset('existing-production', folder.id, `${artSku}-finished.png`, png(), {
+    ...shared, properties: { artworkSku: artSku, artworkRole: 'production' },
+  });
+  const unclassified = asset('unclassified', folder.id, `${artSku}-unclassified.png`, png(), shared);
+  const conflictingMetadata = { ...original, raw: { ...original.raw, properties: { ...original.raw.properties, artworkRole: 'production' } } };
+  const config = { ...baseConfig, folders: [folder], approvedLinks: [originalPin] };
+  const run = async (files: ReturnType<typeof asset>[], localConfig: unknown) => {
+    writeFileSync(configPath, JSON.stringify(localConfig));
+    const provider = fake(files, sharedHooks, [folder.id]);
+    const result = await runLocalArtworkReview(values, {}, async () => [row], () => now,
+      authorized => googleDriveArtwork(authorized, provider.read));
+    assert.deepEqual(provider.requests.filter(url => url.searchParams.get('alt') === 'media').map(url => url.pathname),
+      [`/drive/v3/files/${original.raw.id}`]);
+    return result;
+  };
+  await assert.rejects(run([original], { ...config, approvedLinks: [pin(original, folder.id)] }), { code: 'ARTWORK_CONFIGURATION' });
+  await assert.rejects(run([original], { ...config, approvedLinks: [{ ...originalPin, slot: 'Adult' }] }),
+    { code: 'ARTWORK_LOCAL_PIN_UNVERIFIED' });
+  await assert.rejects(run([original], { ...config, approvedLinks: [originalPin, originalPin] }), { code: 'ARTWORK_LOCAL_PIN_UNVERIFIED' });
+  await assert.rejects(run([original, adult, unclassified], config), { code: 'ARTWORK_LOCAL_ORIGINAL_UNVERIFIED' });
+  await assert.rejects(run([conflictingMetadata], config), { code: 'ARTWORK_LOCAL_METADATA_CONFLICT' });
+  await assert.rejects(run([original], { ...config, folders: [{ ...folder, classificationRules: [
+    { slot: 'Adult', dimensions: { width: 4000, height: 4000 } },
+  ] }] }), { code: 'ARTWORK_VARIATION_CONFLICT' });
+  assert.equal(existsSync(output), false);
+
+  const result = await run([original, adult, production], config);
+  assert.equal(result.original.slot, 'original');
+  assert.equal(result.original.sha256, originalPin.sha256);
+  assert.equal(result.generated.upscaled, false);
+  const pngBytes = readFileSync(result.pngPath);
+  assert.deepEqual(inspectArtworkPng(pngBytes, { staticOnly: true, expectedDpi: 300 }), { width: 3300, height: 3300 });
+  assert.equal((await sharp(pngBytes).metadata()).hasAlpha, true);
+  assert.deepEqual(readdirSync(output).sort(), [`${artSku}-Adult.png`, 'local-artwork-review.json']);
+});
+
 test('generates and validates four 300 DPI PNGs with rounded proportional heights and transparent pixels', async () => {
   const source = await transparentOriginal();
   const sourceSha = sha(source);
