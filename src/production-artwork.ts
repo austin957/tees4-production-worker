@@ -125,6 +125,14 @@ function checkLink(candidate: Candidate, link: ApprovedArtworkLink): string | nu
   return null;
 }
 
+function conflictingFileLinks(links: ApprovedArtworkLink[]) {
+  if (links.length < 2) return false;
+  return links.some(link => link.slot !== 'original') ||
+    new Set(links.map(link => link.artworkSku)).size !== links.length ||
+    (['sha256', 'version', 'revisionId', 'ownerEmail'] as const).some(field =>
+      new Set(links.map(link => link[field]).filter(value => value !== null)).size > 1);
+}
+
 async function inspectCandidate(candidate: Candidate, drive: Drive, clock: () => number) {
   const { file, folder } = candidate;
   if (!file.version && !file.revisionId) {
@@ -380,13 +388,18 @@ export async function discoverProductionArtwork(options: {
       }
       if (!matches.length) continue;
       // Inspect one physical file once, then apply the evidence to each matching SKU.
-      const inspected = matches.find(candidate => candidate.existingApprovedLink) ?? matches[0]!;
+      const inspected = matches[0]!;
       let bytes: Buffer | null = null;
-      if (pins.length > 1 || file.artworkSkus.length > 1) {
-        inspected.issue = pins.length > 1 ? 'ARTWORK_APPROVED_LINK_CONFLICT' : 'ARTWORK_SKU_METADATA_CONFLICT';
+      if (conflictingFileLinks(pins)) {
+        inspected.issue = 'ARTWORK_APPROVED_LINK_CONFLICT';
+      } else if (file.artworkSkus.length > 1) {
+        inspected.issue = 'ARTWORK_SKU_METADATA_CONFLICT';
       } else {
         bytes = await inspectCandidate(inspected, drive, clock);
       }
+      const sharedSkus = new Set(pins.map(pin => pin.artworkSku));
+      const conflictingSharedAttribution = sharedSkus.size > 1 &&
+        new Set(config.attributions.filter(entry => sharedSkus.has(entry.artworkSku)).map(entry => entry.value)).size > 1;
       const { sha256, dimensions, verifiedAt, issue } = inspected;
       for (const candidate of matches) {
         candidate.sha256 = sha256;
@@ -394,6 +407,7 @@ export async function discoverProductionArtwork(options: {
         candidate.verifiedAt = verifiedAt;
         const pin = candidate.existingApprovedLink;
         candidate.issue = issue ?? (pin ? checkLink(candidate, pin) : null);
+        if (!candidate.issue && pin && conflictingSharedAttribution) candidate.issue = 'CONFLICTING_DESIGNER_ATTRIBUTION';
         if (!candidate.issue && folder.id === automatic?.sourceFolderId &&
             (file.artworkRoles.some(role => role !== 'original') || file.artworkVariations.length)) {
           candidate.issue = 'ARTWORK_SOURCE_ROLE_CONFLICT';
@@ -402,8 +416,8 @@ export async function discoverProductionArtwork(options: {
           const filenameSlot = candidate.classification.signals.find(signal => signal.source === 'production_filename')?.slot;
           candidate.classification = classifyArtwork(folder, file, pin, dimensions, candidate.issue !== null, filenameSlot);
         }
+        if (bytes) await verifyCandidateLink(candidate, bytes, stage);
       }
-      if (bytes) await verifyCandidateLink(inspected, bytes, stage);
     }
   }
 
@@ -436,7 +450,8 @@ export async function discoverProductionArtwork(options: {
     const attribution = attributed.length === 1 ? attributed[0]! : null;
     const selected = [original, prepared].filter(value => value !== undefined);
     const observed = new Set((selected.length ? selected : relevant).flatMap(candidate => candidate.file.attributions));
-    const conflictingAttribution = attributed.length > 1 || observed.size > 1 ||
+    const conflictingAttribution = relevant.some(candidate => candidate.issue === 'CONFLICTING_DESIGNER_ATTRIBUTION') ||
+      attributed.length > 1 || observed.size > 1 ||
       !!attribution && ([...observed].some(value => value !== attribution.value) ||
       (!!row?.description && !row.description.includes(attribution.value)));
     const missingAttribution = !attribution || !row?.description;

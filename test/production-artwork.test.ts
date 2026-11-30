@@ -64,7 +64,8 @@ function asset(id: string, folderId: string, name = artSku + '.png', bytes: Buff
 }
 
 function pin(file: ReturnType<typeof asset>, folderId = file.raw.parents[0]!, slot?: 'original' | typeof artworkVariations[number]) {
-  return { ...(slot ? { slot } : {}), artworkSku: artSku, folderId, fileId: file.raw.id, version: file.raw.version, revisionId: file.raw.headRevisionId,
+  return { ...(slot ? { slot } : {}), artworkSku: artSku, folderId, fileId: file.raw.id,
+    version: file.raw.version as string | null, revisionId: file.raw.headRevisionId as string | null,
     sha256: sha(file.bytes), ownerEmail: owner as string | null, approvedBy: 'Fixture owner', evidence: 'Existing fixture source review' };
 }
 
@@ -78,10 +79,10 @@ const baseConfig = {
   attributions: [{ artworkSku: artSku, value: attribution, evidence: 'Fixture attribution record' }],
 };
 
-function assignment(variation: typeof artworkVariations[number] = 'Adult', rowNumber = 9, artworkSku = artSku) {
+function assignment(variation: typeof artworkVariations[number] = 'Adult', rowNumber = 9, artworkSku = artSku, rawColors = '50') {
   const row: SupervisedSourceRow = {
     sourceRow: rowNumber, sheetArtworkName: 'Fixture Artwork', title: 'Fixture title', description: attribution, vendor: 'Fixture',
-    tags: '', garment: garmentByVariation[variation], rawColors: '50', productSku: `${artworkSku}-${variation}`,
+    tags: '', garment: garmentByVariation[variation], rawColors, productSku: `${artworkSku}-${variation}`,
     artworkSku, completion: null,
   };
   const digest = mockupifyDigest([masterInput, [row]]);
@@ -669,4 +670,116 @@ test('scopes both folders to the configured shared drive and keeps upload execut
     assert.throws(() => parseArtworkConfig({ ...baseConfig, ...automaticConfig, automaticProduction: { ...automaticProduction, ...conflict } }),
       { code: 'ARTWORK_CONFIGURATION' });
   }
+});
+
+const youthSku = '000456';
+const sharedAttributions = [...baseConfig.attributions, { artworkSku: youthSku, value: attribution, evidence: 'Fixture youth attribution record' }];
+
+function sharedArtworkPilot(original = sharedSource(png(3400, 15), { properties: {} })) {
+  const adult = assignment();
+  const youth = assignment('Youth', 10, youthSku, '58');
+  const adultPin = pin(original);
+  const youthPin = { ...adultPin, artworkSku: youthSku, evidence: 'Independent fixture youth original approval' };
+  const setup = (pins = [adultPin, youthPin], hooks = sharedHooks, attributions = sharedAttributions) => {
+    const fixture = synthetic([original], pins, hooks, [adult, youth], { ...automaticConfig, attributions });
+    fixture.options.phaseCInputs.set(youth.row.productSku!, {
+      artworkSku: youthSku, sheetArtworkName: youth.row.sheetArtworkName!, designerAttribution: attribution, artwork: null,
+      supplierColors: [{ brand: 'Tultex', style: '235', code: '58', name: 'Fixture Youth Color', mockupifyColorId: 27, evidence: 'Fixture youth supplier lookup' }],
+      expectedShopifyTitle: null,
+    });
+    return fixture;
+  };
+  return { original, adult, youth, adultPin, youthPin, setup };
+}
+
+test('independently approved SKUs share one physical original and retain distinct filenames, approval and assignment evidence', async () => {
+  const { original, adult, youth, adultPin, youthPin, setup } = sharedArtworkPilot();
+  const { options, requests } = setup();
+  const first = await discoverProductionArtwork(options);
+  assert.equal(requests.filter(url => url.searchParams.get('alt') === 'media').length, 1);
+  assert.equal(first.candidates.length, 2);
+  assert.ok(first.candidates.every(candidate => candidate.linkVerified && candidate.sha256 === sha(original.bytes)));
+  const outputs = first.automaticProduction!.results;
+  assert.deepEqual(outputs.map(result => result.name), [artSku, youthSku].flatMap(sku => artworkVariations.map(size => `${sku}-${size}.png`)));
+  assert.ok(outputs.every(result => result.generated && result.uploadPlan?.executionAuthorized === false));
+  assert.equal(new Set(outputs.map(result => result.uploadPlan?.operationId)).size, 8);
+  assert.equal(outputs[0]?.generated?.sha256, outputs[4]?.generated?.sha256);
+
+  const rows = first.manifest.assignments;
+  assert.deepEqual(rows.map(row => [row.productSku, row.artworkSku, row.driveProvenance.production.slot]), [
+    [adult.row.productSku, artSku, 'Adult'], [youth.row.productSku, youthSku, 'Youth'],
+  ]);
+  assert.deepEqual(rows.map(row => row.driveProvenance.original.evidence), [adultPin.evidence, youthPin.evidence]);
+  assert.deepEqual(rows.map(row => row.driveProvenance.attributionEvidence), sharedAttributions.map(entry => entry.evidence));
+  assert.equal(rows[0]?.artwork?.originalPath, rows[1]?.artwork?.originalPath);
+  assert.equal(rows[0]?.artwork?.preparedSha256, outputs[0]?.generated?.sha256);
+  assert.equal(rows[1]?.artwork?.preparedSha256, outputs[5]?.generated?.sha256);
+  assert.deepEqual(rows.map(row => row.supplierColors), [adult, youth].map(({ row }) => options.phaseCInputs.get(row.productSku!)!.supplierColors));
+  assert.deepEqual(await discoverProductionArtwork(options), first);
+});
+
+test('a shared original grants no approval to another SKU and no supplier evidence crosses assignments', async () => {
+  const { adult, youth, adultPin, setup } = sharedArtworkPilot();
+  const one = await discoverProductionArtwork(setup([adultPin]).options);
+  assert.deepEqual(one.manifest.assignments.map(row => row.productSku), [adult.row.productSku]);
+  assert.ok(one.automaticProduction?.results.every(result => result.artworkSku === artSku));
+  assert.ok(one.assignments.find(row => row.productSku === youth.row.productSku)?.issues.includes('MISSING_ORIGINAL_PROVENANCE'));
+  assert.equal(one.candidates.find(candidate => candidate.artworkSku === youthSku)?.linkVerified, false);
+
+  const { options } = setup();
+  options.phaseCInputs.set(youth.row.productSku!, options.phaseCInputs.get(adult.row.productSku!)!);
+  const wrongSupplier = await discoverProductionArtwork(options);
+  assert.deepEqual(wrongSupplier.manifest.assignments.map(row => row.productSku), [adult.row.productSku]);
+  assert.ok(wrongSupplier.assignments.find(row => row.productSku === youth.row.productSku)?.issues.includes('SUPPLIER_COLOR_SOURCE_CONFLICT'));
+
+  options.snapshot.items.push({ ...youth.item, id: 'duplicate-youth-assignment' });
+  const ambiguous = await discoverProductionArtwork(options);
+  assert.deepEqual(ambiguous.manifest.assignments.map(row => row.productSku), [adult.row.productSku]);
+  assert.ok(ambiguous.assignments.filter(row => row.productSku === youth.row.productSku)
+    .every(row => row.issues.includes('AMBIGUOUS_PRODUCT_SKU')));
+  assert.ok(ambiguous.automaticProduction?.results.every(result => result.artworkSku === artSku));
+});
+
+test('shared original links still fail closed on contradictory pins, Drive metadata and designer attribution', async () => {
+  const { adultPin, youthPin, setup } = sharedArtworkPilot();
+  for (const conflicting of [{ ...youthPin, version: '8' }, { ...youthPin, revisionId: 'rev8' }, { ...youthPin, sha256: '0'.repeat(64) },
+    { ...youthPin, ownerEmail: 'different-owner@example.invalid' }, adultPin]) {
+    const { options, requests } = setup([adultPin, conflicting]);
+    const rejected = await discoverProductionArtwork(options);
+    assert.ok(rejected.candidates.every(candidate => candidate.issue === 'ARTWORK_APPROVED_LINK_CONFLICT' && !candidate.linkVerified));
+    assert.equal(requests.filter(url => url.searchParams.get('alt') === 'media').length, 0);
+    assert.equal(rejected.manifest.assignments.length, 0);
+  }
+
+  const stale = await discoverProductionArtwork(setup([
+    { ...adultPin, revisionId: null }, { ...youthPin, version: null, revisionId: 'rev8' },
+  ]).options);
+  assert.deepEqual(stale.manifest.assignments.map(row => row.artworkSku), [artSku]);
+  assert.equal(stale.candidates.find(candidate => candidate.artworkSku === youthSku)?.issue, 'ARTWORK_APPROVED_REVISION_MISMATCH');
+
+  const mixed = asset('shared-original', 'unified', 'Fixture Artwork.png', png(3400, 15), { properties: {} });
+  const mixedRole = synthetic([mixed], [pin(mixed, 'unified', 'original'),
+    { ...pin(mixed, 'unified', 'Youth'), artworkSku: youthSku }], {}, [assignment(), assignment('Youth', 10, youthSku)],
+  { folders: [mixedFolder] });
+  const rejectedRoles = await discoverProductionArtwork(mixedRole.options);
+  assert.ok(rejectedRoles.candidates.every(candidate => candidate.issue === 'ARTWORK_APPROVED_LINK_CONFLICT' && !candidate.linkVerified));
+  assert.equal(rejectedRoles.manifest.assignments.length, 0);
+
+  const oneMetadata = sharedArtworkPilot(sharedSource(png(3400, 15), { properties: { artworkSku: artSku } }));
+  const scoped = await discoverProductionArtwork(oneMetadata.setup().options);
+  assert.deepEqual(scoped.manifest.assignments.map(row => row.artworkSku), [artSku]);
+  assert.equal(scoped.candidates.find(candidate => candidate.artworkSku === youthSku)?.issue, 'ARTWORK_SKU_METADATA_CONFLICT');
+
+  const metadata = sharedArtworkPilot(sharedSource(png(3400, 15), {
+    properties: { artworkSku: artSku }, appProperties: { artworkSku: youthSku },
+  }));
+  const rejectedMetadata = await discoverProductionArtwork(metadata.setup().options);
+  assert.ok(rejectedMetadata.candidates.every(candidate => candidate.issue === 'ARTWORK_SKU_METADATA_CONFLICT' && !candidate.linkVerified));
+  assert.equal(rejectedMetadata.manifest.assignments.length, 0);
+
+  const conflictingAttributions = [sharedAttributions[0]!, { ...sharedAttributions[1]!, value: 'Designed by Another Fixture' }];
+  const attributionReport = await discoverProductionArtwork(setup([adultPin, youthPin], sharedHooks, conflictingAttributions).options);
+  assert.ok(attributionReport.assignments.every(row => row.state === 'CONFLICTING_ATTRIBUTION'));
+  assert.equal(attributionReport.manifest.assignments.length, 0);
+  assert.deepEqual(attributionReport.automaticProduction?.results, []);
 });
