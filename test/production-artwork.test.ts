@@ -17,6 +17,7 @@ import { mockupifyDigest } from '../src/mockupify-writer-model.js';
 import type { SupervisedSourceRow } from '../src/mockupify-writer-model.js';
 import { readCurrentArtworkInventory, runArtworkCommand, runArtworkInventory, runLocalArtworkApproval, runLocalArtworkOptimization, runLocalArtworkReview } from '../src/production-artwork-cli.js';
 import { runProductionCommand } from '../src/production-cli.js';
+import { runArtworkDiagnostic } from '../src/production-artwork-diagnostic.js';
 import { artworkVariations, parseArtworkConfig } from '../src/production-artwork-config.js';
 import { discoverProductionArtwork } from '../src/production-artwork.js';
 import { resizeProductionArtwork } from '../src/production-artwork-resize.js';
@@ -1192,4 +1193,87 @@ test('inventory verifies reviewed Drive pins independently of the Mockupify ceil
   assert.equal(inventory.candidates.find(candidate => candidate.file.id === 'large-production')?.linkVerified, true);
   assert.ok(inventory.candidates.every(candidate => candidate.stagedPath === null));
   assert.deepEqual(inventory.manifest.assignments, []);
+});
+
+test('diagnoses original folder counts and naming gaps from cached source without reading PNG bytes', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'tees4-artwork-diagnostic-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const queuePath = join(root, 'queue.sqlite');
+  const config = join(root, 'artwork-config.json');
+  const folderId = 'fixture-original-folder';
+  const file = (id: string, name: string, extra: Record<string, unknown> = {}) => asset(id, folderId, name, png(), extra);
+  const pinned = file('fixture-pinned', 'Independently linked.png', { properties: {} });
+  const approved = pin(pinned, folderId, 'original');
+  pinned.raw.headRevisionId = 'rev8';
+  const files = [
+    file('exact', 'Exact Name.png', { properties: { artworkRole: 'original' } }),
+    file('unclassified', 'Unclassified.png', { properties: {} }),
+    file('other-slot', 'Production.png', { properties: { artworkRole: 'production', artworkVariation: 'Adult' } }),
+    file('format', 'blue_ridge.png', { properties: {} }),
+    file('suffix', 'Orange Sunset FINAL.png', { properties: {} }),
+    file('unmatched', 'Private contact@example.test 123456789\u202E.psd', { properties: {}, mimeType: 'image/vnd.adobe.photoshop' }),
+    pinned,
+  ];
+  writeFileSync(config, JSON.stringify({ ...baseConfig, folders: [{ id: folderId, role: 'mixed', variations: ['Adult'] }],
+    approvedLinks: [approved] }));
+  const configBefore = readFileSync(config);
+  const rows: [string, string | null][] = [[artSku, null], ['000001', 'Exact Name.png'], ['000001', 'Exact Name.png'],
+    ['000002', 'Unclassified'], ['000003', 'Production'], ['000004', 'Blue Ridge'], ['000005', 'Orange Sunset'],
+    ['000006', null], ['000007', 'Absent'], ['000008', null], ['000009', 'Completed']];
+  const assignments = rows.map(([sku, name], index) => {
+    const entry = assignment('Adult', index + 2, sku, '50', 'fixture-product-' + index);
+    entry.row.sheetArtworkName = name;
+    entry.digest = mockupifyDigest([masterInput, [entry.row]]);
+    entry.item.source!.digest = entry.digest;
+    entry.item.source!.reference = `master-input:${entry.digest}`;
+    if (sku === '000008') {
+      entry.item.state = 'AWAITING_SOURCE';
+      entry.item.issues = ['MISSING_ARTWORK_OR_GARMENT_DETAILS'];
+    }
+    if (sku === '000009') entry.item.state = 'COMPLETED';
+    return entry;
+  });
+  const seed = new ProductionQueue(queuePath);
+  const run = seed.begin(shop);
+  seed.captureSource(run, new Map(assignments.map(({ row }) => [row.productSku, [row]])), now);
+  seed.publish(run, assignments.map(({ item }) => item), now, { ...emptyCoverage(), complete: true });
+  seed.close();
+  const before = readFileSync(queuePath);
+  const provider = fake(files, {}, [folderId]);
+  const drive: typeof googleDriveArtwork = authorized => googleDriveArtwork(authorized, provider.read);
+  const queue = new ProductionQueue(queuePath, true);
+  try {
+    const result = await runArtworkDiagnostic({ config, 'folder-id': folderId, 'sample-limit': '8', 'list-files': true }, {}, queue, drive);
+    assert.equal(result.executionAuthorized, false);
+    assert.equal(result.activeAssignments, 9);
+    assert.equal(result.artworkSkus, 8);
+    assert.deepEqual(result.totals, {
+      eligibleFiles: 7, pngFiles: 6, exactFilenameFiles: 1, exactStemFiles: 3, matchedFiles: 4, unmatchedFiles: 3,
+      unmatchedPngFiles: 2, unmatchedFilesWithNamingHints: 2, matchedOriginalFiles: 2, matchedUnclassifiedFiles: 1,
+    });
+    assert.deepEqual(result.byDiagnosis, { original_candidate: 2, found_unclassified: 1, other_slot_only: 1,
+      likely_filename_mismatch: 2, missing_source_name: 1, no_file_evidence_in_folder: 1 });
+    assert.equal(result.assignmentsMissingSourceNames, 2);
+    assert.equal(result.sourceHeldAssignmentsMissingNames, 1);
+    assert.deepEqual(result.observedPinIssues, { ARTWORK_APPROVED_REVISION_MISMATCH: 1 });
+    assert.equal(result.files?.length, 7);
+    assert.equal(result.files?.filter(entry => entry.match === 'unmatched').length, 3);
+    assert.ok(!JSON.stringify(result.files).includes('fixture-pinned'));
+    const samples = JSON.stringify(result.samples);
+    assert.ok(!samples.includes('example.test') && !samples.includes('123456789') && !samples.includes('fixture-product-') &&
+      !samples.includes('\\u202e'));
+    assert.ok(result.samples.unmatchedFiles.some(sample => sample.name.includes('[email]')));
+    assert.ok(samples.includes('possible_copy_or_export_suffix'));
+    assert.ok(samples.includes('case_spacing_or_punctuation'));
+    assert.equal(provider.requests.filter(url => url.pathname === '/drive/v3/files').length, 2);
+    assert.ok(provider.requests.every(url => !url.searchParams.has('alt')));
+    assert.ok(provider.requests.filter(url => url.pathname === '/drive/v3/files').every(url =>
+      url.searchParams.get('q')?.includes("'application/vnd.google-apps.shortcut'")));
+    await assert.rejects(runArtworkDiagnostic({ config, 'folder-id': 'not-reviewed' }, {}, queue, drive),
+      { code: 'ARTWORK_DIAGNOSTIC_FOLDER' });
+    assert.deepEqual(readFileSync(queuePath), before);
+    assert.deepEqual(readFileSync(config), configBefore);
+  } finally {
+    queue.close();
+  }
 });

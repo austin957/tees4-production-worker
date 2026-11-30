@@ -26,6 +26,29 @@ Use `--config` and `--output` to select explicit local paths. Choose a dedicated
 
 The inventory checks the configured folder role, approved link, filename convention, Drive metadata, dimensions, and exact Artwork SKU or source-name signals. A matching filename identifies a candidate. An independently approved link still requires matching identity and byte evidence. A production candidate’s verified width is checked against its required Adult, Youth, Toddler, or Infant variation. Mixed folders need reviewed classification evidence to distinguish originals from production artwork. The inventory reports unresolved classification, duplicate candidates, metadata and dimension mismatches, and revision changes. It includes file and folder IDs, version, head revision, SHA-256 and designer attribution where available. Files over 1,500,000 bytes remain subject to the separate Mockupify ceiling.
 
+### Diagnose missing originals on Windows
+
+From the built checkout, keep `TEES4_PRODUCTION_QUEUE_DATABASE` pointed at the existing scratch queue and `TEES4_PRODUCTION_ARTWORK_CONFIG` at the reviewed configuration. Use the same read-only Drive ADC identity as inventory.
+
+```powershell
+npm.cmd run --silent worker -- production-artwork-diagnose --folder-id 1Dy_xUy5Q5Q9RZnqJyf2hCdG02bcXv8j_ --sample-limit 5
+```
+
+The folder must already be configured for originals or mixed artwork. The command lists its non-trashed direct files, excluding shortcuts and subfolders. It counts PNGs by Drive MIME type and compares the listing with the exact cached Master Input artwork names from the last complete scratch snapshot. `exactFilenameFiles` counts literal name equality. `exactStemFiles` counts equality after removing recognized artwork extensions, as inventory does. `unmatchedFiles` counts files with no inventory match signal for any active Artwork SKU. Other exact signals include reviewed file links, Drive SKU metadata, filename SKU tokens, and configured suffix rules. Add `--list-files` to include the full folder listing with sanitized names and each file's match status.
+
+Read `byDiagnosis` as counts of distinct active Artwork SKUs.
+
+| Diagnosis | Meaning |
+| --- | --- |
+| `original_candidate` | An exact inventory signal found a file whose metadata supports the original slot. Separate revision, byte and attribution checks still apply. |
+| `found_unclassified` | An exact signal found a file whose slot was ambiguous, conflicting, or depends on inspecting image bytes. |
+| `other_slot_only` | Exact signals found files assigned to other artwork variations. |
+| `likely_filename_mismatch` | Only a case, Unicode, spacing, punctuation, or common copy/export suffix comparison suggests a file. Review the sample before changing evidence. |
+| `missing_source_name` | The cached row group lacks usable artwork names and has no exact match signal. |
+| `no_file_evidence_in_folder` | A cached name exists, but the folder listing yielded neither an exact match nor one of the naming hints. This finding applies to this folder's visible direct children. |
+
+`sourceHeldAssignmentsMissingNames` separately counts cached live rows that discovery already held for missing details and whose artwork name is blank. Small samples scrub links, email addresses, control characters and long identifiers, and omit Drive file IDs and Product SKUs. The command prints JSON to stdout and uses Drive metadata only. It creates no artwork or approvals. Continue to use the existing inventory and review commands for revision, SHA-256 and attribution verification.
+
 ### Validate one Artwork SKU on Windows
 
 Use the existing isolated scratch queue and worker registry paths in `TEES4_PRODUCTION_QUEUE_DATABASE` and `TEES4_DATABASE`. Set `TEES4_PRODUCTION_ARTWORK_CONFIG` to the reviewed configuration that includes the five garment mappings. The queue's complete discovery must still be current. Choose a dedicated output directory alongside the scratch queue and keep it separate from scan evidence, local visual approvals, and backups.
