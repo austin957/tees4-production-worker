@@ -45,6 +45,14 @@ Each completed `report.json` lists Phase E results under `automaticProduction.re
 
 The worker holds case-folded and normalized name collisions across queued output names and destination entries, including shortcuts and folders. Existing candidates or pinned production evidence prevent an automatic replacement. A single independently approved existing file can still follow the Phase D route if its evidence verifies. A generated PNG above the existing 1,500,000-byte Mockupify limit stays available for local inspection and is held from the assignment draft. Unsupported garment templates and supplier colors remain subject to Phase C review.
 
+## Review one PNG locally
+
+Use `production-artwork-review` with the exact physical row, Product SKU, Artwork SKU, Drive file ID and filename, attribution and variation. Use the read-only Sheets and Drive credentials and the reviewed Phase E configuration. The original link must include the independently recorded Drive head revision ID and SHA-256. The exact displayed garment must map to the requested variation. The worker checks live Master Input before processing and again before writing the review.
+
+Pass an unused local directory as `--output`. It will contain one PNG named `{ArtworkSKU}-{Variation}.png` and `local-artwork-review.json` with the source digest, reviewed Drive identity and output verification details. Use the report and open the PNG to review the design bounds and transparency. Enlargement still requires approval for that variation on the pinned original.
+
+This command works while Phase B is incomplete and uses only live Sheets and read-only Drive source access. Its report is for local review. Phase C preparation and other duplicate-sensitive operations still require their existing catalog and journal checks.
+
 ## Supervised one-design pilot
 
 1. Confirm a single current, incomplete Master Input design and exact Product SKU, its column K Artwork SKU and garment, and a complete Phase B discovery snapshot less than 24 hours old. Confirm independent attribution, one approved original file ID and revision, and the original SHA-256. Resolve competing source versions and finished artwork names.

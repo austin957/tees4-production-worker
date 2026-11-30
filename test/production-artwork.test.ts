@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -15,7 +15,8 @@ import type { DriveRead } from '../src/google-drive-artwork.js';
 import { destinationArtworkUpload } from '../src/google-drive-artwork-upload.js';
 import { mockupifyDigest } from '../src/mockupify-writer-model.js';
 import type { SupervisedSourceRow } from '../src/mockupify-writer-model.js';
-import { runArtworkCommand } from '../src/production-artwork-cli.js';
+import { runArtworkCommand, runLocalArtworkReview } from '../src/production-artwork-cli.js';
+import { runProductionCommand } from '../src/production-cli.js';
 import { artworkVariations, parseArtworkConfig } from '../src/production-artwork-config.js';
 import { discoverProductionArtwork } from '../src/production-artwork.js';
 import { resizeProductionArtwork } from '../src/production-artwork-resize.js';
@@ -564,6 +565,76 @@ async function transparentOriginal() {
     .composite([{ input: { create: { width: 101, height: 101, channels: 4, background: '#cc3355' } }, left: 1700, top: 103 }])
     .png().toBuffer();
 }
+
+function localArtworkFixture(t: TestContext, bytes: Buffer) {
+  const root = mkdtempSync(join(tmpdir(), 'tees4-local-artwork-'));
+  t.after(() => rmSync(root, { force: true, recursive: true }));
+  const original = sharedSource(bytes);
+  const configPath = join(root, 'config.json');
+  const config = { ...baseConfig, ...automaticConfig, approvedLinks: [pin(original)] };
+  const output = join(root, 'new-review');
+  writeFileSync(configPath, JSON.stringify(config));
+  const { row, digest } = assignment('Adult', 2);
+  const values = { output, config: configPath, row: '2', 'product-sku': row.productSku, 'artwork-sku': artSku,
+    'file-id': original.raw.id, 'source-name': original.raw.name, attribution, variation: 'Adult' };
+  const provider = fake([original], sharedHooks, [automaticProduction.sourceFolderId]);
+  const createDrive = (authorized: Parameters<typeof googleDriveArtwork>[0]) => googleDriveArtwork(authorized, provider.read);
+  return { original, config, configPath, output, row, digest, values, provider, createDrive };
+}
+
+test('writes one independently verified local PNG without a queue, destination plan or overwrite', async t => {
+  const { original, values, row, digest, output, provider, createDrive } = localArtworkFixture(t, await transparentOriginal());
+  let reads = 0;
+  const readRow = async () => { reads++; return [row]; };
+  const result = await runLocalArtworkReview(values, {}, readRow, () => now, createDrive);
+  assert.equal(reads, 2);
+  assert.equal(result.mode, 'local_artwork_review');
+  assert.equal(result.executionAuthorized, false);
+  assert.equal(result.sourceDigest, digest);
+  assert.equal(result.original.revisionId, original.raw.headRevisionId);
+  assert.equal(result.original.sha256, sha(original.bytes));
+  assert.equal(result.attribution?.value, attribution);
+  const pngPath = join(output, `${artSku}-Adult.png`);
+  assert.equal(result.pngPath, pngPath);
+  const bytes = readFileSync(pngPath);
+  assert.equal(sha(bytes), result.generated.sha256);
+  assert.deepEqual(inspectArtworkPng(bytes, { staticOnly: true, expectedDpi: 300 }), { width: 3300, height: Math.round(307 * 3300 / 3501) });
+  assert.equal((await sharp(bytes).raw().toBuffer())[3], 0);
+  assert.deepEqual(readdirSync(output).sort(), [`${artSku}-Adult.png`, 'local-artwork-review.json']);
+  assert.deepEqual(provider.requests.filter(url => url.searchParams.get('alt') === 'media').map(url => url.pathname),
+    [`/drive/v3/files/${original.raw.id}`]);
+  await assert.rejects(runLocalArtworkReview(values, {}, readRow, () => now, createDrive), { code: 'ARTWORK_OUTPUT_DIRECTORY' });
+  assert.deepEqual(readFileSync(pngPath), bytes);
+  // This route validates its own arguments without requiring or opening a queue.
+  await assert.rejects(runProductionCommand('production-artwork-review', [], {}, {}), { code: 'CLI_USAGE' });
+});
+
+test('holds the local file on conflicting or changing live row and Drive evidence', async t => {
+  const { original, config, configPath, values, row, output, provider, createDrive } = localArtworkFixture(t, png(3400, 15));
+  for (const invalid of [
+    [{ ...row, artworkSku: 'wrong' }],
+    [{ ...row, description: attribution + 'x' }],
+    [{ ...row, sourceRow: 3 }],
+    [row, { ...row, sourceRow: 3 }],
+  ]) {
+    await assert.rejects(runLocalArtworkReview(values, {}, async () => invalid, () => now, createDrive),
+      { code: 'ARTWORK_LOCAL_SOURCE_UNVERIFIED' });
+  }
+  assert.equal(provider.requests.length, 0);
+  let reads = 0;
+  await assert.rejects(runLocalArtworkReview(values, {}, async () => [
+    reads++ ? { ...row, title: 'Edited during review' } : row,
+  ], () => now, createDrive), { code: 'PRODUCTION_SOURCE_CHANGED' });
+  for (const [changed, code] of [
+    [{ revisionId: null }, 'ARTWORK_LOCAL_PIN_UNVERIFIED'],
+    [{ revisionId: 'different' }, 'ARTWORK_APPROVED_REVISION_MISMATCH'],
+    [{ sha256: '0'.repeat(64) }, 'ARTWORK_APPROVED_CHECKSUM_MISMATCH'],
+  ] as const) {
+    writeFileSync(configPath, JSON.stringify({ ...config, approvedLinks: [{ ...pin(original), ...changed }] }));
+    await assert.rejects(runLocalArtworkReview(values, {}, async () => [row], () => now, createDrive), { code });
+  }
+  assert.equal(existsSync(output), false);
+});
 
 test('generates and validates four 300 DPI PNGs with rounded proportional heights and transparent pixels', async () => {
   const source = await transparentOriginal();

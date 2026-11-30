@@ -40,6 +40,8 @@ const help = `Tees-4 Production Worker
   production-preparation-status [--evidence <file>] [--limit <count>]
   production-artwork-discover [--config <file>] [--evidence <file>] [--output <directory>] [--limit <count>]
   production-artwork-status [--output <directory>] [--limit <count>]
+  production-artwork-review --row <number> --product-sku <sku> --artwork-sku <sku> --file-id <id> --source-name <name>
+    --attribution <text> --variation <size> --output <new-directory> [--config <file>] [--header-row <number>] [--garment-header <name>]
   binding-list
   binding-inspect <binding-id>
   mockupify-sku-replacement-preview <binding-id> [--header-row <number>]

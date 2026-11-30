@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { link, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { artworkOutputRoot, artworkSnapshotDigest, checkArtworkDirectory, checkArtworkFile, latestArtworkScan,
   managedArtworkCurrent, managedArtworkManifest } from './artwork-evidence-storage.js';
 import { integer, requiredText } from './config.js';
@@ -8,8 +8,8 @@ import { googleDriveArtwork, maxArtworkBytes } from './google-drive-artwork.js';
 import { readApprovedMockupifyConfig } from './mockupify-preparation.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
 import { asWorkerError, WorkerError } from './model.js';
-import { readArtworkConfig } from './production-artwork-config.js';
-import { discoverProductionArtwork } from './production-artwork.js';
+import { artworkVariations, readArtworkConfig } from './production-artwork-config.js';
+import { discoverProductionArtwork, reviewProductionArtwork } from './production-artwork.js';
 import type { ArtworkAssignment } from './production-artwork.js';
 import { maxDiscoveryAgeMs } from './production-preparation.js';
 import { readPreparationEvidence } from './production-preparation-input.js';
@@ -104,8 +104,7 @@ async function publishReport(path: string, value: unknown) {
   await unlink(temporary);
 }
 
-export async function runArtworkCommand(command: 'production-artwork-discover' | 'production-artwork-status',
-  values: Record<string, unknown>, env: NodeJS.ProcessEnv, queue: ProductionQueue | undefined, clock: () => number, createDrive = googleDriveArtwork) {
+function configuredArtworkOutput(values: Record<string, unknown>, env: NodeJS.ProcessEnv) {
   const databases = [env.TEES4_PRODUCTION_QUEUE_DATABASE, env.TEES4_DATABASE ?? '.tees4/worker.sqlite']
     .flatMap(path => path ? [path, ...['-wal', '-shm', '-journal'].map(suffix => path + suffix)] : []);
   const backups: unknown = env.TEES4_PRODUCTION_ARTWORK_BACKUP_DIRECTORIES === undefined ? [] :
@@ -113,8 +112,64 @@ export async function runArtworkCommand(command: 'production-artwork-discover' |
   if (!Array.isArray(backups) || !backups.every(path => typeof path === 'string' && path.trim())) {
     throw new WorkerError('ARTWORK_BACKUP_DIRECTORIES', 'Configure backup locations as a JSON array of local directory paths.');
   }
-  const output = artworkOutputRoot(requiredText(values.output ?? env.TEES4_PRODUCTION_ARTWORK_OUTPUT_DIRECTORY,
+  return artworkOutputRoot(requiredText(values.output ?? env.TEES4_PRODUCTION_ARTWORK_OUTPUT_DIRECTORY,
     'TEES4_PRODUCTION_ARTWORK_OUTPUT_DIRECTORY or --output'), [...databases, ...backups]);
+}
+
+export async function runLocalArtworkReview(values: Record<string, unknown>, env: NodeJS.ProcessEnv,
+  readSource: Parameters<typeof reviewProductionArtwork>[3], clock: () => number, createDrive = googleDriveArtwork) {
+  const variation = artworkVariations.find(entry => entry === values.variation);
+  if (!variation) throw new WorkerError('CLI_USAGE', 'Supply an exact Adult, Youth, Toddler or Infant variation.');
+  const request = {
+    rowNumber: integer(typeof values.row === 'string' && /^\d+$/.test(values.row) ? Number(values.row) : NaN, 'Master Input row', 2, 1_000_000),
+    productSku: requiredText(values['product-sku'], 'Exact Product SKU'),
+    artworkSku: requiredText(values['artwork-sku'], 'Exact Artwork SKU'),
+    fileId: requiredText(values['file-id'], 'Exact approved Drive file ID'),
+    sourceName: requiredText(values['source-name'], 'Exact approved Drive filename'),
+    attribution: requiredText(values.attribution, 'Exact designer attribution'),
+    variation,
+  };
+  const output = configuredArtworkOutput({ output: requiredText(values.output, 'New local review directory') }, env);
+  if (checkArtworkDirectory(output) !== null) {
+    throw new WorkerError('ARTWORK_LOCAL_OUTPUT_EXISTS', 'Use a new directory for each local artwork review.');
+  }
+  const config = readArtworkConfig(requiredText(values.config ?? env.TEES4_PRODUCTION_ARTWORK_CONFIG,
+    'TEES4_PRODUCTION_ARTWORK_CONFIG or --config'));
+  const { bytes, name, ...evidence } = await reviewProductionArtwork(request, config, createDrive(config.folders), readSource, clock);
+  checkArtworkDirectory(dirname(output), true);
+  try {
+    await mkdir(output, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    throw new WorkerError('ARTWORK_LOCAL_OUTPUT_EXISTS', 'Use a new directory for each local artwork review.');
+  }
+  const identity = checkArtworkDirectory(output);
+  const assertLocation = () => {
+    if (identity === null || checkArtworkDirectory(output) !== identity) {
+      throw new WorkerError('ARTWORK_OUTPUT_DIRECTORY', 'The local artwork review directory changed.');
+    }
+  };
+  const temp = join(output, 'review-png.tmp');
+  const pngPath = join(output, name);
+  assertLocation();
+  await writeFile(temp, bytes, { mode: 0o600, flag: 'wx' });
+  if (createHash('sha256').update(await readFile(temp)).digest('hex') !== evidence.generated.sha256) {
+    throw new WorkerError('ARTWORK_STAGED_CHECKSUM', 'The local PNG did not match its SHA-256 after writing.');
+  }
+  assertLocation();
+  await link(temp, pngPath);
+  await unlink(temp);
+  const reportPath = join(output, 'local-artwork-review.json');
+  const report = { mode: 'local_artwork_review', executionAuthorized: false, request, verifiedAt: new Date(clock()).toISOString(),
+    ...evidence, pngPath, reportPath };
+  assertLocation();
+  await publishReport(reportPath, report);
+  return report;
+}
+
+export async function runArtworkCommand(command: 'production-artwork-discover' | 'production-artwork-status',
+  values: Record<string, unknown>, env: NodeJS.ProcessEnv, queue: ProductionQueue | undefined, clock: () => number, createDrive = googleDriveArtwork) {
+  const output = configuredArtworkOutput(values, env);
   const limit = values.limit === undefined ? undefined : integer(
     typeof values.limit === 'string' && /^\d+$/.test(values.limit) ? Number(values.limit) : NaN, 'Artwork detail limit', 1, 50);
   const snapshot = queue?.snapshot() ?? { scan: null, items: [], coverage: null, pending: [] };

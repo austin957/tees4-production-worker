@@ -180,6 +180,82 @@ async function verifyCandidateLink(candidate: Candidate, bytes: Buffer, stage: (
   candidate.linkVerified = true;
 }
 
+export type LocalArtworkRequest = {
+  rowNumber: number; productSku: string; artworkSku: string; fileId: string; sourceName: string;
+  attribution: string; variation: ArtworkVariation;
+};
+
+export async function reviewProductionArtwork(request: LocalArtworkRequest, config: ArtworkConfig, drive: Drive,
+  readSource: () => Promise<SupervisedSourceRow[]>, clock: () => number) {
+  const { rowNumber, productSku, artworkSku, fileId, sourceName, attribution, variation } = request;
+  const verifyRow = (rows: SupervisedSourceRow[]) => {
+    const matches = rows.filter(row => row.productSku === productSku);
+    const row = matches[0];
+    if (matches.length !== 1 || !row || row.sourceRow !== rowNumber || row.artworkSku !== artworkSku ||
+        row.completion !== null || !row.sheetArtworkName || artworkName(row.sheetArtworkName) !== artworkName(sourceName) ||
+        config.garmentVariations.get(row.garment ?? '') !== variation ||
+        !row.description?.split(/\r?\n|(?<=[.!?])\s+/u).some(line => {
+          const value = line.trim();
+          return value === attribution || value === attribution + '.';
+        })) {
+      throw new WorkerError('ARTWORK_LOCAL_SOURCE_UNVERIFIED', 'Verify the exact live Master Input row, both SKUs, source name, garment and attribution.');
+    }
+    if (rows.some(other => other.artworkSku === artworkSku && other.sheetArtworkName !== null &&
+        artworkName(other.sheetArtworkName) !== artworkName(sourceName))) {
+      throw new WorkerError('CONFLICTING_SHEET_ARTWORK_NAMES', 'Master Input has conflicting original names for this Artwork SKU.');
+    }
+    return mockupifyDigest([masterInput, [row]]);
+  };
+  const sourceDigest = verifyRow(await readSource());
+  const automatic = config.automaticProduction;
+  const folder = config.folders.find(entry => entry.id === automatic?.sourceFolderId);
+  const name = automatic && productionArtworkName(automatic, artworkSku, variation);
+  if (!folder || !name || name !== `${artworkSku}-${variation}.png`) {
+    throw new WorkerError('ARTWORK_CONFIGURATION', 'Configure the authorized original folder and the {ArtworkSKU}-{Variation}.png filename template.');
+  }
+  const pins = config.approvedLinks.filter(link => link.artworkSku === artworkSku && link.slot === 'original');
+  const pin = pins[0];
+  if (pins.length !== 1 || !pin || pin.folderId !== folder.id || pin.fileId !== fileId || !pin.revisionId ||
+      conflictingFileLinks(config.approvedLinks.filter(link => link.folderId === folder.id && link.fileId === fileId))) {
+    throw new WorkerError('ARTWORK_LOCAL_PIN_UNVERIFIED', 'Supply one independently approved original link with its exact Drive revision and SHA-256.');
+  }
+  const sharedSkus = new Set(config.approvedLinks.filter(link => link.folderId === folder.id && link.fileId === fileId)
+    .map(link => link.artworkSku));
+  const attributions = config.attributions.filter(entry => entry.artworkSku === artworkSku);
+  if (attributions.length !== 1 || attributions[0]?.value !== attribution ||
+      config.attributions.some(entry => sharedSkus.has(entry.artworkSku) && entry.value !== attribution)) {
+    throw new WorkerError('CONFLICTING_DESIGNER_ATTRIBUTION', 'Supply one reviewed attribution matching the requested designer text.');
+  }
+  const token = skuToken(artworkSku);
+  const files = await drive.list(folder.id);
+  const file = files.find(entry => entry.id === fileId);
+  if (!file || file.name !== sourceName || files.some(entry => entry.id !== fileId &&
+      (artworkName(entry.name) === artworkName(sourceName) || entry.artworkSkus.includes(artworkSku) ||
+       token.test(artworkName(entry.name))))) {
+    throw new WorkerError('ARTWORK_LOCAL_ORIGINAL_UNVERIFIED', 'The exact approved original must be identifiable without competing source candidates.');
+  }
+  if (file.artworkRoles.some(role => role !== 'original') || file.artworkVariations.length ||
+      file.attributions.some(value => value !== attribution)) {
+    throw new WorkerError('ARTWORK_LOCAL_METADATA_CONFLICT', 'Drive metadata conflicts with the reviewed original or attribution.');
+  }
+  const candidate: Candidate = {
+    artworkSku, folder, file, reasons: ['EXISTING_APPROVED_LINK'], classification: classifyArtwork(folder, file, pin, null),
+    existingApprovedLink: pin, linkVerified: false, sha256: null, dimensions: null, verifiedAt: null, stagedPath: null, issue: null,
+  };
+  candidate.issue = checkLink(candidate, pin);
+  if (candidate.issue) throw new WorkerError(candidate.issue, 'Drive metadata differs from the approved original pin.');
+  const original = await inspectCandidate(candidate, drive, clock);
+  const issue = candidate.issue ?? checkLink(candidate, pin);
+  if (issue || !original) throw new WorkerError(issue ?? 'ARTWORK_LOCAL_ORIGINAL_UNVERIFIED', 'The exact Drive original could not be verified.');
+  const allowUpscale = pin.upscaleApproval?.variations.includes(variation) === true;
+  const { bytes, ...generated } = await resizeProductionArtwork(original, variation, allowUpscale);
+  if (verifyRow(await readSource()) !== sourceDigest) {
+    throw new WorkerError('PRODUCTION_SOURCE_CHANGED', 'Master Input changed during local artwork review.');
+  }
+  return { bytes, name, sourceDigest, original: { ...driveAssetEvidence(candidate), name: file.name, dimensions: candidate.dimensions },
+    attribution: attributions[0], generated, upscaleApproval: generated.upscaled ? pin.upscaleApproval : null };
+}
+
 const revisionIssues = new Set([
   'ARTWORK_REVISION_CHANGED', 'ARTWORK_APPROVED_REVISION_MISMATCH', 'ARTWORK_APPROVED_CHECKSUM_MISMATCH', 'DRIVE_ARTWORK_UNAUTHORIZED_FILE',
 ]);

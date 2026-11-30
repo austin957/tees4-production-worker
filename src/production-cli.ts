@@ -3,7 +3,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { integer, requiredText, settings } from './config.js';
 import { readMasterInputSupervisedRows } from './google-sheets.js';
 import { WorkerError } from './model.js';
-import { runArtworkCommand } from './production-artwork-cli.js';
+import { runArtworkCommand, runLocalArtworkReview } from './production-artwork-cli.js';
 import { readApprovedMockupifyConfig } from './mockupify-preparation.js';
 import { mockupifyReadOnly } from './mockupify-readonly.js';
 import { discoverProduction, pendingProductionItems } from './production-discovery.js';
@@ -27,6 +27,10 @@ export const productionCommands = {
   'production-prepare': { 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, evidence: { type: 'string' } },
   'production-artwork-discover': { config: { type: 'string' }, evidence: { type: 'string' }, output: { type: 'string' }, limit: { type: 'string' } },
   'production-artwork-status': { output: { type: 'string' }, limit: { type: 'string' } },
+  'production-artwork-review': { config: { type: 'string' }, output: { type: 'string' }, row: { type: 'string' },
+    'product-sku': { type: 'string' }, 'artwork-sku': { type: 'string' }, 'file-id': { type: 'string' },
+    'source-name': { type: 'string' }, attribution: { type: 'string' }, variation: { type: 'string' },
+    'header-row': { type: 'string' }, 'garment-header': { type: 'string' } },
   'production-preparation-status': { evidence: { type: 'string' }, limit: { type: 'string' } },
 } as const;
 
@@ -166,6 +170,9 @@ export async function runProductionCommand(command: string, positionals: string[
   const prepare = command === 'production-prepare';
   if (positionals.length !== (prepare ? 1 : 0)) {
     throw new WorkerError('CLI_USAGE', 'Wrong number of arguments. Run worker help for usage.');
+  }
+  if (command === 'production-artwork-review') {
+    return runLocalArtworkReview(values, env, readConfiguredSource(values), clock);
   }
   const discover = command === 'production-discover';
   if (env.TEES4_PRODUCTION_QUEUE_DATABASE === undefined) {
