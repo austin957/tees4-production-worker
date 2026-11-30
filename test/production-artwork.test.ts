@@ -613,6 +613,9 @@ test('holds the local file on conflicting or changing live row and Drive evidenc
   const { original, config, configPath, values, row, output, provider, createDrive } = localArtworkFixture(t, png(3400, 15));
   for (const invalid of [
     [{ ...row, artworkSku: 'wrong' }],
+    [{ ...row, garment: 'Youth Shirt' }],
+    [{ ...row, sheetArtworkName: null }],
+    [{ ...row, sheetArtworkName: '   ' }],
     [{ ...row, description: attribution + 'x' }],
     [{ ...row, sourceRow: 3 }],
     [row, { ...row, sourceRow: 3 }],
@@ -623,7 +626,7 @@ test('holds the local file on conflicting or changing live row and Drive evidenc
   assert.equal(provider.requests.length, 0);
   let reads = 0;
   await assert.rejects(runLocalArtworkReview(values, {}, async () => [
-    reads++ ? { ...row, title: 'Edited during review' } : row,
+    reads++ ? { ...row, sheetArtworkName: 'Edited during review' } : row,
   ], () => now, createDrive), { code: 'PRODUCTION_SOURCE_CHANGED' });
   for (const [changed, code] of [
     [{ revisionId: null }, 'ARTWORK_LOCAL_PIN_UNVERIFIED'],
@@ -636,24 +639,29 @@ test('holds the local file on conflicting or changing live row and Drive evidenc
   assert.equal(existsSync(output), false);
 });
 
-test('reviews only an explicitly pinned mixed-folder original and holds conflicting or ambiguous files', async t => {
+test('reviews a pinned mixed-folder original whose Drive filename differs from the live artwork name', async t => {
   const square = await sharp({ create: { width: 4000, height: 4000, channels: 4,
     background: { r: 40, g: 90, b: 120, alpha: 0.5 } } }).png().toBuffer();
   const { original, output, row, values, configPath } = localArtworkFixture(t, square);
   const folder = { ...mixedFolder, ...shared };
   original.raw.parents = [folder.id];
+  original.raw.name = '33.png';
+  values['source-name'] = original.raw.name;
   const originalPin = pin(original, folder.id, 'original');
   const adult = asset('existing-adult', folder.id, 'Fixture Artwork-Adult.png', png(), shared);
   const production = asset('existing-production', folder.id, `${artSku}-finished.png`, png(), {
     ...shared, properties: { artworkSku: artSku, artworkRole: 'production' },
   });
   const unclassified = asset('unclassified', folder.id, `${artSku}-unclassified.png`, png(), shared);
+  const competingName = asset('competing-name', folder.id, 'Fixture Artwork.png', png(), { ...shared, properties: {} });
+  const competingFilename = asset('competing-filename', folder.id, '33.png', png(), { ...shared, properties: {} });
+  const sibling = { ...row, sourceRow: 3, productSku: 'fixture-sibling' };
   const conflictingMetadata = { ...original, raw: { ...original.raw, properties: { ...original.raw.properties, artworkRole: 'production' } } };
   const config = { ...baseConfig, folders: [folder], approvedLinks: [originalPin] };
-  const run = async (files: ReturnType<typeof asset>[], localConfig: unknown) => {
+  const run = async (files: ReturnType<typeof asset>[], localConfig: unknown, rows = [row, sibling], request = values) => {
     writeFileSync(configPath, JSON.stringify(localConfig));
     const provider = fake(files, sharedHooks, [folder.id]);
-    const result = await runLocalArtworkReview(values, {}, async () => [row], () => now,
+    const result = await runLocalArtworkReview(request, {}, async () => rows, () => now,
       authorized => googleDriveArtwork(authorized, provider.read));
     assert.deepEqual(provider.requests.filter(url => url.searchParams.get('alt') === 'media').map(url => url.pathname),
       [`/drive/v3/files/${original.raw.id}`]);
@@ -664,6 +672,13 @@ test('reviews only an explicitly pinned mixed-folder original and holds conflict
     { code: 'ARTWORK_LOCAL_PIN_UNVERIFIED' });
   await assert.rejects(run([original], { ...config, approvedLinks: [originalPin, originalPin] }), { code: 'ARTWORK_LOCAL_PIN_UNVERIFIED' });
   await assert.rejects(run([original, adult, unclassified], config), { code: 'ARTWORK_LOCAL_ORIGINAL_UNVERIFIED' });
+  for (const competitor of [competingName, competingFilename]) {
+    await assert.rejects(run([original, competitor], config), { code: 'ARTWORK_LOCAL_ORIGINAL_UNVERIFIED' });
+  }
+  await assert.rejects(run([original], config, [row, { ...sibling, sheetArtworkName: 'Conflicting name' }]),
+    { code: 'CONFLICTING_SHEET_ARTWORK_NAMES' });
+  await assert.rejects(run([original], config, [row], { ...values, 'source-name': row.sheetArtworkName! }),
+    { code: 'ARTWORK_LOCAL_ORIGINAL_UNVERIFIED' });
   await assert.rejects(run([conflictingMetadata], config), { code: 'ARTWORK_LOCAL_METADATA_CONFLICT' });
   await assert.rejects(run([original], { ...config, folders: [{ ...folder, classificationRules: [
     { slot: 'Adult', dimensions: { width: 4000, height: 4000 } },
@@ -671,7 +686,9 @@ test('reviews only an explicitly pinned mixed-folder original and holds conflict
   assert.equal(existsSync(output), false);
 
   const result = await run([original, adult, production], config);
+  assert.equal(result.sourceDigest, mockupifyDigest([masterInput, [row]]));
   assert.equal(result.original.slot, 'original');
+  assert.equal(result.original.name, '33.png');
   assert.equal(result.original.sha256, originalPin.sha256);
   assert.equal(result.generated.upscaled, false);
   const pngBytes = readFileSync(result.pngPath);

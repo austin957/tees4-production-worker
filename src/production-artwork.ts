@@ -192,21 +192,22 @@ export async function reviewProductionArtwork(request: LocalArtworkRequest, conf
     const matches = rows.filter(row => row.productSku === productSku);
     const row = matches[0];
     if (matches.length !== 1 || !row || row.sourceRow !== rowNumber || row.artworkSku !== artworkSku ||
-        row.completion !== null || !row.sheetArtworkName || artworkName(row.sheetArtworkName) !== artworkName(sourceName) ||
+        row.completion !== null || !row.sheetArtworkName?.trim() ||
         config.garmentVariations.get(row.garment ?? '') !== variation ||
         !row.description?.split(/\r?\n|(?<=[.!?])\s+/u).some(line => {
           const value = line.trim();
           return value === attribution || value === attribution + '.';
         })) {
-      throw new WorkerError('ARTWORK_LOCAL_SOURCE_UNVERIFIED', 'Verify the exact live Master Input row, both SKUs, source name, garment and attribution.');
+      throw new WorkerError('ARTWORK_LOCAL_SOURCE_UNVERIFIED', 'Verify the exact live Master Input row, both SKUs, artwork name, garment and attribution.');
     }
+    const sheetArtworkStem = artworkName(row.sheetArtworkName);
     if (rows.some(other => other.artworkSku === artworkSku && other.sheetArtworkName !== null &&
-        artworkName(other.sheetArtworkName) !== artworkName(sourceName))) {
-      throw new WorkerError('CONFLICTING_SHEET_ARTWORK_NAMES', 'Master Input has conflicting original names for this Artwork SKU.');
+        artworkName(other.sheetArtworkName) !== sheetArtworkStem)) {
+      throw new WorkerError('CONFLICTING_SHEET_ARTWORK_NAMES', 'Master Input has conflicting artwork names for this Artwork SKU.');
     }
-    return mockupifyDigest([masterInput, [row]]);
+    return { sourceDigest: mockupifyDigest([masterInput, [row]]), sheetArtworkStem };
   };
-  const sourceDigest = verifyRow(await readSource());
+  const { sourceDigest, sheetArtworkStem } = verifyRow(await readSource());
   const automatic = config.automaticProduction;
   const pins = config.approvedLinks.filter(link => link.artworkSku === artworkSku && link.slot === 'original');
   const pin = pins[0];
@@ -232,13 +233,15 @@ export async function reviewProductionArtwork(request: LocalArtworkRequest, conf
     throw new WorkerError('CONFLICTING_DESIGNER_ATTRIBUTION', 'Supply one reviewed attribution matching the requested designer text.');
   }
   const token = skuToken(artworkSku);
-  const sourceStem = artworkName(sourceName);
+  // Both names can reveal competing files. Only the exact approved Drive pin identifies the original.
+  const relatedStems = new Set([artworkName(sourceName), sheetArtworkStem]);
   const competingOriginal = (entry: DriveArtworkFile) => {
     if (entry.id === fileId) return false;
     const stem = artworkName(entry.name);
-    if (stem === sourceStem) return true;
-    const usesSourceName = folder.classificationRules.some(rule => rule.nameSuffix && stem === sourceStem + rule.nameSuffix);
-    if (!usesSourceName && !entry.artworkSkus.includes(artworkSku) && !token.test(stem)) return false;
+    if (relatedStems.has(stem)) return true;
+    const usesRelatedName = folder.classificationRules.some(({ nameSuffix }) =>
+      nameSuffix && stem.endsWith(nameSuffix) && relatedStems.has(stem.slice(0, -nameSuffix.length)));
+    if (!usesRelatedName && !entry.artworkSkus.includes(artworkSku) && !token.test(stem)) return false;
     if (!mixed) return true;
     const relatedPins = config.approvedLinks.filter(link => link.folderId === folder.id && link.fileId === entry.id);
     const classification = classifyArtwork(folder, entry, null, null);
@@ -274,7 +277,7 @@ export async function reviewProductionArtwork(request: LocalArtworkRequest, conf
   }
   const allowUpscale = pin.upscaleApproval?.variations.includes(variation) === true;
   const { bytes, ...generated } = await resizeProductionArtwork(original, variation, allowUpscale);
-  if (verifyRow(await readSource()) !== sourceDigest) {
+  if (verifyRow(await readSource()).sourceDigest !== sourceDigest) {
     throw new WorkerError('PRODUCTION_SOURCE_CHANGED', 'Master Input changed during local artwork review.');
   }
   return { bytes, name, sourceDigest, original: { ...driveAssetEvidence(candidate), name: file.name, dimensions: candidate.dimensions },
