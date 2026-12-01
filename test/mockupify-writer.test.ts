@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { GoogleAuth } from 'google-auth-library';
+import sharp from 'sharp';
 import { readMasterInputSupervisedRows } from '../src/google-sheets.js';
 import { matchesInitialDescription } from '../src/mockupify-description.js';
 import { pilotMockupifyDryRun } from '../src/mockupify-writer-cli.js';
@@ -123,6 +124,31 @@ test('holds a digest-matching oversized upload before HTTP requests and a dispat
   await assert.rejects(writer.dispatch(id, 'upload_design', approval, oversized), { code: 'MOCKUPIFY_PNG_EVIDENCE_MISMATCH' });
   assert.deepEqual(api.requests, []);
   getJournal.mock.restore();
+  assert.equal(store.getMockupifyJournal(id).claims.upload_design, undefined);
+});
+
+test('an indexed candidate cannot bypass the live pilot through registration or an exact upload-operation approval', async t => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const api = new FakeMockupify();
+  const writer = api.writer(store);
+  const candidate = await sharp({ create: { width: 2, height: 2, channels: 4,
+    background: { r: 30, g: 40, b: 50, alpha: 0 } } }).withDensity(300).png({ palette: true }).toBuffer();
+  const sha256 = createHash('sha256').update(candidate).digest('hex');
+  await assert.rejects(writer.prepare({ ...input, png: { ...input.png, preparedSha256: sha256 } }, review, candidate),
+    { code: 'MOCKUPIFY_LOSSY_DISPATCH_UNSUPPORTED' });
+  assert.deepEqual(api.requests, []);
+  const id = await prepare(store, api);
+  await writer.dispatch(id, 'create_batch', api.approve(store, id, 'create_batch'));
+  const journal = store.getMockupifyJournal(id);
+  journal.plan.artwork.preparedSha256 = sha256;
+  journal.plan.correlation.preparedArtworkSha256 = sha256;
+  const lookup = t.mock.method(store, 'getMockupifyJournal', () => journal);
+  const approval = api.approve(store, id, 'upload_design');
+  api.requests.length = 0;
+  await assert.rejects(writer.dispatch(id, 'upload_design', approval, candidate), { code: 'MOCKUPIFY_LOSSY_DISPATCH_UNSUPPORTED' });
+  assert.deepEqual(api.requests, []);
+  lookup.mock.restore();
   assert.equal(store.getMockupifyJournal(id).claims.upload_design, undefined);
 });
 

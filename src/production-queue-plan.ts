@@ -135,12 +135,12 @@ function assessArtwork(input: Input, item: ProductionItem, row: SupervisedSource
   const art = row && entry?.artworkSku === item.artworkSku && entry.sheetArtworkName === row.sheetArtworkName ? entry.artwork : null;
   const sizeBytes = art ? fileSize(art.preparedPath) : null;
   const evidenceCurrent = !!art && !!entry && currentDrivePreparation(entry, snapshotDigest);
-  const selectedReview = evidenceCurrent && art && currentReviews.some(({ checked }) => {
+  const selectedReview = evidenceCurrent && art ? currentReviews.find(({ checked, lossyApproval }) => {
     const original = checked!.original;
     const ref = original.revisionId ? 'revision:' + original.revisionId : 'version:' + original.version;
     return checked!.approval.sha256 === art.preparedSha256 && original.sha256 === art.originalSha256 &&
-      art.originalRef === `drive:${original.fileId}@${ref}`;
-  });
+      art.originalRef === `drive:${original.fileId}@${ref}` && lossyApproval?.reportPath === art.lossyReview;
+  }) : undefined;
   const currentPin = (candidate: typeof candidates[number]) => candidate.linkVerified && candidate.sha256 &&
     (!input.config || input.config.approvedLinks.some(link => mockupifyDigest(link) === mockupifyDigest(candidate.existingApprovedLink)));
   const approvedOriginal = candidates.find(candidate => matched?.originalCandidates.includes(candidate.file.id) && currentPin(candidate));
@@ -186,12 +186,12 @@ function assessArtwork(input: Input, item: ProductionItem, row: SupervisedSource
     reviews: reviews.map(({ checked, ...review }) => ({ ...review, approval: checked?.approval ?? null,
       original: checked?.original ?? null, sourceDigest: checked?.sourceDigest ?? null, current: currentReviews.some(current => current.reportPath === review.reportPath) })),
   };
-  return { evidence, entry, art, recordedApproval, approvedDrive, exists, candidateConflict, evidenceCurrent,
+  return { evidence, entry, art, selectedReview, recordedApproval, approvedDrive, exists, candidateConflict, evidenceCurrent,
     currentReviews, sizeBytes, issues: matched?.issues ?? [] };
 }
 
 async function artworkFinding(input: Input, item: ProductionItem, row: SupervisedSourceRow, artwork: ReturnType<typeof assessArtwork>) {
-  const { evidence, entry, art, candidateConflict, currentReviews, evidenceCurrent, exists, recordedApproval, approvedDrive, sizeBytes } = artwork;
+  const { evidence, entry, art, selectedReview, candidateConflict, currentReviews, evidenceCurrent, exists, recordedApproval, approvedDrive, sizeBytes } = artwork;
   const variation = evidence.variation;
   if (!variation) return finding('GARMENT_MAPPING_REQUIRED', 'Record the exact Master Input garment-to-artwork variation mapping.',
     ['ARTWORK_GARMENT_VARIATION_UNMAPPED'], ['CONFIRM_GARMENT_VARIATION']);
@@ -202,9 +202,7 @@ async function artworkFinding(input: Input, item: ProductionItem, row: Supervise
       return finding('ARTWORK_OVERSIZED', 'Explicitly connect a separately approved PNG within the ceiling to Phase C evidence.',
         ['MOCKUPIFY_ARTWORK_TOO_LARGE']);
     }
-    return finding('ARTWORK_OVERSIZED', currentReviews.some(review => !review.optimized) ?
-      'Evaluate a separate lossless PNG from the approved original, or confirm a documented vendor option.' :
-      'Verify exact artwork approval and evaluate lossless compression or a documented vendor option.',
+    return finding('ARTWORK_OVERSIZED', 'Review a separate lossless or explicitly owner-approved lossy PNG from the approved original.',
     ['MOCKUPIFY_ARTWORK_TOO_LARGE'], recordedApproval || approvedDrive || currentReviews.length ? [] : ['APPROVE_EXACT_ARTWORK']);
   }
   if (evidence.originalMissing) return finding('MISSING_ARTWORK', `Locate and independently approve the source artwork for the ${variation} variation.`,
@@ -242,7 +240,8 @@ async function artworkFinding(input: Input, item: ProductionItem, row: Supervise
       ['PHASE_C_ARTWORK_NOT_CONNECTED']);
   }
   try {
-    await verifyPreparationArtwork(art);
+    await verifyPreparationArtwork(art, { review: selectedReview?.lossyApproval, productSku: row.productSku!,
+      artworkSku: entry!.artworkSku, sourceDigest: item.source!.digest, attribution: entry!.designerAttribution });
   } catch (error) {
     return finding('PHASE_C_EVIDENCE_REQUIRED', 'Repair the Phase C file references and verify both recorded SHA-256 digests.',
       [asWorkerError(error).code]);

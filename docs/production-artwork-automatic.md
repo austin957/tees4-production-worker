@@ -98,7 +98,30 @@ npm.cmd run worker -- production-artwork-optimization-status --report "$optimize
 
 The local review package supplies no Phase C manifest or upload approval. Any future integration requires an explicit selection of the derived file and its own current approval and digest. The simulated artwork and service fixtures can exercise this workflow before the real Windows comparison.
 
-[OxiPNG](https://github.com/oxipng/oxipng/blob/master/MANUAL.txt) is an optional offline experiment for a fresh output file. Use Windows `oxipng -o 4 --nx --out "$candidate" "$approvedPng"` with an unused output path and preserve the original. Omit `--strip` and `--alpha`. Treat the result as a separate candidate and verify decoded samples, color and DPI metadata and both hashes before visual review. The worker CLI currently creates its own candidate. Resizing, lossy palette quantization, transparent-pixel rewriting and metadata stripping are outside this workflow. If exact compression still exceeds the ceiling, keep the design held and ask Mockupify for a documented option for larger files.
+[OxiPNG](https://github.com/oxipng/oxipng/blob/master/MANUAL.txt) is an optional offline experiment for a fresh output file. Use Windows `oxipng -o 4 --nx --out "$candidate" "$approvedPng"` with an unused output path and preserve the original. Omit `--strip` and `--alpha`. Treat the result as a separate candidate and verify decoded samples, color and DPI metadata and both hashes before visual review. Use the dedicated lossy workflow below for palette quantization.
+
+## Review a lossy palette PNG
+
+Use the approved production PNG and its existing `local-artwork-review.json` as the parent. Supply an externally compressed candidate. The worker copies its exact bytes to a new local directory as `{ArtworkSKU}-{Variation}.mockupify-lossy.png`. Staging requires a current parent visual receipt, the pinned Drive source and current Master Input attribution. It rejects animated PNGs, changed dimensions, missing or changed 300 DPI metadata, images without indexed color and transparent pixels, and files over 1,500,000 bytes. The report records both PNG hashes, the exact assignment, the Drive revision and source checksum, and the reviewed attribution.
+
+From the built Windows checkout, set `$originalReport`, `$candidate`, and `$newDirectory` to the protected local paths. Use the existing artwork config and read-only credentials. Choose an unused sibling directory for the lossy package.
+
+```powershell
+$artworkConfig = $env:TEES4_PRODUCTION_ARTWORK_CONFIG
+npm.cmd run worker -- production-artwork-lossy-stage --report "$originalReport" --candidate "$candidate" --output "$newDirectory" --config "$artworkConfig"
+if ($LASTEXITCODE -ne 0) { throw 'Lossy artwork staging failed.' }
+$lossyReport = Join-Path $newDirectory 'local-artwork-lossy-review.json'
+```
+
+Review the staged PNG against the approved production PNG, including small text, edges, color and transparency. The separate recording step requires the owner's name, date and evidence reference, plus both SHA-256 values independently confirmed against the reviewed files. Keep the report and receipt under the same local access controls as the parent. Run the following only when explicitly recording the owner's approval for that exact candidate.
+
+```powershell
+npm.cmd run worker -- production-artwork-lossy-approve --report "$lossyReport" --approved-by "$owner" --approved-on "$approvalDate" --evidence "$ownerApprovalReference" --original-sha256 "$approvedProductionSha256" --sha256 "$candidateSha256" --config "$artworkConfig"
+if ($LASTEXITCODE -ne 0) { throw 'Lossy artwork approval recording failed.' }
+npm.cmd run worker -- production-artwork-lossy-status --report "$lossyReport" --config "$artworkConfig"
+```
+
+The create-only receipt has a distinct `lossy_palette_visual_review_only` scope. Status revalidates the receipt, parent approval, both files, source pin and attribution. Changes require a fresh package and owner review. For a [read-only Phase C review](production-preparation.md), connect the report and PNG explicitly in the local preparation manifest and pass the report to `production-queue-plan --review`. The existing live Mockupify writer still admits only its previously authorized pilot. The lossy receipt grants no upload, export, or customer-facing credit approval.
 
 ## Supervised one-design pilot
 

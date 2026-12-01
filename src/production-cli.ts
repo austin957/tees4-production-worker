@@ -4,7 +4,7 @@ import { integer, requiredText, settings } from './config.js';
 import { readMasterInputSupervisedRows } from './google-sheets.js';
 import { asWorkerError, WorkerError } from './model.js';
 import { googleDriveArtwork } from './google-drive-artwork.js';
-import { configuredArtworkOutput, readCurrentArtworkInventory, readLatestArtworkReport, readQueueArtworkReview, runArtworkCommand, runArtworkInventory, runLocalArtworkApproval, runLocalArtworkOptimization, runLocalArtworkReview } from './production-artwork-cli.js';
+import { configuredArtworkOutput, readCurrentArtworkInventory, readLatestArtworkReport, readQueueArtworkReview, runArtworkCommand, runArtworkInventory, runLocalArtworkApproval, runLocalArtworkOptimization, runLocalArtworkReview, runLocalLossyArtwork } from './production-artwork-cli.js';
 import { runArtworkSourceReconcile } from './production-artwork-source.js';
 import { runArtworkDiagnostic } from './production-artwork-diagnostic.js';
 import { readArtworkConfig } from './production-artwork-config.js';
@@ -56,6 +56,13 @@ export const productionCommands = {
     'approved-by': { type: 'string' }, 'approved-on': { type: 'string' }, 'worker-commit': { type: 'string' }, sha256: { type: 'string' },
     'header-row': { type: 'string' }, 'garment-header': { type: 'string' } },
   'production-artwork-optimization-status': { report: { type: 'string' }, config: { type: 'string' },
+    'header-row': { type: 'string' }, 'garment-header': { type: 'string' } },
+  'production-artwork-lossy-stage': { report: { type: 'string' }, candidate: { type: 'string' }, output: { type: 'string' },
+    config: { type: 'string' }, 'header-row': { type: 'string' }, 'garment-header': { type: 'string' } },
+  'production-artwork-lossy-approve': { report: { type: 'string' }, 'approved-by': { type: 'string' }, 'approved-on': { type: 'string' },
+    evidence: { type: 'string' }, sha256: { type: 'string' }, 'original-sha256': { type: 'string' },
+    config: { type: 'string' }, 'header-row': { type: 'string' }, 'garment-header': { type: 'string' } },
+  'production-artwork-lossy-status': { report: { type: 'string' }, config: { type: 'string' },
     'header-row': { type: 'string' }, 'garment-header': { type: 'string' } },
   'production-preparation-status': { config: { type: 'string' }, evidence: { type: 'string' }, limit: { type: 'string' }, sku: { type: 'string' } },
 } as const;
@@ -251,6 +258,10 @@ export async function runProductionCommand(command: string, positionals: string[
       command === 'production-artwork-optimization-status') {
     return runLocalArtworkOptimization(command, values, env, readConfiguredSource(values), clock);
   }
+  if (command === 'production-artwork-lossy-stage' || command === 'production-artwork-lossy-approve' ||
+      command === 'production-artwork-lossy-status') {
+    return runLocalLossyArtwork(command, values, env, readConfiguredSource(values), clock);
+  }
   const discover = command === 'production-discover';
   if (env.TEES4_PRODUCTION_QUEUE_DATABASE === undefined) {
     throw new WorkerError('PRODUCTION_QUEUE_PATH_REQUIRED', 'Set TEES4_PRODUCTION_QUEUE_DATABASE to a dedicated production queue SQLite file.');
@@ -284,6 +295,8 @@ export async function runProductionCommand(command: string, positionals: string[
           return await prepareProduction(productSku, {
             shopId: config.shopId, shopify: new ShopifyReadonlyClient(config), mockupify: () => mockupifyReadOnly(env),
             readSource: readConfiguredSource(values), readRegistry: () => readProductionRegistry(workerPath, config.shopId, true),
+            readLossyApproval: path => runLocalLossyArtwork('production-artwork-lossy-status', { ...values, report: path },
+              env, readConfiguredSource(values), clock),
             readQueue: () => queue.snapshot(), inputs, approved, attributions, exportMarginMinutes: settings(env).exportMarginMinutes,
           }, clock);
         }

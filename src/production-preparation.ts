@@ -15,6 +15,7 @@ import type { ProductionItem } from './production-discovery.js';
 import { indexProductionSources } from './production-matching.js';
 import { currentDrivePreparation, verifyPreparationArtwork } from './production-preparation-input.js';
 import type { PreparationEvidence } from './production-preparation-input.js';
+import type { runLocalLossyArtwork } from './production-artwork-cli.js';
 import type { ProductionQueue } from './production-queue.js';
 import type { ProductionRegistry } from './production-registry.js';
 import { assertExportWindow, ProductionWriteDeferred } from './production-schedule.js';
@@ -170,6 +171,7 @@ type Evidence = {
   shopify: Pick<ShopifyReadonlyClient, 'verifyShop' | 'catalog' | 'product'>;
   mockupify: () => Pick<ReturnType<typeof mockupifyReadOnly>, 'listProducts' | 'listBatches' | 'listDesigns' | 'listExports'>;
   readSource: () => Promise<SupervisedSourceRow[]>;
+  readLossyApproval?: (path: string) => ReturnType<typeof runLocalLossyArtwork>;
   readRegistry: () => ProductionRegistry;
   readQueue: () => Snapshot;
   inputs: Map<string, PreparationEvidence>;
@@ -221,7 +223,14 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
   const art = input.artwork!;
   const parsed = preparationInput(row, input, item.source!.reference);
   const vendor = requiredText(row.vendor, 'Master Input vendor');
-  const png = await verifyPreparationArtwork(art);
+  const verifyArtwork = async () => {
+    const report = art.lossyReview && await evidence.readLossyApproval?.(art.lossyReview);
+    const review = report && report.status === 'lossy_visual_approval_current' ? report : undefined;
+    const png = await verifyPreparationArtwork(art, { review, productSku, artworkSku: input.artworkSku,
+      sourceDigest: item.source!.digest, attribution: input.designerAttribution });
+    return { png, review };
+  };
+  const { png, review } = await verifyArtwork();
 
   const coverage = emptyCoverage();
   const products = await observeCatalog(evidence.shopify, evidence.shopId, [], new Set(), coverage, clock);
@@ -269,7 +278,10 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
     }
   };
   assertDriveEvidence(evidence.readQueue());
-  await verifyPreparationArtwork(art);
+  const latestArtwork = await verifyArtwork();
+  if (review && mockupifyDigest(review) !== mockupifyDigest(latestArtwork.review ?? null)) {
+    return blocked('PREPARATION_LOSSY_APPROVAL_CHANGED', 'The lossy approval changed during Phase C preparation.');
+  }
   await verifySourceAndAttribution();
   if (mockupifyDigest(registry) !== mockupifyDigest(evidence.readRegistry())) {
     return blocked('PREPARATION_REGISTRY_CHANGED', 'Execution evidence changed during preparation. Review the journals and run again.');
@@ -288,6 +300,7 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
     sourceDigest: item.source!.digest, ...(input.driveArtwork ? { driveProvenance: input.driveArtwork.provenance } : {}), artwork: {
       ...parsed.png, bytes: png.length, designerAttribution: input.designerAttribution,
       ...(attribution?.sheetVendor ? { reviewedAttribution: attribution } : {}),
+      ...(review ? { lossyApproval: { ...review.receipt, derivative: review.derived, variation: review.variation } } : {}),
     },
     mappings: { revision: evidence.approved.revision, fingerprint: evidence.approved.approval.fingerprint,
       template: { id: template.id, title: template.title, type: template.type } },

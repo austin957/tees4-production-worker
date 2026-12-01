@@ -13,6 +13,34 @@ function invalid(): never {
 
 type PngInspectionOptions = { staticOnly?: boolean; expectedDpi?: number };
 
+export function isIndexedArtworkPng(bytes: Uint8Array) {
+  return bytes.length >= 29 && Buffer.from(bytes.subarray(0, 8)).equals(signature) &&
+    Buffer.from(bytes.subarray(12, 16)).toString('ascii') === 'IHDR' && bytes[25] === 3;
+}
+
+export function inspectLossyPalettePng(bytes: Buffer) {
+  const png = parseArtworkPng(bytes, { staticOnly: true, expectedDpi: 300 });
+  const invalidPalette = () => new WorkerError('ARTWORK_LOSSY_PALETTE_REQUIRED',
+    'Supply a static indexed-color PNG with actual transparent pixels.');
+  if (png.type !== 3 || !png.transparency) throw invalidPalette();
+  const samples = unfilter(png);
+  let offset = 0;
+  let transparent = false;
+  const mask = (1 << png.depth) - 1;
+  for (const { stride, columns, rows } of png.passes) {
+    for (let row = 0; row < rows; row++, offset += stride) {
+      for (let column = 0; column < columns; column++) {
+        const bit = column * png.depth;
+        const index = (samples[offset + 1 + (bit >> 3)]! >> (8 - png.depth - bit % 8)) & mask;
+        if (index >= png.paletteEntries) return invalid();
+        if ((png.transparency[index] ?? 255) < 255) transparent = true;
+      }
+    }
+  }
+  if (!transparent) throw invalidPalette();
+  return { width: png.width, height: png.height, dpi: 300 };
+}
+
 export function inspectArtworkPng(bytes: Buffer, options?: PngInspectionOptions) {
   const { width, height } = parseArtworkPng(bytes, options);
   return { width, height };
@@ -30,7 +58,8 @@ function parseArtworkPng(bytes: Buffer, options?: PngInspectionOptions) {
   const data: Buffer[] = [];
   let imageStart = 0;
   let imageEnd = 0;
-  let palette = false;
+  let paletteEntries = 0;
+  let transparency: Buffer | undefined;
   let imageDataEnded = false;
   let ended = false;
   let densityVerified = false;
@@ -51,12 +80,16 @@ function parseArtworkPng(bytes: Buffer, options?: PngInspectionOptions) {
       densityVerified = true;
     }
     if (name === 'PLTE') {
-      if (palette || data.length || length < 3 || length > 768 || length % 3 || type === 0 || type === 4 ||
+      if (paletteEntries || data.length || length < 3 || length > 768 || length % 3 || type === 0 || type === 4 ||
           type === 3 && length / 3 > 2 ** depth) return invalid();
-      palette = true;
+      paletteEntries = length / 3;
+    }
+    if (name === 'tRNS' && type === 3) {
+      if (transparency || data.length || !length || length > paletteEntries) return invalid();
+      transparency = bytes.subarray(offset + 8, end - 4);
     }
     if (name === 'IDAT') {
-      if (imageDataEnded || (type === 3 && !palette)) return invalid();
+      if (imageDataEnded || (type === 3 && !paletteEntries)) return invalid();
       if (!data.length) imageStart = offset;
       imageEnd = end;
       data.push(bytes.subarray(offset + 8, end - 4));
@@ -73,7 +106,7 @@ function parseArtworkPng(bytes: Buffer, options?: PngInspectionOptions) {
   const passes = (interlace ? adam7 : [[0, 0, 1, 1]]).flatMap(([x, y, dx, dy]) => {
     const columns = Math.ceil((width - x!) / dx!);
     const rows = Math.ceil((height - y!) / dy!);
-    return columns > 0 && rows > 0 ? [{ stride: 1 + Math.ceil(columns * channels[type]! * depth / 8), rows }] : [];
+    return columns > 0 && rows > 0 ? [{ stride: 1 + Math.ceil(columns * channels[type]! * depth / 8), columns, rows }] : [];
   });
   const expected = passes.reduce((sum, pass) => sum + pass.stride * pass.rows, 0);
   if (!expected || expected > maxDecodedBytes) {
@@ -92,7 +125,7 @@ function parseArtworkPng(bytes: Buffer, options?: PngInspectionOptions) {
       if (output[offset]! > 4) return invalid();
     }
   }
-  return { width, height, passes, scanlines: output, bytesPerPixel: Math.ceil(channels[type]! * depth / 8),
+  return { width, height, type, depth, paletteEntries, transparency, passes, scanlines: output, bytesPerPixel: Math.ceil(channels[type]! * depth / 8),
     prefix: bytes.subarray(0, imageStart), suffix: bytes.subarray(imageEnd) };
 }
 

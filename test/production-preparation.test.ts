@@ -16,7 +16,7 @@ import { mockupifyCorrelation, readApprovedMockupifyConfig } from '../src/mockup
 import { mockupifyReadOnly } from '../src/mockupify-readonly.js';
 import { WorkerError } from '../src/model.js';
 import { runProductionCommand } from '../src/production-cli.js';
-import { readLatestArtworkReport, readQueueArtworkReview, runArtworkCommand, runLocalArtworkApproval, runLocalArtworkReview } from '../src/production-artwork-cli.js';
+import { readLatestArtworkReport, readQueueArtworkReview, runArtworkCommand, runLocalArtworkApproval, runLocalArtworkReview, runLocalLossyArtwork } from '../src/production-artwork-cli.js';
 import { discoverProduction } from '../src/production-discovery.js';
 import { maxDiscoveryAgeMs, prepareProduction, preparationStatus } from '../src/production-preparation.js';
 import { readPreparationEvidence } from '../src/production-preparation-input.js';
@@ -83,7 +83,8 @@ function fixture(t: TestContext) {
     exportMarginMinutes: 30,
   };
   const discover = () => discoverProduction(queue, evidence, () => state.now);
-  const prepare = (override: Partial<typeof evidence> = {}) => prepareProduction(sku, { ...evidence, ...override }, () => state.now);
+  const prepare = (override: Partial<Parameters<typeof prepareProduction>[1]> = {}) =>
+    prepareProduction(sku, { ...evidence, ...override }, () => state.now);
   const offline = () => {
     const snapshot = queue.snapshot();
     const sources = queue.readSourceObservations(snapshot.items.flatMap(item => item.source ? [item.source.digest] : []));
@@ -442,6 +443,44 @@ test('prepares generated Phase E artwork through the managed Phase C handoff wit
   assert.deepEqual(readFileSync(art.originalPath), original);
   assert.equal((prepared.plan.driveProvenance?.production as { name: string }).name, input.source.artworkSku + '-Adult.png');
   assert.ok(api.requests.every(request => request.startsWith('GET ')));
+  assert.equal(api.posts.length, 0);
+  assert.deepEqual([readFileSync(queuePath), readFileSync(workerPath)], before);
+
+  const candidate = join(root, 'palette.png');
+  await sharp(artworkReview.pngPath).withDensity(300).png({ palette: true }).toFile(candidate);
+  const lossy = (command: Parameters<typeof runLocalLossyArtwork>[0], options: Record<string, unknown>) =>
+    runLocalLossyArtwork(command, { config, ...options }, env, async () => api.rows, () => state.now, createDrive);
+  const staged = await lossy('production-artwork-lossy-stage', {
+    report: artworkReview.reportPath, candidate, output: join(root, 'lossy-review'),
+  });
+  const lossyManifest = join(root, 'lossy-evidence.json');
+  const local = inputs.get(sku)!;
+  writeFileSync(lossyManifest, JSON.stringify({ schemaVersion: 1, assignments: [{ productSku: sku, artworkSku: local.artworkSku,
+    sheetArtworkName: local.sheetArtworkName, designerAttribution: local.designerAttribution, supplierColors: local.supplierColors,
+    artwork: { ...art, preparedPath: staged.pngPath, preparedSha256: staged.derived.sha256, lossyReview: staged.reportPath },
+  }] }));
+  const lossyInputs = readPreparationEvidence(lossyManifest);
+  const readLossyApproval = (report: string) => lossy('production-artwork-lossy-status', { report });
+  await assert.rejects(prepare({ inputs: lossyInputs, readLossyApproval }), { code: 'ARTWORK_LOSSY_EVIDENCE' });
+  await lossy('production-artwork-lossy-approve', { report: staged.reportPath, 'approved-by': 'Fixture owner', 'approved-on': '2026-01-02',
+    evidence: 'Fixture reviewed exact derivative', 'original-sha256': staged.original.sha256, sha256: staged.derived.sha256 });
+  const lossyReview = await readQueueArtworkReview(staged.reportPath, { config }, env, async () => api.rows, () => state.now, createDrive);
+  const lossyReadiness = await planProductionQueue({ ...planInputs, preparation: lossyInputs, reviews: [lossyReview] }, { details: true });
+  assert.equal(lossyReadiness.results?.[0]?.status, 'READY_FOR_PHASE_C');
+  const lossyPlan = await prepare({ inputs: lossyInputs, readLossyApproval });
+  assert.equal(lossyPlan.executionAuthorized, false);
+  assert.equal(lossyPlan.plan.artwork.lossyApproval?.approval.sha256, staged.derived.sha256);
+  assert.equal(lossyPlan.plan.artwork.lossyApproval?.originalSha256, artworkReview.generated.sha256);
+  assert.equal(lossyPlan.plan.artwork.originalSha256, sha256);
+  assert.equal(lossyPlan.plan.artwork.designerAttribution, review.designerAttribution);
+  const receiptPath = join(root, 'lossy-review', 'local-artwork-lossy-approval.json');
+  const savedReceipt = readFileSync(receiptPath);
+  api.beforeRead = path => {
+    if (path === '/api/products/') rmSync(receiptPath);
+  };
+  await assert.rejects(prepare({ inputs: lossyInputs, readLossyApproval }), { code: 'ARTWORK_LOSSY_EVIDENCE' });
+  api.beforeRead = () => {};
+  writeFileSync(receiptPath, savedReceipt);
   assert.equal(api.posts.length, 0);
   assert.deepEqual([readFileSync(queuePath), readFileSync(workerPath)], before);
 

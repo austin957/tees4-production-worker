@@ -15,7 +15,7 @@ import type { DriveRead } from '../src/google-drive-artwork.js';
 import { destinationArtworkUpload } from '../src/google-drive-artwork-upload.js';
 import { mockupifyDigest } from '../src/mockupify-writer-model.js';
 import type { SupervisedSourceRow } from '../src/mockupify-writer-model.js';
-import { readCurrentArtworkInventory, runArtworkCommand, runArtworkInventory, runLocalArtworkApproval, runLocalArtworkOptimization, runLocalArtworkReview } from '../src/production-artwork-cli.js';
+import { readCurrentArtworkInventory, readQueueArtworkReview, runArtworkCommand, runArtworkInventory, runLocalArtworkApproval, runLocalArtworkOptimization, runLocalArtworkReview, runLocalLossyArtwork } from '../src/production-artwork-cli.js';
 import { runProductionCommand } from '../src/production-cli.js';
 import { runArtworkDiagnostic } from '../src/production-artwork-diagnostic.js';
 import { artworkVariations, parseArtworkConfig } from '../src/production-artwork-config.js';
@@ -1056,6 +1056,102 @@ test('requires a distinct visual review for the optimized PNG and keeps an overs
   assert.deepEqual(readFileSync(originalReceipt.receiptPath), originalReceiptBytes);
   writeFileSync(staged.pngPath, source);
   await assert.rejects(derive('production-artwork-optimization-status', { report }), { code: 'ARTWORK_OPTIMIZATION_MISMATCH' });
+});
+
+test('binds lossy palette approval to the exact production PNG, assignment, and current source evidence', async t => {
+  const { values, output, row, original, config, configPath, createDrive } = localArtworkFixture(t, png(3400, 15));
+  const read = async () => [row];
+  const parent = await runLocalArtworkReview(values, {}, read, () => now, createDrive);
+  const parentArgs = { report: parent.reportPath, config: values.config, 'approved-by': 'Fixture owner',
+    'approved-on': '2026-01-02', 'worker-commit': 'ab'.repeat(20), sha256: parent.generated.sha256 };
+  const { width, height } = parent.generated;
+  const encode = (dpi = 300, candidateWidth = width, alpha = 0, palette = true, red = 77) => sharp({
+    create: { width: candidateWidth, height, channels: 4, background: { r: red, g: 100, b: 99, alpha: 1 } },
+  }).composite([{ input: { create: { width: 1, height: 1, channels: 4,
+    background: { r: 0, g: 0, b: 0, alpha } } }, left: 0, top: 0, blend: 'dest-out' }])
+    .withDensity(dpi).png({ palette }).toBuffer();
+  // dest-out makes the selected pixel fully transparent when the overlay is opaque.
+  const candidate = await encode(300, width, 1);
+  const directory = join(output, '..', 'lossy');
+  const candidatePath = join(output, '..', 'external-palette.png');
+  writeFileSync(candidatePath, candidate);
+  const run = (command: Parameters<typeof runLocalLossyArtwork>[0], options: Record<string, unknown>) =>
+    runLocalLossyArtwork(command, { config: values.config, ...options }, {}, read, () => now, createDrive);
+  const stage = () => run('production-artwork-lossy-stage', { report: parent.reportPath, candidate: candidatePath, output: directory });
+  await assert.rejects(stage(), { code: 'ARTWORK_VISUAL_APPROVAL_INVALID' });
+  const parentReceipt = await runLocalArtworkApproval(true, parentArgs, {}, read, () => now, createDrive);
+  const parentBytes = readFileSync(parent.pngPath);
+  const parentReceiptBytes = readFileSync(parentReceipt.receiptPath);
+  for (const [bad, code] of [
+    [Buffer.alloc(1_500_001), 'MOCKUPIFY_ARTWORK_TOO_LARGE'],
+    [await encode(299, width, 1), 'ARTWORK_PNG_INVALID'],
+    [await encode(300, width + 1, 1), 'ARTWORK_LOSSY_EVIDENCE'],
+    [await encode(), 'ARTWORK_LOSSY_PALETTE_REQUIRED'],
+    [await encode(300, width, 1, false), 'ARTWORK_LOSSY_PALETTE_REQUIRED'],
+  ] as const) {
+    writeFileSync(candidatePath, bad);
+    await assert.rejects(stage(), { code });
+    assert.equal(existsSync(directory), false);
+  }
+  writeFileSync(candidatePath, candidate);
+  const staged = await stage();
+  const { reportPath, pngPath } = staged;
+  const approvalPath = join(directory, 'local-artwork-lossy-approval.json');
+  const currentReview = () => readQueueArtworkReview(reportPath, values, {}, read, () => now, createDrive);
+  assert.equal(staged.status, 'awaiting_lossy_visual_approval');
+  assert.equal(staged.original.sha256, sha(parentBytes));
+  assert.equal(staged.derived.sha256, sha(candidate));
+  assert.equal(staged.derived.dpi, 300);
+  assert.equal(staged.variation, 'Adult');
+  assert.equal(existsSync(approvalPath), false);
+  assert.equal((await currentReview()).checked, null);
+  const status = () => run('production-artwork-lossy-status', { report: reportPath });
+  await assert.rejects(status(), { code: 'ARTWORK_LOSSY_EVIDENCE' });
+  const approveArgs = { report: reportPath, 'approved-by': 'Fixture owner', 'approved-on': '2026-01-02',
+    evidence: 'Fixture exact file approval', 'original-sha256': sha(parentBytes), sha256: sha(candidate) };
+  const approve = (options = approveArgs) => run('production-artwork-lossy-approve', options);
+  await assert.rejects(approve({ ...approveArgs, sha256: '0'.repeat(64) }), { code: 'ARTWORK_LOSSY_EVIDENCE' });
+  await assert.rejects(approve({ ...approveArgs, 'original-sha256': '0'.repeat(64) }), { code: 'ARTWORK_LOSSY_EVIDENCE' });
+  writeFileSync(approvalPath, parentReceiptBytes);
+  await assert.rejects(status(), { code: 'ARTWORK_LOSSY_EVIDENCE' });
+  rmSync(approvalPath);
+  const approved = await approve();
+  assert.equal(approved.status, 'lossy_visual_approval_current');
+  assert.equal(approved.executionAuthorized, false);
+  assert.deepEqual(await status(), approved);
+  await assert.rejects(approve(), { code: 'ARTWORK_VISUAL_APPROVAL_EXISTS' });
+  const verified = (await currentReview()).lossyApproval;
+  assert.ok(verified);
+
+  const originalPath = join(directory, 'drive-original.png');
+  writeFileSync(originalPath, original.bytes);
+  const art = { originalPath, preparedPath: pngPath, lossyReview: reportPath,
+    originalRef: `drive:${original.raw.id}@revision:${original.raw.headRevisionId}`,
+    originalSha256: sha(original.bytes), preparedSha256: sha(candidate) };
+  const binding = { review: verified, sourceDigest: verified.sourceDigest, artworkSku: artSku, productSku: row.productSku!, attribution };
+  await assert.rejects(verifyPreparationArtwork(art), { code: 'PREPARATION_LOSSY_APPROVAL_REQUIRED' });
+  const { lossyReview: _omitted, ...withoutReceipt } = art;
+  await assert.rejects(verifyPreparationArtwork(withoutReceipt), { code: 'PREPARATION_LOSSY_APPROVAL_REQUIRED' });
+  await assert.rejects(verifyPreparationArtwork(art, { ...binding, productSku: 'another-product' }), { code: 'PREPARATION_LOSSY_APPROVAL_REQUIRED' });
+  assert.deepEqual(await verifyPreparationArtwork(art, binding), candidate);
+  writeFileSync(pngPath, await encode(300, width, 1, true, 150));
+  await assert.rejects(status(), { code: 'ARTWORK_LOSSY_EVIDENCE' });
+  writeFileSync(pngPath, candidate);
+  const reportBytes = readFileSync(reportPath);
+  writeFileSync(reportPath, Buffer.concat([reportBytes, Buffer.from('\n')]));
+  await assert.rejects(status(), { code: 'ARTWORK_LOSSY_EVIDENCE' });
+  writeFileSync(reportPath, reportBytes);
+  writeFileSync(parent.pngPath, candidate);
+  await assert.rejects(status(), { code: 'ARTWORK_VISUAL_APPROVAL_INVALID' });
+  writeFileSync(parent.pngPath, parentBytes);
+  const revision = original.raw.headRevisionId;
+  original.raw.headRevisionId = 'changed';
+  await assert.rejects(status(), { code: 'ARTWORK_APPROVED_REVISION_MISMATCH' });
+  original.raw.headRevisionId = revision;
+  writeFileSync(configPath, JSON.stringify({ ...config, attributions: [{ ...config.attributions[0], evidence: 'Different reviewed record' }] }));
+  await assert.rejects(status(), { code: 'ARTWORK_VISUAL_APPROVAL_INVALID' });
+  assert.deepEqual(readFileSync(parentReceipt.receiptPath), parentReceiptBytes);
+  assert.deepEqual(readFileSync(candidatePath), candidate);
 });
 
 test('inventories shared artwork by exact variation, reuses verified revisions, and feeds readiness without Phase C writes', async t => {

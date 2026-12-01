@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { isIndexedArtworkPng } from './artwork-png.js';
 import { WorkerError } from './model.js';
 import { readMasterInputSupervisedRows } from './google-sheets.js';
 import { matchesInitialDescription } from './mockupify-description.js';
+import { mockupifyPilot } from './mockupify-pilot.js';
 import {
   mockupifyOrigin, mockupifyReadOnly, mockupifyRetryDelay,
   parseBatch, parseDesignEvidence, parseExportDetail,
@@ -20,6 +22,14 @@ import { readStableShopifyProduct, shopifyGid } from './shopify-readonly.js';
 import type { ProductRead, ShopifyReadonlyClient } from './shopify-readonly.js';
 import { masterInput } from './sheets.js';
 import type { Store } from './store.js';
+
+function assertWriterArtwork(png: Uint8Array, sha256: string, source: { productSku: string | null; artworkSku: string | null }) {
+  assertMockupifyPng(png, sha256);
+  if (isIndexedArtworkPng(png) && (sha256 !== mockupifyPilot.pngSha256 || source.productSku !== mockupifyPilot.productSku ||
+      source.artworkSku !== mockupifyPilot.artworkSku)) {
+    throw new WorkerError('MOCKUPIFY_LOSSY_DISPATCH_UNSUPPORTED', 'The existing live writer has no authorized dispatch path for new lossy approvals.');
+  }
+}
 
 const requestTimeout = 15_000;
 const simulationOrigin = 'https://mockupify.invalid';
@@ -271,6 +281,7 @@ export class SupervisedMockupifyWriter {
     registration?: 'pending_review' | 'finalize'): Promise<MockupifyJournal> {
     if (this.mode === 'dry_run') stop('MOCKUPIFY_DRY_RUN', 'Dry-run mode does not register a dispatchable plan.');
     const prepared = parseMockupifyPreparationInput(input);
+    assertWriterArtwork(png, prepared.png.preparedSha256, prepared.source);
     const { correlationId } = mockupifyCorrelation(prepared.source.spreadsheetId, prepared.source.productSku);
     const current = registration === 'finalize' ? this.options.store.getMockupifyJournal(correlationId) : undefined;
     if (current) {
@@ -452,7 +463,7 @@ export class SupervisedMockupifyWriter {
     checkWindow();
     const bytes = png && Buffer.from(png);
     if (operation === 'upload_design') {
-      assertMockupifyPng(bytes ?? Buffer.alloc(0), plan.correlation.preparedArtworkSha256);
+      assertWriterArtwork(bytes ?? Buffer.alloc(0), plan.correlation.preparedArtworkSha256, plan.source);
     }
     await this.verifyPlanSource(plan);
     await this.verifyCatalog(plan);

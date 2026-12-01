@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import { link, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
-import { assertLosslessArtworkPng, inspectArtworkPng, optimizeArtworkPng } from './artwork-png.js';
+import { assertLosslessArtworkPng, inspectArtworkPng, inspectLossyPalettePng, isIndexedArtworkPng, optimizeArtworkPng } from './artwork-png.js';
 import { artworkOutputRoot, artworkSnapshotDigest, checkArtworkDirectory, checkArtworkFile, inventoryName, latestArtworkScan,
   managedArtworkCurrent, managedArtworkManifest } from './artwork-evidence-storage.js';
 import { integer, object, readJson, requiredText } from './config.js';
@@ -264,6 +264,7 @@ export async function runLocalArtworkApproval(record: boolean, values: Record<st
   await checked.assertCurrentSource();
   // The maximum generated image is 32 million pixels, including RGBA and 16-bit inputs.
   const png = await readReviewFile(pngPath, maxLocalReviewPngBytes);
+  if (isIndexedArtworkPng(png)) return invalid('Use a separate lossy review for an indexed-color production PNG.');
   if (hash(png) !== approval.sha256 || hash(await readReviewFile(reportPath, 256_000)) !== reportSha256) {
     return invalid('The PNG or local review report changed.');
   }
@@ -285,6 +286,98 @@ type OptimizationCommand = 'production-artwork-optimize' | 'production-artwork-o
   'production-artwork-optimization-status';
 const optimizationReportName = 'local-artwork-optimization.json';
 const optimizationReceiptName = 'local-artwork-optimization-approval.json';
+const lossyReportName = 'local-artwork-lossy-review.json';
+const lossyReceiptName = 'local-artwork-lossy-approval.json';
+const lossyPngName = (name: string) => name.replace(/\.png$/u, '.mockupify-lossy.png');
+
+type LossyCommand = 'production-artwork-lossy-stage' | 'production-artwork-lossy-approve' | 'production-artwork-lossy-status';
+export type VerifiedLossyArtwork = Extract<Awaited<ReturnType<typeof runLocalLossyArtwork>>, { status: 'lossy_visual_approval_current' }>;
+
+export async function runLocalLossyArtwork(command: LossyCommand, values: Record<string, unknown>,
+  env: NodeJS.ProcessEnv, readSource: Parameters<typeof verifyLocalArtworkSource>[3], clock: () => number,
+  createDrive = googleDriveArtwork) {
+  const stage = command === 'production-artwork-lossy-stage';
+  const record = command === 'production-artwork-lossy-approve';
+  const input = resolve(requiredText(values.report, 'Local artwork report path'));
+  const invalid = (): never => {
+    throw new WorkerError('ARTWORK_LOSSY_EVIDENCE', 'Use the intact lossy review and the current, separately approved production PNG.');
+  };
+  const read = async (path: string, limit: number) => {
+    const directory = dirname(path);
+    const identity = checkArtworkDirectory(directory);
+    if (!identity || !checkArtworkFile(path, limit)) return invalid();
+    const bytes = await readFile(path);
+    return bytes.length <= limit && identity === checkArtworkDirectory(directory) ? bytes : invalid();
+  };
+  const readEvidence = async (path: string) => {
+    const bytes = await read(path, 256_000);
+    try { return { value: object(JSON.parse(bytes.toString('utf8')), 'Local artwork evidence'), sha256: hash(bytes) }; }
+    catch { return invalid(); }
+  };
+  if (basename(input) !== (stage ? 'local-artwork-review.json' : lossyReportName)) return invalid();
+  const saved = stage ? null : await readEvidence(input);
+  const parentPath = stage ? input :
+    resolve(requiredText(object(saved!.value.original, 'Approved production PNG').reportPath, 'Original review report path'));
+  const current = await runLocalArtworkApproval(false, { ...values, report: parentPath }, env, readSource, clock, createDrive);
+  const parentReport = await readEvidence(parentPath);
+  if (parentReport.sha256 !== current.reportSha256) return invalid();
+
+  const directory = stage ? configuredArtworkOutput({ output: requiredText(values.output, 'New lossy review directory') }, env) : dirname(input);
+  const name = lossyPngName(current.output.name);
+  const pngPath = join(directory, name);
+  const reportPath = join(directory, lossyReportName);
+  const receiptPath = join(directory, lossyReceiptName);
+  if (stage && directory === dirname(parentPath)) return invalid();
+  const candidatePath = stage ? resolve(requiredText(values.candidate, 'Owner-reviewable palette PNG path')) : pngPath;
+  if ((lstatSync(candidatePath, { throwIfNoEntry: false })?.size ?? 0) > mockupifyDesignPngMaxBytes) {
+    throw new WorkerError('MOCKUPIFY_ARTWORK_TOO_LARGE', 'The lossy PNG must fit within 1,500,000 bytes.');
+  }
+  const candidate = await read(candidatePath, mockupifyDesignPngMaxBytes);
+  const dimensions = inspectLossyPalettePng(candidate);
+  const sha256 = hash(candidate);
+  if (sha256 === current.approval.sha256 || dimensions.width !== current.output.width ||
+      dimensions.height !== current.output.height || dimensions.dpi !== current.output.dpi) return invalid();
+  const { productSku, artworkSku, variation } = current.request;
+  const report = { schemaVersion: 1, mode: 'local_artwork_lossy_review', executionAuthorized: false,
+    productSku, artworkSku, variation, sourceDigest: current.sourceDigest, pinnedOriginal: current.original,
+    attribution: object(parentReport.value.attribution, 'Reviewed attribution'),
+    original: { reportPath: parentPath, reportSha256: current.reportSha256, approvalDigest: mockupifyDigest(current),
+      name: current.output.name, sha256: current.approval.sha256 },
+    derived: { name, sha256, sizeBytes: candidate.length, ...dimensions, format: 'indexed_color_transparent_png' } };
+  if (stage) {
+    checkArtworkDirectory(dirname(directory), true);
+    await mkdir(directory, { mode: 0o700 });
+    const identity = checkArtworkDirectory(directory);
+    await writeFile(pngPath, candidate, { flag: 'wx', mode: 0o600, flush: true });
+    if (hash(await read(pngPath, mockupifyDesignPngMaxBytes)) !== sha256 || checkArtworkDirectory(directory) !== identity) return invalid();
+    await publishReport(reportPath, report);
+    return { ...report, status: 'awaiting_lossy_visual_approval' as const, pngPath, reportPath };
+  }
+  if (mockupifyDigest(saved!.value) !== mockupifyDigest(report)) return invalid();
+  const savedReceipt = record ? null : (await readEvidence(receiptPath)).value;
+  const details = savedReceipt ? object(savedReceipt.approval, 'Lossy visual approval') : {
+    approvedBy: values['approved-by'], approvedOn: values['approved-on'], evidence: values.evidence, sha256: values.sha256,
+  };
+  const approvedOn = requiredText(details.approvedOn, 'Owner approval date');
+  const date = new Date(approvedOn + 'T00:00:00Z');
+  if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== approvedOn ||
+      date.getTime() > clock() || details.sha256 !== sha256 ||
+      (record && values['original-sha256'] !== report.original.sha256)) return invalid();
+  const approval = { approvedBy: requiredText(details.approvedBy, 'Approving business owner'), approvedOn,
+    evidence: requiredText(details.evidence, 'Reference to the owner approval for these exact lossy bytes'), sha256 };
+  const receipt = { schemaVersion: 1, scope: 'lossy_palette_visual_review_only', executionAuthorized: false,
+    recordedAt: savedReceipt ? requiredText(savedReceipt.recordedAt, 'Receipt timestamp') : new Date(clock()).toISOString(),
+    reportSha256: saved!.sha256, originalSha256: report.original.sha256, approval };
+  if (savedReceipt && mockupifyDigest(savedReceipt) !== mockupifyDigest(receipt)) return invalid();
+  if (record) {
+    try { await publishReport(receiptPath, receipt); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      throw new WorkerError('ARTWORK_VISUAL_APPROVAL_EXISTS', 'This lossy PNG already has a receipt. Use lossy status to verify it.');
+    }
+  }
+  return { ...report, status: 'lossy_visual_approval_current' as const, pngPath, reportPath, receiptPath, approval, receipt };
+}
 
 export async function runLocalArtworkOptimization(command: OptimizationCommand, values: Record<string, unknown>,
   env: NodeJS.ProcessEnv, readSource: Parameters<typeof verifyLocalArtworkSource>[3], clock: () => number,
@@ -374,32 +467,43 @@ export async function readQueueArtworkReview(path: string, values: Record<string
   const reportPath = resolve(path);
   const directory = dirname(reportPath);
   const optimized = basename(reportPath) === optimizationReportName;
-  if ((!optimized && basename(reportPath) !== 'local-artwork-review.json') ||
+  const lossy = basename(reportPath) === lossyReportName;
+  if ((!optimized && !lossy && basename(reportPath) !== 'local-artwork-review.json') ||
       !checkArtworkDirectory(directory) || !checkArtworkFile(reportPath, 256_000)) {
-    throw new WorkerError('ARTWORK_REPORT_INVALID', 'Use a regular local artwork review or optimization report.');
+    throw new WorkerError('ARTWORK_REPORT_INVALID', 'Use a regular local artwork review or derivative report.');
   }
   const report = object(JSON.parse(await readFile(reportPath, 'utf8')), 'Artwork review report');
-  if (report.mode !== (optimized ? 'local_artwork_optimization' : 'local_artwork_review') || report.executionAuthorized !== false) {
+  if (report.mode !== (lossy ? 'local_artwork_lossy_review' : optimized ? 'local_artwork_optimization' : 'local_artwork_review') ||
+      report.executionAuthorized !== false) {
     throw new WorkerError('ARTWORK_REPORT_INVALID', 'Use the original worker-generated local review report.');
   }
-  const request = optimized ? report : object(report.request, 'Artwork review assignment');
+  const request = optimized || lossy ? report : object(report.request, 'Artwork review assignment');
   const productSku = requiredText(request.productSku, 'Product SKU');
   const artworkSku = requiredText(request.artworkSku, 'Artwork SKU');
   const variation = artworkVariations.find(entry => entry === request.variation);
   const name = variation && productionArtworkName({ filenameTemplate: '{ArtworkSKU}-{Variation}.png' }, artworkSku, variation);
   if (!variation || !name) throw new WorkerError('ARTWORK_REPORT_INVALID', 'The review is missing an exact artwork assignment.');
-  const pngPath = join(directory, optimized ? name.replace(/\.png$/u, '.mockupify-lossless.png') : name);
+  const pngPath = join(directory, lossy ? lossyPngName(name) : optimized ? name.replace(/\.png$/u, '.mockupify-lossless.png') : name);
   const info = lstatSync(pngPath, { throwIfNoEntry: false });
   const sizeBytes = info?.isFile() ? info.size : null;
-  const receiptPath = join(directory, optimized ? optimizationReceiptName : 'local-artwork-approval.json');
-  const png = object(optimized ? report.derived : report.generated, 'Artwork review PNG');
+  const receiptPath = join(directory, lossy ? lossyReceiptName : optimized ? optimizationReceiptName : 'local-artwork-approval.json');
+  const png = object(optimized || lossy ? report.derived : report.generated, 'Artwork review PNG');
 
   let issue: string | null = sizeBytes === null ? 'ARTWORK_REVIEW_FILE_UNAVAILABLE' : 'ARTWORK_VISUAL_APPROVAL_REQUIRED';
-  let checked: { sourceDigest: string; approval: ReturnType<typeof approvalDetails>;
+  let checked: { sourceDigest: string; approval: Omit<ReturnType<typeof approvalDetails>, 'workerCommit'>;
     original: Awaited<ReturnType<typeof verifyLocalArtworkSource>>['original'] } | null = null;
+  let lossyApproval: VerifiedLossyArtwork | undefined;
   if (sizeBytes !== null && lstatSync(receiptPath, { throwIfNoEntry: false })) {
     try {
-      if (optimized) {
+      if (lossy) {
+        const result = await runLocalLossyArtwork('production-artwork-lossy-status',
+          { ...values, report: reportPath }, env, readSource, clock, createDrive);
+        if (result.status === 'lossy_visual_approval_current' && result.productSku === productSku &&
+            result.artworkSku === artworkSku && result.variation === variation && result.derived.sha256 === png.sha256) {
+          lossyApproval = result;
+          checked = { sourceDigest: result.sourceDigest, approval: result.approval, original: result.pinnedOriginal };
+        }
+      } else if (optimized) {
         const result = await runLocalArtworkOptimization('production-artwork-optimization-status',
           { ...values, report: reportPath }, env, readSource, clock, createDrive);
         if ('approval' in result && result.approval && result.pinnedOriginal && result.sourceDigest &&
@@ -417,8 +521,9 @@ export async function readQueueArtworkReview(path: string, values: Record<string
       issue = asWorkerError(error).code;
     }
   }
-  const parent = optimized ? object(report.original, 'Approved production PNG') : null;
+  const parent = optimized || lossy ? object(report.original, 'Approved production PNG') : null;
   return { productSku, artworkSku, variation, reportPath, pngPath, sizeBytes, optimized, issue, checked,
+    ...(lossy ? { lossy, lossyApproval } : {}),
     derivedFromSha256: typeof parent?.sha256 === 'string' ? parent.sha256 : null,
     reportedSha256: typeof png.sha256 === 'string' ? png.sha256 : null };
 }

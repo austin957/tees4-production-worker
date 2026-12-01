@@ -57,7 +57,8 @@ export function artworkOutputRoot(path: string, protectedPaths: string[], entryN
   if (entryName === inventoryName) {
     for (let parent = dirname(root); dirname(parent) !== parent; parent = dirname(parent)) {
       if (checkArtworkDirectory(parent) !== null && readdirSync(parent).some(name => scanName.test(name) ||
-          ['local-artwork-review.json', 'local-artwork-approval.json', 'local-artwork-optimization.json', managedArtworkManifest].includes(name))) {
+          ['local-artwork-review.json', 'local-artwork-approval.json', 'local-artwork-optimization.json',
+            'local-artwork-lossy-review.json', 'local-artwork-lossy-approval.json', managedArtworkManifest].includes(name))) {
         return invalid();
       }
     }

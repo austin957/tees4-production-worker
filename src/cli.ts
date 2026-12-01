@@ -54,6 +54,10 @@ const help = `Tees-4 Production Worker
   production-artwork-optimization-approve --report <optimization.json> --approved-by <owner> --approved-on <YYYY-MM-DD>
     --worker-commit <sha> --sha256 <derived-sha> [--config <file>]
   production-artwork-optimization-status --report <optimization.json> [--config <file>]
+  production-artwork-lossy-stage --report <original-review.json> --candidate <palette.png> --output <new-directory> [--config <file>]
+  production-artwork-lossy-approve --report <lossy-review.json> --approved-by <owner> --approved-on <YYYY-MM-DD>
+    --evidence <reference> --original-sha256 <sha> --sha256 <candidate-sha> [--config <file>]
+  production-artwork-lossy-status --report <lossy-review.json> [--config <file>]
   binding-list
   binding-inspect <binding-id>
   mockupify-sku-replacement-preview <binding-id> [--header-row <number>]
