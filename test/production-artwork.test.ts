@@ -659,7 +659,7 @@ test('holds the local file on conflicting or changing live row and Drive evidenc
 });
 
 test('records a create-only visual approval and revalidates the exact PNG, report, original and assignment', async t => {
-  const { original, values, row, createDrive } = localArtworkFixture(t, png(3400, 15));
+  const { original, config, configPath, values, row, createDrive } = localArtworkFixture(t, png(3400, 15));
   const readSource = async () => [row];
   const review = await runLocalArtworkReview(values, {}, readSource, () => now, createDrive);
   const args = { report: review.reportPath, config: values.config, 'approved-by': 'Fixture owner', 'approved-on': '2026-01-02',
@@ -676,6 +676,18 @@ test('records a create-only visual approval and revalidates the exact PNG, repor
   await assert.rejects(run(true), { code: 'ARTWORK_VISUAL_APPROVAL_EXISTS' });
   assert.deepEqual(await run(), receipt);
   assert.deepEqual(readFileSync(receipt.receiptPath), receiptBytes);
+  for (const copy of [{ title: 'Revised title' }, { description: `New marketing copy\n${attribution}` }]) {
+    const current = await run(false, args, async () => [{ ...row, ...copy }]);
+    assert.equal(current.sourceVerification, 'artwork_identity');
+    assert.equal(current.sourceDigest, receipt.sourceDigest);
+    assert.notEqual(current.currentSourceDigest, current.sourceDigest);
+  }
+  await assert.rejects(run(false, args, async () => [{ ...row, description: 'Copy without the required affiliate credit' }]),
+    { code: 'ARTWORK_LOCAL_SOURCE_UNVERIFIED' });
+  writeFileSync(configPath, JSON.stringify({ ...config,
+    approvedLinks: [{ ...config.approvedLinks[0], approvedBy: 'Changed approver' }] }));
+  await assert.rejects(run(), { code: 'ARTWORK_VISUAL_APPROVAL_INVALID' });
+  writeFileSync(configPath, JSON.stringify(config));
 
   const pngBytes = readFileSync(review.pngPath);
   writeFileSync(review.pngPath, Buffer.concat([pngBytes, Buffer.from([0])]));

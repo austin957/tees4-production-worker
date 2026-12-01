@@ -130,7 +130,7 @@ function assessArtwork(input: Input, item: ProductionItem, row: SupervisedSource
   const reviews = input.reviews.filter(review => review.productSku === item.productSku && review.artworkSku === item.artworkSku &&
     review.variation === variation);
   const currentReviews = reviews.filter(review => review.checked && item.source?.kind === 'live' &&
-    review.checked.sourceDigest === item.source.digest);
+    review.checked.currentSourceDigest === item.source.digest);
   const entry = item.productSku ? input.preparation.get(item.productSku) : undefined;
   const art = row && entry?.artworkSku === item.artworkSku && entry.sheetArtworkName === row.sheetArtworkName ? entry.artwork : null;
   const sizeBytes = art ? fileSize(art.preparedPath) : null;
@@ -184,7 +184,8 @@ function assessArtwork(input: Input, item: ProductionItem, row: SupervisedSource
       linkVerified: candidate.linkVerified, issue: candidate.issue })),
     generated: generated ? { output: generated.generated, original: generated.original, issues: generated.issues } : null,
     reviews: reviews.map(({ checked, ...review }) => ({ ...review, approval: checked?.approval ?? null,
-      original: checked?.original ?? null, sourceDigest: checked?.sourceDigest ?? null, current: currentReviews.some(current => current.reportPath === review.reportPath) })),
+      original: checked?.original ?? null, sourceDigest: checked?.sourceDigest ?? null, currentSourceDigest: checked?.currentSourceDigest ?? null,
+      current: currentReviews.some(current => current.reportPath === review.reportPath) })),
   };
   return { evidence, entry, art, selectedReview, recordedApproval, approvedDrive, exists, candidateConflict, evidenceCurrent,
     currentReviews, sizeBytes, issues: matched?.issues ?? [] };

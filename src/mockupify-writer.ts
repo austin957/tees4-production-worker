@@ -480,8 +480,8 @@ export class SupervisedMockupifyWriter {
         .map(entry => entry.id);
     }
 
-    await this.verifyPlanSource(plan);
     if (operation !== 'create_batch') await this.confirmBatch(journal, operation === 'start_export' ? 1 : 0);
+    await this.verifyPlanSource(plan);
     const claim: MockupifyClaim = {
       request: preview.request, requestDigest: preview.requestDigest, approval: reviewedApproval,
       state: 'dispatching', claimedAt: this.clock(), designId: journal.designId,

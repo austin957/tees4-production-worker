@@ -12,8 +12,10 @@ import { mockupifyDesignPngMaxBytes, readApprovedMockupifyConfig } from './mocku
 import { mockupifyDigest } from './mockupify-writer-model.js';
 import { asWorkerError, WorkerError } from './model.js';
 import { artworkVariations, productionArtworkName, readArtworkConfig } from './production-artwork-config.js';
-import { discoverProductionArtwork, reviewProductionArtwork, verifyLocalArtworkSource } from './production-artwork.js';
+import { artworkSourceDigest, discoverProductionArtwork, reviewProductionArtwork, verifyLocalArtworkSource } from './production-artwork.js';
 import type { ArtworkAssignment, Candidate } from './production-artwork.js';
+import type { SupervisedSourceRow } from './mockupify-writer-model.js';
+import { masterInput } from './sheets.js';
 import { productionWidths } from './production-artwork-resize.js';
 import { discoveryIssue, maxDiscoveryAgeMs } from './production-preparation.js';
 import { readPreparationEvidence } from './production-preparation-input.js';
@@ -194,6 +196,7 @@ export async function runLocalArtworkReview(values: Record<string, unknown>, env
 
 const maxLocalReviewPngBytes = 260_000_000;
 const hash = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+export type ReadArtworkSourceHistory = (digest: string) => SupervisedSourceRow[] | undefined;
 
 function approvalDetails(value: Record<string, unknown>) {
   const approvedBy = requiredText(value.approvedBy, 'Business owner who visually approved this PNG');
@@ -209,7 +212,8 @@ function approvalDetails(value: Record<string, unknown>) {
 }
 
 export async function runLocalArtworkApproval(record: boolean, values: Record<string, unknown>, env: NodeJS.ProcessEnv,
-  readSource: Parameters<typeof verifyLocalArtworkSource>[3], clock: () => number, createDrive = googleDriveArtwork) {
+  readSource: Parameters<typeof verifyLocalArtworkSource>[3], clock: () => number, createDrive = googleDriveArtwork,
+  readHistory?: ReadArtworkSourceHistory) {
   const reportPath = resolve(requiredText(values.report, 'Path to local-artwork-review.json'));
   const directory = dirname(reportPath);
   const identity = checkArtworkDirectory(directory);
@@ -244,13 +248,17 @@ export async function runLocalArtworkApproval(record: boolean, values: Record<st
   const config = readArtworkConfig(requiredText(values.config ?? env.TEES4_PRODUCTION_ARTWORK_CONFIG,
     'TEES4_PRODUCTION_ARTWORK_CONFIG or --config'));
   const checked = await verifyLocalArtworkSource(request, config, createDrive(config.folders), readSource, clock);
-  const { sourceDigest, original, attribution } = checked;
+  const { sourceDigest: currentSourceDigest, artworkDigest, original, attribution } = checked;
+  const sourceDigest = report.sourceDigest;
   const pngPath = join(directory, checked.name);
   const width = productionWidths[request.variation];
   const dimensions = original.dimensions!;
   const upscaled = width > dimensions.width;
   const height = Math.max(1, Math.round(dimensions.height * width / dimensions.width));
-  if (report.sourceDigest !== sourceDigest || mockupifyDigest(reportedOriginal) !== mockupifyDigest(original) ||
+  const hasArtworkIdentity = report.artworkDigest !== undefined || report.originalApprovalDigest !== undefined;
+  if (typeof sourceDigest !== 'string' || !/^[a-f0-9]{64}$/u.test(sourceDigest) ||
+      (hasArtworkIdentity && (report.artworkDigest !== artworkDigest || report.originalApprovalDigest !== checked.originalApprovalDigest)) ||
+      mockupifyDigest(reportedOriginal) !== mockupifyDigest(original) ||
       mockupifyDigest(reportedAttribution) !== mockupifyDigest(attribution) || report.upscaleApproval === undefined ||
       mockupifyDigest(report.upscaleApproval) !== mockupifyDigest(upscaled ? checked.upscaleApproval : null) ||
       (upscaled && !checked.upscaleApproval) || generated.width !== width || generated.height !== height ||
@@ -261,6 +269,23 @@ export async function runLocalArtworkApproval(record: boolean, values: Record<st
     recordedAt: saved ? requiredText(saved.recordedAt, 'Receipt timestamp') : new Date(clock()).toISOString(),
     approval, reportSha256, request, sourceDigest, original, output: { name: checked.name, width, height, dpi: 300 } };
   if (saved && mockupifyDigest(saved) !== mockupifyDigest(receipt)) return invalid('The saved receipt differs from the verified evidence.');
+  let sourceVerification: 'exact_source' | 'artwork_identity' | 'verified_historical_source' = 'exact_source';
+  if (sourceDigest !== currentSourceDigest) {
+    if (hasArtworkIdentity) sourceVerification = 'artwork_identity';
+    else {
+      if (!saved) return invalid('The legacy review has no approval and no longer matches the current Master Input row.');
+      const pastRows = readHistory?.(sourceDigest);
+      if (!pastRows) {
+        throw new WorkerError('ARTWORK_VISUAL_APPROVAL_HISTORY_REQUIRED',
+          'Use the isolated queue containing the exact pre-edit source observation, or obtain a new visual review.');
+      }
+      if (pastRows.length !== 1 || mockupifyDigest([masterInput, pastRows]) !== sourceDigest ||
+          artworkSourceDigest(pastRows[0]!) !== artworkDigest) {
+        return invalid('The historical Master Input observation cannot verify that only product copy changed.');
+      }
+      sourceVerification = 'verified_historical_source';
+    }
+  }
   await checked.assertCurrentSource();
   // The maximum generated image is 32 million pixels, including RGBA and 16-bit inputs.
   const png = await readReviewFile(pngPath, maxLocalReviewPngBytes);
@@ -279,7 +304,13 @@ export async function runLocalArtworkApproval(record: boolean, values: Record<st
       throw new WorkerError('ARTWORK_VISUAL_APPROVAL_EXISTS', 'This review already has an approval receipt. Use approval status to verify it.');
     }
   }
-  return { ...receipt, status: 'visual_approval_current', receiptPath };
+  return { ...receipt, status: 'visual_approval_current', receiptPath, currentSourceDigest, sourceVerification };
+}
+
+function parentApprovalDigest({ currentSourceDigest: _current, sourceVerification: _verification, ...approval }:
+  Awaited<ReturnType<typeof runLocalArtworkApproval>>) {
+  // The derivative report binds the historic receipt view, which predates live verification fields.
+  return mockupifyDigest(approval);
 }
 
 type OptimizationCommand = 'production-artwork-optimize' | 'production-artwork-optimization-approve' |
@@ -295,7 +326,7 @@ export type VerifiedLossyArtwork = Extract<Awaited<ReturnType<typeof runLocalLos
 
 export async function runLocalLossyArtwork(command: LossyCommand, values: Record<string, unknown>,
   env: NodeJS.ProcessEnv, readSource: Parameters<typeof verifyLocalArtworkSource>[3], clock: () => number,
-  createDrive = googleDriveArtwork) {
+  createDrive = googleDriveArtwork, readHistory?: ReadArtworkSourceHistory) {
   const stage = command === 'production-artwork-lossy-stage';
   const record = command === 'production-artwork-lossy-approve';
   const input = resolve(requiredText(values.report, 'Local artwork report path'));
@@ -318,7 +349,7 @@ export async function runLocalLossyArtwork(command: LossyCommand, values: Record
   const saved = stage ? null : await readEvidence(input);
   const parentPath = stage ? input :
     resolve(requiredText(object(saved!.value.original, 'Approved production PNG').reportPath, 'Original review report path'));
-  const current = await runLocalArtworkApproval(false, { ...values, report: parentPath }, env, readSource, clock, createDrive);
+  const current = await runLocalArtworkApproval(false, { ...values, report: parentPath }, env, readSource, clock, createDrive, readHistory);
   const parentReport = await readEvidence(parentPath);
   if (parentReport.sha256 !== current.reportSha256) return invalid();
 
@@ -341,7 +372,7 @@ export async function runLocalLossyArtwork(command: LossyCommand, values: Record
   const report = { schemaVersion: 1, mode: 'local_artwork_lossy_review', executionAuthorized: false,
     productSku, artworkSku, variation, sourceDigest: current.sourceDigest, pinnedOriginal: current.original,
     attribution: object(parentReport.value.attribution, 'Reviewed attribution'),
-    original: { reportPath: parentPath, reportSha256: current.reportSha256, approvalDigest: mockupifyDigest(current),
+    original: { reportPath: parentPath, reportSha256: current.reportSha256, approvalDigest: parentApprovalDigest(current),
       name: current.output.name, sha256: current.approval.sha256 },
     derived: { name, sha256, sizeBytes: candidate.length, ...dimensions, format: 'indexed_color_transparent_png' } };
   if (stage) {
@@ -376,12 +407,13 @@ export async function runLocalLossyArtwork(command: LossyCommand, values: Record
       throw new WorkerError('ARTWORK_VISUAL_APPROVAL_EXISTS', 'This lossy PNG already has a receipt. Use lossy status to verify it.');
     }
   }
-  return { ...report, status: 'lossy_visual_approval_current' as const, pngPath, reportPath, receiptPath, approval, receipt };
+  return { ...report, status: 'lossy_visual_approval_current' as const, pngPath, reportPath, receiptPath, approval, receipt,
+    currentSourceDigest: current.currentSourceDigest, sourceVerification: current.sourceVerification };
 }
 
 export async function runLocalArtworkOptimization(command: OptimizationCommand, values: Record<string, unknown>,
   env: NodeJS.ProcessEnv, readSource: Parameters<typeof verifyLocalArtworkSource>[3], clock: () => number,
-  createDrive = googleDriveArtwork) {
+  createDrive = googleDriveArtwork, readHistory?: ReadArtworkSourceHistory) {
   const generate = command === 'production-artwork-optimize';
   const record = command === 'production-artwork-optimization-approve';
   const inputPath = resolve(requiredText(values.report, 'Local artwork report path'));
@@ -402,7 +434,7 @@ export async function runLocalArtworkOptimization(command: OptimizationCommand, 
   const savedReport = generate ? null : await readEvidence(inputPath);
   const originalReportPath = generate ? inputPath :
     requiredText(object(savedReport!.value.original, 'Approved production PNG').reportPath, 'Original approval report path');
-  const current = await runLocalArtworkApproval(false, { ...values, report: originalReportPath }, env, readSource, clock, createDrive);
+  const current = await runLocalArtworkApproval(false, { ...values, report: originalReportPath }, env, readSource, clock, createDrive, readHistory);
   const source = await readLocalFile(join(dirname(current.receiptPath), current.output.name), maxLocalReviewPngBytes);
   if (hash(source) !== current.approval.sha256) return invalid();
 
@@ -412,7 +444,7 @@ export async function runLocalArtworkOptimization(command: OptimizationCommand, 
   const reportPath = join(directory, optimizationReportName);
   const receiptPath = join(directory, optimizationReceiptName);
   const original = { reportPath: resolve(originalReportPath), reportSha256: current.reportSha256,
-    approvalDigest: mockupifyDigest(current), name: current.output.name, sha256: current.approval.sha256, sizeBytes: source.length };
+    approvalDigest: parentApprovalDigest(current), name: current.output.name, sha256: current.approval.sha256, sizeBytes: source.length };
   const { productSku, artworkSku, variation } = current.request;
   const base = { schemaVersion: 1, mode: 'local_artwork_optimization', executionAuthorized: false,
     productSku, artworkSku, variation, original };
@@ -458,12 +490,14 @@ export async function runLocalArtworkOptimization(command: OptimizationCommand, 
     }
   }
   return { ...report, status: 'derived_visual_approval_current', pngPath, reportPath, receiptPath,
-    approval, sourceDigest: current.sourceDigest, pinnedOriginal: current.original };
+    approval, sourceDigest: current.sourceDigest, pinnedOriginal: current.original,
+    currentSourceDigest: current.currentSourceDigest, sourceVerification: current.sourceVerification };
 }
 
 // Explicit report inputs use the same approval verification as the standalone status commands.
 export async function readQueueArtworkReview(path: string, values: Record<string, unknown>, env: NodeJS.ProcessEnv,
-  readSource: Parameters<typeof verifyLocalArtworkSource>[3], clock: () => number, createDrive = googleDriveArtwork) {
+  readSource: Parameters<typeof verifyLocalArtworkSource>[3], clock: () => number, createDrive = googleDriveArtwork,
+  readHistory?: ReadArtworkSourceHistory) {
   const reportPath = resolve(path);
   const directory = dirname(reportPath);
   const optimized = basename(reportPath) === optimizationReportName;
@@ -490,29 +524,31 @@ export async function readQueueArtworkReview(path: string, values: Record<string
   const png = object(optimized || lossy ? report.derived : report.generated, 'Artwork review PNG');
 
   let issue: string | null = sizeBytes === null ? 'ARTWORK_REVIEW_FILE_UNAVAILABLE' : 'ARTWORK_VISUAL_APPROVAL_REQUIRED';
-  let checked: { sourceDigest: string; approval: Omit<ReturnType<typeof approvalDetails>, 'workerCommit'>;
+  let checked: { sourceDigest: string; currentSourceDigest: string; approval: Omit<ReturnType<typeof approvalDetails>, 'workerCommit'>;
     original: Awaited<ReturnType<typeof verifyLocalArtworkSource>>['original'] } | null = null;
   let lossyApproval: VerifiedLossyArtwork | undefined;
   if (sizeBytes !== null && lstatSync(receiptPath, { throwIfNoEntry: false })) {
     try {
       if (lossy) {
         const result = await runLocalLossyArtwork('production-artwork-lossy-status',
-          { ...values, report: reportPath }, env, readSource, clock, createDrive);
+          { ...values, report: reportPath }, env, readSource, clock, createDrive, readHistory);
         if (result.status === 'lossy_visual_approval_current' && result.productSku === productSku &&
             result.artworkSku === artworkSku && result.variation === variation && result.derived.sha256 === png.sha256) {
           lossyApproval = result;
-          checked = { sourceDigest: result.sourceDigest, approval: result.approval, original: result.pinnedOriginal };
+          checked = { sourceDigest: result.sourceDigest, currentSourceDigest: result.currentSourceDigest,
+            approval: result.approval, original: result.pinnedOriginal };
         }
       } else if (optimized) {
         const result = await runLocalArtworkOptimization('production-artwork-optimization-status',
-          { ...values, report: reportPath }, env, readSource, clock, createDrive);
-        if ('approval' in result && result.approval && result.pinnedOriginal && result.sourceDigest &&
+          { ...values, report: reportPath }, env, readSource, clock, createDrive, readHistory);
+        if ('approval' in result && result.approval && result.pinnedOriginal && result.sourceDigest && result.currentSourceDigest &&
             result.productSku === productSku && result.artworkSku === artworkSku && result.variation === variation &&
             result.derived.sha256 === png.sha256) {
-          checked = { sourceDigest: result.sourceDigest, approval: result.approval, original: result.pinnedOriginal };
+          checked = { sourceDigest: result.sourceDigest, currentSourceDigest: result.currentSourceDigest,
+            approval: result.approval, original: result.pinnedOriginal };
         }
       } else {
-        const result = await runLocalArtworkApproval(false, { ...values, report: reportPath }, env, readSource, clock, createDrive);
+        const result = await runLocalArtworkApproval(false, { ...values, report: reportPath }, env, readSource, clock, createDrive, readHistory);
         if (result.request.productSku === productSku && result.request.artworkSku === artworkSku && result.request.variation === variation &&
             result.approval.sha256 === png.sha256) checked = result;
       }

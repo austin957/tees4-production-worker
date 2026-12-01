@@ -190,6 +190,16 @@ function separateQueuePath(path: string, workerPath: string): string {
   return queuePath;
 }
 
+function readArtworkHistory(env: NodeJS.ProcessEnv, digest: string) {
+  if (env.TEES4_PRODUCTION_QUEUE_DATABASE === undefined) return undefined;
+  const workerPath = resolve(requiredText(env.TEES4_DATABASE ?? '.tees4/worker.sqlite', 'TEES4_DATABASE'));
+  const path = separateQueuePath(resolve(requiredText(env.TEES4_PRODUCTION_QUEUE_DATABASE, 'TEES4_PRODUCTION_QUEUE_DATABASE')), workerPath);
+  if (!fileIdentity(path)) return undefined;
+  const queue = new ProductionQueue(path, true);
+  try { return queue.readSourceObservations([digest]).get(digest); }
+  finally { queue.close(); }
+}
+
 function readConfiguredSource(values: Record<string, unknown>) {
   const header = values['header-row'];
   const headerRow = header === undefined ? 1 : integer(typeof header === 'string' && /^\d+$/.test(header) ? Number(header) : NaN,
@@ -229,7 +239,8 @@ async function queuePlan(snapshot: Snapshot, queue: ProductionQueue | undefined,
     readPreparationEvidence(evidence === undefined ? undefined : requiredText(evidence, 'Phase C evidence path')));
   const reviews = [];
   for (const path of new Set((values.review ?? []) as string[])) {
-    const review = await read(path, () => readQueueArtworkReview(path, values, env, readConfiguredSource(values), clock));
+    const review = await read(path, () => readQueueArtworkReview(path, values, env, readConfiguredSource(values), clock,
+      googleDriveArtwork, digest => queue?.readSourceObservations([digest]).get(digest)));
     if (review) reviews.push(review);
   }
   const result = await planProductionQueue({ snapshot, sources, registry, config, artworkScan, artworkInventory: inventory,
@@ -252,15 +263,18 @@ export async function runProductionCommand(command: string, positionals: string[
     return runLocalArtworkReview(values, env, readConfiguredSource(values), clock);
   }
   if (command === 'production-artwork-approve' || command === 'production-artwork-approval-status') {
-    return runLocalArtworkApproval(command === 'production-artwork-approve', values, env, readConfiguredSource(values), clock);
+    return runLocalArtworkApproval(command === 'production-artwork-approve', values, env, readConfiguredSource(values), clock,
+      googleDriveArtwork, digest => readArtworkHistory(env, digest));
   }
   if (command === 'production-artwork-optimize' || command === 'production-artwork-optimization-approve' ||
       command === 'production-artwork-optimization-status') {
-    return runLocalArtworkOptimization(command, values, env, readConfiguredSource(values), clock);
+    return runLocalArtworkOptimization(command, values, env, readConfiguredSource(values), clock,
+      googleDriveArtwork, digest => readArtworkHistory(env, digest));
   }
   if (command === 'production-artwork-lossy-stage' || command === 'production-artwork-lossy-approve' ||
       command === 'production-artwork-lossy-status') {
-    return runLocalLossyArtwork(command, values, env, readConfiguredSource(values), clock);
+    return runLocalLossyArtwork(command, values, env, readConfiguredSource(values), clock,
+      googleDriveArtwork, digest => readArtworkHistory(env, digest));
   }
   const discover = command === 'production-discover';
   if (env.TEES4_PRODUCTION_QUEUE_DATABASE === undefined) {
@@ -296,7 +310,7 @@ export async function runProductionCommand(command: string, positionals: string[
             shopId: config.shopId, shopify: new ShopifyReadonlyClient(config), mockupify: () => mockupifyReadOnly(env),
             readSource: readConfiguredSource(values), readRegistry: () => readProductionRegistry(workerPath, config.shopId, true),
             readLossyApproval: path => runLocalLossyArtwork('production-artwork-lossy-status', { ...values, report: path },
-              env, readConfiguredSource(values), clock),
+              env, readConfiguredSource(values), clock, googleDriveArtwork, digest => queue.readSourceObservations([digest]).get(digest)),
             readQueue: () => queue.snapshot(), inputs, approved, attributions, exportMarginMinutes: settings(env).exportMarginMinutes,
           }, clock);
         }

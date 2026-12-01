@@ -218,13 +218,19 @@ export type LocalArtworkRequest = {
   attribution: string; variation: ArtworkVariation;
 };
 
+export function artworkSourceDigest(row: SupervisedSourceRow) {
+  const { title: _title, description: _description, ...identity } = row;
+  return mockupifyDigest(['local-artwork-source-v1', masterInput, identity]);
+}
+
 export async function verifyLocalArtworkSource(request: LocalArtworkRequest, config: ArtworkConfig, drive: Drive,
   readSource: () => Promise<SupervisedSourceRow[]>, clock: () => number) {
   const { rowNumber, productSku, artworkSku, fileId, sourceName, attribution, variation } = request;
   const verifyRow = (rows: SupervisedSourceRow[]) => {
     const matches = rows.filter(row => row.productSku === productSku);
     const row = matches[0];
-    if (matches.length !== 1 || !row || row.sourceRow !== rowNumber || row.artworkSku !== artworkSku ||
+    if (matches.length !== 1 || !row || rows.filter(candidate => candidate.sourceRow === rowNumber).length !== 1 ||
+        row.sourceRow !== rowNumber || row.artworkSku !== artworkSku ||
         row.completion !== null || !row.sheetArtworkName?.trim() ||
         config.garmentVariations.get(row.garment ?? '') !== variation) {
       throw new WorkerError('ARTWORK_LOCAL_SOURCE_UNVERIFIED', 'Verify the exact live Master Input row, both SKUs, artwork name, garment and attribution.');
@@ -240,9 +246,9 @@ export async function verifyLocalArtworkSource(request: LocalArtworkRequest, con
         artworkName(other.sheetArtworkName) !== sheetArtworkStem)) {
       throw new WorkerError('CONFLICTING_SHEET_ARTWORK_NAMES', 'Master Input has conflicting artwork names for this Artwork SKU.');
     }
-    return { sourceDigest: mockupifyDigest([masterInput, [row]]), sheetArtworkStem };
+    return { sourceDigest: mockupifyDigest([masterInput, [row]]), artworkDigest: artworkSourceDigest(row), sheetArtworkStem };
   };
-  const { sourceDigest, sheetArtworkStem } = verifyRow(await readSource());
+  const { sourceDigest, artworkDigest, sheetArtworkStem } = verifyRow(await readSource());
   const automatic = config.automaticProduction;
   const pins = config.approvedLinks.filter(link => link.artworkSku === artworkSku && link.slot === 'original');
   const pin = pins[0];
@@ -310,7 +316,7 @@ export async function verifyLocalArtworkSource(request: LocalArtworkRequest, con
   if (classifyArtwork(folder, file, pin, candidate.dimensions).slot !== 'original') {
     throw new WorkerError('ARTWORK_VARIATION_CONFLICT', 'The approved original slot conflicts with artwork classification evidence.');
   }
-  return { originalBytes: original, name, sourceDigest,
+  return { originalBytes: original, name, sourceDigest, artworkDigest, originalApprovalDigest: mockupifyDigest(pin),
     original: { ...driveAssetEvidence(candidate), name: file.name, dimensions: candidate.dimensions },
     attribution: attributions[0], upscaleApproval: pin.upscaleApproval?.variations.includes(variation) ? pin.upscaleApproval : null,
     async assertCurrentSource() {

@@ -328,6 +328,7 @@ test('dispatch rejects missing, ambiguous or mismatched Sheet identities before 
   for (const rows of [
     [], [{ ...source, sourceRow: 36 }], [{ ...source, productSku: 'different' }],
     [{ ...source, artworkSku: 'different' }], [{ ...source, garment: 'Adult Shirt' }],
+    [{ ...source, title: 'Revised product title' }], [{ ...source, description: 'Revised product description' }],
     [{ ...source, vendor: null }], [{ ...source, vendor: 'Changed fixture vendor' }],
     [source, { ...source, sourceRow: 36 }], [source, { ...source, productSku: 'different' }],
   ]) {
@@ -352,6 +353,22 @@ test('dispatch rechecks the Sheet after vendor preflight before claiming the ope
   }
   assert.deepEqual(api.posts, []);
   assert.deepEqual(store.getMockupifyJournal(id).claims, {});
+});
+
+test('dispatch rejects product copy changed during its final batch check before claiming upload', async t => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const api = new FakeMockupify();
+  const id = await prepare(store, api);
+  const writer = api.writer(store);
+  await writer.dispatch(id, 'create_batch', api.approve(store, id, 'create_batch'));
+  api.beforeRead = path => {
+    if (path === '/api/designs/') api.rows[0]!.title = 'Revised product title after catalog check';
+  };
+  await assert.rejects(writer.dispatch(id, 'upload_design', api.approve(store, id, 'upload_design'), png),
+    { code: 'MOCKUPIFY_SOURCE_CHANGED' });
+  assert.deepEqual(api.posts, ['/api/batches/']);
+  assert.equal(store.getMockupifyJournal(id).claims.upload_design, undefined);
 });
 
 test('production preparation fails closed when the authoritative Sheet reader is unavailable', async t => {

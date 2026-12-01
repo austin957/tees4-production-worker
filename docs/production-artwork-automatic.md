@@ -70,6 +70,43 @@ npm.cmd run worker -- production-artwork-approval-status --report "$report"
 
 Use the reviewed artwork config for both commands via `--config` or `TEES4_PRODUCTION_ARTWORK_CONFIG`. The first command creates `local-artwork-approval.json` alongside the reviewed report and PNG. It refuses to replace an existing receipt. Both commands verify the current live Master Input row and approved Drive original, hash the reviewed report and PNG, and check output dimensions and DPI. A changed report, PNG, source identity, or assignment fails verification and requires a new review. A valid receipt records visual review only. It supplies no Phase C manifest, destination authorization, upload permission, or dispatch approval.
 
+### Revalidate artwork after a product copy edit
+
+The full source digest covers the spreadsheet identity and physical row, A (artwork name), B (title), C (description), D (Vendor), E (garment), F (colors), G (tags), H (Product SKU), I (completion), and K (Artwork SKU). New visual review reports also bind an artwork digest that omits only B and C and bind the exact reviewed Drive source pin. Description-based affiliate credit still has to pass against the current description. The worker also rechecks the approved attribution, Drive ownership, revision and checksum, garment variation, and exact parent and derivative bytes. Phase C and dispatch continue to require the current full row.
+
+For an older receipt whose full digest differs, the status command uses the isolated queue’s archived source observation. It recomputes the old full digest and compares every retained field with the current live row. The old parent and derivative reports and receipts stay byte-for-byte intact. A successful result reports `sourceVerification: verified_historical_source` for a legacy receipt and `artwork_identity` for a newer report when only copy changed. An unchanged full row reports `exact_source`. If the queue lacks the exact pre-edit observation, use a trusted isolated queue copy containing it or obtain a new visual review in a separate directory. A new scan supplies current evidence and cannot reconstruct a missing old observation.
+
+#### Windows electrician revalidation
+
+Use the built checkout and the existing Windows scratch session. Keep `TEES4_PRODUCTION_QUEUE_DATABASE` pointed to the same isolated queue that contains the pre-edit observation and the current complete scan, and keep `TEES4_DATABASE` pointed at the existing isolated worker database. Set `$dir` to the actual Step 127 directory if it is outside the checkout. The commands resolve the existing lossy review from the named-color manifest and print the read-only Phase C packet after visual approval verifies.
+
+```powershell
+npm.cmd run build
+if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
+$sku = '7392638536-202'
+$cfg = $env:TEES4_PRODUCTION_ARTWORK_CONFIG
+$dir = (Resolve-Path -LiteralPath 'step-127-electrician-preparation').Path
+$manifest = Join-Path $dir 'electrician-preparation-named-colors.json'
+$entry = @((Get-Content -Raw -LiteralPath $manifest | ConvertFrom-Json).assignments |
+    Where-Object { $_.productSku -ceq $sku })
+if ($entry.Count -ne 1 -or -not $entry[0].artwork.lossyReview) { throw 'Expected one exact assignment with its lossy review.' }
+$lossyReport = $entry[0].artwork.lossyReview
+if (-not [IO.Path]::IsPathRooted($lossyReport)) { $lossyReport = Join-Path $dir $lossyReport }
+$status = npm.cmd run --silent worker -- production-artwork-lossy-status --report "$lossyReport" --config "$cfg"
+if ($LASTEXITCODE -ne 0) { throw 'Lossy artwork revalidation failed.' }
+$approval = ($status -join "`n") | ConvertFrom-Json
+if ($approval.status -cne 'lossy_visual_approval_current') { throw 'Lossy visual approval is not current.' }
+$approval | Select-Object status, sourceVerification, sourceDigest, currentSourceDigest
+
+$json = npm.cmd run --silent worker -- production-prepare $sku --evidence "$manifest" --config "$cfg"
+if ($LASTEXITCODE -ne 0) { throw 'Read-only Phase C preparation failed.' }
+$packet = ($json -join "`n") | ConvertFrom-Json
+if ($packet.state -cne 'AWAITING_OWNER_REVIEW' -or $packet.executionAuthorized -ne $false) { throw 'Unexpected preparation result.' }
+$packet | ConvertTo-Json -Depth 40
+```
+
+Review the current title and description, the independently proposed Shopify title if supplied, and the new `planDigest`. Stop at owner review. If the current complete scan is stale, Phase C requires fresh authorized read-only discovery.
+
 For read-only readiness on the Windows queue, run `production-coverage`, `production-candidates --sku <product-sku>`, and `production-preparation-status --sku <product-sku>`. Use the existing Phase C evidence and mapping configuration for preparation status. A failed or stale scan continues to block preparation. Resolve product candidates and existing journal claims, verify the exact supplier template and color mappings, and review the independently approved artwork destination and evidence before any further handoff.
 
 ## Prepare a lossless Mockupify copy for visual review

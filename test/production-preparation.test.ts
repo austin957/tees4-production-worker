@@ -13,6 +13,7 @@ import sharp from 'sharp';
 import { inspectArtworkPng } from '../src/artwork-png.js';
 import { googleDriveArtwork } from '../src/google-drive-artwork.js';
 import { mockupifyCorrelation, readApprovedMockupifyConfig } from '../src/mockupify-preparation.js';
+import type { ReadArtworkSourceHistory } from '../src/production-artwork-cli.js';
 import { mockupifyReadOnly } from '../src/mockupify-readonly.js';
 import { WorkerError } from '../src/model.js';
 import { runProductionCommand } from '../src/production-cli.js';
@@ -184,12 +185,16 @@ test('prepares the 18 electrician colors in Sheet order with named evidence and 
   const parent = await runLocalArtworkReview({ config, output: join(root, 'review'), row: '11', 'product-sku': pilotSku,
     'artwork-sku': row.artworkSku, 'file-id': file.id, 'source-name': file.name, attribution: credit.value, variation: 'Adult',
   }, env, evidence.readSource, clock, createDrive);
-  await runLocalArtworkApproval(true, { ...owner, config, report: parent.reportPath, sha256: parent.generated.sha256,
+  // Recreate the report format used before the copy-independent artwork digest was recorded.
+  const { artworkDigest: _artworkDigest, originalApprovalDigest: _originalApprovalDigest, ...legacyParent } = parent;
+  writeFileSync(parent.reportPath, JSON.stringify(legacyParent));
+  const parentApproval = await runLocalArtworkApproval(true, { ...owner, config, report: parent.reportPath, sha256: parent.generated.sha256,
     'worker-commit': 'ab'.repeat(20) }, env, evidence.readSource, clock, createDrive);
   const candidate = join(root, 'candidate.png');
   await sharp(parent.pngPath).withDensity(300).png({ palette: true }).toFile(candidate);
+  let history: ReadArtworkSourceHistory | undefined = digest => queue.readSourceObservations([digest]).get(digest);
   const lossy = (command: Parameters<typeof runLocalLossyArtwork>[0], options: Record<string, unknown>) =>
-    runLocalLossyArtwork(command, { config, ...options }, env, evidence.readSource, clock, createDrive);
+    runLocalLossyArtwork(command, { config, ...options }, env, evidence.readSource, clock, createDrive, history);
   const staged = await lossy('production-artwork-lossy-stage', { report: parent.reportPath, candidate, output: join(root, 'lossy') });
   const receipt = await lossy('production-artwork-lossy-approve', { ...owner, report: staged.reportPath,
     sha256: staged.derived.sha256, 'original-sha256': staged.original.sha256, evidence: 'Fixture exact candidate review' });
@@ -242,10 +247,54 @@ test('prepares the 18 electrician colors in Sheet order with named evidence and 
   template.id = 9999;
   await assert.rejects(run(), { code: 'MOCKUPIFY_PREPARATION_BLOCKED' });
   template.id = 10679;
+  const receiptBytes = readFileSync(receipt.receiptPath);
   writeFileSync(receipt.receiptPath, JSON.stringify({ ...receipt.receipt, originalSha256: 'f'.repeat(64) }));
   await assert.rejects(run(), { code: 'ARTWORK_LOSSY_EVIDENCE' });
-  assert.deepEqual(api.posts, []);
+  writeFileSync(receipt.receiptPath, receiptBytes);
   assert.deepEqual([readFileSync(queuePath), readFileSync(workerPath)], before);
+
+  const approvalFiles = [parent.reportPath, parentApproval.receiptPath, staged.reportPath, receipt.receiptPath];
+  const preserved = approvalFiles.map(path => readFileSync(path));
+  const status = () => lossy('production-artwork-lossy-status', { report: staged.reportPath });
+  row.title = 'Fixture revised electrician title';
+  row.description = 'Fixture revised description';
+  await assert.rejects(run(), { code: 'PREPARATION_SOURCE_CHANGED' });
+  await discover();
+  const readHistory = history;
+  history = undefined;
+  await assert.rejects(status(), { code: 'ARTWORK_VISUAL_APPROVAL_HISTORY_REQUIRED' });
+  history = () => [row];
+  await assert.rejects(status(), { code: 'ARTWORK_VISUAL_APPROVAL_INVALID' });
+  history = readHistory;
+  const current = await status();
+  assert.equal(current.status, 'lossy_visual_approval_current');
+  assert.equal(current.sourceVerification, 'verified_historical_source');
+  assert.equal(current.sourceDigest, parent.sourceDigest);
+  assert.notEqual(current.currentSourceDigest, current.sourceDigest);
+  assert.deepEqual(current.receipt, receipt.receipt);
+  const next = await run();
+  assert.notEqual(next.planDigest, packet.planDigest);
+  assert.notEqual(next.plan.sourceDigest, packet.plan.sourceDigest);
+  assert.equal(next.plan.mockupify.proposedDesign.title, row.title);
+  assert.equal(next.plan.mockupify.proposedDesign.description, row.description);
+  assert.equal(next.plan.mockupify.requestPreview.uploadDesign.fields.title, row.title);
+  assert.equal(next.plan.artwork.lossyApproval?.reviewedSourceDigest, packet.plan.sourceDigest);
+  assert.equal(next.executionAuthorized, false);
+  const reviewRead = await readQueueArtworkReview(staged.reportPath, { config }, env, evidence.readSource, clock, createDrive, history);
+  assert.equal(reviewRead.checked?.currentSourceDigest, next.plan.sourceDigest);
+
+  const savedRow = { ...row };
+  for (const changes of [{ rawColors: 'Black' }, { sheetArtworkName: 'Different artwork' }, { tags: 'new tag' }]) {
+    Object.assign(row, savedRow, changes);
+    await assert.rejects(status(), { code: 'ARTWORK_VISUAL_APPROVAL_INVALID' });
+  }
+  Object.assign(row, savedRow, { vendor: 'Another company' });
+  await assert.rejects(status(), { code: 'CONFLICTING_DESIGNER_ATTRIBUTION' });
+  Object.assign(row, savedRow, { garment: 'Youth Shirt' });
+  await assert.rejects(status(), { code: 'ARTWORK_LOCAL_SOURCE_UNVERIFIED' });
+  Object.assign(row, savedRow);
+  assert.deepEqual(approvalFiles.map(path => readFileSync(path)), preserved);
+  assert.deepEqual(api.posts, []);
 });
 
 test('requires explicit garment and color mappings and verifies their current catalog identity', async t => {

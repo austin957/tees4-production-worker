@@ -107,7 +107,7 @@ export async function verifyPreparationArtwork(artwork: NonNullable<PreparationE
     const review = lossy?.review;
     if (!lossy || !review || review.reportPath !== artwork.lossyReview || review.pngPath !== artwork.preparedPath ||
         review.productSku !== lossy.productSku || review.artworkSku !== lossy.artworkSku ||
-        review.attribution.value !== lossy.attribution || review.sourceDigest !== lossy.sourceDigest ||
+        review.attribution.value !== lossy.attribution || review.currentSourceDigest !== lossy.sourceDigest ||
         review.derived.sha256 !== artwork.preparedSha256 || review.pinnedOriginal.sha256 !== artwork.originalSha256 ||
         artwork.originalRef !== `drive:${review.pinnedOriginal.fileId}@revision:${review.pinnedOriginal.revisionId}`) {
       throw new WorkerError('PREPARATION_LOSSY_APPROVAL_REQUIRED', 'Connect the current lossy approval for the exact PNG, assignment and pinned source.');
