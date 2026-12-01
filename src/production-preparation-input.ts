@@ -4,7 +4,7 @@ import { basename, dirname, resolve } from 'node:path';
 import { checkArtworkFile, managedArtworkCurrent, managedArtworkManifest } from './artwork-evidence-storage.js';
 import { isIndexedArtworkPng } from './artwork-png.js';
 import { object, onlyKeys, readJson, requiredText } from './config.js';
-import { assertMockupifyPng, readMockupifyPng } from './mockupify-preparation.js';
+import { assertMockupifyPng, parseNamedColorEvidence, readMockupifyPng } from './mockupify-preparation.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
 import type { VerifiedLossyArtwork } from './production-artwork-cli.js';
@@ -23,6 +23,7 @@ export interface PreparationEvidence {
     lossyReview?: string;
   } | null;
   supplierColors: unknown[];
+  namedColors?: ReturnType<typeof parseNamedColorEvidence>;
   expectedShopifyTitle: { value: string; evidence: string } | null;
 }
 
@@ -49,7 +50,7 @@ export function readPreparationEvidence(path: string | undefined): Map<string, P
   for (const value of manifest.assignments) {
     const row = object(value, 'Preparation assignment');
     onlyKeys(row, ['productSku', 'artworkSku', 'sheetArtworkName', 'designerAttribution', 'artwork',
-      'supplierColors', 'expectedShopifyTitle', ...(managed ? ['driveProvenance'] : [])], 'Preparation assignment');
+      'supplierColors', 'namedColors', 'expectedShopifyTitle', ...(managed ? ['driveProvenance'] : [])], 'Preparation assignment');
     const productSku = requiredText(row.productSku, 'Product SKU');
     if (result.has(productSku)) throw new WorkerError('PREPARATION_EVIDENCE_DUPLICATE', 'The manifest repeats a Product SKU.');
     const art = row.artwork == null ? null : object(row.artwork, 'Artwork files');
@@ -59,6 +60,10 @@ export function readPreparationEvidence(path: string | undefined): Map<string, P
     if (title) onlyKeys(title, ['value', 'evidence'], 'Expected Shopify title');
     if (row.supplierColors !== undefined && !Array.isArray(row.supplierColors)) {
       throw new WorkerError('PREPARATION_COLOR_EVIDENCE', 'Supply supplier colors as an array in source order.');
+    }
+    const namedColors = row.namedColors === undefined ? undefined : parseNamedColorEvidence(row.namedColors);
+    if (namedColors && Array.isArray(row.supplierColors) && row.supplierColors.length) {
+      throw new WorkerError('PREPARATION_COLOR_EVIDENCE', 'Use one color evidence path per assignment.');
     }
     if (managed && (!art || !/^[a-f0-9]{64}$/u.test(String(art.originalSha256)) ||
         !/^[a-f0-9]{64}$/u.test(String(art.preparedSha256)) || art.originalPath !== art.originalSha256 + '.png' ||
@@ -79,6 +84,7 @@ export function readPreparationEvidence(path: string | undefined): Map<string, P
         ...(art.lossyReview !== undefined ? { lossyReview: resolve(dirname(file), requiredText(art.lossyReview, 'Lossy review path')) } : {}),
       },
       supplierColors: (row.supplierColors as unknown[] | undefined) ?? [],
+      ...(namedColors ? { namedColors } : {}),
       expectedShopifyTitle: title && {
         value: requiredText(title.value, 'Expected Shopify title'),
         evidence: requiredText(title.evidence, 'Expected Shopify title evidence'),

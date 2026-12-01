@@ -151,7 +151,7 @@ function synthetic(files: ReturnType<typeof asset>[], pins: ReturnType<typeof pi
   const staged = new Map<string, Buffer>();
   const options = {
     snapshot, config, sources: new Map(assignments.map(value => [value.digest, [value.row]])),
-    drive: googleDriveArtwork(config.folders, read), phaseCInputs, approvedGarments: new Set(['Adult Tank Top', 'Youth Shirt']),
+    drive: googleDriveArtwork(config.folders, read), phaseCInputs, approvedTemplates: new Map([['Adult Tank Top', 10779], ['Youth Shirt', 10680]]),
     async stage(digest: string, bytes: Buffer) { staged.set(digest, bytes); return digest + '.png'; },
     async readStaged(name: string) { return staged.get(name.slice(0, -4))!; },
     clock: () => now,
@@ -214,6 +214,22 @@ test('selects existing reviewed bytes in the exact Adult, Youth, Toddler and Inf
   assert.equal(staged.size, 5);
   assert.equal(requests.filter(url => url.searchParams.get('alt') === 'media').length, 5);
   assert.deepEqual(await discoverProductionArtwork(options), report);
+});
+
+test('keeps named color evidence in the managed draft only for the approved template', async () => {
+  const original = asset('original', 'originals');
+  const production = asset('production', 'adult', artSku + '.png', png(5));
+  const selection = assignment('Adult', 9, artSku, 'Black');
+  const { options } = synthetic([original, production], [pin(original), pin(production)], {}, [selection]);
+  const input = options.phaseCInputs.get(selection.row.productSku!)!;
+  input.supplierColors = [];
+  input.namedColors = { templateId: 10779, colors: [{ name: 'Black', mockupifyColorId: 11, evidence: 'Fixture catalog' }] };
+  const result = await discoverProductionArtwork(options);
+  assert.deepEqual(result.manifest.assignments[0]?.namedColors, input.namedColors);
+  input.namedColors = { ...input.namedColors, templateId: 10680 };
+  const blocked = await discoverProductionArtwork(options);
+  assert.equal(blocked.manifest.assignments.length, 0);
+  assert.ok(blocked.assignments[0]?.issues.includes('MOCKUPIFY_NAMED_COLOR_TEMPLATE'));
 });
 
 test('reports missing original, production and attribution independently of supplier mappings', async () => {

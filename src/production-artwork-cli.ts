@@ -635,7 +635,7 @@ export async function runArtworkCommand(command: 'production-artwork-discover' |
     'TEES4_PRODUCTION_ARTWORK_CONFIG or --config'));
   const phaseCInputs = readPreparationEvidence(values.evidence === undefined ? env.TEES4_PRODUCTION_PREPARATION_EVIDENCE :
     requiredText(values.evidence, 'Phase C preparation evidence path'));
-  const approvedGarments = new Set(readApprovedMockupifyConfig().config.mappings.map(mapping => mapping.garment));
+  const approvedTemplates = new Map(readApprovedMockupifyConfig().config.mappings.map(mapping => [mapping.garment, mapping.templateId]));
   const sources = queue.readSourceObservations(snapshot.items.flatMap(item => item.source ? [item.source.digest] : []));
   for (const source of snapshot.pending) sources.set(source.digest, source.rows);
   const rootIdentity = checkArtworkDirectory(output, true);
@@ -654,7 +654,7 @@ export async function runArtworkCommand(command: 'production-artwork-discover' |
   let candidates: Awaited<ReturnType<typeof discoverProductionArtwork>>['candidates'];
   try {
     const result = await discoverProductionArtwork({
-      snapshot, sources, config, phaseCInputs, approvedGarments, clock,
+      snapshot, sources, config, phaseCInputs, approvedTemplates, clock,
       liveAttributionRows: config.attributions.some(record => record.sheetVendor) ? await readSource() : undefined,
       drive: createDrive(config.folders),
       async readStaged(name) {

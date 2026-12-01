@@ -231,8 +231,8 @@ async function artworkFinding(input: Input, item: ProductionItem, row: Supervise
     return finding('GARMENT_MAPPING_REQUIRED', 'Supply an approved Mockupify mapping for the exact garment.',
       ['PREPARATION_GARMENT_UNMAPPED'], ['APPROVE_MOCKUPIFY_TEMPLATE']);
   }
-  if (artwork.issues.includes('MISSING_SUPPLIER_COLOR_MAPPING') && !entry?.supplierColors.length) {
-    return finding('GARMENT_MAPPING_REQUIRED', 'Supply reviewed supplier style and color evidence in the exact Master Input order.',
+  if (artwork.issues.includes('MISSING_SUPPLIER_COLOR_MAPPING') && !entry?.namedColors && !entry?.supplierColors.length) {
+    return finding('GARMENT_MAPPING_REQUIRED', 'Supply reviewed color mappings for the exact Master Input selection.',
       ['PREPARATION_COLOR_EVIDENCE'], ['APPROVE_SUPPLIER_COLORS']);
   }
   if (!art || !recordedApproval || !evidenceCurrent || sizeBytes === null) {
@@ -255,7 +255,7 @@ async function artworkFinding(input: Input, item: ProductionItem, row: Supervise
   }
   if (ready.state === 'MISSING_GARMENT_MAPPING') {
     return finding('GARMENT_MAPPING_REQUIRED', ready.reason === 'PREPARATION_COLOR_EVIDENCE' ?
-      'Supply reviewed supplier style and color evidence in the exact Master Input order.' :
+      'Supply reviewed color mappings for the exact Master Input selection.' :
       'Supply an approved Mockupify mapping for the exact garment.', [ready.reason], ['APPROVE_TEMPLATE_OR_SUPPLIER_COLORS']);
   }
   return finding('PHASE_C_EVIDENCE_REQUIRED', 'Resolve the Phase C source and artwork evidence before preparing a review packet.', [ready.reason]);

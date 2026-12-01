@@ -7,7 +7,7 @@ import { inspectArtworkPng } from './artwork-png.js';
 import { isDriveArtworkEntry, maxArtworkBytes } from './google-drive-artwork.js';
 import type { DriveArtworkFile, googleDriveArtwork } from './google-drive-artwork.js';
 import { destinationArtworkUpload, driveArtworkNameKey } from './google-drive-artwork-upload.js';
-import { assertMockupifyPng, mockupifyDesignPngMaxBytes, parseMockupifyPreparationInput } from './mockupify-preparation.js';
+import { assertMockupifyPng, mockupifyDesignPngMaxBytes, parsePhaseCMockupifyInput } from './mockupify-preparation.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
 import type { SupervisedSourceRow } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
@@ -405,17 +405,18 @@ async function generateProductionArtwork(options: {
 }
 
 function phaseCEntry(assignment: Pending, original: Candidate, production: Candidate | ArtworkProductionResult, attribution: ArtworkAttribution,
-  inputs: Map<string, PreparationEvidence>, approvedGarments: Set<string>, issues: Set<string>, queueComplete: boolean): ManifestRow | undefined {
+  inputs: Map<string, PreparationEvidence>, approvedTemplates: ReadonlyMap<string, number>, issues: Set<string>, queueComplete: boolean): ManifestRow | undefined {
   const { item, row, productSku } = assignment;
   if (!row?.sheetArtworkName || !row.artworkSku || item.source?.kind !== 'live' || row.completion !== null) {
     issues.add('MASTER_INPUT_SOURCE_UNVERIFIED');
     return undefined;
   }
   const input = inputs.get(productSku);
-  if (!input?.supplierColors.length) issues.add('MISSING_SUPPLIER_COLOR_MAPPING');
+  if (!input?.namedColors && !input?.supplierColors.length) issues.add('MISSING_SUPPLIER_COLOR_MAPPING');
   else if (input.artworkSku !== row.artworkSku || input.sheetArtworkName !== row.sheetArtworkName ||
       input.designerAttribution !== attribution.value) issues.add('SUPPLIER_COLOR_SOURCE_CONFLICT');
-  if (!row.garment || !approvedGarments.has(row.garment)) issues.add('MISSING_APPROVED_MOCKUPIFY_GARMENT');
+  const templateId = row.garment ? approvedTemplates.get(row.garment) : undefined;
+  if (templateId === undefined) issues.add('MISSING_APPROVED_MOCKUPIFY_GARMENT');
   if (!queueComplete || item.state !== 'AWAITING_EXPORT' || item.exportAssessment !== 'NO_MATCH_IN_COMPLETE_SCAN' || item.potentialDuplicate) {
     issues.add('PHASE_C_QUEUE_REVIEW_REQUIRED');
   }
@@ -426,36 +427,37 @@ function phaseCEntry(assignment: Pending, original: Candidate, production: Candi
   const prepared = 'generated' in production ? production.generated! : production;
   const png = { originalRef: `drive:${original.file.id}@${version}`, originalSha256: original.sha256!, preparedSha256: prepared.sha256! };
   try {
-    parseMockupifyPreparationInput({
+    parsePhaseCMockupifyInput({
       source: { row: row.sourceRow, sheetArtworkName: row.sheetArtworkName, title: row.title, artworkSku: row.artworkSku, productSku,
         garment: row.garment, rawColors: row.rawColors, completion: row.completion, evidence: item.source.reference },
-      supplierColors: input!.supplierColors, png,
-    });
+      supplierColors: input!.supplierColors, ...(input!.namedColors ? { namedColors: input!.namedColors } : {}), png,
+    }, templateId);
   } catch (error) {
     if (!(error instanceof WorkerError)) throw error;
-    issues.add(error.code === 'MOCKUPIFY_SUPPLIER_COLORS' ? 'MISSING_SUPPLIER_COLOR_MAPPING' : error.code);
+    issues.add(['MOCKUPIFY_SUPPLIER_COLORS', 'MOCKUPIFY_NAMED_COLORS'].includes(error.code) ? 'MISSING_SUPPLIER_COLOR_MAPPING' : error.code);
     return undefined;
   }
   return { productSku, artworkSku: row.artworkSku, sheetArtworkName: row.sheetArtworkName, designerAttribution: attribution.value,
     driveProvenance: provenance(original, production, attribution),
     artwork: { ...png, originalPath: original.stagedPath!, preparedPath: prepared.stagedPath! },
-    supplierColors: input!.supplierColors, expectedShopifyTitle: input!.expectedShopifyTitle };
+    supplierColors: input!.supplierColors, ...(input!.namedColors ? { namedColors: input!.namedColors } : {}),
+    expectedShopifyTitle: input!.expectedShopifyTitle };
 }
 
 type DiscoveryOptions = {
   snapshot: Snapshot; sources: Map<string, SupervisedSourceRow[]>; config: ArtworkConfig; drive: Drive; clock?: () => number; liveAttributionRows?: readonly SupervisedSourceRow[] | undefined;
 } & ({
-  phaseCInputs: Map<string, PreparationEvidence>; approvedGarments: Set<string>;
+  phaseCInputs: Map<string, PreparationEvidence>; approvedTemplates: ReadonlyMap<string, number>;
   stage: (digest: string, bytes: Buffer) => Promise<string>;
   readStaged?: (path: string) => Promise<Buffer>;
   inventory?: never;
 } | {
   inventory: { artworkSku: string | null; previous: Candidate[] };
-  phaseCInputs?: never; approvedGarments?: never; stage?: never; readStaged?: never;
+  phaseCInputs?: never; approvedTemplates?: never; stage?: never; readStaged?: never;
 });
 
 export async function discoverProductionArtwork(options: DiscoveryOptions) {
-  const { snapshot, sources, config, drive, inventory, phaseCInputs, approvedGarments, stage, clock = Date.now } = options;
+  const { snapshot, sources, config, drive, inventory, phaseCInputs, approvedTemplates, stage, clock = Date.now } = options;
   const pending = inventory ? activeArtworkAssignments(snapshot, sources, config).filter(({ item }) =>
     !inventory.artworkSku || item.artworkSku === inventory.artworkSku) : pendingArtworkAssignments(snapshot, sources, config);
   const previousFiles = new Map<string, Candidate>();
@@ -659,7 +661,8 @@ export async function discoverProductionArtwork(options: DiscoveryOptions) {
     const missingAttribution = verification.status === 'missing';
     if (conflictingAttribution) issues.add('CONFLICTING_DESIGNER_ATTRIBUTION');
     if (missingAttribution) issues.add('MISSING_DESIGNER_ATTRIBUTION');
-    if (!inventory && !phaseCInputs?.get(productSku)?.supplierColors.length) issues.add('MISSING_SUPPLIER_COLOR_MAPPING');
+    const phaseCInput = phaseCInputs?.get(productSku);
+    if (!inventory && !phaseCInput?.namedColors && !phaseCInput?.supplierColors.length) issues.add('MISSING_SUPPLIER_COLOR_MAPPING');
     if (inventory && production.some(candidate => candidate.file.size !== null && candidate.file.size > mockupifyDesignPngMaxBytes)) {
       issues.add('MOCKUPIFY_ARTWORK_TOO_LARGE');
     }
@@ -711,7 +714,7 @@ export async function discoverProductionArtwork(options: DiscoveryOptions) {
     } else state = 'VERIFIED_ARTWORK';
 
     const entry = !inventory && state === 'VERIFIED_ARTWORK' && !issues.has('AMBIGUOUS_PRODUCT_SKU') ?
-      phaseCEntry(assignment, original!, productionEvidence!, attribution!, phaseCInputs!, approvedGarments!, issues, queueComplete) : undefined;
+      phaseCEntry(assignment, original!, productionEvidence!, attribution!, phaseCInputs!, approvedTemplates!, issues, queueComplete) : undefined;
     if (entry) manifest.push(entry);
     assignments.push({ ...(ambiguous.length ? { ambiguousCandidates: ambiguous.map(candidate => candidate.file.id) } : {}),
       workId: item.id, productSku, artworkSku: item.artworkSku, variation, state, issues: [...issues].sort(), attribution,

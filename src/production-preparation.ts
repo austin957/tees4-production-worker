@@ -3,7 +3,7 @@ import { verifyArtworkAttribution } from './artwork-attribution.js';
 import type { ArtworkAttribution } from './production-artwork-config.js';
 import { artworkSnapshotDigest } from './artwork-evidence-storage.js';
 import { integer, requiredText } from './config.js';
-import { mockupifyCorrelation, parseMockupifyPreparationInput, prepareMockupifyExport } from './mockupify-preparation.js';
+import { mockupifyCorrelation, parsePhaseCMockupifyInput, preparePhaseCMockupifyExport } from './mockupify-preparation.js';
 import type { readApprovedMockupifyConfig } from './mockupify-preparation.js';
 import type { mockupifyReadOnly } from './mockupify-readonly.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
@@ -79,16 +79,17 @@ function fileExists(path: string) {
   try { return statSync(path, { throwIfNoEntry: false })?.isFile() === true; } catch { return false; }
 }
 
-function preparationInput(row: SupervisedSourceRow, input: PreparationEvidence, sourceReference: string) {
+function preparationInput(row: SupervisedSourceRow, input: PreparationEvidence, sourceReference: string, approved: ApprovedMappings) {
   const art = input.artwork!;
-  return parseMockupifyPreparationInput({
+  return parsePhaseCMockupifyInput({
     source: {
       row: row.sourceRow, sheetArtworkName: row.sheetArtworkName, title: row.title, artworkSku: row.artworkSku, productSku: row.productSku,
       garment: row.garment, rawColors: row.rawColors, completion: row.completion, evidence: sourceReference,
     },
     supplierColors: input.supplierColors,
+    ...(input.namedColors ? { namedColors: input.namedColors } : {}),
     png: { originalRef: art.originalRef, originalSha256: art.originalSha256, preparedSha256: art.preparedSha256 },
-  });
+  }, approved.config.mappings.find(mapping => mapping.garment === row.garment)?.templateId);
 }
 
 type AttributionEvidence = { records: readonly ArtworkAttribution[]; rows: readonly SupervisedSourceRow[] | undefined };
@@ -139,7 +140,7 @@ export function preparationEligibility(item: ProductionItem, snapshot: Snapshot,
   if (source && !approved.config.mappings.some(mapping => mapping.garment === source.garment)) {
     return finding('MISSING_GARMENT_MAPPING', 'PREPARATION_GARMENT_UNMAPPED');
   }
-  if (!input.supplierColors.length) {
+  if (!input.namedColors && !input.supplierColors.length) {
     return finding('MISSING_GARMENT_MAPPING', 'PREPARATION_COLOR_EVIDENCE');
   }
   if (!source && attribution?.records.some(record => record.artworkSku === item.artworkSku && record.sheetVendor)) {
@@ -151,10 +152,10 @@ export function preparationEligibility(item: ProductionItem, snapshot: Snapshot,
       return finding('BLOCKED_BY_SOURCE_EVIDENCE', 'PREPARATION_ATTRIBUTION_UNVERIFIED');
     }
     try {
-      preparationInput(source, input, item.source.reference);
+      preparationInput(source, input, item.source.reference, approved);
     } catch (error) {
       if (!(error instanceof WorkerError)) throw error;
-      if (error.code === 'MOCKUPIFY_SUPPLIER_COLORS' || !source.rawColors) {
+      if (error.code === 'MOCKUPIFY_SUPPLIER_COLORS' || error.code === 'MOCKUPIFY_NAMED_COLORS' || !source.rawColors) {
         return finding('MISSING_GARMENT_MAPPING', 'PREPARATION_COLOR_EVIDENCE');
       }
       return finding('BLOCKED_BY_SOURCE_EVIDENCE', error.code);
@@ -221,7 +222,7 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
     return blocked('PREPARATION_GARMENT_UNMAPPED', 'Supply an approved mapping for the exact Master Input garment.');
   }
   const art = input.artwork!;
-  const parsed = preparationInput(row, input, item.source!.reference);
+  const parsed = preparationInput(row, input, item.source!.reference, evidence.approved);
   const vendor = requiredText(row.vendor, 'Master Input vendor');
   const verifyArtwork = async () => {
     const report = art.lossyReview && await evidence.readLossyApproval?.(art.lossyReview);
@@ -260,7 +261,7 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
     return blocked('PREPARATION_MOCKUPIFY_RECONCILIATION_REQUIRED', 'Reconcile matching Mockupify records and any active exports before preparing.');
   }
   const catalog = await mockupify.listProducts();
-  const report = prepareMockupifyExport(evidence.approved, parsed, png, {
+  const report = preparePhaseCMockupifyExport(evidence.approved, parsed, png, {
     catalog, batches, batchDesigns: designs.filter(design => design.batchId === evidence.approved.config.observedBatch.id),
     bindings: registry.bindings,
   }, designs.map(design => design.designReference));
