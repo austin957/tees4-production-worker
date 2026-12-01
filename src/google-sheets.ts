@@ -193,6 +193,25 @@ export async function readMasterInputSupervisedRows(
   });
 }
 
+export interface MasterInputArtworkSourceRow extends MasterInputSkuRow {
+  artworkName: string | null;
+  description: string | null;
+  notes: string | null;
+}
+
+export async function readMasterInputArtworkSourceRows(headerRow = 1, readValues = authenticatedReader()): Promise<MasterInputArtworkSourceRow[]> {
+  const rows = await readSheetRows(masterInput, 'A', 'P', headerRow, [
+    ['A', ['Artwork Name(From Google Drive)', mappedHeaders.A]], ['C', mappedHeaders.C],
+    ['H', mappedHeaders.H], ['K', mappedHeaders.K], ['P', 'Notes'],
+  ], readValues);
+  return rows.flatMap(({ rowNumber, cells }) => {
+    if (!Array.isArray(cells)) throw new WorkerError('INVALID_SHEET_ROW', 'Sheets returned a data row with invalid cells.');
+    const row = { rowNumber, artworkName: displayedText(cells[0]), description: displayedText(cells[2]),
+      productSku: displayedText(cells[7]), artworkSku: displayedText(cells[10]), notes: displayedText(cells[15]) };
+    return row.artworkName || row.productSku || row.artworkSku || row.notes ? [row] : [];
+  });
+}
+
 export interface MasterInputMatchRow extends MasterInputSkuRow {
   title: string | null;
   vendor: string | null;

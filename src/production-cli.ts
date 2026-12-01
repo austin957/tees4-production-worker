@@ -4,6 +4,7 @@ import { integer, requiredText, settings } from './config.js';
 import { readMasterInputSupervisedRows } from './google-sheets.js';
 import { asWorkerError, WorkerError } from './model.js';
 import { configuredArtworkOutput, readCurrentArtworkInventory, readLatestArtworkReport, readQueueArtworkReview, runArtworkCommand, runArtworkInventory, runLocalArtworkApproval, runLocalArtworkOptimization, runLocalArtworkReview } from './production-artwork-cli.js';
+import { runArtworkSourceReconcile } from './production-artwork-source.js';
 import { runArtworkDiagnostic } from './production-artwork-diagnostic.js';
 import { readArtworkConfig } from './production-artwork-config.js';
 import { planProductionQueue } from './production-queue-plan.js';
@@ -34,6 +35,8 @@ export const productionCommands = {
   'production-next': {},
   'production-prepare': { 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, evidence: { type: 'string' } },
   'production-artwork-discover': { config: { type: 'string' }, evidence: { type: 'string' }, output: { type: 'string' }, limit: { type: 'string' } },
+  'production-artwork-source-reconcile': { config: { type: 'string' }, 'folder-id': { type: 'string' },
+    'artwork-sku': { type: 'string', multiple: true }, 'header-row': { type: 'string' } },
   'production-artwork-diagnose': { config: { type: 'string' }, 'folder-id': { type: 'string' }, 'sample-limit': { type: 'string' }, 'list-files': { type: 'boolean' } },
   'production-artwork-inventory': { config: { type: 'string' }, output: { type: 'string' }, 'artwork-sku': { type: 'string' } },
   'production-artwork-status': { output: { type: 'string' }, limit: { type: 'string' } },
@@ -236,6 +239,7 @@ export async function runProductionCommand(command: string, positionals: string[
   if (positionals.length !== (prepare ? 1 : 0)) {
     throw new WorkerError('CLI_USAGE', 'Wrong number of arguments. Run worker help for usage.');
   }
+  if (command === 'production-artwork-source-reconcile') return runArtworkSourceReconcile(values, env);
   if (command === 'production-artwork-review') {
     return runLocalArtworkReview(values, env, readConfiguredSource(values), clock);
   }

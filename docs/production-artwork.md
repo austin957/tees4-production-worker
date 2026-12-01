@@ -26,6 +26,24 @@ Use `--config` and `--output` to select explicit local paths. Choose a dedicated
 
 The inventory checks the configured folder role, approved link, filename convention, Drive metadata, dimensions, and exact Artwork SKU or source-name signals. A matching filename identifies a candidate. An independently approved link still requires matching identity and byte evidence. A production candidate’s verified width is checked against its required Adult, Youth, Toddler, or Infant variation. Mixed folders need reviewed classification evidence to distinguish originals from production artwork. The inventory reports unresolved classification, duplicate candidates, metadata and dimension mismatches, and revision changes. It includes file and folder IDs, version, head revision, SHA-256 and designer attribution where available. Files over 1,500,000 bytes remain subject to the separate Mockupify ceiling.
 
+### Reconcile current Master Input original references
+
+`production-artwork-source-reconcile` reads the current Master Input rows and lists the designated original folder using the existing read-only Google ADC. Master Input appearance records business approval. Exact source identity, pinned revisions, SHA-256, designer attribution and visual approvals remain separate evidence. The command prints JSON to stdout and leaves the scratch databases, configuration and receipts intact.
+
+Use the built Windows checkout with `TEES4_PRODUCTION_ARTWORK_CONFIG` pointing to the existing reviewed configuration. Keep the existing isolated scratch database environment. This command consults the live Sheets and Drive records directly.
+
+```powershell
+npm.cmd run --silent worker -- production-artwork-source-reconcile --folder-id 1Dy_xUy5Q5Q9RZnqJyf2hCdG02bcXv8j_ --artwork-sku 5232723433 --artwork-sku 2129764064 --artwork-sku 7392638536 --artwork-sku 1872146404 --artwork-sku 2029697947
+```
+
+Repeat `--artwork-sku` to display selected groups. The command checks the full Master Input snapshot for other SKUs referencing each selected file. After reviewing the targeted results, omit the SKU options to display all groups. The same command accepts `--config <file>` and `--header-row <number>` for a reviewed alternate configuration or header position.
+
+The report groups physical rows and Product SKUs under the exact Artwork SKU. It parses labeled Notes fields such as `Affiliate submission … · contributor … · Drive file … · original file …`. It accepts explicit Drive file URLs as candidate references. It reports whether contributor and submission fields exist, and keeps their values and raw Notes out of the output.
+
+`SHARED_SOURCE_POSSIBLE` identifies a same-file reference supported by consistent submission, contributor, artwork name, and filename evidence. `SHARED_SOURCE_CONFLICT` holds references that lack that corroboration or contradict other source evidence. An original candidate in a mixed folder may still need classification. Existing pins appear with their recorded SHA-256 and observed revision or version differences. This command does not read image bytes. Use the existing source and visual-review workflows to verify each assignment separately.
+
+A recently entered record can precede the Drive original by one or two minutes. Recheck missing files after that window when the spreadsheet entry time is known. The report describes files visible in the designated folder and does not infer an entry timestamp from row order.
+
 ### Diagnose missing originals on Windows
 
 From the built checkout, keep `TEES4_PRODUCTION_QUEUE_DATABASE` pointed at the existing scratch queue and `TEES4_PRODUCTION_ARTWORK_CONFIG` at the reviewed configuration. Use the same read-only Drive ADC identity as inventory.
