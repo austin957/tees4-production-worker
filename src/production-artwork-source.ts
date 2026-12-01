@@ -1,3 +1,4 @@
+import { conflictingDriveCredit, verifyArtworkAttribution } from './artwork-attribution.js';
 import { artworkName, classifyArtwork } from './artwork-classification.js';
 import { integer, requiredText } from './config.js';
 import { driveId, googleDriveArtwork } from './google-drive-artwork.js';
@@ -111,15 +112,17 @@ function assessGroup(artworkSku: string, rows: MasterInputArtworkSourceRow[], fi
     (exactFile.slot === 'original' || exactFile.slot === null && exactFile.possibleSlots.includes('original') &&
       exactFile.classificationIssue === 'ARTWORK_VARIATION_UNRESOLVED');
   if (exactFile && (!possibleOriginal || exactFile.slot !== 'original')) issues.add('REFERENCED_ORIGINAL_UNVERIFIED');
-  const attributions = config.attributions.filter(entry => entry.artworkSku === artworkSku);
-  const attributionRecorded = attributions.length === 1;
-  const attributionMatchesSheet = attributionRecorded && rows.every(row => row.description?.includes(attributions[0]!.value));
-  if (attributions.length > 1) issues.add('CONFLICTING_DESIGNER_ATTRIBUTION');
+  const { attribution, status } = verifyArtworkAttribution({ artworkSku, records: config.attributions, rows, companyRows: rows });
+  const attributionRecorded = attribution !== null;
+  const attributionMatchesSheet = status === 'verified';
+  if (status === 'conflict' && !attribution) issues.add('CONFLICTING_DESIGNER_ATTRIBUTION');
   else if (!attributionMatchesSheet) issues.add(attributionRecorded ? 'ATTRIBUTION_MISMATCH' : 'ATTRIBUTION_REVIEW_REQUIRED');
+  const driveCredits = candidates.flatMap(candidate => files.find(file => file.id === candidate.fileId)?.attributions ?? []);
+  if (conflictingDriveCredit(attribution?.value, driveCredits)) issues.add('CONFLICTING_DESIGNER_ATTRIBUTION');
 
   return { artworkSku, rows, parsed, ids, filenames, artworkNames, submissions, contributors, pinIds, pins, issues, candidates,
     exactFile, possibleOriginal, attributionRecorded, attributionMatchesSheet,
-    attributionValue: attributionRecorded ? attributions[0]!.value : null };
+    attributionValue: attribution?.value ?? null, companyAttribution: attribution?.sheetVendor ? attribution : null };
 }
 
 const sharingConflicts = ['CONFLICTING_SOURCE_IDENTITIES', 'NOTES_CONFLICT_WITH_APPROVED_SOURCE', 'NOTES_FILE_ID_FILENAME_CONFLICT',
@@ -186,7 +189,8 @@ export async function runArtworkSourceReconcile(values: Record<string, unknown>,
     candidates: group.candidates,
     existingOriginalPins: group.pins.map(pin => ({ folderId: pin.folderId, fileId: pin.fileId, version: pin.version,
       revisionId: pin.revisionId, recordedSha256: pin.sha256 })),
-    attribution: { recorded: group.attributionRecorded, matchesMasterInput: group.attributionMatchesSheet },
+    attribution: { recorded: group.attributionRecorded, matchesMasterInput: group.attributionMatchesSheet,
+      ...(group.companyAttribution ? { value: group.companyAttribution.value } : {}) },
     findings: [...group.issues].sort(),
   }));
   return { schemaVersion: 1, mode: 'read_only', executionAuthorized: false, folderId, folderFiles: files.length,

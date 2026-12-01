@@ -6,6 +6,7 @@ import { assertLosslessArtworkPng, inspectArtworkPng, optimizeArtworkPng } from 
 import { artworkOutputRoot, artworkSnapshotDigest, checkArtworkDirectory, checkArtworkFile, inventoryName, latestArtworkScan,
   managedArtworkCurrent, managedArtworkManifest } from './artwork-evidence-storage.js';
 import { integer, object, readJson, requiredText } from './config.js';
+import { readMasterInputSupervisedRows } from './google-sheets.js';
 import { googleDriveArtwork, maxArtworkBytes } from './google-drive-artwork.js';
 import { mockupifyDesignPngMaxBytes, readApprovedMockupifyConfig } from './mockupify-preparation.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
@@ -464,7 +465,7 @@ export function readCurrentArtworkInventory(path: string, snapshot: Snapshot, co
 }
 
 export async function runArtworkInventory(values: Record<string, unknown>, env: NodeJS.ProcessEnv, queue: ProductionQueue | undefined,
-  clock: () => number, createDrive = googleDriveArtwork) {
+  clock: () => number, createDrive = googleDriveArtwork, readSource = () => readMasterInputSupervisedRows()) {
   const output = configuredArtworkOutput(values, env, true);
   const snapshot = queue?.snapshot();
   if (!queue || !snapshot || discoveryIssue(snapshot, clock())) {
@@ -478,7 +479,9 @@ export async function runArtworkInventory(values: Record<string, unknown>, env: 
   const latest = latestArtworkScan(output, inventoryName);
   const previousPath = latest && join(latest, inventoryReportName);
   const previous = previousPath && checkArtworkFile(previousPath) ? readInventoryReport(previousPath).candidates : [];
-  const result = await discoverProductionArtwork({ snapshot, sources, config, drive: createDrive(config.folders), clock,
+  const liveAttributionRows = config.attributions.some(record => record.sheetVendor && (!artworkSku || record.artworkSku === artworkSku)) ?
+    await readSource() : undefined;
+  const result = await discoverProductionArtwork({ snapshot, sources, config, drive: createDrive(config.folders), clock, liveAttributionRows,
     inventory: { artworkSku, previous } });
   if (artworkSku && !result.assignments.length) {
     throw new WorkerError('ARTWORK_INVENTORY_ASSIGNMENT', 'No active assignment matches that exact Artwork SKU in this queue.');
@@ -515,7 +518,7 @@ export async function runArtworkInventory(values: Record<string, unknown>, env: 
 }
 
 export async function runArtworkCommand(command: 'production-artwork-discover' | 'production-artwork-status',
-  values: Record<string, unknown>, env: NodeJS.ProcessEnv, queue: ProductionQueue | undefined, clock: () => number, createDrive = googleDriveArtwork) {
+  values: Record<string, unknown>, env: NodeJS.ProcessEnv, queue: ProductionQueue | undefined, clock: () => number, createDrive = googleDriveArtwork, readSource = () => readMasterInputSupervisedRows()) {
   const output = configuredArtworkOutput(values, env);
   const limit = values.limit === undefined ? undefined : integer(
     typeof values.limit === 'string' && /^\d+$/.test(values.limit) ? Number(values.limit) : NaN, 'Artwork detail limit', 1, 50);
@@ -547,6 +550,7 @@ export async function runArtworkCommand(command: 'production-artwork-discover' |
   try {
     const result = await discoverProductionArtwork({
       snapshot, sources, config, phaseCInputs, approvedGarments, clock,
+      liveAttributionRows: config.attributions.some(record => record.sheetVendor) ? await readSource() : undefined,
       drive: createDrive(config.folders),
       async readStaged(name) {
         assertLocation();

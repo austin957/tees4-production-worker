@@ -19,7 +19,7 @@ import { readCurrentArtworkInventory, runArtworkCommand, runArtworkInventory, ru
 import { runProductionCommand } from '../src/production-cli.js';
 import { runArtworkDiagnostic } from '../src/production-artwork-diagnostic.js';
 import { artworkVariations, parseArtworkConfig } from '../src/production-artwork-config.js';
-import { discoverProductionArtwork } from '../src/production-artwork.js';
+import { discoverProductionArtwork, verifyLocalArtworkSource } from '../src/production-artwork.js';
 import { resizeProductionArtwork } from '../src/production-artwork-resize.js';
 import { emptyCoverage } from '../src/production-catalog.js';
 import type { ProductionItem } from '../src/production-discovery.js';
@@ -1275,5 +1275,66 @@ test('diagnoses original folder counts and naming gaps from cached source withou
     assert.deepEqual(readFileSync(config), configBefore);
   } finally {
     queue.close();
+  }
+});
+
+test('company-owned attribution applies to all four Adult assignments and holds SKU-wide conflicts', async () => {
+  const garments = ['Adult Shirt', 'Adult Sweatshirt', "Women's Shirt", 'Adult LongSleeve Shirt'];
+  const assignments = garments.map((garment, index) => {
+    const entry = assignment('Adult', 11 + index, artSku, '50', 'fixture-adult-' + index);
+    Object.assign(entry.row, { vendor: 'Tees 4', description: 'Fixture marketing copy', garment });
+    const digest = mockupifyDigest([masterInput, [entry.row]]);
+    return { ...entry, digest, item: { ...entry.item, source: { ...entry.item.source!, digest } } };
+  });
+  const rows = assignments.map(entry => entry.row);
+  const source = asset('company-original', 'company-folder', 'Fixture Artwork.png', png(3300),
+    { properties: { artworkSku: artSku, designerAttribution: 'Tees-4' } });
+  const sourcePin = pin(source, 'company-folder', 'original');
+  const reviewed = { artworkSku: artSku, value: 'Tees-4', sheetVendor: 'Tees 4', evidence: 'Fixture owner confirmation' };
+  const overrides = { folders: [{ id: 'company-folder', role: 'mixed', variations: ['Adult'] }],
+    attributions: [reviewed], garmentVariations: Object.fromEntries(garments.map(garment => [garment, 'Adult'])) };
+  const inventory = (liveAttributionRows = rows, attributions: { artworkSku: string; value: string; evidence: string; sheetVendor?: string }[] = [reviewed]) => {
+    const base = synthetic([source], [sourcePin], {}, assignments, { ...overrides, attributions });
+    const { snapshot, sources, config, drive, clock } = base.options;
+    return discoverProductionArtwork({ snapshot, sources, config, drive, clock, liveAttributionRows,
+      inventory: { artworkSku: artSku, previous: [] } });
+  };
+  const accepted = await inventory();
+  assert.equal(accepted.assignments.length, 4);
+  for (const result of accepted.assignments) {
+    assert.equal(result.variation, 'Adult');
+    assert.equal(result.attribution?.value, 'Tees-4');
+    assert.ok(!result.issues.includes('CONFLICTING_DESIGNER_ATTRIBUTION'));
+    assert.ok(!result.issues.includes('MISSING_DESIGNER_ATTRIBUTION'));
+  }
+  assert.equal(accepted.candidates[0]?.linkVerified, true);
+  assert.deepEqual(accepted.manifest.assignments, []);
+
+  for (const vendor of ['Other company', 'Tees-4', null]) {
+    const changed = rows.map((row, index) => index === 2 ? { ...row, vendor } : row);
+    const result = await inventory(changed);
+    assert.ok(result.assignments.every(entry => entry.issues.includes('CONFLICTING_DESIGNER_ATTRIBUTION')));
+  }
+  const withoutException = await inventory(rows, [{ artworkSku: artSku, value: 'Tees-4', evidence: 'Fixture attribution' }]);
+  assert.ok(withoutException.assignments.every(entry => entry.issues.includes('CONFLICTING_DESIGNER_ATTRIBUTION')));
+  const duplicates = await inventory(rows, [reviewed, reviewed]);
+  assert.ok(duplicates.assignments.every(entry => entry.issues.includes('CONFLICTING_DESIGNER_ATTRIBUTION')));
+
+  const local = async (live = rows, link = sourcePin) => {
+    const { config, drive } = synthetic([source], [link], {}, assignments, overrides).options;
+    const first = rows[0]!;
+    return verifyLocalArtworkSource({ rowNumber: first.sourceRow, productSku: first.productSku!, artworkSku: artSku,
+      fileId: source.raw.id, sourceName: source.raw.name, attribution: 'Tees-4', variation: 'Adult' }, config, drive, async () => live, () => now);
+  };
+  assert.equal((await local()).attribution?.value, 'Tees-4');
+  await assert.rejects(local(rows.map((row, index) => index === 3 ? { ...row, vendor: null } : row)),
+    { code: 'CONFLICTING_DESIGNER_ATTRIBUTION' });
+  await assert.rejects(local(rows, { ...sourcePin, revisionId: 'old-revision' }), { code: 'ARTWORK_APPROVED_REVISION_MISMATCH' });
+  await assert.rejects(local(rows, { ...sourcePin, sha256: '0'.repeat(64) }), { code: 'ARTWORK_APPROVED_CHECKSUM_MISMATCH' });
+  source.raw.properties.designerAttribution = 'Other designer';
+  assert.ok((await inventory()).assignments.every(entry => entry.issues.includes('CONFLICTING_DESIGNER_ATTRIBUTION')));
+  await assert.rejects(local(), { code: 'ARTWORK_LOCAL_METADATA_CONFLICT' });
+  for (const invalid of [{ ...reviewed, sheetVendor: 'Other company' }, { ...reviewed, value: 'Affiliate Name' }]) {
+    assert.throws(() => parseArtworkConfig({ ...baseConfig, attributions: [invalid] }), { code: 'ARTWORK_CONFIGURATION' });
   }
 });

@@ -26,6 +26,28 @@ Use `--config` and `--output` to select explicit local paths. Choose a dedicated
 
 The inventory checks the configured folder role, approved link, filename convention, Drive metadata, dimensions, and exact Artwork SKU or source-name signals. A matching filename identifies a candidate. An independently approved link still requires matching identity and byte evidence. A production candidate’s verified width is checked against its required Adult, Youth, Toddler, or Infant variation. Mixed folders need reviewed classification evidence to distinguish originals from production artwork. The inventory reports unresolved classification, duplicate candidates, metadata and dimension mismatches, and revision changes. It includes file and folder IDs, version, head revision, SHA-256 and designer attribution where available. Files over 1,500,000 bytes remain subject to the separate Mockupify ceiling.
 
+### Verify reviewed company-owned attribution on Windows
+
+The reviewed artwork config can opt in an individual company-owned Artwork SKU with `sheetVendor: "Tees 4"` and canonical `value: "Tees-4"` on its existing `attributions` record. Keep the owner’s evidence reference and the independently reviewed original link. Column D of Master Input must be exactly `Tees 4` on every current row for that SKU. A blank or different Vendor holds the SKU, including when the conflicting row is outside the selected Product SKU. Affiliate attribution continues to use the recorded credit and existing description checks. Conflicting Drive credit and duplicate attribution records still require review.
+
+In the built Windows checkout, use the reviewed version 3 config through `TEES4_PRODUCTION_ARTWORK_CONFIG` and keep the existing isolated scratch queue. On the already reviewed attribution entry for the internal test artwork, set the optional `sheetVendor` field. Use a separate local inventory output directory alongside the scratch queue. The targeted inventory reads live Master Input for the Vendor check and compares the selected rows with the current scratch snapshot.
+
+```powershell
+$cfg = $env:TEES4_PRODUCTION_ARTWORK_CONFIG
+$sku = '7392638536'
+$folder = '1Dy_xUy5Q5Q9RZnqJyf2hCdG02bcXv8j_'
+npm.cmd run --silent worker -- production-artwork-source-reconcile --config $cfg --folder-id $folder --artwork-sku $sku
+if ($LASTEXITCODE -ne 0) { throw 'Source reconciliation failed.' }
+$out = Join-Path (Get-Item -LiteralPath $env:TEES4_PRODUCTION_QUEUE_DATABASE).DirectoryName 'step-79-attribution-inventory'
+$json = npm.cmd run --silent worker -- production-artwork-inventory --config $cfg --output $out --artwork-sku $sku
+if ($LASTEXITCODE -ne 0) { throw 'Targeted inventory failed.' }
+$inventory = ($json -join "`n") | ConvertFrom-Json
+(Get-Content -Raw -LiteralPath $inventory.reportPath | ConvertFrom-Json).report.assignments |
+  Select-Object productSku, variation, @{n='Credit';e={$_.attribution.value}}, issues
+```
+
+Expect four Adult rows with canonical credit `Tees-4` and neither missing nor conflicting attribution. Other readiness blockers still apply. Stop after inventory. Final customer-facing product credit retains its own review checkpoint.
+
 ### Reconcile current Master Input original references
 
 `production-artwork-source-reconcile` reads the current Master Input rows and lists the designated original folder using the existing read-only Google ADC. Master Input appearance records business approval. Exact source identity, pinned revisions, SHA-256, designer attribution and visual approvals remain separate evidence. The command prints JSON to stdout and leaves the scratch databases, configuration and receipts intact.

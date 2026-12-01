@@ -12,19 +12,19 @@ const folderId = 'fixture-original-folder';
 const sameFile = 'fixture-file-shared';
 const sha256 = 'f1'.repeat(32);
 const info = 'Designed by Fixture';
-const sheetHeaders = ['Artwork Name(From Google Drive)', '', 'Product Description', '', '', '', '', 'Product SKU', '', '', 'Artwork SKU',
+const sheetHeaders = ['Artwork Name(From Google Drive)', '', 'Product Description', 'Vendor', '', '', '', 'Product SKU', '', '', 'Artwork SKU',
   '', '', '', '', 'Notes'];
 
 test('reads Notes from physical Master Input rows without changing existing source fields', async () => {
   const notes = 'Affiliate submission fixture-submission · contributor fixture-contributor · Drive file fixture-file-shared · original file 33.png';
-  const row = ['Fixture Artwork', '', info, '', '', '', '', '000001', '', '', '00042', '', '', '', '', notes];
+  const row = ['Fixture Artwork', '', info, 'Tees 4', '', '', '', '000001', '', '', '00042', '', '', '', '', notes];
   const rows = await readMasterInputArtworkSourceRows(1, async url => {
     assert.equal(url.origin, 'https://sheets.googleapis.com');
     assert.ok(decodeURIComponent(url.pathname).endsWith("/values/'Master Input'!A1:P"));
     assert.equal(url.searchParams.get('valueRenderOption'), 'FORMATTED_VALUE');
     return { values: [sheetHeaders, [], row] };
   });
-  assert.deepEqual(rows, [{ rowNumber: 3, productSku: '000001', artworkSku: '00042', artworkName: 'Fixture Artwork', description: info, notes }]);
+  assert.deepEqual(rows, [{ rowNumber: 3, productSku: '000001', artworkSku: '00042', artworkName: 'Fixture Artwork', description: info, vendor: 'Tees 4', notes }]);
   await assert.rejects(readMasterInputArtworkSourceRows(1, async () => ({ values: [sheetHeaders.slice(0, 15)] })),
     { code: 'SHEET_HEADER_MISMATCH' });
 });
@@ -46,7 +46,7 @@ test('finds shared-source candidates outside a targeted filter and holds competi
   const notes = (file: string, name = '33.png', submission = 'fixture-submission') =>
     `Affiliate submission ${submission} · contributor fixture-contributor · Drive file ${file} · original file ${name}`;
   const row = (rowNumber: number, artworkSku: string, value: string | null, name = 'Fixture Artwork'): MasterInputArtworkSourceRow => ({
-    rowNumber, artworkSku, productSku: 'fixture-product-' + rowNumber, artworkName: name, description: info, notes: value,
+    rowNumber, artworkSku, productSku: 'fixture-product-' + rowNumber, artworkName: name, description: info, vendor: null, notes: value,
   });
   const rows = [row(2, '00001', notes(sameFile)), row(3, '00002', notes(`https://drive.google.com/file/d/${sameFile}/view`)),
     row(4, '00002', null), row(5, '00003', null, 'Absent'), row(6, '00004', notes('fixture-missing-file', 'Missing.png')),
@@ -101,4 +101,16 @@ test('finds shared-source candidates outside a targeted filter and holds competi
   assert.equal(changed.results[0]?.candidates[0]?.revisionId, 'rev8');
   assert.deepEqual(readFileSync(config), configBytes);
   assert.ok(requests.every(url => !url.searchParams.has('alt')));
+
+  writeFileSync(config, JSON.stringify({ ...JSON.parse(configBytes.toString()), attributions: [
+    { artworkSku: '00001', value: 'Tees-4', sheetVendor: 'Tees 4', evidence: 'Fixture company-owner confirmation' },
+  ] }));
+  rows[0]!.vendor = 'Tees 4';
+  rows[0]!.description = 'Fixture marketing copy';
+  rows.push({ ...rows[0]!, rowNumber: 9, productSku: 'fixture-product-9' });
+  assert.deepEqual((await run(['00001'])).results[0]?.attribution, { recorded: true, matchesMasterInput: true, value: 'Tees-4' });
+  rows.at(-1)!.vendor = null;
+  const conflict = (await run(['00001'])).results[0]!;
+  assert.equal(conflict.attribution.matchesMasterInput, false);
+  assert.ok(conflict.findings.includes('ATTRIBUTION_MISMATCH'));
 });

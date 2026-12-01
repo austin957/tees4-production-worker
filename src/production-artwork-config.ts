@@ -1,3 +1,4 @@
+import { isCompanyArtworkCredit } from './artwork-attribution.js';
 import { integer, object, onlyKeys, requiredText, readJson } from './config.js';
 import { driveId } from './google-drive-artwork.js';
 import type { AuthorizedArtworkFolder } from './google-drive-artwork.js';
@@ -22,7 +23,7 @@ export type ApprovedArtworkLink = {
   sha256: string; approvedBy: string; evidence: string; ownerEmail: string | null;
   upscaleApproval?: Review & { variations: ArtworkVariation[] };
 };
-export type ArtworkAttribution = { artworkSku: string; value: string; evidence: string };
+export type ArtworkAttribution = { artworkSku: string; value: string; evidence: string; sheetVendor?: string };
 type Review = { approvedBy: string; evidence: string };
 export interface AutomaticArtworkConfig {
   sourceFolderId: string;
@@ -169,9 +170,14 @@ export function parseArtworkConfig(value: unknown): ArtworkConfig {
         evidence: requiredText(review.evidence, 'Owner approval for upscaling this source revision') } } : {}) };
   });
   const attributions = records(input.attributions ?? [], 'artwork attributions').map((entry): ArtworkAttribution => {
-    onlyKeys(entry, ['artworkSku', 'value', 'evidence'], 'Artwork attribution');
-    return { artworkSku: requiredText(entry.artworkSku, 'Artwork SKU'), value: requiredText(entry.value, 'Designer attribution'),
-      evidence: requiredText(entry.evidence, 'Attribution evidence') };
+    onlyKeys(entry, ['artworkSku', 'value', 'evidence', 'sheetVendor'], 'Artwork attribution');
+    const value = requiredText(entry.value, 'Designer attribution');
+    const sheetVendor = entry.sheetVendor === undefined ? undefined : requiredText(entry.sheetVendor, 'Reviewed Master Input Vendor');
+    if (sheetVendor !== undefined && !isCompanyArtworkCredit(value, sheetVendor)) {
+      return invalid('The reviewed company-owned attribution requires Tees-4 credit and exact Master Input Vendor Tees 4.');
+    }
+    return { artworkSku: requiredText(entry.artworkSku, 'Artwork SKU'), value,
+      evidence: requiredText(entry.evidence, 'Attribution evidence'), ...(sheetVendor === undefined ? {} : { sheetVendor }) };
   });
   return { folders, garmentVariations, approvedLinks, attributions, automaticProduction };
 }

@@ -512,3 +512,35 @@ test('plans exact missing garment variations and prioritizes duplicate, claim, a
   assert.deepEqual(stale.summary.missingArtworkByVariation, { Adult: 0, Youth: 0, Toddler: 0, Infant: 0 });
   assert.equal(stale.summary.byStatus.ARTWORK_DISCOVERY_REQUIRED, 4);
 });
+
+test('Phase C keeps canonical company credit, rechecks sibling Vendor drift, and enforces the prepared PNG ceiling', async t => {
+  const { api, root, discover, evidence, state } = fixture(t);
+  const source = api.rows[0]!;
+  source.vendor = 'Tees 4';
+  source.description = 'Fixture marketing copy';
+  const sibling = { ...source, sourceRow: source.sourceRow + 1, productSku: 'fixture-company-sibling' };
+  api.rows.push(sibling);
+  await discover();
+  const art = evidence.inputs.get(sku)!;
+  evidence.inputs.set(sku, { ...art, designerAttribution: 'Tees-4' });
+  const record = { artworkSku: source.artworkSku!, value: 'Tees-4', sheetVendor: 'Tees 4', evidence: 'Fixture owner confirmation' };
+  const run = (attributions = [record]) => prepareProduction(sku, { ...evidence, attributions }, () => state.now);
+  const plan = await run();
+  assert.equal(plan.executionAuthorized, false);
+  assert.equal(plan.plan.artwork.designerAttribution, 'Tees-4');
+  assert.deepEqual(plan.plan.artwork.reviewedAttribution, record);
+  assert.equal(plan.plan.mockupify.proposedDesign.description, 'Fixture marketing copy');
+  await assert.rejects(run([]), { code: 'PREPARATION_ATTRIBUTION_UNVERIFIED' });
+  sibling.vendor = 'Different company';
+  await assert.rejects(run(), { code: 'PREPARATION_ATTRIBUTION_UNVERIFIED' });
+  sibling.vendor = 'Tees 4';
+  api.beforeRead = path => {
+    if (path === '/api/products/') sibling.vendor = null;
+  };
+  await assert.rejects(run(), { code: 'PREPARATION_ATTRIBUTION_UNVERIFIED' });
+  api.beforeRead = () => {};
+  sibling.vendor = 'Tees 4';
+  writeFileSync(join(root, 'prepared.png'), Buffer.alloc(1_500_001));
+  await assert.rejects(run(), { code: 'MOCKUPIFY_PNG_READ' });
+  assert.deepEqual(api.posts, []);
+});

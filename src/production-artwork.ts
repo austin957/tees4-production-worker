@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { conflictingDriveCredit, verifyArtworkAttribution } from './artwork-attribution.js';
 import { artworkName, classifyArtwork } from './artwork-classification.js';
 import type { ArtworkClassification } from './artwork-classification.js';
 import { inspectArtworkPng } from './artwork-png.js';
@@ -88,7 +89,7 @@ function provenance(original: Candidate, production: Candidate | ArtworkProducti
     production: 'generated' in production ? { kind: 'generated' as const, slot: production.variation, name: production.name,
       output: production.generated, namingApproval: production.namingApproval, upscaleApproval: production.upscaleApproval,
       uploadPlan: production.uploadPlan } : driveAssetEvidence(production),
-    attributionEvidence: attribution.evidence };
+    attributionEvidence: attribution.evidence, ...(attribution.sheetVendor ? { reviewedAttribution: attribution } : {}) };
 }
 type Pending = { item: ProductionItem; productSku: string; row: SupervisedSourceRow | undefined; variation: ArtworkVariation | null };
 
@@ -225,12 +226,14 @@ export async function verifyLocalArtworkSource(request: LocalArtworkRequest, con
     const row = matches[0];
     if (matches.length !== 1 || !row || row.sourceRow !== rowNumber || row.artworkSku !== artworkSku ||
         row.completion !== null || !row.sheetArtworkName?.trim() ||
-        config.garmentVariations.get(row.garment ?? '') !== variation ||
-        !row.description?.split(/\r?\n|(?<=[.!?])\s+/u).some(line => {
-          const value = line.trim();
-          return value === attribution || value === attribution + '.';
-        })) {
+        config.garmentVariations.get(row.garment ?? '') !== variation) {
       throw new WorkerError('ARTWORK_LOCAL_SOURCE_UNVERIFIED', 'Verify the exact live Master Input row, both SKUs, artwork name, garment and attribution.');
+    }
+    const verification = verifyArtworkAttribution({ artworkSku, records: config.attributions, rows: [row],
+      companyRows: rows, expectedCredit: attribution, exactDescription: true, allowUnconfiguredCredit: true });
+    if (verification.status !== 'verified') {
+      const code = verification.attribution?.sheetVendor ? 'CONFLICTING_DESIGNER_ATTRIBUTION' : 'ARTWORK_LOCAL_SOURCE_UNVERIFIED';
+      throw new WorkerError(code, 'Verify the reviewed attribution against Master Input for this artwork.');
     }
     const sheetArtworkStem = artworkName(row.sheetArtworkName);
     if (rows.some(other => other.artworkSku === artworkSku && other.sheetArtworkName !== null &&
@@ -289,7 +292,7 @@ export async function verifyLocalArtworkSource(request: LocalArtworkRequest, con
     throw new WorkerError('ARTWORK_LOCAL_ORIGINAL_UNVERIFIED', 'The exact approved original must be identifiable without competing source candidates.');
   }
   if (file.artworkRoles.some(role => role !== 'original') || file.artworkVariations.length ||
-      file.attributions.some(value => value !== attribution)) {
+      conflictingDriveCredit(attribution, file.attributions)) {
     throw new WorkerError('ARTWORK_LOCAL_METADATA_CONFLICT', 'Drive metadata conflicts with the reviewed original or attribution.');
   }
   const candidate: Candidate = {
@@ -440,7 +443,7 @@ function phaseCEntry(assignment: Pending, original: Candidate, production: Candi
 }
 
 type DiscoveryOptions = {
-  snapshot: Snapshot; sources: Map<string, SupervisedSourceRow[]>; config: ArtworkConfig; drive: Drive; clock?: () => number;
+  snapshot: Snapshot; sources: Map<string, SupervisedSourceRow[]>; config: ArtworkConfig; drive: Drive; clock?: () => number; liveAttributionRows?: readonly SupervisedSourceRow[] | undefined;
 } & ({
   phaseCInputs: Map<string, PreparationEvidence>; approvedGarments: Set<string>;
   stage: (digest: string, bytes: Buffer) => Promise<string>;
@@ -643,15 +646,17 @@ export async function discoverProductionArtwork(options: DiscoveryOptions) {
     if ((productSkuCounts.get(productSku) ?? 0) > 1) issues.add('AMBIGUOUS_PRODUCT_SKU');
     const relevant = [...originals, ...production, ...ambiguous];
     for (const candidate of relevant) if (candidate.issue) issues.add(candidate.issue);
-    const attributed = config.attributions.filter(entry => entry.artworkSku === item.artworkSku);
-    const attribution = attributed.length === 1 ? attributed[0]! : null;
     const selected = [original, prepared].filter(value => value !== undefined);
-    const observed = new Set((selected.length ? selected : relevant).flatMap(candidate => candidate.file.attributions));
+    const verification = verifyArtworkAttribution({ artworkSku: item.artworkSku, records: config.attributions,
+      rows: row ? [row] : [], companyRows: options.liveAttributionRows,
+      driveCredits: (selected.length ? selected : relevant).flatMap(candidate => candidate.file.attributions) });
+    const { attribution } = verification;
+    const companySourceChanged = attribution?.sheetVendor !== undefined && row &&
+      !options.liveAttributionRows?.some(live => live.sourceRow === row.sourceRow && isDeepStrictEqual(live, row));
+    if (companySourceChanged) issues.add('MASTER_INPUT_SOURCE_UNVERIFIED');
     const conflictingAttribution = relevant.some(candidate => candidate.issue === 'CONFLICTING_DESIGNER_ATTRIBUTION') ||
-      attributed.length > 1 || observed.size > 1 ||
-      !!attribution && ([...observed].some(value => value !== attribution.value) ||
-      (!!row?.description && !row.description.includes(attribution.value)));
-    const missingAttribution = !attribution || !row?.description;
+      verification.status === 'conflict';
+    const missingAttribution = verification.status === 'missing';
     if (conflictingAttribution) issues.add('CONFLICTING_DESIGNER_ATTRIBUTION');
     if (missingAttribution) issues.add('MISSING_DESIGNER_ATTRIBUTION');
     if (!inventory && !phaseCInputs?.get(productSku)?.supplierColors.length) issues.add('MISSING_SUPPLIER_COLOR_MAPPING');
@@ -671,7 +676,7 @@ export async function discoverProductionArtwork(options: DiscoveryOptions) {
         item.source?.kind === 'live' && item.source.rowNumbers.length === 1 && item.source.rowNumbers[0] === row.sourceRow &&
         item.source.columnI === null && row.completion === null &&
         !issues.has('CONFLICTING_SHEET_ARTWORK_NAMES') && !issues.has('AMBIGUOUS_PRODUCT_SKU') &&
-        !conflictingAttribution && !missingAttribution && queueComplete && item.state === 'AWAITING_EXPORT' &&
+        !conflictingAttribution && !missingAttribution && !companySourceChanged && queueComplete && item.state === 'AWAITING_EXPORT' &&
         item.exportAssessment === 'NO_MATCH_IN_COMPLETE_SCAN' && !item.potentialDuplicate && !results.has(sku)) {
       if (!options.readStaged) throw new WorkerError('ARTWORK_STAGED_SOURCE_UNAVAILABLE', 'Automatic production requires access to the staged original.');
       results.set(sku, await generateProductionArtwork({ config: automatic, original, attribution: attribution!, candidates: all, pins,
@@ -696,6 +701,7 @@ export async function discoverProductionArtwork(options: DiscoveryOptions) {
     let state: ArtworkAssignment['state'];
     if (revisionConflict) state = 'CONFLICTING_REVISION';
     else if (conflictingAttribution) state = 'CONFLICTING_ATTRIBUTION';
+    else if (companySourceChanged) state = 'CANDIDATE_REVIEW';
     else if (ambiguous.length) state = 'CANDIDATE_REVIEW';
     else if (!originals.length) state = 'MISSING_ORIGINAL';
     else if (!production.length && !generated?.generated) state = 'MISSING_PRODUCTION';

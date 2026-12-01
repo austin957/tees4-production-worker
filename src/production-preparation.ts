@@ -1,4 +1,6 @@
 import { statSync } from 'node:fs';
+import { verifyArtworkAttribution } from './artwork-attribution.js';
+import type { ArtworkAttribution } from './production-artwork-config.js';
 import { artworkSnapshotDigest } from './artwork-evidence-storage.js';
 import { integer, requiredText } from './config.js';
 import { mockupifyCorrelation, parseMockupifyPreparationInput, prepareMockupifyExport } from './mockupify-preparation.js';
@@ -88,8 +90,31 @@ function preparationInput(row: SupervisedSourceRow, input: PreparationEvidence, 
   });
 }
 
+type AttributionEvidence = { records: readonly ArtworkAttribution[]; rows: readonly SupervisedSourceRow[] | undefined };
+
+function preparationAttribution(row: SupervisedSourceRow, input: PreparationEvidence, evidence?: AttributionEvidence) {
+  const result = verifyArtworkAttribution({ artworkSku: row.artworkSku, records: evidence?.records ?? [], rows: [row],
+    companyRows: evidence?.rows, expectedCredit: input.designerAttribution, allowUnconfiguredCredit: true });
+  const managedAttribution = input.driveArtwork?.provenance.reviewedAttribution;
+  if (managedAttribution !== undefined && mockupifyDigest(managedAttribution) !== mockupifyDigest(result.attribution)) {
+    return { ...result, status: 'conflict' as const };
+  }
+  return result;
+}
+
+export function cachedAttributionRows(snapshot: Snapshot, sources: Map<string, SupervisedSourceRow[]>, artworkSku: string) {
+  const rows: SupervisedSourceRow[] = [];
+  for (const item of snapshot.items) {
+    if (item.artworkSku !== artworkSku || item.source?.kind !== 'live') continue;
+    const recorded = sources.get(item.source.digest);
+    if (!recorded?.length || mockupifyDigest([masterInput, recorded]) !== item.source.digest) return undefined;
+    rows.push(...recorded.filter(row => row.artworkSku === artworkSku));
+  }
+  return rows;
+}
+
 export function preparationEligibility(item: ProductionItem, snapshot: Snapshot, registry: ProductionRegistry, input: PreparationEvidence | undefined,
-  approved: ApprovedMappings, now: number, source?: SupervisedSourceRow): Finding {
+  approved: ApprovedMappings, now: number, source?: SupervisedSourceRow, attribution?: AttributionEvidence): Finding {
   const existing = nearbyEvidence(item, registry);
   if (existing.dispatches.length) return finding('BLOCKED_BY_SHOPIFY_EVIDENCE', 'PREPARATION_EXISTING_SKU_CLAIM');
   if (hasRecordedMockupifyOperation(existing.journals)) {
@@ -116,9 +141,12 @@ export function preparationEligibility(item: ProductionItem, snapshot: Snapshot,
   if (!input.supplierColors.length) {
     return finding('MISSING_GARMENT_MAPPING', 'PREPARATION_COLOR_EVIDENCE');
   }
+  if (!source && attribution?.records.some(record => record.artworkSku === item.artworkSku && record.sheetVendor)) {
+    return finding('BLOCKED_BY_SOURCE_EVIDENCE', 'PREPARATION_ATTRIBUTION_UNVERIFIED');
+  }
   if (source) {
     if (input.sheetArtworkName !== source.sheetArtworkName) return finding('MISSING_ARTWORK', 'PREPARATION_ARTWORK_NAME_MISMATCH');
-    if (!source.description?.includes(input.designerAttribution)) {
+    if (preparationAttribution(source, input, attribution).status !== 'verified') {
       return finding('BLOCKED_BY_SOURCE_EVIDENCE', 'PREPARATION_ATTRIBUTION_UNVERIFIED');
     }
     try {
@@ -146,6 +174,7 @@ type Evidence = {
   readQueue: () => Snapshot;
   inputs: Map<string, PreparationEvidence>;
   approved: ApprovedMappings;
+  attributions?: readonly ArtworkAttribution[] | undefined;
   exportMarginMinutes: number | undefined;
 };
 
@@ -176,16 +205,22 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
     return blocked(readiness.reason, `Preparation is blocked for this assignment (${readiness.state}).`);
   }
   const input = local!;
-  const row = verifiedSource(await evidence.readSource(), item, input);
+  const verifySourceAndAttribution = async () => {
+    const rows = await evidence.readSource();
+    const row = verifiedSource(rows, item, input);
+    const verification = preparationAttribution(row, input, { records: evidence.attributions ?? [], rows });
+    if (verification.status !== 'verified') {
+      return blocked('PREPARATION_ATTRIBUTION_UNVERIFIED', 'Verify the exact reviewed credit and its required Master Input evidence.');
+    }
+    return { row, attribution: verification.attribution };
+  };
+  const { row, attribution } = await verifySourceAndAttribution();
   if (!evidence.approved.config.mappings.some(mapping => mapping.garment === row.garment)) {
     return blocked('PREPARATION_GARMENT_UNMAPPED', 'Supply an approved mapping for the exact Master Input garment.');
   }
   const art = input.artwork!;
   const parsed = preparationInput(row, input, item.source!.reference);
   const vendor = requiredText(row.vendor, 'Master Input vendor');
-  if (!row.description?.includes(input.designerAttribution)) {
-    return blocked('PREPARATION_ATTRIBUTION_UNVERIFIED', 'The supplied attribution must appear in the current Master Input description.');
-  }
   const png = await verifyPreparationArtwork(art);
 
   const coverage = emptyCoverage();
@@ -235,7 +270,7 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
   };
   assertDriveEvidence(evidence.readQueue());
   await verifyPreparationArtwork(art);
-  verifiedSource(await evidence.readSource(), item, input);
+  await verifySourceAndAttribution();
   if (mockupifyDigest(registry) !== mockupifyDigest(evidence.readRegistry())) {
     return blocked('PREPARATION_REGISTRY_CHANGED', 'Execution evidence changed during preparation. Review the journals and run again.');
   }
@@ -250,7 +285,10 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
 
   const plan = {
     schemaVersion: 1, mode: 'read_only', executionAuthorized: false, source: row, sourceReference: item.source!.reference,
-    sourceDigest: item.source!.digest, ...(input.driveArtwork ? { driveProvenance: input.driveArtwork.provenance } : {}), artwork: { ...parsed.png, bytes: png.length, designerAttribution: input.designerAttribution },
+    sourceDigest: item.source!.digest, ...(input.driveArtwork ? { driveProvenance: input.driveArtwork.provenance } : {}), artwork: {
+      ...parsed.png, bytes: png.length, designerAttribution: input.designerAttribution,
+      ...(attribution?.sheetVendor ? { reviewedAttribution: attribution } : {}),
+    },
     mappings: { revision: evidence.approved.revision, fingerprint: evidence.approved.approval.fingerprint,
       template: { id: template.id, title: template.title, type: template.type } },
     colors: parsed.colors.map((color, index) => ({ ...color, sizes: selections[index]!.sizes, price: selections[index]!.price })),
@@ -283,7 +321,7 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
 }
 
 export function preparationStatus(snapshot: Snapshot, registry: ProductionRegistry, inputs: Map<string, PreparationEvidence>,
-  approved: ApprovedMappings, now: number, sources: Map<string, SupervisedSourceRow[]>, detailLimit?: number, sku?: string) {
+  approved: ApprovedMappings, now: number, sources: Map<string, SupervisedSourceRow[]>, detailLimit?: number, sku?: string, attributions: readonly ArtworkAttribution[] = []) {
   const published = new Map(snapshot.items.map(item => [item.id, item]));
   for (const item of pendingProductionItems(snapshot.pending)) {
     if (!published.has(item.id)) published.set(item.id, item);
@@ -295,7 +333,9 @@ export function preparationStatus(snapshot: Snapshot, registry: ProductionRegist
   for (const item of assignments) {
     const rows = item.source ? sources.get(item.source.digest) : undefined;
     const row = rows?.length === 1 ? rows[0] : undefined;
-    const result = preparationEligibility(item, snapshot, registry, inputs.get(item.productSku!), approved, now, row);
+    const result = preparationEligibility(item, snapshot, registry, inputs.get(item.productSku!), approved, now, row, {
+      records: attributions, rows: item.artworkSku ? cachedAttributionRows(snapshot, sources, item.artworkSku) : undefined,
+    });
     counts[result.state] += 1;
     if (limit !== undefined && details.length < limit) details.push({ productSku: item.productSku!, ...result });
   }

@@ -11,7 +11,7 @@ import { artworkVariations } from './production-artwork-config.js';
 import type { ArtworkConfig, ArtworkVariation } from './production-artwork-config.js';
 import { pendingProductionItems } from './production-discovery.js';
 import type { ProductionItem } from './production-discovery.js';
-import { discoveryIssue, hasNearbyShopifyEvidence, hasRecordedMockupifyOperation, nearbyEvidence, preparationEligibility } from './production-preparation.js';
+import { cachedAttributionRows, discoveryIssue, hasNearbyShopifyEvidence, hasRecordedMockupifyOperation, nearbyEvidence, preparationEligibility } from './production-preparation.js';
 import { currentDrivePreparation, verifyPreparationArtwork } from './production-preparation-input.js';
 import type { PreparationEvidence } from './production-preparation-input.js';
 import type { ProductionQueue } from './production-queue.js';
@@ -217,7 +217,7 @@ async function artworkFinding(input: Input, item: ProductionItem, row: Supervise
     ['MISSING_REQUIRED_ARTWORK_VARIATION'], [...approvals, 'APPROVE_EXACT_ARTWORK']);
   }
   if (!currentReviews.length && artwork.issues.includes('MISSING_DESIGNER_ATTRIBUTION')) {
-    return finding('ARTWORK_APPROVAL_REQUIRED', 'Record reviewed designer attribution that matches the Master Input description.',
+    return finding('ARTWORK_APPROVAL_REQUIRED', 'Record reviewed designer attribution that matches the reviewed Master Input field.',
       ['MISSING_DESIGNER_ATTRIBUTION'], ['APPROVE_DESIGNER_ATTRIBUTION']);
   }
   const missingFolder = artwork.issues.find(issue => issue === 'ARTWORK_VARIATION_FOLDER_REQUIRED' || issue === 'ARTWORK_ORIGINAL_FOLDER_REQUIRED');
@@ -247,7 +247,9 @@ async function artworkFinding(input: Input, item: ProductionItem, row: Supervise
     return finding('PHASE_C_EVIDENCE_REQUIRED', 'Repair the Phase C file references and verify both recorded SHA-256 digests.',
       [asWorkerError(error).code]);
   }
-  const ready = preparationEligibility(item, input.snapshot, input.registry!, entry, input.approved, input.now, row);
+  const ready = preparationEligibility(item, input.snapshot, input.registry!, entry, input.approved, input.now, row, {
+    records: input.config?.attributions ?? [], rows: item.artworkSku ? cachedAttributionRows(input.snapshot, input.sources, item.artworkSku) : undefined,
+  });
   if (ready.state === 'READY_FOR_PREPARATION') {
     return finding('READY_FOR_PHASE_C', `Run production-prepare ${item.productSku} for a read-only Phase C review packet.`, [],
       ['REVIEW_PHASE_C_PLAN_BEFORE_ANY_DISPATCH']);
