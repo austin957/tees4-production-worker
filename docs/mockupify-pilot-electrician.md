@@ -106,6 +106,20 @@ Authenticated Mockupify reads returned the non-library template `10679` with all
 
 The configured Shopify read client identified the expected shop and passed its publication-access probe. In a bounded read of 48 finished Mockupify exports, 47 exposed no product records and none established a template `10679` export. That read did not establish an initial Shopify product state or exported variant price for this template. Supply a traceable same-template export with its design, export ID, exact Shopify Product GID and timestamped initial readback, or obtain equivalent account-specific confirmation from Mockupify. Current Shopify state alone cannot establish initial publication. Review the exact template tags and the current Hextom rules, eligibility, schedules and queued runs separately.
 
+## Review export readiness for Design 70279
+
+Use the existing Windows worker database that acknowledged Batch 6139 and Design 70279. The command opens the database read-only. With `--inspect-live`, it compares the 18 selected color IDs, exact per-color sizes and catalog base prices with template 10679, checks that the batch has exactly the acknowledged design and no existing export, and probes Shopify sales-channel publication reads. The checkout must use a credential that can read the connected Mockupify account. Omit `--inspect-live` to review the recorded evidence locally.
+
+```powershell
+node.exe .\dist\src\observed-worker.js mockupify-writer-electrician-export-readiness --inspect-live
+```
+
+The report displays the candidate export request and its request digest. It leaves the approval digest unset and reports the electrician export gate as blocked. Successful catalog, design and Shopify scope checks establish those observations only. Completing the remaining review requires account- and template-specific evidence for the exact initial Shopify title, rendered description, Vendor, combined tags, full option matrix and final per-variant retail prices. The uploaded `extra_price` is one design-level value. The catalog's base prices and that value do not establish the initial Shopify retail prices.
+
+If a traceable same-template export already exists, add `--reference-export <existing-export-id>` to inspect it. The worker requires a finished export with an explicit provider-returned Shopify Product GID and reports the product's **current** Shopify metadata, prices, status and channel publication state. Supply separately captured initial state and the applicable account settings to establish initial behavior. Shopify `ACTIVE` and zero sales-channel publications are separate conditions. Review any staged channel publication as well.
+
+Independently verify the Hextom rule scope, status and tag matching, schedules, queued runs, and that the final tags cannot trigger unintended publication. Review a safe interval that covers export and verification. The dispatcher requires `TEES4_MOCKUPIFY_EXPORT_MARGIN_MINUTES` and uses the larger of the configured margin and the reviewed verification time when measuring time before 4:20 PM America/Chicago. The protected interval ends at 9:10 PM. Fresh source, artwork and complete duplicate checks will be required before an export can be considered. Stop at evidence review.
+
 ## Authorization gates
 
 Each future operation requires a fresh preview of the complete request, its exact request digest, and a separate expiring owner approval bound to the plan, request digest, verified IDs and expected side effects. The supervised writer must durably claim the operation once before sending it. Retain acknowledgments and reconcile uncertain results through reads before considering any other operation. The initial overview contains the exact batch request digest. Use the Batch 6139 upload preview above to compute its request and approval digests from the acknowledged journal and accepted files. The electrician workflow blocks export.

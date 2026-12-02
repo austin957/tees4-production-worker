@@ -45,6 +45,10 @@ const approvedColors = new Map<string, number>([
 ]);
 
 const approvedPrice = (name: string) => name === 'Black' ? '19.98' : '19.99';
+export function electricianApprovedColors() {
+  return [...approvedColors].map(([name, id]) => ({ name, id, approvedPrice: approvedPrice(name) }));
+}
+
 const invalid = (message: string): never => { throw new WorkerError('MOCKUPIFY_ELECTRICIAN_EVIDENCE_MISMATCH', message); };
 
 export function assertElectricianPilotReviewOnly(productSku: string | null) {
@@ -219,7 +223,7 @@ export async function electricianMockupifyPilotPreview(args: string[], inspectLi
   const { template } = approvedTemplate();
   const identity = mockupifyCorrelation(masterInput.spreadsheetId, pilot.productSku);
   const batch: MockupifyPost = { operation: 'create_batch', path: '/api/batches/', json: { name: identity.batchName } };
-  const colors = evidence?.colors ?? [...approvedColors].map(([name, id]) => ({ name, id, sizes: null, catalogPrice: null, approvedPrice: approvedPrice(name) }));
+  const colors = evidence?.colors ?? electricianApprovedColors().map(color => ({ ...color, sizes: null, catalogPrice: null }));
   const catalogPricesMatchApproved = evidence ? evidence.colors.every(color => color.catalogPrice === color.approvedPrice) : null;
   const metadata = evidence ? await reviewElectricianUploadMetadata(evidence.description, evidence.sourceTags, evidence.png) : null;
   const live = inspectLive && evidence ? await inspectElectricianLiveEvidence(evidence) : null;

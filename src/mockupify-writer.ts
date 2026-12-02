@@ -21,7 +21,7 @@ import type {
   MockupifyApproval, MockupifyClaim, MockupifyExportReviewInput, MockupifyJournal, MockupifyOperation, MockupifyPost,
   MockupifyReviewInput, SupervisedMockupifyPlan, SupervisedSourceRow,
 } from './mockupify-writer-model.js';
-import { assertExportWindow } from './production-schedule.js';
+import { assertExportWindow, exportVerificationMargin } from './production-schedule.js';
 import { readStableShopifyProduct, shopifyGid } from './shopify-readonly.js';
 import type { ProductRead, ShopifyReadonlyClient } from './shopify-readonly.js';
 import { masterInput } from './sheets.js';
@@ -163,7 +163,7 @@ function decimal(value: string): string {
   return `${whole!.replace(/^(-?)0+(?=\d)/, '$1')}.${cents.padEnd(2, '0')}`;
 }
 
-function assertDesign(design: DesignEvidence, plan: SupervisedMockupifyPlan, batchId: number, designId?: number) {
+export function assertDesign(design: DesignEvidence, plan: SupervisedMockupifyPlan, batchId: number, designId?: number) {
   const fields = plan.review.design;
   const defaults = { description: '', extra_title: '', search_tags: '', vendor: '', extra_price: '0.00' };
   const fieldsMatch = Object.keys(defaults).every(key => {
@@ -499,8 +499,9 @@ export class SupervisedMockupifyWriter {
     const checkWindow = () => {
       if (operation !== 'start_export') return;
       const now = this.clock();
-      assertExportWindow(now, this.options.exportMarginMinutes);
       const safety = publicationSafety(plan);
+      assertExportWindow(now, exportVerificationMargin(this.options.exportMarginMinutes, safety?.minimumMinutes));
+
       if (!safety || now < safety.startsAt || safety.endsAt - now <= safety.minimumMinutes * 60_000) {
         stop('MOCKUPIFY_PUBLICATION_WINDOW', 'The verified Hextom-safe window cannot cover the planned export and test.');
       }

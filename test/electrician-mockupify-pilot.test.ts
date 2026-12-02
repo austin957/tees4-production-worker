@@ -7,6 +7,7 @@ import test from 'node:test';
 import sharp from 'sharp';
 import { batchStages } from '../src/batch-stages.js';
 import type { BatchStageEvent } from '../src/batch-stages.js';
+import { assessElectricianExport, runElectricianExportReadiness } from '../src/electrician-export-readiness.js';
 import { assertFreshElectricianPhaseC, runElectricianUpload } from '../src/electrician-batch-cli.js';
 import { electricianMockupifyPilotPreview, electricianPilot, inspectElectricianLiveEvidence, inspectElectricianPhaseCPlan, reviewElectricianUploadMetadata } from '../src/electrician-mockupify-pilot.js';
 import { mockupifyCorrelation, readApprovedMockupifyConfig } from '../src/mockupify-preparation.js';
@@ -409,4 +410,74 @@ test('the dedicated upload preview verifies actual multipart bytes and leaves th
   assert.notEqual(result.approvalDigest, result.requestDigest);
   assert.deepEqual(readFileSync(databasePath), before);
   assert.equal(network.mock.callCount(), 0);
+});
+
+test('electrician export readiness binds the exact uploaded design and compares all 18 color and size groups without authorizing dispatch', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'tees4 electrician export '));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const databasePath = join(directory, 'worker.sqlite');
+  const api = new FakeMockupify();
+  const store = new Store(databasePath);
+  try {
+    const { plan, identity } = await electricianWriterFixture(store, api);
+    plan.mode = 'production';
+    plan.review.product.title = null;
+    plan.review.product.descriptionHtml = null;
+    plan.review.product.variants = null;
+    plan.review.publicationSafety = null;
+    delete plan.review.initialDescriptionEvidence;
+    const registered = store.registerMockupifyPlan(plan, api.now);
+    const acknowledgment = (operation: 'create_batch' | 'upload_design', journal: typeof registered) => {
+      const preview = previewMockupifyOperation(journal, operation);
+      return { state: 'acknowledged' as const, request: preview.request, requestDigest: preview.requestDigest, claimedAt: api.now, designId: null,
+        approval: { operation, digest: preview.approvalDigest, by: 'Fixture owner', evidence: 'Separate fixture approval', expiresAt: api.now + 1 } };
+    };
+    const batch = { ...registered, batchId: 6139, claims: { create_batch: acknowledgment('create_batch', registered) } };
+    const uploaded = store.updateMockupifyJournal({ ...batch, designId: 70279,
+      claims: { ...batch.claims, upload_design: acknowledgment('upload_design', batch) } }, { event: 'fixture_acknowledged' });
+    const remote = { catalog: api.catalog, exports: [],
+      batches: [{ id: 6139, name: identity.batchName, designsCount: 1 }],
+      designs: [{ ...plan.review.design, id: 70279, batchId: 6139, batchName: identity.batchName,
+        designReference: identity.designReference, created: new Date(api.now).toISOString() }] };
+    const now = Date.parse('2026-12-02T18:00:00Z');
+    const result = assessElectricianExport(uploaded, now, undefined, remote);
+    assert.equal(result.catalog.currentMatchesApproved, true);
+    assert.equal(result.catalog.approvedVariantCount, 36);
+    assert.equal(result.mockupify.currentBatchAndDesignMatch, true);
+    assert.deepEqual(result.proposedRequest.json, { batch: 6139, colors: plan.catalogColors.map(color => color.id) });
+    assert.equal(result.requestDigest, mockupifyRequestDigest(result.proposedRequest));
+    assert.equal(result.approvalDigest, null);
+    assert.equal(result.catalog.finalRetailPricesVerified, false);
+    assert.equal(result.shopifyExpectation.initialBehaviorVerified, false);
+    for (const required of ['ELECTRICIAN_EXPORT_BLOCKED', 'FINALIZE_EXPORT_REVIEW', 'EXPORT_MARGIN_REQUIRED',
+      'VERIFY_INITIAL_AND_CONTINUED_ZERO_SALES_CHANNEL_PUBLICATIONS', 'SUPPLY_HEXTOM_SAFE_INTERVAL']) {
+      assert.ok(result.blockers.includes(required));
+    }
+    const changed = structuredClone(remote);
+    const black = changed.catalog.find(template => template.id === 10679)!.colors.find(color => color.name === 'Black')!;
+    black.sizes.pop();
+    black.price = '0.00';
+    changed.designs.push(changed.designs[0]!);
+    assert.ok(assessElectricianExport(uploaded, now, 30, changed).blockers.includes('MOCKUPIFY_TEMPLATE_COLOR_SIZE_OR_BASE_PRICE_CHANGED'));
+    assert.ok(assessElectricianExport(uploaded, now, 30, changed).blockers.includes('MOCKUPIFY_BATCH_OR_DESIGN_MISMATCH'));
+    assert.throws(() => assessElectricianExport({ ...uploaded, designId: 98 }, now), { code: 'MOCKUPIFY_ELECTRICIAN_EXPORT_PREREQUISITE' });
+    const timed = structuredClone(uploaded);
+    const twentyMinutesBeforeCutoff = Date.parse('2026-12-02T22:00:00Z');
+    timed.plan.review.publicationSafety = { startsAt: now, endsAt: now + 10 * 60 * 60_000, minimumMinutes: 25, evidence: 'Fixture review' };
+    assert.ok(assessElectricianExport(timed, twentyMinutesBeforeCutoff, 10, remote).blockers.includes('EXPORT_SAFETY_MARGIN'));
+    assert.ok(assessElectricianExport(timed, twentyMinutesBeforeCutoff + 20 * 60_000, 30, remote).blockers.includes('MOCKUPIFY_WINDOW'));
+    const duplicate = { ...remote, exports: [{ id: 11, status: 'failed' as const, batch: remote.batches[0]!,
+      created: new Date(api.now).toISOString(), images: { total: 0, done: 0 } }] };
+    assert.ok(assessElectricianExport(uploaded, now, 30, duplicate).blockers.includes('RECONCILE_EXISTING_EXPORT'));
+    const before = store.inspectMockupifyJournal(identity.correlationId);
+    const local = await runElectricianExportReadiness(false, undefined, { TEES4_DATABASE: databasePath }, () => now);
+    assert.equal(local.executionAuthorized, false);
+    assert.ok(local.blockers.includes('CURRENT_MOCKUPIFY_READBACK_REQUIRED'));
+    assert.deepEqual(store.inspectMockupifyJournal(identity.correlationId), before);
+    assert.deepEqual(api.posts, []);
+    const execute = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/src/cli.js',
+      'mockupify-writer-electrician-export-readiness', '--execute'], { encoding: 'utf8', env: { ...process.env, TEES4_DATABASE: databasePath } });
+    assert.notEqual(execute.status, 0);
+    assert.match(execute.stderr, /CLI_USAGE/);
+  } finally { store.close(); }
 });

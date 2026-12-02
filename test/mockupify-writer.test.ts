@@ -1091,3 +1091,22 @@ test('the pilot stays held on missing publication evidence or after the verified
   detail.products = [];
   assert.equal((await writer.reconcile(id)).exportStatus, 'held');
 });
+
+test('export rejects expired approval and honors the longer verification margin before the protected window', async t => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const api = new FakeMockupify();
+  const id = await readyToExport(store, api);
+  const writer = api.writer(store, 'simulate', 10);
+  const approval = api.approve(store, id, 'start_export');
+  await assert.rejects(writer.dispatch(id, 'start_export', { ...approval, expiresAt: api.now }), { code: 'MOCKUPIFY_APPROVAL_REQUIRED' });
+  const journal = store.getMockupifyJournal(id);
+  api.now = Date.parse('2026-12-02T22:00:00Z'); // 4:00 PM in America/Chicago
+  const plan = { ...journal.plan, review: { ...journal.plan.review, publicationSafety: {
+    evidence: 'Fixture rule', minimumMinutes: 25, startsAt: api.now - 60_000, endsAt: api.now + 90 * 60_000,
+  } } };
+  store.updateMockupifyJournal({ ...journal, plan }, { event: 'fixture_verification_margin' });
+  await assert.rejects(writer.dispatch(id, 'start_export', api.approve(store, id, 'start_export')), { code: 'EXPORT_SAFETY_MARGIN' });
+  assert.equal(store.getMockupifyJournal(id).claims.start_export, undefined);
+  assert.deepEqual(api.posts, ['/api/batches/', '/api/designs/']);
+});

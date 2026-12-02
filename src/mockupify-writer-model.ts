@@ -3,6 +3,7 @@ import type { MockupifyPreparationRecord, parseMockupifyPreparationInput } from 
 import { WorkerError } from './model.js';
 
 export const electricianUploadBatchId = 6139;
+export const electricianExportDesignId = 70279;
 export const electricianBatchName = 'tees4-2bc2130b15f534bdaa8f7bbc78399bb3';
 export const electricianBatchRequestDigest = 'd0ecf3f772f17edaa435decb703cf63577fc0967777ce8db0677517c5cf87c54';
 
@@ -174,15 +175,21 @@ export interface MockupifyJournal {
   claims: Partial<Record<MockupifyOperation, MockupifyClaim>>;
 }
 
-export function assertElectricianUploadJournal(journal: MockupifyJournal): void {
+export function assertElectricianBatchAcknowledged(journal: MockupifyJournal): void {
   const batch = journal.claims.create_batch;
   if (!journal.plan.electricianBatch || journal.batchId !== electricianUploadBatchId ||
       journal.plan.correlation.batchName !== electricianBatchName || batch?.state !== 'acknowledged' ||
-      batch.requestDigest !== electricianBatchRequestDigest || mockupifyRequestDigest(batch.request) !== electricianBatchRequestDigest ||
-      journal.designId !== null || journal.exportId !== null || journal.claims.start_export ||
+      batch.approval.operation !== 'create_batch' || batch.requestDigest !== electricianBatchRequestDigest ||
+      mockupifyRequestDigest(batch.request) !== electricianBatchRequestDigest) {
+    throw new WorkerError('MOCKUPIFY_ELECTRICIAN_UPLOAD_PREREQUISITE', 'Verify the acknowledged electrician Batch 6139 and its journal.');
+  }
+}
+
+export function assertElectricianUploadJournal(journal: MockupifyJournal): void {
+  assertElectricianBatchAcknowledged(journal);
+  if (journal.designId !== null || journal.exportId !== null || journal.claims.start_export ||
       journal.shopifyProductGid !== null || journal.observedProductGids.length) {
-    throw new WorkerError('MOCKUPIFY_ELECTRICIAN_UPLOAD_PREREQUISITE',
-      'Verify the acknowledged electrician batch 6139 and its journal before approving an upload.');
+    throw new WorkerError('MOCKUPIFY_ELECTRICIAN_UPLOAD_PREREQUISITE', 'Verify the electrician journal has no resulting design or export.');
   }
 }
 

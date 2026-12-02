@@ -8,6 +8,7 @@ import { googleSheets, parseSheetPolicy, previewSheetArtwork } from './google-sh
 import { runMockupifyExport } from './export-runner.js';
 import { mockupifyCommands, previewMockupifyPlan, previewMockupifyPreparation, runMockupifyCommand } from './mockupify-cli.js';
 import { mockupifyWriterCommands, runMockupifyWriterCommand } from './mockupify-writer-cli.js';
+import { runElectricianExportReadiness } from './electrician-export-readiness.js';
 import { electricianMockupifyPilotPreview } from './electrician-mockupify-pilot.js';
 import { runElectricianBatch, runElectricianUpload } from './electrician-batch-cli.js';
 import { planMockupifyExport, simulatedMockupifyExports } from './mockupify.js';
@@ -96,6 +97,7 @@ const help = `Tees-4 Production Worker
   mockupify-writer-electrician-preview [<accepted-phase-c.json> <approved.png> [--inspect-live]]
   mockupify-writer-electrician-batch <accepted-phase-c.json> <approved.png> <batch-evidence.json>
     [--execute --approval <file> --manifest <file> [--config <file>]]
+  mockupify-writer-electrician-export-readiness [--inspect-live [--reference-export <id>]]
   mockupify-writer-electrician-upload <accepted-phase-c.json> <approved.png> <fresh-upload-evidence.json>
     [--manifest <file> [--config <file>]] [--execute --approval <file>]
   mockupify-writer-register <preparation.json> <review.png> <metadata-review.json>
@@ -162,6 +164,7 @@ async function main(): Promise<void> {
     'mockupify-writer-electrician-preview': { 'inspect-live': { type: 'boolean' } },
     'mockupify-writer-electrician-batch': { execute: { type: 'boolean' }, approval: { type: 'string' },
       manifest: { type: 'string' }, config: { type: 'string' } },
+    'mockupify-writer-electrician-export-readiness': { 'inspect-live': { type: 'boolean' }, 'reference-export': { type: 'string' } },
     'mockupify-writer-electrician-upload': { execute: { type: 'boolean' }, approval: { type: 'string' },
       manifest: { type: 'string' }, config: { type: 'string' } },
     submit: { mode: { type: 'string' } },
@@ -207,6 +210,12 @@ async function main(): Promise<void> {
     }
     if (upload && 'claims' in result && result.claims.upload_design?.state === 'uncertain') process.exitCode = 1;
     console.log(output);
+    return;
+  }
+  if (command === 'mockupify-writer-electrician-export-readiness') {
+    positional(positionals, 0);
+    console.log(JSON.stringify(await runElectricianExportReadiness(values['inspect-live'] === true,
+      typeof values['reference-export'] === 'string' ? values['reference-export'] : undefined), null, 2));
     return;
   }
   if (command === 'mockupify-writer-electrician-preview') {
@@ -380,7 +389,7 @@ async function main(): Promise<void> {
   }
 }
 
-if (['mockupify-writer-electrician-batch', 'mockupify-writer-electrician-upload', 'shopify-catalog-check'].includes(process.argv[2] ?? '')) {
+if (['mockupify-writer-electrician-batch', 'mockupify-writer-electrician-upload', 'mockupify-writer-electrician-export-readiness', 'shopify-catalog-check'].includes(process.argv[2] ?? '')) {
   observeWorkerProcess();
 }
 

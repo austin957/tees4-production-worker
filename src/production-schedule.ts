@@ -44,6 +44,12 @@ export function assertSkuWindow(now: number): void {
   }
 }
 
+export function exportVerificationMargin(configured: number | undefined, minimumMinutes: number | undefined) {
+  if (configured === undefined || !Number.isSafeInteger(configured) || configured < 1 ||
+      minimumMinutes === undefined || !Number.isSafeInteger(minimumMinutes) || minimumMinutes < 1) return configured;
+  return Math.max(configured, minimumMinutes);
+}
+
 export function assertExportWindow(now: number, marginMinutes: number | undefined): void {
   const until = protectedUntil(now);
   if (until !== undefined) {
