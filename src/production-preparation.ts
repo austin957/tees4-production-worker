@@ -338,6 +338,7 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
   }
   return {
     mode: 'read_only', executionAuthorized: false, state: 'AWAITING_OWNER_REVIEW', plan, planDigest: mockupifyDigest(plan),
+    ...(review?.driveVersionVerification ? { driveVersionVerification: review.driveVersionVerification } : {}),
     coverage, discoveryRun: snapshot.scan.run, writeDeferral, dispatchEvidenceMustBeRefreshed: true,
     pending: [...report.pending, 'Independently confirm the Mockupify account is connected to the expected Shopify shop.',
       'Confirm the exact Shopify title, Color and Size option names, and publication behavior.',

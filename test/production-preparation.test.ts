@@ -193,8 +193,10 @@ test('prepares the 18 electrician colors in Sheet order with named evidence and 
   const candidate = join(root, 'candidate.png');
   await sharp(parent.pngPath).withDensity(300).png({ palette: true }).toFile(candidate);
   let history: ReadArtworkSourceHistory | undefined = digest => queue.readSourceObservations([digest]).get(digest);
+  let approvalEnv: NodeJS.ProcessEnv = env;
+  let approvalConfig = config;
   const lossy = (command: Parameters<typeof runLocalLossyArtwork>[0], options: Record<string, unknown>) =>
-    runLocalLossyArtwork(command, { config, ...options }, env, evidence.readSource, clock, createDrive, history);
+    runLocalLossyArtwork(command, { config: approvalConfig, ...options }, approvalEnv, evidence.readSource, clock, createDrive, history);
   const staged = await lossy('production-artwork-lossy-stage', { report: parent.reportPath, candidate, output: join(root, 'lossy') });
   const receipt = await lossy('production-artwork-lossy-approve', { ...owner, report: staged.reportPath,
     sha256: staged.derived.sha256, 'original-sha256': staged.original.sha256, evidence: 'Fixture exact candidate review' });
@@ -282,6 +284,20 @@ test('prepares the 18 electrician colors in Sheet order with named evidence and 
   assert.equal(next.executionAuthorized, false);
   const reviewRead = await readQueueArtworkReview(staged.reportPath, { config }, env, evidence.readSource, clock, createDrive, history);
   assert.equal(reviewRead.checked?.currentSourceDigest, next.plan.sourceDigest);
+  const originalConfigBytes = readFileSync(config);
+  const proposedConfig = JSON.parse(originalConfigBytes.toString('utf8'));
+  file.version = proposedConfig.approvedLinks[0].version = '4';
+  approvalConfig = join(root, 'updated-config.json');
+  writeFileSync(approvalConfig, JSON.stringify(proposedConfig));
+  await assert.rejects(status(), { code: 'ARTWORK_VISUAL_APPROVAL_PREVIOUS_CONFIG_REQUIRED' });
+  approvalEnv = { ...env, TEES4_PRODUCTION_ARTWORK_PREVIOUS_CONFIG: approvalConfig };
+  await assert.rejects(status(), { code: 'ARTWORK_VISUAL_APPROVAL_INVALID' });
+  approvalEnv = { ...env, TEES4_PRODUCTION_ARTWORK_PREVIOUS_CONFIG: config };
+  const refreshed = await run();
+  assert.equal(refreshed.driveVersionVerification?.verifiedVersion, '4');
+  assert.equal(refreshed.driveVersionVerification?.reviewedVersion, '3');
+  assert.equal(refreshed.planDigest, next.planDigest);
+  assert.deepEqual(readFileSync(config), originalConfigBytes);
 
   const savedRow = { ...row };
   for (const changes of [{ rawColors: 'Black' }, { sheetArtworkName: 'Different artwork' }, { tags: 'new tag' }]) {

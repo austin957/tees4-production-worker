@@ -70,6 +70,22 @@ npm.cmd run worker -- production-artwork-approval-status --report "$report"
 
 Use the reviewed artwork config for both commands via `--config` or `TEES4_PRODUCTION_ARTWORK_CONFIG`. The first command creates `local-artwork-approval.json` alongside the reviewed report and PNG. It refuses to replace an existing receipt. Both commands verify the current live Master Input row and approved Drive original, hash the reviewed report and PNG, and check output dimensions and DPI. A changed report, PNG, source identity, or assignment fails verification and requires a new review. A valid receipt records visual review only. It supplies no Phase C manifest, destination authorization, upload permission, or dispatch approval.
 
+### Verify a metadata-only Drive version change
+
+Keep the original source configuration, review and receipts intact. Compare the proposed current configuration with the preserved one and pin the exact current Drive version. For an existing approval, the worker independently reads Drive metadata before and after downloading the full source, recalculates SHA-256, and requires the same file, folder, ownership, head revision, approved source evidence and attribution. The Master Input checks and production PNG hash still apply. A newer version can carry forward the existing approval when the version alone changed. A stale pin, missing revision, or changed bytes or provenance blocks verification.
+
+Newer review reports contain the original pin digest. The worker checks that replacing only the new version with the reviewed version reconstructs that digest. For legacy reports without a pin digest, point `TEES4_PRODUCTION_ARTWORK_PREVIOUS_CONFIG` to the preserved historical configuration so the worker can compare both pins directly. Keep the existing scratch queue selected if the sheet’s title or description changed after approval.
+
+```powershell
+# $previousConfig is the preserved version-3 configuration.
+# $currentConfig is the separate proposed version-4 configuration.
+$env:TEES4_PRODUCTION_ARTWORK_PREVIOUS_CONFIG = $previousConfig
+npm.cmd run --silent worker -- production-artwork-lossy-status --report "$lossyReport" --config "$currentConfig"
+if ($LASTEXITCODE -ne 0) { throw 'Drive version revalidation failed.' }
+```
+
+The result shows `driveVersionVerification` with both versions, the revision ID, verified content SHA-256 and the audit digests. The original review, PNGs, approvals, and existing receipt digests are preserved. Phase C returns the verification alongside its existing plan, so a metadata-only update leaves the reviewed plan digest intact. Save the read-only JSON to a separate local audit file if desired.
+
 ### Revalidate artwork after a product copy edit
 
 The full source digest covers the spreadsheet identity and physical row, A (artwork name), B (title), C (description), D (Vendor), E (garment), F (colors), G (tags), H (Product SKU), I (completion), and K (Artwork SKU). New visual review reports also bind an artwork digest that omits only B and C and bind the exact reviewed Drive source pin. Description-based affiliate credit still has to pass against the current description. The worker also rechecks the approved attribution, Drive ownership, revision and checksum, garment variation, and exact parent and derivative bytes. Phase C and dispatch continue to require the current full row.

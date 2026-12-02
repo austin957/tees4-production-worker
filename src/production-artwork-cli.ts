@@ -256,9 +256,39 @@ export async function runLocalArtworkApproval(record: boolean, values: Record<st
   const upscaled = width > dimensions.width;
   const height = Math.max(1, Math.round(dimensions.height * width / dimensions.width));
   const hasArtworkIdentity = report.artworkDigest !== undefined || report.originalApprovalDigest !== undefined;
+  let reviewedOriginal = original;
+  let reviewedPinDigest = checked.originalApprovalDigest;
+  let driveVersionVerification;
+  if (reportedOriginal.version !== original.version) {
+    // Current Drive evidence has already been downloaded and checked against the current pin.
+    // Substitute only the historic version when reconstructing the original approval and its digest.
+    const earlier = reportedOriginal.version;
+    const current = original.version;
+    const revision = original.revisionId;
+    const versionPattern = /^[1-9][0-9]{0,19}$/u;
+    if (!saved || typeof earlier !== 'string' || typeof current !== 'string' || !versionPattern.test(earlier) ||
+        !versionPattern.test(current) || BigInt(current) <= BigInt(earlier) || checked.originalPin.version !== current ||
+        !revision || revision !== reportedOriginal.revisionId || !original.sha256 || original.sha256 !== reportedOriginal.sha256) {
+      return invalid('A metadata-only change requires an approved prior review, a pinned newer version and the exact verified revision and SHA-256.');
+    }
+    reviewedOriginal = { ...original, version: earlier };
+    reviewedPinDigest = mockupifyDigest({ ...checked.originalPin, version: earlier });
+    if (!hasArtworkIdentity) {
+      const previous = env.TEES4_PRODUCTION_ARTWORK_PREVIOUS_CONFIG;
+      if (!previous) throw new WorkerError('ARTWORK_VISUAL_APPROVAL_PREVIOUS_CONFIG_REQUIRED',
+        'Set TEES4_PRODUCTION_ARTWORK_PREVIOUS_CONFIG to the preserved source configuration for the legacy review.');
+      const oldPins = readArtworkConfig(previous).approvedLinks.filter(pin => pin.artworkSku === request.artworkSku && pin.slot === 'original');
+      if (oldPins.length !== 1 || mockupifyDigest(oldPins[0]) !== reviewedPinDigest) {
+        return invalid('The current and preserved original pins differ in more than their Drive version.');
+      }
+    }
+    driveVersionVerification = { kind: 'metadata_only' as const, fileId: original.fileId, folderId: original.folderId,
+      reviewedVersion: earlier, verifiedVersion: current, revisionId: revision, sha256: original.sha256,
+      reviewedPinDigest, verifiedPinDigest: checked.originalApprovalDigest, reportSha256 };
+  }
   if (typeof sourceDigest !== 'string' || !/^[a-f0-9]{64}$/u.test(sourceDigest) ||
-      (hasArtworkIdentity && (report.artworkDigest !== artworkDigest || report.originalApprovalDigest !== checked.originalApprovalDigest)) ||
-      mockupifyDigest(reportedOriginal) !== mockupifyDigest(original) ||
+      (hasArtworkIdentity && (report.artworkDigest !== artworkDigest || report.originalApprovalDigest !== reviewedPinDigest)) ||
+      mockupifyDigest(reportedOriginal) !== mockupifyDigest(reviewedOriginal) ||
       mockupifyDigest(reportedAttribution) !== mockupifyDigest(attribution) || report.upscaleApproval === undefined ||
       mockupifyDigest(report.upscaleApproval) !== mockupifyDigest(upscaled ? checked.upscaleApproval : null) ||
       (upscaled && !checked.upscaleApproval) || generated.width !== width || generated.height !== height ||
@@ -267,7 +297,7 @@ export async function runLocalArtworkApproval(record: boolean, values: Record<st
   }
   const receipt = { schemaVersion: 1, scope: 'visual_review_only', executionAuthorized: false,
     recordedAt: saved ? requiredText(saved.recordedAt, 'Receipt timestamp') : new Date(clock()).toISOString(),
-    approval, reportSha256, request, sourceDigest, original, output: { name: checked.name, width, height, dpi: 300 } };
+    approval, reportSha256, request, sourceDigest, original: reviewedOriginal, output: { name: checked.name, width, height, dpi: 300 } };
   if (saved && mockupifyDigest(saved) !== mockupifyDigest(receipt)) return invalid('The saved receipt differs from the verified evidence.');
   let sourceVerification: 'exact_source' | 'artwork_identity' | 'verified_historical_source' = 'exact_source';
   if (sourceDigest !== currentSourceDigest) {
@@ -304,10 +334,11 @@ export async function runLocalArtworkApproval(record: boolean, values: Record<st
       throw new WorkerError('ARTWORK_VISUAL_APPROVAL_EXISTS', 'This review already has an approval receipt. Use approval status to verify it.');
     }
   }
-  return { ...receipt, status: 'visual_approval_current', receiptPath, currentSourceDigest, sourceVerification };
+  return { ...receipt, status: 'visual_approval_current', receiptPath, currentSourceDigest, sourceVerification,
+    ...(driveVersionVerification ? { driveVersionVerification } : {}) };
 }
 
-function parentApprovalDigest({ currentSourceDigest: _current, sourceVerification: _verification, ...approval }:
+function parentApprovalDigest({ currentSourceDigest: _current, sourceVerification: _verification, driveVersionVerification: _drive, ...approval }:
   Awaited<ReturnType<typeof runLocalArtworkApproval>>) {
   // The derivative report binds the historic receipt view, which predates live verification fields.
   return mockupifyDigest(approval);
@@ -408,7 +439,8 @@ export async function runLocalLossyArtwork(command: LossyCommand, values: Record
     }
   }
   return { ...report, status: 'lossy_visual_approval_current' as const, pngPath, reportPath, receiptPath, approval, receipt,
-    currentSourceDigest: current.currentSourceDigest, sourceVerification: current.sourceVerification };
+    currentSourceDigest: current.currentSourceDigest, sourceVerification: current.sourceVerification,
+    ...(current.driveVersionVerification ? { driveVersionVerification: current.driveVersionVerification } : {}) };
 }
 
 export async function runLocalArtworkOptimization(command: OptimizationCommand, values: Record<string, unknown>,
@@ -491,7 +523,8 @@ export async function runLocalArtworkOptimization(command: OptimizationCommand, 
   }
   return { ...report, status: 'derived_visual_approval_current', pngPath, reportPath, receiptPath,
     approval, sourceDigest: current.sourceDigest, pinnedOriginal: current.original,
-    currentSourceDigest: current.currentSourceDigest, sourceVerification: current.sourceVerification };
+    currentSourceDigest: current.currentSourceDigest, sourceVerification: current.sourceVerification,
+    ...(current.driveVersionVerification ? { driveVersionVerification: current.driveVersionVerification } : {}) };
 }
 
 // Explicit report inputs use the same approval verification as the standalone status commands.

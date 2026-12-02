@@ -316,7 +316,7 @@ export async function verifyLocalArtworkSource(request: LocalArtworkRequest, con
   if (classifyArtwork(folder, file, pin, candidate.dimensions).slot !== 'original') {
     throw new WorkerError('ARTWORK_VARIATION_CONFLICT', 'The approved original slot conflicts with artwork classification evidence.');
   }
-  return { originalBytes: original, name, sourceDigest, artworkDigest, originalApprovalDigest: mockupifyDigest(pin),
+  return { originalBytes: original, name, sourceDigest, artworkDigest, originalPin: pin, originalApprovalDigest: mockupifyDigest(pin),
     original: { ...driveAssetEvidence(candidate), name: file.name, dimensions: candidate.dimensions },
     attribution: attributions[0], upscaleApproval: pin.upscaleApproval?.variations.includes(variation) ? pin.upscaleApproval : null,
     async assertCurrentSource() {
@@ -328,7 +328,7 @@ export async function verifyLocalArtworkSource(request: LocalArtworkRequest, con
 }
 
 export async function reviewProductionArtwork(...args: Parameters<typeof verifyLocalArtworkSource>) {
-  const { originalBytes, assertCurrentSource, upscaleApproval, ...evidence } = await verifyLocalArtworkSource(...args);
+  const { originalBytes, assertCurrentSource, upscaleApproval, originalPin: _originalPin, ...evidence } = await verifyLocalArtworkSource(...args);
   const { bytes, ...generated } = await resizeProductionArtwork(originalBytes, args[0].variation, !!upscaleApproval);
   await assertCurrentSource();
   return { bytes, ...evidence, generated, upscaleApproval: generated.upscaled ? upscaleApproval : null };
