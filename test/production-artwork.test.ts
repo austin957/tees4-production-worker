@@ -845,14 +845,16 @@ test('rejects invalid PNGs and requires revision-bound variation-specific approv
   await assert.rejects(resizeProductionArtwork(Buffer.from('not a PNG'), 'Infant', false), { code: 'ARTWORK_PNG_INVALID' });
   const original = sharedSource(png(1250, 21));
   const approved = { ...pin(original), upscaleApproval: { approvedBy: 'Fixture owner', evidence: 'Reviewed exact low-resolution original', variations: ['Toddler'] } };
-  const { options } = synthetic([original], [approved], sharedHooks, [assignment()], automaticConfig);
+  const assignments = artworkVariations.map((variation, index) => assignment(variation, 9 + index));
+  const { options } = synthetic([original], [approved], sharedHooks, assignments, automaticConfig);
   const { automaticProduction: report } = await discoverProductionArtwork(options);
   assert.ok(report);
-  assert.deepEqual(report.results.map(result => [result.variation, result.generated?.upscaled ?? null, result.issues]), [
+  const resultFor = (variation: typeof artworkVariations[number]) => report.results.find(result => result.variation === variation);
+  assert.deepEqual(artworkVariations.map(variation => [variation, resultFor(variation)?.generated?.upscaled ?? null, resultFor(variation)?.issues]), [
     ['Adult', null, ['ARTWORK_UPSCALE_APPROVAL_REQUIRED']], ['Youth', null, ['ARTWORK_UPSCALE_APPROVAL_REQUIRED']],
     ['Toddler', true, []], ['Infant', false, []],
   ]);
-  assert.equal(report.results[2]?.upscaleApproval?.evidence, approved.upscaleApproval.evidence);
+  assert.equal(resultFor('Toddler')?.upscaleApproval?.evidence, approved.upscaleApproval.evidence);
 });
 
 test('requires a pinned source, exact verified sheet SKU and attribution before generation', async () => {
@@ -882,7 +884,7 @@ test('holds unnamed policy, planned-name collisions, and existing finished entri
     ...automaticConfig, automaticProduction: { ...automaticProduction, namingApproval: null },
   });
   const preview = await discoverProductionArtwork(unapproved.options);
-  assert.equal(preview.automaticProduction?.results.filter(result => result.generated).length, 4);
+  assert.equal(preview.automaticProduction?.results.filter(result => result.generated).length, 1);
   assert.ok(preview.automaticProduction?.results.every(result => !result.uploadPlan && result.issues.includes('ARTWORK_NAMING_APPROVAL_REQUIRED')));
   assert.equal(preview.manifest.assignments.length, 0);
 
@@ -909,7 +911,7 @@ test('holds unnamed policy, planned-name collisions, and existing finished entri
     [assignment('Adult', 9, 'SKU'), assignment('Adult', 10, 'sku')], { ...automaticConfig,
       attributions: [{ artworkSku: 'SKU', value: attribution, evidence: 'Fixture attribution record' }] });
   const duplicate = await discoverProductionArtwork(planned.options);
-  assert.equal(duplicate.automaticProduction?.results.length, 4);
+  assert.equal(duplicate.automaticProduction?.results.length, 1);
   assert.ok(duplicate.automaticProduction?.results.every(result => !result.generated && result.issues.includes('ARTWORK_OUTPUT_NAME_DUPLICATE')));
 });
 
@@ -919,7 +921,7 @@ test('scopes both folders to the configured shared drive and keeps upload execut
   const report = await discoverProductionArtwork(options);
   const again = await discoverProductionArtwork(options);
   assert.deepEqual(again, report);
-  assert.equal(report.automaticProduction?.results.filter(result => result.uploadPlan).length, 4);
+  assert.equal(report.automaticProduction?.results.filter(result => result.uploadPlan).length, 1);
   const plan = report.automaticProduction?.results[0]?.uploadPlan;
   assert.equal(plan?.status, 'UPLOAD_DISABLED');
   assert.equal(plan?.executionAuthorized, false);
@@ -973,10 +975,10 @@ test('independently approved SKUs share one physical original and retain distinc
   assert.equal(first.candidates.length, 2);
   assert.ok(first.candidates.every(candidate => candidate.linkVerified && candidate.sha256 === sha(original.bytes)));
   const outputs = first.automaticProduction!.results;
-  assert.deepEqual(outputs.map(result => result.name), [artSku, youthSku].flatMap(sku => artworkVariations.map(size => `${sku}-${size}.png`)));
+  assert.deepEqual(outputs.map(result => result.name), [`${artSku}-Adult.png`, `${youthSku}-Youth.png`]);
   assert.ok(outputs.every(result => result.generated && result.uploadPlan?.executionAuthorized === false));
-  assert.equal(new Set(outputs.map(result => result.uploadPlan?.operationId)).size, 8);
-  assert.equal(outputs[0]?.generated?.sha256, outputs[4]?.generated?.sha256);
+  assert.equal(new Set(outputs.map(result => result.uploadPlan?.operationId)).size, 2);
+  assert.notEqual(outputs[0]?.generated?.sha256, outputs[1]?.generated?.sha256);
 
   const rows = first.manifest.assignments;
   assert.deepEqual(rows.map(row => [row.productSku, row.artworkSku, row.driveProvenance.production.slot]), [
@@ -986,7 +988,7 @@ test('independently approved SKUs share one physical original and retain distinc
   assert.deepEqual(rows.map(row => row.driveProvenance.attributionEvidence), sharedAttributions.map(entry => entry.evidence));
   assert.equal(rows[0]?.artwork?.originalPath, rows[1]?.artwork?.originalPath);
   assert.equal(rows[0]?.artwork?.preparedSha256, outputs[0]?.generated?.sha256);
-  assert.equal(rows[1]?.artwork?.preparedSha256, outputs[5]?.generated?.sha256);
+  assert.equal(rows[1]?.artwork?.preparedSha256, outputs[1]?.generated?.sha256);
   assert.deepEqual(rows.map(row => row.supplierColors), [adult, youth].map(({ row }) => options.phaseCInputs.get(row.productSku!)!.supplierColors));
   assert.deepEqual(await discoverProductionArtwork(options), first);
 });
@@ -1520,4 +1522,28 @@ test('company-owned attribution applies to all four Adult assignments and holds 
   for (const invalid of [{ ...reviewed, sheetVendor: 'Other company' }, { ...reviewed, value: 'Affiliate Name' }]) {
     assert.throws(() => parseArtworkConfig({ ...baseConfig, attributions: [invalid] }), { code: 'ARTWORK_CONFIGURATION' });
   }
+});
+
+test('automatic production stages one PNG per eligible artwork SKU and assigned variation', async () => {
+  const original = sharedSource(png(3400, 15));
+  const adult = assignment();
+  const siblingAdult = assignment('Adult', 10, artSku, '50', `${artSku}-adult-sibling`);
+  const youth = assignment('Youth', 11, artSku);
+  const duplicateInfant = assignment('Infant', 12, artSku);
+  duplicateInfant.item.potentialDuplicate = true;
+  const completedToddler = assignment('Toddler', 13, artSku);
+  completedToddler.item.state = 'COMPLETED';
+  const { options, requests } = synthetic([original], [pin(original)], sharedHooks,
+    [adult, siblingAdult, youth, duplicateInfant, completedToddler], automaticConfig);
+  const report = await discoverProductionArtwork(options);
+  const outputs = report.automaticProduction!.results;
+  assert.deepEqual(outputs.map(output => [output.variation, output.name, output.generated?.width]), [
+    ['Adult', `${artSku}-Adult.png`, 3300], ['Youth', `${artSku}-Youth.png`, 2700],
+  ]);
+  assert.ok(outputs.every(output => output.uploadPlan?.executionAuthorized === false));
+  assert.equal(report.assignments.find(entry => entry.productSku === adult.row.productSku)?.generatedArtwork,
+    report.assignments.find(entry => entry.productSku === siblingAdult.row.productSku)?.generatedArtwork);
+  assert.equal(report.assignments.find(entry => entry.productSku === duplicateInfant.row.productSku)?.generatedArtwork, undefined);
+  assert.equal(report.assignments.some(entry => entry.productSku === completedToddler.row.productSku), false);
+  assert.equal(requests.filter(url => url.searchParams.get('alt') === 'media').length, 1);
 });

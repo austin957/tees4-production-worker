@@ -349,11 +349,11 @@ function selectEvidence(matches: Candidate[], pins: ApprovedArtworkLink[], issue
 }
 
 async function generateProductionArtwork(options: {
-  config: AutomaticArtworkConfig; original: Candidate; attribution: ArtworkAttribution; candidates: Candidate[];
+  config: AutomaticArtworkConfig; original: Candidate; attribution: ArtworkAttribution; candidates: Candidate[]; variation: ArtworkVariation;
   pins: ApprovedArtworkLink[]; names: Map<string, number>; destinationFiles: Map<string, DriveArtworkFile[]>;
   readStaged: (path: string) => Promise<Buffer>; stage: (digest: string, bytes: Buffer) => Promise<string>;
-}): Promise<ArtworkProductionResult[]> {
-  const { config, original, attribution, candidates, pins, names, destinationFiles, readStaged, stage } = options;
+}): Promise<ArtworkProductionResult> {
+  const { config, original, attribution, candidates, variation, pins, names, destinationFiles, readStaged, stage } = options;
   const source = await readStaged(original.stagedPath!);
   const sourceSha256 = original.sha256!;
   if (createHash('sha256').update(source).digest('hex') !== sourceSha256) {
@@ -361,53 +361,49 @@ async function generateProductionArtwork(options: {
   }
   const adapter = destinationArtworkUpload(config.sourceFolderId, config.destination);
   const artworkSku = original.artworkSku;
-  const results: ArtworkProductionResult[] = [];
-  for (const variation of artworkVariations) {
-    const name = productionArtworkName(config, artworkSku, variation);
-    const key = name && driveArtworkNameKey(name);
-    const existing = key ? destinationFiles.get(key) ?? [] : [];
-    const approval = original.existingApprovedLink!.upscaleApproval;
-    const upscaleApproval = original.dimensions!.width < productionWidths[variation] && approval?.variations.includes(variation) ? approval : null;
-    const issues: string[] = [];
-    const result: ArtworkProductionResult = { artworkSku, variation, original: driveAssetEvidence(original),
-      attributionEvidence: attribution.evidence, name, existingFileIds: existing.map(file => file.id).sort(),
-      issues, generated: null, namingApproval: config.namingApproval, upscaleApproval, uploadPlan: null };
-    results.push(result);
-    if (!key) issues.push('ARTWORK_OUTPUT_NAME_INVALID');
-    if ((key && (names.get(key) ?? 0) > 1) || existing.length > 1) issues.push('ARTWORK_OUTPUT_NAME_DUPLICATE');
-    if (existing.length) issues.push('ARTWORK_FINISHED_NAME_EXISTS');
-    if (pins.some(pin => pin.slot === variation) ||
-        candidates.some(candidate => candidate.classification.possibleSlots.includes(variation))) {
-      issues.push('ARTWORK_EXISTING_PRODUCTION_EVIDENCE');
-    }
-    if (issues.length) continue;
-
-    let resized: Awaited<ReturnType<typeof resizeProductionArtwork>>;
-    try {
-      resized = await resizeProductionArtwork(source, variation, !!upscaleApproval);
-    } catch (error) {
-      if (!(error instanceof WorkerError)) throw error;
-      issues.push(error.code);
-      continue;
-    }
-    const { bytes, ...metadata } = resized;
-    result.generated = { ...metadata, sizeBytes: bytes.length, stagedPath: await stage(metadata.sha256, bytes) };
-    if (!config.namingApproval) {
-      issues.push('ARTWORK_NAMING_APPROVAL_REQUIRED');
-    } else if (bytes.length > maxArtworkBytes) {
-      issues.push('ARTWORK_UPLOAD_VERIFICATION_LIMIT');
-    } else {
-      const { id: fileId, version, revisionId } = original.file;
-      result.uploadPlan = adapter.plan(name!, { artworkSku, variation, sourceSha256, fileId, version, revisionId, outputSha256: metadata.sha256 });
-    }
-    try {
-      assertMockupifyPng(bytes, metadata.sha256);
-    } catch (error) {
-      if (!(error instanceof WorkerError)) throw error;
-      issues.push(error.code);
-    }
+  const name = productionArtworkName(config, artworkSku, variation);
+  const key = name && driveArtworkNameKey(name);
+  const existing = key ? destinationFiles.get(key) ?? [] : [];
+  const approval = original.existingApprovedLink!.upscaleApproval;
+  const upscaleApproval = original.dimensions!.width < productionWidths[variation] && approval?.variations.includes(variation) ? approval : null;
+  const issues: string[] = [];
+  const result: ArtworkProductionResult = { artworkSku, variation, original: driveAssetEvidence(original),
+    attributionEvidence: attribution.evidence, name, existingFileIds: existing.map(file => file.id).sort(),
+    issues, generated: null, namingApproval: config.namingApproval, upscaleApproval, uploadPlan: null };
+  if (!key) issues.push('ARTWORK_OUTPUT_NAME_INVALID');
+  if ((key && (names.get(key) ?? 0) > 1) || existing.length > 1) issues.push('ARTWORK_OUTPUT_NAME_DUPLICATE');
+  if (existing.length) issues.push('ARTWORK_FINISHED_NAME_EXISTS');
+  if (pins.some(pin => pin.slot === variation) ||
+      candidates.some(candidate => candidate.classification.possibleSlots.includes(variation))) {
+    issues.push('ARTWORK_EXISTING_PRODUCTION_EVIDENCE');
   }
-  return results;
+  if (issues.length) return result;
+
+  let resized: Awaited<ReturnType<typeof resizeProductionArtwork>>;
+  try {
+    resized = await resizeProductionArtwork(source, variation, !!upscaleApproval);
+  } catch (error) {
+    if (!(error instanceof WorkerError)) throw error;
+    issues.push(error.code);
+    return result;
+  }
+  const { bytes, ...metadata } = resized;
+  result.generated = { ...metadata, sizeBytes: bytes.length, stagedPath: await stage(metadata.sha256, bytes) };
+  if (!config.namingApproval) {
+    issues.push('ARTWORK_NAMING_APPROVAL_REQUIRED');
+  } else if (bytes.length > maxArtworkBytes) {
+    issues.push('ARTWORK_UPLOAD_VERIFICATION_LIMIT');
+  } else {
+    const { id: fileId, version, revisionId } = original.file;
+    result.uploadPlan = adapter.plan(name!, { artworkSku, variation, sourceSha256, fileId, version, revisionId, outputSha256: metadata.sha256 });
+  }
+  try {
+    assertMockupifyPng(bytes, metadata.sha256);
+  } catch (error) {
+    if (!(error instanceof WorkerError)) throw error;
+    issues.push(error.code);
+  }
+  return result;
 }
 
 function phaseCEntry(assignment: Pending, original: Candidate, production: Candidate | ArtworkProductionResult, attribution: ArtworkAttribution,
@@ -500,8 +496,8 @@ export async function discoverProductionArtwork(options: DiscoveryOptions) {
   const destinationFiles = new Map<string, DriveArtworkFile[]>();
   const results = new Map<string, ArtworkProductionResult[]>();
   if (automatic) {
-    for (const sku of artwork.keys()) {
-      for (const variation of artworkVariations) {
+    for (const [sku, identity] of artwork) {
+      for (const variation of identity.variations) {
         const name = productionArtworkName(automatic, sku, variation);
         if (name) {
           const key = driveArtworkNameKey(name);
@@ -686,10 +682,12 @@ export async function discoverProductionArtwork(options: DiscoveryOptions) {
         item.source.columnI === null && row.completion === null &&
         !issues.has('CONFLICTING_SHEET_ARTWORK_NAMES') && !issues.has('AMBIGUOUS_PRODUCT_SKU') &&
         !conflictingAttribution && !missingAttribution && !companySourceChanged && queueComplete && item.state === 'AWAITING_EXPORT' &&
-        item.exportAssessment === 'NO_MATCH_IN_COMPLETE_SCAN' && !item.potentialDuplicate && !results.has(sku)) {
+        item.exportAssessment === 'NO_MATCH_IN_COMPLETE_SCAN' && !item.potentialDuplicate &&
+        !results.get(sku)?.some(result => result.variation === variation)) {
       if (!options.readStaged) throw new WorkerError('ARTWORK_STAGED_SOURCE_UNAVAILABLE', 'Automatic production requires access to the staged original.');
-      results.set(sku, await generateProductionArtwork({ config: automatic, original, attribution: attribution!, candidates: all, pins,
-        names, destinationFiles, readStaged: options.readStaged, stage: stage! }));
+      const result = await generateProductionArtwork({ config: automatic, original, attribution: attribution!, candidates: all, pins,
+        variation, names, destinationFiles, readStaged: options.readStaged, stage: stage! });
+      results.set(sku, [...(results.get(sku) ?? []), result]);
     }
     const generated = !prepared && sku ? results.get(sku)?.find(result => result.variation === variation) : undefined;
     if (generated) {

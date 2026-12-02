@@ -133,6 +133,8 @@ node.exe .\dist\src\cli.js shopify-post-hextom "$bindingId" --read-only
 
 This mode opens the existing registry read-only and skips local alert recording. The approval supplies the original base Product SKU. The worker compares two full Shopify reads and then checks the approved variant GIDs and exact Color and Size pairs, using the same identity check as production discovery. Only a stable approved set with every exact once-transformed SKU and the exact lowercase `adjust` tag absent returns `VERIFIED_COMPLETE`. A count of zero from `shopify-adjust` never substitutes for auditing already-bound products by GID.
 
+**Step 308 live evidence.** The operator reported `VERIFIED_COMPLETE` for Bold Arrow Emblem Adult Tank Top, Master Input row 9, Product SKU `8419620257-S105`, Shopify Product GID `gid://shopify/Product/10467506880803`, and binding `3e66387c-df11-4d88-ba05-cd498def29cb`. All 14 approved variants matched their exact transformed SKUs. The exact `adjust` tag was absent, missing/unexpected/duplicate SKU counts were zero, and the report had no exceptions or alerts. This records one verified product at the time of the audit. Other products and partial outcomes require their own evidence.
+
 | Observation | Handling |
 | --- | --- |
 | Exact final SKUs mixed with exact base SKUs while `adjust` remains | Verify readiness independently, then repeat the audit after the expected processing window. |
