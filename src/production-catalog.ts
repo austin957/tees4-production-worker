@@ -1,12 +1,13 @@
 import { isDeepStrictEqual } from 'node:util';
-import { withoutBatchStages } from './batch-stages.js';
+import { batchStages, withoutBatchStages } from './batch-stages.js';
 import type { RunBatchStage } from './batch-stages.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
 import { adjustTag, readStableShopifyProduct } from './shopify-readonly.js';
-import type { CatalogProduct, ProductRead, ShopifyReadonlyClient } from './shopify-readonly.js';
+import type { CatalogProduct, ProductRead, ShopifyReadContext, ShopifyReadonlyClient, ShopifyReadMetrics } from './shopify-readonly.js';
 
 const detailConcurrency = 3;
+const detailProgressIntervalMs = 15_000;
 const driftSampleLimit = 10;
 const maxReconciliationRounds = 2;
 const maxReconciliationProducts = 50;
@@ -63,41 +64,36 @@ function catalogDrift(initial: Map<string, string>, final: CatalogProduct[]) {
   return { changedIds, drift: { appeared, disappeared, updatedAtChanged } };
 }
 
+export type CatalogReader = Pick<ShopifyReadonlyClient, 'verifyShop' | 'catalog' | 'product'> &
+  Partial<Pick<ShopifyReadonlyClient, 'catalogDetails'>>;
+
 export async function observeCatalog(
-  shopify: Pick<ShopifyReadonlyClient, 'verifyShop' | 'catalog' | 'product'>,
+  shopify: CatalogReader,
   shopId: string, knownIds: string[], approvedIds: Set<string>, coverage: CatalogCoverage, clock: () => number,
   stage: RunBatchStage = withoutBatchStages,
 ) {
-  if ((await stage('SHOPIFY_CATALOG_IDENTITY', () => shopify.verifyShop())).id !== shopId) {
+  const detailStage = stage === withoutBatchStages ? batchStages(() => {}) : stage;
+  if ((await stage('SHOPIFY_CATALOG_IDENTITY', signal => shopify.verifyShop({ signal }))).id !== shopId) {
     throw new WorkerError('SHOPIFY_SHOP_MISMATCH', 'The discovery connection returned a different Shopify shop.');
   }
-  const initial = await stage('SHOPIFY_INITIAL_INDEX', () => shopify.catalog((pages, count) => {
+  const initial = await stage('SHOPIFY_INITIAL_INDEX', signal => shopify.catalog((pages, count) => {
     coverage.initialPages = pages;
     coverage.catalogProducts = count;
-  }));
+  }, { signal }));
   let indexed = initial;
   let byId = new Map(indexed.map(product => [product.id, product.updatedAt]));
   const known = new Set(knownIds);
+  coverage.knownProductsOutsideCatalog = [...known].filter(id => !byId.has(id)).length;
   const observations = new Map<string, ReadProduct>();
-  const inspect = async (productId: string, initialRead: boolean) => {
+  const saveObservation = (productId: string, initialRead: boolean, snapshot: ProductRead | null, lastError: string | null) => {
     const listed = byId.has(productId);
-    if (initialRead && !listed) coverage.knownProductsOutsideCatalog += 1;
-    let snapshot: ProductRead | null = null;
-    let lastError: string | null = null;
-    try {
-      snapshot = approvedIds.has(productId)
-        ? await readStableShopifyProduct(shopify, productId)
-        : await shopify.product(productId);
-      if (!snapshot) lastError = 'SHOPIFY_PRODUCT_CHANGED';
-      else if (snapshot.id !== productId) lastError = 'SHOPIFY_PRODUCT_MISMATCH';
+    if (snapshot) {
+      if (snapshot.id !== productId) lastError = 'SHOPIFY_PRODUCT_MISMATCH';
       else if (!listed || snapshot.updatedAt !== byId.get(productId)) lastError = 'SHOPIFY_CATALOG_CHANGED';
       else {
         const ids = snapshot.variants.map(variant => variant.id);
         if (!ids.length || ids.includes(null) || new Set(ids).size !== ids.length) lastError = 'SHOPIFY_VARIANT_INVENTORY_INVALID';
       }
-    } catch (error) {
-      if (!(error instanceof WorkerError) || !['SHOPIFY_PRODUCT_NOT_FOUND', 'SHOPIFY_PRODUCT_CHANGED'].includes(error.code)) throw error;
-      lastError = error.code;
     }
     if (lastError) {
       snapshot = null;
@@ -107,34 +103,85 @@ export async function observeCatalog(
     observations.set(productId, { productId, snapshot, lastError, observedAt: clock(), digest: snapshot && mockupifyDigest(snapshot),
       title: snapshot?.title ?? null, hasExactAdjustTag: snapshot ? snapshot.tags.includes(adjustTag) : null });
   };
-  const inspectDetails = async (productIds: string[], initialRead: boolean, signal: AbortSignal) => {
-    let nextProduct = 0;
-    let stopped = false;
-    const readDetails = async () => {
-      try {
-        while (!stopped && !signal.aborted && nextProduct < productIds.length) {
-          await inspect(productIds[nextProduct++]!, initialRead);
-        }
-      } catch (error) {
-        stopped = true;
-        throw error;
-      }
+  const inspect = async (productId: string, initialRead: boolean, context: ShopifyReadContext) => {
+    let snapshot: ProductRead | null = null;
+    let lastError: string | null = null;
+    try {
+      snapshot = approvedIds.has(productId)
+        ? await readStableShopifyProduct(shopify, productId, context)
+        : await shopify.product(productId, context);
+      if (!snapshot) lastError = 'SHOPIFY_PRODUCT_CHANGED';
+    } catch (error) {
+      if (!(error instanceof WorkerError) || !['SHOPIFY_PRODUCT_NOT_FOUND', 'SHOPIFY_PRODUCT_CHANGED'].includes(error.code)) throw error;
+      lastError = error.code;
+    }
+    context.signal?.throwIfAborted();
+    saveObservation(productId, initialRead, snapshot, lastError);
+    return observations.get(productId)?.snapshot?.variants.length ?? 0;
+  };
+  const inspectDetails = async (productIds: string[], initialRead: boolean, signal: AbortSignal,
+    report: (counts: Record<string, number>) => void) => {
+    let completedReads = 0;
+    let verifiedVariants = 0;
+    const metrics: ShopifyReadMetrics = { requests: 0, retries: 0, throttles: 0, waitMs: 0 };
+    const context = { signal, metrics };
+    const progress = () => report({ products: productIds.length, completedReads, verifiedVariants, ...metrics });
+    const completeRead = (variants: number) => {
+      completedReads += 1;
+      verifiedVariants += variants;
+      if (completedReads % 250 === 0) progress();
     };
-    // Drain in-flight reads before returning a failure or starting the verification index.
-    const readers = await Promise.allSettled(Array.from({ length: detailConcurrency }, readDetails));
-    for (const result of readers) {
-      if (result.status === 'rejected') throw result.reason;
+    progress();
+    const ticker = setInterval(progress, detailProgressIntervalMs).unref();
+    const stopProgress = () => clearInterval(ticker);
+    signal.addEventListener('abort', stopProgress, { once: true });
+    try {
+      let individualIds = productIds;
+      if (shopify.catalogDetails) {
+        // Preserve independent stable reads for approved bindings and direct lookups for IDs outside the index.
+        const needsIndividualRead = (id: string) => approvedIds.has(id) || !byId.has(id);
+        individualIds = productIds.filter(needsIndividualRead);
+        for await (const { id, snapshot, issue } of shopify.catalogDetails(productIds.filter(id => !needsIndividualRead(id)), context)) {
+          signal.throwIfAborted();
+          saveObservation(id, initialRead, snapshot, issue ?? (snapshot ? null : 'SHOPIFY_PRODUCT_CHANGED'));
+          completeRead(observations.get(id)?.snapshot?.variants.length ?? 0);
+        }
+      }
+      let nextProduct = 0;
+      let stopped = false;
+      const readDetails = async () => {
+        try {
+          while (!stopped && !signal.aborted && nextProduct < individualIds.length) {
+            completeRead(await inspect(individualIds[nextProduct++]!, initialRead, context));
+          }
+        } catch (error) {
+          stopped = true;
+          throw error;
+        }
+      };
+      // Drain in-flight reads before starting the verification index.
+      const readers = await Promise.allSettled(Array.from({ length: detailConcurrency }, readDetails));
+      for (const result of readers) {
+        if (result.status === 'rejected') throw result.reason;
+      }
+      signal.throwIfAborted();
+      if (completedReads !== productIds.length) throw new WorkerError('SHOPIFY_CATALOG_CHANGED', 'Shopify catalog detail reads were incomplete.');
+    } finally {
+      signal.removeEventListener('abort', stopProgress);
+      stopProgress();
+      progress();
     }
   };
-  const verifyIndex = () => {
+  const verifyIndex = (signal: AbortSignal) => {
     coverage.verificationPages = 0;
     coverage.verificationProducts = 0;
     return shopify.catalog((pages, count) => {
       coverage.verificationPages = pages;
       coverage.verificationProducts = count;
-    });
+    }, { signal });
   };
-  await stage('SHOPIFY_PRODUCT_DETAILS', signal => inspectDetails([...new Set([...byId.keys(), ...known])], true, signal));
+  await detailStage('SHOPIFY_PRODUCT_DETAILS', (signal, progress) =>
+    inspectDetails([...new Set([...byId.keys(), ...known])], true, signal, progress));
   let verified = await stage('SHOPIFY_VERIFICATION_INDEX', verifyIndex);
   while (!isDeepStrictEqual(indexed, verified)) {
     const { changedIds, drift } = catalogDrift(byId, verified);
@@ -155,7 +202,7 @@ export async function observeCatalog(
     progress.attemptedProducts += changedIds.length;
     indexed = verified;
     byId = new Map(indexed.map(product => [product.id, product.updatedAt]));
-    await stage('SHOPIFY_RECONCILIATION_DETAILS', signal => inspectDetails(changedIds, false, signal));
+    await detailStage('SHOPIFY_RECONCILIATION_DETAILS', (signal, report) => inspectDetails(changedIds, false, signal, report));
     verified = await stage('SHOPIFY_VERIFICATION_INDEX', verifyIndex);
   }
 

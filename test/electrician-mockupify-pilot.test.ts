@@ -13,6 +13,7 @@ import { mockupifyDigest, unclaimedMockupifyJournal } from '../src/mockupify-wri
 import { emptyCoverage, observeCatalog } from '../src/production-catalog.js';
 import { previewMockupifyOperation } from '../src/mockupify-writer.js';
 import { masterInput } from '../src/sheets.js';
+import { ShopifyReadonlyClient } from '../src/shopify-readonly.js';
 import { Store } from '../src/store.js';
 import { FakeMockupify, input, png, review } from './mockupify-writer-fixture.js';
 
@@ -184,11 +185,33 @@ test('a hung Shopify product read is attributed to the catalog details stage and
   const stage = batchStages(event => { events.push(event); }, name => name === 'SHOPIFY_PRODUCT_DETAILS' ? 15 : 2000);
   const shopId = 'gid://shopify/Shop/7';
   const coverage = emptyCoverage();
-  await assert.rejects(observeCatalog({
-    async verifyShop() { return { id: shopId, domain: 'fixture.myshopify.com', scopes: ['read_products'], apiVersion: '2026-10' }; },
-    async catalog() { return [{ id: 'gid://shopify/Product/1', updatedAt: '2026-01-02T00:00:00Z' }]; },
-    product: () => new Promise(() => {}),
-  }, shopId, [], new Set(), coverage, Date.now, stage), { code: 'MOCKUPIFY_BATCH_SHOPIFY_PRODUCT_DETAILS_TIMEOUT' });
+  const domain = 'fixture.myshopify.com';
+  const config = { shopId, domain, version: '2026-10', clientId: 'fixture-id', clientSecret: 'fixture-secret' };
+  const id = 'gid://shopify/Product/1';
+  const headers = { 'X-Shopify-API-Version': config.version };
+  let indexReads = 0;
+  let detailSignal: AbortSignal | undefined;
+  const shopify = new ShopifyReadonlyClient(config, async (url, init) => {
+    if (String(url).endsWith('/access_token')) return Response.json({ access_token: 'fixture', expires_in: 86_400 });
+    const { query } = JSON.parse(String(init?.body));
+    if (query.includes('Tees4ReadIdentity')) return Response.json({ data: {
+      shop: { id: shopId, myshopifyDomain: domain }, currentAppInstallation: { accessScopes: [{ handle: 'read_products' }] },
+    } }, { headers });
+    if (query.includes('Tees4ReadProductDetailsBatch')) {
+      detailSignal = init?.signal ?? undefined;
+      return new Response(new ReadableStream({}), { headers });
+    }
+    indexReads += 1;
+    return Response.json({ data: { products: {
+      nodes: [{ id, updatedAt: '2026-01-02T00:00:00Z' }], pageInfo: { hasNextPage: false },
+    } } }, { headers });
+  });
+  await assert.rejects(observeCatalog(shopify, shopId, [], new Set(), coverage, Date.now, stage),
+    { code: 'MOCKUPIFY_BATCH_SHOPIFY_PRODUCT_DETAILS_TIMEOUT' });
+  assert.equal(detailSignal?.aborted, true);
+  assert.equal(indexReads, 1);
+  assert.deepEqual(events.find(event => event.stage === 'SHOPIFY_PRODUCT_DETAILS' && event.state === 'progress')?.counts,
+    { products: 1, completedReads: 0, verifiedVariants: 0, requests: 0, retries: 0, throttles: 0, waitMs: 0 });
   assert.equal(coverage.complete, false);
   assert.ok(events.some(event => event.stage === 'SHOPIFY_INITIAL_INDEX' && event.state === 'completed'));
   assert.equal(events.at(-1)?.code, 'MOCKUPIFY_BATCH_SHOPIFY_PRODUCT_DETAILS_TIMEOUT');

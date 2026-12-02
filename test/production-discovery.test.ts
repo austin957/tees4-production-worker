@@ -425,13 +425,17 @@ test('Shopify throttle exhaustion preserves the completed queue and recovery rep
       const nodes = firstPage ? [first] : [second];
       data = { products: { nodes, pageInfo: { hasNextPage: firstPage, endCursor: 'second' } } };
     } else {
-      if (throttled && body.variables.id === productId) {
+      assert.match(body.query, /Tees4ReadProductDetailsBatch/);
+      const ids: string[] = body.variables.ids;
+      if (throttled && ids.includes(productId)) {
         denied += 1;
         return Response.json({ errors: [{ extensions: { code: 'THROTTLED' } }] }, { headers: graphqlHeaders });
       }
-      const current = lists.find(value => value.id === body.variables.id)!;
-      data = { product: { ...current, options: current.options.map(option => ({ ...option, optionValues: option.values.map(name => ({ name })) })),
-        variants: { nodes: current.variants, pageInfo: { hasNextPage: false } } } };
+      data = { nodes: ids.map(id => {
+        const current = lists.find(value => value.id === id)!;
+        return { ...current, options: current.options.map(option => ({ ...option, optionValues: option.values.map(name => ({ name })) })),
+          variants: { nodes: current.variants, pageInfo: { hasNextPage: false } } };
+      }) };
     }
     return Response.json({ data }, { headers: graphqlHeaders });
   };
@@ -739,10 +743,10 @@ test('a repeated cursor in the final reconciliation pass cannot replace a comple
       passes += 1;
       return page(passes === 1 ? [] : [added], passes > 2);
     }
-    assert.equal(body.variables.id, added.id);
-    return Response.json({ data: { product: { ...added, options: [], variants: {
+    assert.deepEqual(body.variables.ids, [added.id]);
+    return Response.json({ data: { nodes: [{ ...added, options: [], variants: {
       nodes: added.variants, pageInfo: { hasNextPage: false },
-    } } } }, { headers });
+    } }] } }, { headers });
   };
   const shopify = new ShopifyReadonlyClient({ shopId, domain: 'fixture.myshopify.com', version: '2026-10',
     clientId: 'fixture', clientSecret: 'fixture' }, fetcher);
@@ -1085,4 +1089,32 @@ test('validates 130 exact garment mappings against 191 assignments while preserv
   assert.equal(shiftedPlan.results?.[0]?.artwork.variation, 'Adult');
   assert.equal(shiftedPlan.results?.[0]?.status, 'MANUAL_REVIEW');
   assert.ok(shiftedPlan.results?.[0]?.blockers.includes('BINDING_SOURCE_CONFLICT'));
+});
+
+test('an indexed product missing from a detail batch keeps catalog coverage incomplete', async () => {
+  const present = product([base], [], productId);
+  const index = [present, product([base], [], duplicateId)].map(({ id, updatedAt }) => ({ id, updatedAt }));
+  const domain = 'fixture.myshopify.com';
+  const version = '2026-10';
+  const headers = { 'X-Shopify-API-Version': version };
+  let indexReads = 0;
+  const shopify = new ShopifyReadonlyClient({ shopId, domain, version, clientId: 'fixture', clientSecret: 'fixture' },
+    async (url, init) => {
+      if (String(url).endsWith('/access_token')) return Response.json({ access_token: 'fixture', expires_in: 86_400 });
+      const { query } = JSON.parse(String(init?.body));
+      if (query.includes('Tees4ReadIdentity')) return Response.json({ data: {
+        shop: { id: shopId, myshopifyDomain: domain }, currentAppInstallation: { accessScopes: [{ handle: 'read_products' }] },
+      } }, { headers });
+      if (query.includes('Tees4ReadProductDetailsBatch')) return Response.json({ data: { nodes: [
+        { ...present, options: [], variants: { nodes: present.variants, pageInfo: { hasNextPage: false } } }, null,
+      ] } }, { headers });
+      indexReads += 1;
+      return Response.json({ data: { products: { nodes: index, pageInfo: { hasNextPage: false } } } }, { headers });
+    });
+  const coverage = emptyCoverage();
+  await observeCatalog(shopify, shopId, [], new Set(), coverage, Date.now);
+  assert.equal(indexReads, 2);
+  assert.equal(coverage.inspectedProducts, 1);
+  assert.equal(coverage.complete, false);
+  assert.equal(coverage.issue, 'SHOPIFY_PRODUCT_NOT_FOUND');
 });

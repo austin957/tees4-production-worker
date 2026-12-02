@@ -20,11 +20,12 @@ export function isBatchStageTimeout(code: string | undefined) {
   return /^MOCKUPIFY_BATCH_[A-Z_]+_TIMEOUT$/u.test(code ?? '');
 }
 
-export type RunBatchStage = <T>(stage: string, work: (signal: AbortSignal) => T | Promise<T>) => Promise<T>;
-export const withoutBatchStages: RunBatchStage = async (_stage, work) => work(new AbortController().signal);
+type StageProgress = (counts: Record<string, number>) => void;
+export type RunBatchStage = <T>(stage: string, work: (signal: AbortSignal, progress: StageProgress) => T | Promise<T>) => Promise<T>;
+export const withoutBatchStages: RunBatchStage = async (_stage, work) => work(new AbortController().signal, () => {});
 
 export type BatchStageEvent = { event: 'electrician_batch_stage'; stage: string; state: string; at: number;
-  elapsedMs: number; timeoutMs: number; code?: string };
+  elapsedMs: number; timeoutMs: number; code?: string; counts?: Record<string, number> };
 
 export function batchStages(report: (event: BatchStageEvent) => void = event => { writeSync(2, `${JSON.stringify(event)}\n`); },
   deadline = (stage: string) => deadlines[stage] ?? 90_000): RunBatchStage {
@@ -34,8 +35,8 @@ export function batchStages(report: (event: BatchStageEvent) => void = event => 
     if (timedOut) throw timedOut;
     const timeoutMs = deadline(stage);
     const started = performance.now();
-    const log = (state: string, code?: string) => report({ event: 'electrician_batch_stage', stage, state,
-      at: Date.now(), elapsedMs: Math.round(performance.now() - started), timeoutMs, ...(code ? { code } : {}) });
+    const log = (state: string, code?: string, counts?: Record<string, number>) => report({ event: 'electrician_batch_stage', stage, state,
+      at: Date.now(), elapsedMs: Math.round(performance.now() - started), timeoutMs, ...(code ? { code } : {}), ...(counts ? { counts } : {}) });
     log('started');
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -47,7 +48,9 @@ export function batchStages(report: (event: BatchStageEvent) => void = event => 
             controller.abort(timedOut);
           }, timeoutMs);
         }),
-        Promise.resolve().then(() => work(controller.signal)),
+        Promise.resolve().then(() => work(controller.signal, counts => {
+          if (!controller.signal.aborted) log('progress', undefined, counts);
+        })),
       ]);
       if (timedOut) throw timedOut;
       log('completed');

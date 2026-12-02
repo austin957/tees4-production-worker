@@ -738,3 +738,92 @@ test('publication queries require read_publications even with a cached standard 
   await assert.rejects(client.productForExport(id), { code: 'SHOPIFY_PERMISSION' });
   assert.equal(calls.length, 3);
 });
+
+test('batches a large catalog, retaining every SKU and continuing large product variant inventories', async () => {
+  const ids = Array.from({ length: 4147 }, (_, n) => `gid://shopify/Product/${n + 1}`);
+  const lastId = ids.at(-1)!;
+  const large = Array.from({ length: 501 }, (_, index) => variant(index + 1, index === 500 ? ' 000007 ' : null));
+  const calls: { ids?: string[]; id?: string; first: number; after?: string }[] = [];
+  const fetcher: typeof fetch = async (url, init) => {
+    if (String(url).endsWith('/access_token')) return response(grant);
+    const { query, variables } = JSON.parse(String(init?.body));
+    if (query.includes('Tees4ReadIdentity')) return response({ data: identity });
+    assert.doesNotMatch(query, /mutation/);
+    calls.push(variables);
+    if (query.includes('Tees4ReadProductDetailsBatch')) {
+      assert.ok(variables.ids.length > 0 && variables.ids.length <= 24);
+      return response({ data: { nodes: variables.ids.map((id: string) => id === lastId
+        ? { ...product(large.slice(0, 250), 'next-250'), id } : { ...product([variant(1)]), id }) } });
+    }
+    assert.equal(variables.id, lastId);
+    const second = variables.after === 'next-250';
+    assert.equal(variables.first, 250);
+    if (!second) assert.equal(variables.after, 'next-500');
+    return response({ data: { product: { ...product(second ? large.slice(250, 500) : large.slice(500),
+      second ? 'next-500' : null), id: lastId } } });
+  };
+  const client = new ShopifyReadonlyClient(config, fetcher);
+  let variantsRead = 0;
+  let index = 0;
+  for await (const { id, snapshot } of client.catalogDetails(ids, {})) {
+    assert.equal(id, ids[index++]);
+    assert.ok(snapshot);
+    variantsRead += snapshot.variants.length;
+    if (id === lastId) assert.deepEqual(snapshot.variants, large);
+  }
+  assert.equal(index, 4147);
+  assert.equal(variantsRead, 4647);
+  assert.equal(calls.length, 175);
+  assert.deepEqual(calls.flatMap(call => call.ids ?? []), ids);
+  assert.deepEqual(calls.slice(-2).map(call => call.after), ['next-250', 'next-500']);
+});
+
+test('retries the same detail batch after throttling and an interrupted body', async () => {
+  const interrupted = new Response(new ReadableStream({ start(stream) { stream.error(new Error('fixture interruption')); } }));
+  const waits: number[] = [];
+  const { client, calls } = mocked([response(grant), response({ data: identity }),
+    response({}, 429, { 'Retry-After': '1' }), interrupted, response({ data: { nodes: [product([variant(1)])] } })], waits);
+  const metrics = { requests: 0, retries: 0, throttles: 0, waitMs: 0 };
+  const iterator = client.catalogDetails([id], { metrics });
+  assert.equal((await iterator.next()).value?.snapshot?.variants.length, 1);
+  assert.deepEqual(waits, [1000, 500]);
+  assert.deepEqual(metrics, { requests: 5, retries: 2, throttles: 1, waitMs: 1500 });
+  const payloads = await Promise.all(calls.slice(2).map(call => call.json()));
+  assert.deepEqual(payloads, [payloads[0], payloads[0], payloads[0]]);
+});
+
+test('rejects shortened or misordered batches and a changed product on a continuation page', async () => {
+  const other = 'gid://shopify/Product/3';
+  for (const [nodes, code] of [
+    [[product([variant(1)])], 'SHOPIFY_RESPONSE'],
+    [[{ ...product([variant(1)]), id: other }, product([variant(1)])], 'SHOPIFY_PRODUCT_MISMATCH'],
+  ] as const) {
+    const { client } = mocked([response(grant), response({ data: identity }), response({ data: { nodes } })]);
+    await assert.rejects(client.catalogDetails([id, other], {}).next(), { code });
+  }
+  const { client } = mocked([response(grant), response({ data: identity }),
+    response({ data: { nodes: [product([variant(1)], 'next')] } }),
+    response({ data: { product: { ...product([variant(2)]), updatedAt: '2026-11-24T13:00:00Z' } } })]);
+  assert.deepEqual((await client.catalogDetails([id], {}).next()).value,
+    { id, snapshot: null, issue: 'SHOPIFY_PRODUCT_CHANGED' });
+});
+
+test('bounds the body deadline on each request and fails after the read retry budget', async t => {
+  t.mock.method(AbortSignal, 'timeout', (ms: number) => {
+    assert.equal(ms, 15_000);
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 10);
+    return controller.signal;
+  });
+  const stalled: AbortSignal[] = [];
+  const client = new ShopifyReadonlyClient(config, async (url, init) => {
+    if (String(url).endsWith('/access_token')) return response(grant);
+    const { query } = JSON.parse(String(init?.body));
+    if (query.includes('Tees4ReadIdentity')) return response({ data: identity });
+    stalled.push(init!.signal!);
+    return new Response(new ReadableStream({}));
+  }, async () => {});
+  await assert.rejects(client.catalogDetails([id], {}).next(), { code: 'SHOPIFY_REQUEST_TIMEOUT' });
+  assert.equal(stalled.length, 4);
+  assert.ok(stalled.every(signal => signal.aborted));
+});
