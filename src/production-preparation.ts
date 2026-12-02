@@ -11,7 +11,7 @@ import type { mockupifyReadOnly } from './mockupify-readonly.js';
 import { mockupifyDigest, unclaimedMockupifyJournal } from './mockupify-writer-model.js';
 import type { SupervisedMockupifyPlan, SupervisedSourceRow } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
-import { emptyCoverage, observeCatalog } from './production-catalog.js';
+import { emptyCoverage, scanCatalog } from './production-catalog.js';
 import { pendingProductionItems } from './production-discovery.js';
 import type { ProductionItem } from './production-discovery.js';
 import { indexProductionSources } from './production-matching.js';
@@ -249,14 +249,15 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
   const { png, review } = await stage('ARTWORK_INITIAL', verifyArtwork);
 
   const coverage = emptyCoverage();
-  const products = await observeCatalog(evidence.shopify, evidence.shopId, [], new Set(), coverage, clock, stage);
-  if (!coverage.complete) return blocked('PREPARATION_SCAN_INCOMPLETE', 'The fresh Shopify catalog check did not cover all visible products.');
   const matcherRow = { ...row, rawColors: parsed.colors.map(color => color.name).join(', ') };
   const sourceRows = input.expectedShopifyTitle?.value && input.expectedShopifyTitle.value !== row.title
     ? [matcherRow, { ...matcherRow, title: input.expectedShopifyTitle.value }] : [matcherRow];
   const match = indexProductionSources(new Map([[productSku, { rows: sourceRows }]]), new Set([productSku]));
   // An existing product can be relevant even if it is already reserved in another workflow.
-  if ([...products.values()].some(product => product.snapshot && match(product.snapshot, false).has(productSku))) {
+  const products = await scanCatalog(evidence.shopify, evidence.shopId, [], new Set(), coverage, clock,
+    product => match(product, false).has(productSku), stage);
+  if (!coverage.complete) return blocked('PREPARATION_SCAN_INCOMPLETE', 'The fresh Shopify catalog check did not cover all visible products.');
+  if ([...products.values()].some(product => product.snapshot === true)) {
     return blocked('PREPARATION_SHOPIFY_DUPLICATE', 'The fresh Shopify catalog contains a possible match. Resolve it through independent evidence.');
   }
   const shop = await stage('SHOPIFY_FINAL_IDENTITY', () => evidence.shopify.verifyShop());

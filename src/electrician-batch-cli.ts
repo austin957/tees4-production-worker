@@ -8,6 +8,7 @@ import { readApproval } from './mockupify-writer-cli.js';
 import { mockupifyDigest, unclaimedMockupifyJournal } from './mockupify-writer-model.js';
 import type { SupervisedMockupifyPlan } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
+import { reportWorkerStage } from './process-diagnostics.js';
 import { runProductionCommand } from './production-cli.js';
 import { masterInput } from './sheets.js';
 import { ShopifyReadonlyClient, shopifyReadConfig } from './shopify-readonly.js';
@@ -29,7 +30,7 @@ export function assertFreshElectricianPhaseC(accepted: Record<string, unknown>, 
 
 export async function runElectricianBatch(args: string[], values: Record<string, unknown>, env = process.env, clock = Date.now) {
   const execute = values.execute === true;
-  const stage = execute ? batchStages() : withoutBatchStages;
+  const stage = execute ? batchStages(reportWorkerStage) : withoutBatchStages;
   if (args.length !== 3 || (execute ? !values.approval || !values.manifest : ['approval', 'manifest', 'config'].some(key => values[key] !== undefined))) {
     throw new WorkerError('CLI_USAGE', 'Supply the accepted Phase C packet, exact PNG and batch evidence. Execution also requires an approval and preparation manifest.');
   }

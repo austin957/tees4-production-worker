@@ -1,6 +1,6 @@
 import { parseArgs } from 'node:util';
 import { writeSync } from 'node:fs';
-import { isBatchStageTimeout } from './batch-stages.js';
+import { batchStages, isBatchStageTimeout } from './batch-stages.js';
 import type { ParseArgsConfig } from 'node:util';
 import { simulatedAdapters } from './adapters.js';
 import { object, onlyKeys, parseMode, readJson, settings } from './config.js';
@@ -12,9 +12,12 @@ import { electricianMockupifyPilotPreview } from './electrician-mockupify-pilot.
 import { runElectricianBatch } from './electrician-batch-cli.js';
 import { planMockupifyExport, simulatedMockupifyExports } from './mockupify.js';
 import { asWorkerError, WorkerError } from './model.js';
+import { emptyCoverage, scanCatalog } from './production-catalog.js';
+import { observeWorkerProcess, reportWorkerStage } from './process-diagnostics.js';
 import { productionCommands, runProductionCommand } from './production-cli.js';
 import { bindingCommands, runBindingCommand } from './product-binding-cli.js';
 import { readProductionArtwork, simulatedSheets } from './sheets.js';
+import { ShopifyReadonlyClient, shopifyReadConfig } from './shopify-readonly.js';
 import { runShopifyCommand, shopifyCommands } from './shopify-cli.js';
 import { Store } from './store.js';
 import { report, Worker } from './worker.js';
@@ -38,6 +41,7 @@ const help = `Tees-4 Production Worker
   production-discover [--header-row <number>] [--garment-header <name>] [--summary]
   production-status [--summary]
   production-coverage
+  shopify-catalog-check
   production-candidates [--assessment <state>] [--sku <product-sku>] [--duplicates] [--limit <count>]
   production-next
   production-queue-plan [--details] [--sku <product-sku>] [--artwork-sku <artwork-sku>] [--status <status>]
@@ -152,6 +156,7 @@ async function main(): Promise<void> {
     ...mockupifyWriterCommands,
     ...bindingCommands,
     ...productionCommands,
+    'shopify-catalog-check': {},
     'mockupify-writer-electrician-preview': { 'inspect-live': { type: 'boolean' } },
     'mockupify-writer-electrician-batch': { execute: { type: 'boolean' }, approval: { type: 'string' },
       manifest: { type: 'string' }, config: { type: 'string' } },
@@ -178,6 +183,16 @@ async function main(): Promise<void> {
     throw new WorkerError('CLI_USAGE', error instanceof Error ? error.message : 'Invalid command options.');
   }
   const { positionals, values } = parsed;
+  if (command === 'shopify-catalog-check') {
+    positional(positionals, 0);
+    const config = shopifyReadConfig(process.env);
+    const coverage = emptyCoverage();
+    const products = await scanCatalog(new ShopifyReadonlyClient(config), config.shopId, [], new Set(), coverage,
+      Date.now, product => product.variants.length, batchStages(reportWorkerStage));
+    if (!coverage.complete) throw new WorkerError('SHOPIFY_CATALOG_INCOMPLETE', 'Shopify catalog coverage is incomplete.');
+    console.log(JSON.stringify({ coverage, variants: [...products.values()].reduce((total, product) => total + (product.snapshot ?? 0), 0) }));
+    return;
+  }
   if (command === 'mockupify-writer-electrician-batch') {
     const result = await runElectricianBatch(positionals, values);
     const output = JSON.stringify(result, null, 2);
@@ -357,6 +372,10 @@ async function main(): Promise<void> {
   } finally {
     store.close();
   }
+}
+
+if (['mockupify-writer-electrician-batch', 'shopify-catalog-check'].includes(process.argv[2] ?? '')) {
+  observeWorkerProcess();
 }
 
 main().catch(caught => {

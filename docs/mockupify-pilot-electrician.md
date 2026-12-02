@@ -106,3 +106,27 @@ Historical row 9 evidence describes Mockupify producing Shopify `ACTIVE` with ze
 Before export, verify that the resulting tags and product state will keep the electrician product out of automatic Hextom processing and publication. A temporary observation window alone cannot establish that the product will stay unpublished. If template `10679` contributes an eligible tag such as `adjust`, hold for owner review of the disposition. This pilot does not change Hextom settings or tags to avoid the rule.
 
 After any separately authorized export, verify the exact batch, design, template and colors in the export record. Use the export-returned Shopify Product GID to verify the target shop, `ACTIVE` status, zero current and staged publications across channels, and expected metadata, prices and variants. Repeat publication reads during the verified interval. Verify each unique initial SKU uses the exact Mockupify design ID, color and size; leave binding and later SKU work to separate reviews. Hold and preserve the journal on missing or conflicting evidence. Publication, Hextom processing, Shopify SKU writes and Master Input Column I completion are outside this pilot.
+
+### Verify catalog memory and process exit on Windows
+
+Use a new diagnostic directory. This check reads and verifies both Shopify indexes and every variant. It opens no queue database and requires only the existing Shopify read configuration.
+
+```powershell
+npm.cmd run build
+if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
+$audit = Join-Path $PWD ("catalog-read-only-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $audit -ErrorAction Stop | Out-Null
+$node = (Get-Command node.exe -ErrorAction Stop).Source
+$worker = (Resolve-Path -LiteralPath '.\dist\src\observed-worker.js').Path
+$process = Start-Process -FilePath $node -ArgumentList ('"{0}" shopify-catalog-check' -f $worker) `
+    -NoNewWindow -Wait -PassThru -RedirectStandardOutput (Join-Path $audit 'result.json') `
+    -RedirectStandardError (Join-Path $audit 'diagnostic.log') -ErrorAction Stop
+$workerExit = $process.ExitCode
+Set-Content -LiteralPath (Join-Path $audit 'exit-code.txt') -Value $workerExit
+if ($workerExit -ne 0) { throw "Catalog check exited with $workerExit. Inspect $audit." }
+Get-Content -Raw -LiteralPath (Join-Path $audit 'result.json')
+```
+
+A complete result reports the product and variant counts. Stage events include RSS, heap usage and limit, peak RSS, the worker PID and the last completed stage. The separate Node supervisor inherits the streams and records the child exit code or signal, including the raw hexadecimal Windows exit status. It never retries. For a separately authorized launch, the same supervisor can wrap the existing worker invocation with the same arguments and a fresh attempt directory. For abnormal shutdown, preserve the original streams, approval, and marker and reconcile the journal independently.
+
+A fatal runtime error or forced OS termination can skip the worker's exit handler. A console or process-tree termination can also stop the supervisor. An empty result and a truncated trace do not identify the cause. On the original Windows host, review the Application log around the incident for **Application Error** and **Windows Error Reporting** events, and the System log for **Resource-Exhaustion-Detector** event 2004. If process-exit auditing was already enabled, inspect Security event 4689 for the worker's PID and exit status. Compare these with any existing PowerShell transcript or wrapper log. Review the records locally because they can contain private paths or command lines.

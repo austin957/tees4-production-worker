@@ -35,7 +35,7 @@ export interface ProductObservation {
   lastError: string | null;
 }
 
-export type ReadProduct = ProductObservation & { snapshot: ProductRead | null; observedAt: number };
+export type ReadProduct<T = ProductRead> = ProductObservation & { snapshot: T | null; updatedAt: string | null; observedAt: number };
 
 export function emptyCoverage(): CatalogCoverage {
   return { complete: false, initialPages: 0, catalogProducts: 0, inspectedProducts: 0, verificationPages: 0,
@@ -67,10 +67,19 @@ function catalogDrift(initial: Map<string, string>, final: CatalogProduct[]) {
 export type CatalogReader = Pick<ShopifyReadonlyClient, 'verifyShop' | 'catalog' | 'product'> &
   Partial<Pick<ShopifyReadonlyClient, 'catalogDetails'>>;
 
-export async function observeCatalog(
+export function observeCatalog(
+  shopify: CatalogReader, shopId: string, knownIds: string[], approvedIds: Set<string>, coverage: CatalogCoverage, clock: () => number,
+  stage?: RunBatchStage,
+) {
+  return scanCatalog(shopify, shopId, knownIds, approvedIds, coverage, clock, product => product, stage);
+}
+
+// Project each verified product before reading the next batch. Keep the full snapshot digest and
+// indexed version even when the caller only needs a match flag or an aggregate count.
+export async function scanCatalog<T>(
   shopify: CatalogReader,
   shopId: string, knownIds: string[], approvedIds: Set<string>, coverage: CatalogCoverage, clock: () => number,
-  stage: RunBatchStage = withoutBatchStages,
+  project: (product: ProductRead) => T, stage: RunBatchStage = withoutBatchStages,
 ) {
   const detailStage = stage === withoutBatchStages ? batchStages(() => {}) : stage;
   if ((await stage('SHOPIFY_CATALOG_IDENTITY', signal => shopify.verifyShop({ signal }))).id !== shopId) {
@@ -84,7 +93,7 @@ export async function observeCatalog(
   let byId = new Map(indexed.map(product => [product.id, product.updatedAt]));
   const known = new Set(knownIds);
   coverage.knownProductsOutsideCatalog = [...known].filter(id => !byId.has(id)).length;
-  const observations = new Map<string, ReadProduct>();
+  const observations = new Map<string, ReadProduct<T>>();
   const saveObservation = (productId: string, initialRead: boolean, snapshot: ProductRead | null, lastError: string | null) => {
     const listed = byId.has(productId);
     if (snapshot) {
@@ -100,8 +109,11 @@ export async function observeCatalog(
     } else if (initialRead && listed) {
       coverage.inspectedProducts += 1;
     }
-    observations.set(productId, { productId, snapshot, lastError, observedAt: clock(), digest: snapshot && mockupifyDigest(snapshot),
+    const digest = snapshot && mockupifyDigest(snapshot);
+    observations.set(productId, { productId, snapshot: snapshot && project(snapshot), updatedAt: snapshot?.updatedAt ?? null,
+      lastError, observedAt: clock(), digest,
       title: snapshot?.title ?? null, hasExactAdjustTag: snapshot ? snapshot.tags.includes(adjustTag) : null });
+    return snapshot?.variants.length ?? 0;
   };
   const inspect = async (productId: string, initialRead: boolean, context: ShopifyReadContext) => {
     let snapshot: ProductRead | null = null;
@@ -116,8 +128,7 @@ export async function observeCatalog(
       lastError = error.code;
     }
     context.signal?.throwIfAborted();
-    saveObservation(productId, initialRead, snapshot, lastError);
-    return observations.get(productId)?.snapshot?.variants.length ?? 0;
+    return saveObservation(productId, initialRead, snapshot, lastError);
   };
   const inspectDetails = async (productIds: string[], initialRead: boolean, signal: AbortSignal,
     report: (counts: Record<string, number>) => void) => {
@@ -143,8 +154,7 @@ export async function observeCatalog(
         individualIds = productIds.filter(needsIndividualRead);
         for await (const { id, snapshot, issue } of shopify.catalogDetails(productIds.filter(id => !needsIndividualRead(id)), context)) {
           signal.throwIfAborted();
-          saveObservation(id, initialRead, snapshot, issue ?? (snapshot ? null : 'SHOPIFY_PRODUCT_CHANGED'));
-          completeRead(observations.get(id)?.snapshot?.variants.length ?? 0);
+          completeRead(saveObservation(id, initialRead, snapshot, issue ?? (snapshot ? null : 'SHOPIFY_PRODUCT_CHANGED')));
         }
       }
       let nextProduct = 0;
@@ -209,7 +219,7 @@ export async function observeCatalog(
   let verifiedProducts = 0;
   for (const [id, observation] of observations) {
     if (byId.has(id)) {
-      if (observation.snapshot?.updatedAt === byId.get(id)) verifiedProducts += 1;
+      if (observation.updatedAt === byId.get(id)) verifiedProducts += 1;
       else coverage.issue ??= observation.lastError ?? 'SHOPIFY_CATALOG_CHANGED';
     } else if (observation.lastError !== 'SHOPIFY_PRODUCT_NOT_FOUND') {
       coverage.issue ??= observation.lastError ?? 'SHOPIFY_CATALOG_CHANGED';
@@ -217,7 +227,7 @@ export async function observeCatalog(
   }
   if (coverage.reconciliation) coverage.reconciliation.verifiedProducts = verifiedProducts;
   coverage.knownProductsOutsideCatalog = [...known].filter(id => !byId.has(id)).length;
-  const products = new Map<string, ReadProduct>();
+  const products = new Map<string, ReadProduct<T>>();
   for (const id of new Set([...byId.keys(), ...known])) {
     products.set(id, observations.get(id)!);
   }
