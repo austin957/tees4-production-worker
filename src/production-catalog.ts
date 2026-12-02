@@ -1,4 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
+import { withoutBatchStages } from './batch-stages.js';
+import type { RunBatchStage } from './batch-stages.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
 import { adjustTag, readStableShopifyProduct } from './shopify-readonly.js';
@@ -64,14 +66,15 @@ function catalogDrift(initial: Map<string, string>, final: CatalogProduct[]) {
 export async function observeCatalog(
   shopify: Pick<ShopifyReadonlyClient, 'verifyShop' | 'catalog' | 'product'>,
   shopId: string, knownIds: string[], approvedIds: Set<string>, coverage: CatalogCoverage, clock: () => number,
+  stage: RunBatchStage = withoutBatchStages,
 ) {
-  if ((await shopify.verifyShop()).id !== shopId) {
+  if ((await stage('SHOPIFY_CATALOG_IDENTITY', () => shopify.verifyShop())).id !== shopId) {
     throw new WorkerError('SHOPIFY_SHOP_MISMATCH', 'The discovery connection returned a different Shopify shop.');
   }
-  const initial = await shopify.catalog((pages, count) => {
+  const initial = await stage('SHOPIFY_INITIAL_INDEX', () => shopify.catalog((pages, count) => {
     coverage.initialPages = pages;
     coverage.catalogProducts = count;
-  });
+  }));
   let indexed = initial;
   let byId = new Map(indexed.map(product => [product.id, product.updatedAt]));
   const known = new Set(knownIds);
@@ -104,12 +107,12 @@ export async function observeCatalog(
     observations.set(productId, { productId, snapshot, lastError, observedAt: clock(), digest: snapshot && mockupifyDigest(snapshot),
       title: snapshot?.title ?? null, hasExactAdjustTag: snapshot ? snapshot.tags.includes(adjustTag) : null });
   };
-  const inspectDetails = async (productIds: string[], initialRead: boolean) => {
+  const inspectDetails = async (productIds: string[], initialRead: boolean, signal: AbortSignal) => {
     let nextProduct = 0;
     let stopped = false;
     const readDetails = async () => {
       try {
-        while (!stopped && nextProduct < productIds.length) {
+        while (!stopped && !signal.aborted && nextProduct < productIds.length) {
           await inspect(productIds[nextProduct++]!, initialRead);
         }
       } catch (error) {
@@ -131,8 +134,8 @@ export async function observeCatalog(
       coverage.verificationProducts = count;
     });
   };
-  await inspectDetails([...new Set([...byId.keys(), ...known])], true);
-  let verified = await verifyIndex();
+  await stage('SHOPIFY_PRODUCT_DETAILS', signal => inspectDetails([...new Set([...byId.keys(), ...known])], true, signal));
+  let verified = await stage('SHOPIFY_VERIFICATION_INDEX', verifyIndex);
   while (!isDeepStrictEqual(indexed, verified)) {
     const { changedIds, drift } = catalogDrift(byId, verified);
     coverage.drift ??= drift;
@@ -152,8 +155,8 @@ export async function observeCatalog(
     progress.attemptedProducts += changedIds.length;
     indexed = verified;
     byId = new Map(indexed.map(product => [product.id, product.updatedAt]));
-    await inspectDetails(changedIds, false);
-    verified = await verifyIndex();
+    await stage('SHOPIFY_RECONCILIATION_DETAILS', signal => inspectDetails(changedIds, false, signal));
+    verified = await stage('SHOPIFY_VERIFICATION_INDEX', verifyIndex);
   }
 
   let verifiedProducts = 0;

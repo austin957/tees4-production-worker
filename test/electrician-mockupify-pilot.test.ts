@@ -4,10 +4,13 @@ import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { batchStages } from '../src/batch-stages.js';
+import type { BatchStageEvent } from '../src/batch-stages.js';
 import { assertFreshElectricianPhaseC } from '../src/electrician-batch-cli.js';
 import { electricianMockupifyPilotPreview, inspectElectricianLiveEvidence, inspectElectricianPhaseCPlan, reviewElectricianUploadMetadata } from '../src/electrician-mockupify-pilot.js';
 import { mockupifyCorrelation, readApprovedMockupifyConfig } from '../src/mockupify-preparation.js';
 import { mockupifyDigest, unclaimedMockupifyJournal } from '../src/mockupify-writer-model.js';
+import { emptyCoverage, observeCatalog } from '../src/production-catalog.js';
 import { previewMockupifyOperation } from '../src/mockupify-writer.js';
 import { masterInput } from '../src/sheets.js';
 import { Store } from '../src/store.js';
@@ -176,6 +179,23 @@ test('electrician fresh preflight compares source and artwork while allowing unr
   assert.throws(() => assertFreshElectricianPhaseC(accepted, fresh), { code: 'MOCKUPIFY_ELECTRICIAN_PREFLIGHT_CHANGED' });
 });
 
+test('a hung Shopify product read is attributed to the catalog details stage and stops further stages', async () => {
+  const events: BatchStageEvent[] = [];
+  const stage = batchStages(event => { events.push(event); }, name => name === 'SHOPIFY_PRODUCT_DETAILS' ? 15 : 2000);
+  const shopId = 'gid://shopify/Shop/7';
+  const coverage = emptyCoverage();
+  await assert.rejects(observeCatalog({
+    async verifyShop() { return { id: shopId, domain: 'fixture.myshopify.com', scopes: ['read_products'], apiVersion: '2026-10' }; },
+    async catalog() { return [{ id: 'gid://shopify/Product/1', updatedAt: '2026-01-02T00:00:00Z' }]; },
+    product: () => new Promise(() => {}),
+  }, shopId, [], new Set(), coverage, Date.now, stage), { code: 'MOCKUPIFY_BATCH_SHOPIFY_PRODUCT_DETAILS_TIMEOUT' });
+  assert.equal(coverage.complete, false);
+  assert.ok(events.some(event => event.stage === 'SHOPIFY_INITIAL_INDEX' && event.state === 'completed'));
+  assert.equal(events.at(-1)?.code, 'MOCKUPIFY_BATCH_SHOPIFY_PRODUCT_DETAILS_TIMEOUT');
+  await assert.rejects(stage('FINAL_BATCH_COLLISION', () => assert.fail('A timed-out attempt must not proceed.')),
+    { code: 'MOCKUPIFY_BATCH_SHOPIFY_PRODUCT_DETAILS_TIMEOUT' });
+});
+
 test('electrician batch-only dispatch requires fresh checks, persists a single claim and recovers without resending', async t => {
   const store = new Store(':memory:');
   t.after(() => store.close());
@@ -205,6 +225,14 @@ test('electrician batch-only dispatch requires fresh checks, persists a single c
   assert.equal(batch.requestDigest, 'd0ecf3f772f17edaa435decb703cf63577fc0967777ce8db0677517c5cf87c54');
   const approval = { operation: 'create_batch' as const, digest: batch.approvalDigest, by: 'Fixture owner', evidence: 'Fixture batch approval',
     expiresAt: api.now + 20 * 60_000 };
+  const preflightEvents: BatchStageEvent[] = [];
+  const hangingPreflight = api.writer(store, 'simulate', 30, () => new Promise(() => {}),
+    batchStages(event => preflightEvents.push(event), stage => stage === 'PHASE_C' ? 15 : 2000));
+  await assert.rejects(hangingPreflight.dispatchElectricianBatch(plan, approval), { code: 'MOCKUPIFY_BATCH_PHASE_C_TIMEOUT' });
+  assert.deepEqual(preflightEvents.map(event => event.state),
+    ['started', 'completed', 'started', 'failed']);
+  assert.throws(() => store.getMockupifyJournal(identity.correlationId), { code: 'MOCKUPIFY_JOURNAL_NOT_FOUND' });
+  assert.deepEqual(api.posts, []);
   await assert.rejects(writer.dispatchElectricianBatch({ ...plan, source: { ...plan.source, sourceRow: 12 } }, approval),
     { code: 'MOCKUPIFY_ELECTRICIAN_BATCH_SCOPE' });
   await assert.rejects(writer.dispatchElectricianBatch(plan, { ...approval, expiresAt: api.now }), { code: 'MOCKUPIFY_APPROVAL_REQUIRED' });
@@ -214,12 +242,19 @@ test('electrician batch-only dispatch requires fresh checks, persists a single c
   assert.throws(() => store.getMockupifyJournal(identity.correlationId), { code: 'MOCKUPIFY_JOURNAL_NOT_FOUND' });
   assert.deepEqual(api.posts, []);
   rejectPreflight = false;
+  const postEvents: object[] = [];
+  const hangingPost = api.writer(store, 'simulate', 30, async () => { preflightRuns++; },
+    batchStages(event => postEvents.push(event), stage => stage === 'POST' ? 25 : 2000));
   api.afterPost = async () => {
     assert.equal(store.getMockupifyJournal(identity.correlationId).claims.create_batch?.state, 'dispatching');
-    throw new Error('Fixture lost server acknowledgment');
+    await new Promise(() => {});
   };
-  const result = await writer.dispatchElectricianBatch(plan, approval);
+  const result = await hangingPost.dispatchElectricianBatch(plan, approval);
   assert.equal(result.claims.create_batch?.state, 'uncertain');
+  assert.equal(result.claims.create_batch?.outcomeCode, 'MOCKUPIFY_BATCH_POST_TIMEOUT');
+  const trace = JSON.stringify(postEvents);
+  assert.ok(trace.indexOf('JOURNAL_CLAIM') < trace.indexOf('MOCKUPIFY_BATCH_POST_TIMEOUT'));
+  assert.ok(!trace.includes('Fixture owner') && !trace.includes('Fixture batch approval'));
   assert.equal(preflightRuns, 2);
   for (const operation of ['upload_design', 'start_export'] as const) {
     assert.throws(() => previewMockupifyOperation(result, operation), { code: 'MOCKUPIFY_ELECTRICIAN_BATCH_ONLY' });

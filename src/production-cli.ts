@@ -1,5 +1,6 @@
 import { lstatSync, realpathSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
+import type { RunBatchStage } from './batch-stages.js';
 import { integer, requiredText, settings } from './config.js';
 import { readMasterInputSupervisedRows } from './google-sheets.js';
 import { asWorkerError, WorkerError } from './model.js';
@@ -254,7 +255,7 @@ async function queuePlan(snapshot: Snapshot, queue: ProductionQueue | undefined,
 }
 
 export async function runProductionCommand(command: string, positionals: string[], values: Record<string, unknown>,
-  env = process.env, clock = Date.now, electricianBatchPlan?: SupervisedMockupifyPlan) {
+  env = process.env, clock = Date.now, electricianBatchPlan?: SupervisedMockupifyPlan, batchStage?: RunBatchStage) {
   const prepare = command === 'production-prepare';
   if (positionals.length !== (prepare ? 1 : 0)) {
     throw new WorkerError('CLI_USAGE', 'Wrong number of arguments. Run worker help for usage.');
@@ -307,12 +308,22 @@ export async function runProductionCommand(command: string, positionals: string[
           const productSku = requiredText(positionals[0], 'Product SKU');
           if (!queue) throw new WorkerError('PREPARATION_SCAN_INCOMPLETE', 'Complete production discovery before preparation.');
           const config = shopifyReadConfig(env);
+          const readSource = readConfiguredSource(values);
+          const artworkDrive: typeof googleDriveArtwork = batchStage ? folders => {
+            const drive = googleDriveArtwork(folders);
+            return {
+              list: (...args) => batchStage('ARTWORK_DRIVE_LIST', () => drive.list(...args)),
+              stat: (...args) => batchStage('ARTWORK_DRIVE_STAT', () => drive.stat(...args)),
+              download: (...args) => batchStage('ARTWORK_DRIVE_DOWNLOAD', () => drive.download(...args)),
+            };
+          } : googleDriveArtwork;
           return await prepareProduction(productSku, {
             shopId: config.shopId, shopify: new ShopifyReadonlyClient(config), mockupify: () => mockupifyReadOnly(env),
-            readSource: readConfiguredSource(values), readRegistry: () => readProductionRegistry(workerPath, config.shopId, true),
+            readSource, readRegistry: () => readProductionRegistry(workerPath, config.shopId, true),
             readLossyApproval: path => runLocalLossyArtwork('production-artwork-lossy-status', { ...values, report: path },
-              env, readConfiguredSource(values), clock, googleDriveArtwork, digest => queue.readSourceObservations([digest]).get(digest)),
-            readQueue: () => queue.snapshot(), inputs, approved, attributions, electricianBatchPlan,
+              env, batchStage ? () => batchStage('ARTWORK_SHEETS', readSource) : readSource, clock, artworkDrive,
+              digest => queue.readSourceObservations([digest]).get(digest)),
+            readQueue: () => queue.snapshot(), inputs, approved, attributions, electricianBatchPlan, batchStage,
             exportMarginMinutes: settings(env).exportMarginMinutes,
           }, clock);
         }

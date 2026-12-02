@@ -1,4 +1,6 @@
 import { statSync } from 'node:fs';
+import { withoutBatchStages } from './batch-stages.js';
+import type { RunBatchStage } from './batch-stages.js';
 import { verifyArtworkAttribution } from './artwork-attribution.js';
 import type { ArtworkAttribution } from './production-artwork-config.js';
 import { artworkSnapshotDigest } from './artwork-evidence-storage.js';
@@ -179,6 +181,7 @@ type Evidence = {
   approved: ApprovedMappings;
   attributions?: readonly ArtworkAttribution[] | undefined;
   electricianBatchPlan?: SupervisedMockupifyPlan | undefined;
+  batchStage?: RunBatchStage | undefined;
   exportMarginMinutes: number | undefined;
 };
 
@@ -195,6 +198,7 @@ function verifiedSource(rows: SupervisedSourceRow[], item: ProductionItem, input
 }
 
 export async function prepareProduction(productSku: string, evidence: Evidence, clock = Date.now) {
+  const stage = evidence.batchStage ?? withoutBatchStages;
   const snapshot = evidence.readQueue();
   if (snapshot.scan?.shopId !== evidence.shopId) {
     return blocked('PREPARATION_SHOP_MISMATCH', 'The configured Shopify shop must match the production queue.');
@@ -228,7 +232,7 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
     }
     return { row, attribution: verification.attribution };
   };
-  const { row, attribution } = await verifySourceAndAttribution();
+  const { row, attribution } = await stage('SHEETS_INITIAL', verifySourceAndAttribution);
   if (!evidence.approved.config.mappings.some(mapping => mapping.garment === row.garment)) {
     return blocked('PREPARATION_GARMENT_UNMAPPED', 'Supply an approved mapping for the exact Master Input garment.');
   }
@@ -242,10 +246,10 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
       sourceDigest: item.source!.digest, attribution: input.designerAttribution });
     return { png, review };
   };
-  const { png, review } = await verifyArtwork();
+  const { png, review } = await stage('ARTWORK_INITIAL', verifyArtwork);
 
   const coverage = emptyCoverage();
-  const products = await observeCatalog(evidence.shopify, evidence.shopId, [], new Set(), coverage, clock);
+  const products = await observeCatalog(evidence.shopify, evidence.shopId, [], new Set(), coverage, clock, stage);
   if (!coverage.complete) return blocked('PREPARATION_SCAN_INCOMPLETE', 'The fresh Shopify catalog check did not cover all visible products.');
   const matcherRow = { ...row, rawColors: parsed.colors.map(color => color.name).join(', ') };
   const sourceRows = input.expectedShopifyTitle?.value && input.expectedShopifyTitle.value !== row.title
@@ -255,14 +259,14 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
   if ([...products.values()].some(product => product.snapshot && match(product.snapshot, false).has(productSku))) {
     return blocked('PREPARATION_SHOPIFY_DUPLICATE', 'The fresh Shopify catalog contains a possible match. Resolve it through independent evidence.');
   }
-  const shop = await evidence.shopify.verifyShop();
+  const shop = await stage('SHOPIFY_FINAL_IDENTITY', () => evidence.shopify.verifyShop());
   if (shop.id !== evidence.shopId) return blocked('PREPARATION_SHOP_MISMATCH', 'Shopify identity changed during preparation.');
 
   const mockupify = evidence.mockupify();
   const { batchName, designReference } = mockupifyCorrelation(masterInput.spreadsheetId, productSku);
-  const batches = await mockupify.listBatches();
-  const designs = await mockupify.listDesigns();
-  const exports = await mockupify.listExports();
+  const batches = await stage('PHASE_C_BATCHES', mockupify.listBatches);
+  const designs = await stage('PHASE_C_DESIGNS', () => mockupify.listDesigns());
+  const exports = await stage('PHASE_C_EXPORTS', mockupify.listExports);
   if ([batches, designs, exports].some(records => new Set(records.map(record => record.id)).size !== records.length)) {
     return blocked('PREPARATION_MOCKUPIFY_INCOMPLETE', 'Mockupify returned duplicate records during the operation check.');
   }
@@ -271,7 +275,7 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
       exports.some(entry => entry.batch?.name === batchName || entry.status === 'generating_images' || entry.status === 'exporting')) {
     return blocked('PREPARATION_MOCKUPIFY_RECONCILIATION_REQUIRED', 'Reconcile matching Mockupify records and any active exports before preparing.');
   }
-  const catalog = await mockupify.listProducts();
+  const catalog = await stage('PHASE_C_TEMPLATES', mockupify.listProducts);
   const report = preparePhaseCMockupifyExport(evidence.approved, parsed, png, {
     catalog, batches, batchDesigns: designs.filter(design => design.batchId === evidence.approved.config.observedBatch.id),
     bindings: registry.bindings,
@@ -290,11 +294,11 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
     }
   };
   assertDriveEvidence(evidence.readQueue());
-  const latestArtwork = await verifyArtwork();
+  const latestArtwork = await stage('ARTWORK_FINAL', verifyArtwork);
   if (review && mockupifyDigest(review) !== mockupifyDigest(latestArtwork.review ?? null)) {
     return blocked('PREPARATION_LOSSY_APPROVAL_CHANGED', 'The lossy approval changed during Phase C preparation.');
   }
-  await verifySourceAndAttribution();
+  await stage('SHEETS_FINAL', verifySourceAndAttribution);
   if (mockupifyDigest(registry) !== mockupifyDigest(evidence.readRegistry())) {
     return blocked('PREPARATION_REGISTRY_CHANGED', 'Execution evidence changed during preparation. Review the journals and run again.');
   }

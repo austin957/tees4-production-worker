@@ -1,4 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
+import { withoutBatchStages } from './batch-stages.js';
+import type { RunBatchStage } from './batch-stages.js';
 import { isIndexedArtworkPng } from './artwork-png.js';
 import { assertElectricianBatchPlan, assertElectricianPilotReviewOnly } from './electrician-mockupify-pilot.js';
 import { WorkerError } from './model.js';
@@ -231,6 +233,7 @@ export class SupervisedMockupifyWriter {
     exportMarginMinutes?: number;
     validatePlan?: (plan: SupervisedMockupifyPlan) => void;
     electricianBatchPreflight?: (plan: SupervisedMockupifyPlan) => Promise<void>;
+    batchStage?: RunBatchStage;
   }) {
     this.mode = options.mode ?? 'dry_run';
     this.clock = options.clock ?? Date.now;
@@ -398,9 +401,9 @@ export class SupervisedMockupifyWriter {
     }
   }
 
-  private async verifyCatalog(plan: SupervisedMockupifyPlan) {
+  private async verifyCatalog(plan: SupervisedMockupifyPlan, stage = withoutBatchStages) {
     const approved = readApprovedMockupifyConfig();
-    const catalog = await this.reads.listProducts();
+    const catalog = await stage('FINAL_TEMPLATES', this.reads.listProducts);
     const mapping = approved.config.mappings.find(entry => entry.garment === plan.source.garment);
     const template = catalog.filter(entry => entry.id === mapping?.templateId);
     if (!mapping || mapping.templateId !== plan.correlation.mockupifyTemplateId ||
@@ -413,17 +416,17 @@ export class SupervisedMockupifyWriter {
         !template[0]!.colors.some(color => isDeepStrictEqual(color, approvedColor)))) {
       stop('MOCKUPIFY_CATALOG_CHANGED', 'The plan must use the exact approved non-library template and its verified colors.');
     }
-    await this.verifyShop(plan);
+    await stage('FINAL_SHOP_IDENTITY', () => this.verifyShop(plan));
   }
 
-  private async confirmBatch(journal: MockupifyJournal, expectedCount: number): Promise<number> {
+  private async confirmBatch(journal: MockupifyJournal, expectedCount: number, stage = withoutBatchStages): Promise<number> {
     const { batchId, plan } = journal;
-    const batches = (await this.reads.listBatches()).filter(batch => batch.id === batchId || batch.name === plan.correlation.batchName);
+    const batches = (await stage('BATCH_READBACK', this.reads.listBatches)).filter(batch => batch.id === batchId || batch.name === plan.correlation.batchName);
     if (batchId === null || batchId === readApprovedMockupifyConfig().config.observedBatch.id || batches.length !== 1 ||
       batches[0]!.name !== plan.correlation.batchName || batches[0]!.id !== batchId || batches[0]!.designsCount !== expectedCount) {
       return stop('MOCKUPIFY_BATCH_MEMBERSHIP', 'The isolated batch ID, name or design count could not be confirmed.');
     }
-    const designs = await this.reads.listDesignEvidence(batchId);
+    const designs = await stage('BATCH_MEMBERSHIP_READBACK', () => this.reads.listDesignEvidence(batchId));
     if (designs.length !== expectedCount) {
       stop('MOCKUPIFY_BATCH_MEMBERSHIP', 'The isolated batch has unexpected members.');
     }
@@ -431,9 +434,9 @@ export class SupervisedMockupifyWriter {
     return batchId;
   }
 
-  private async confirmNewBatch(plan: SupervisedMockupifyPlan): Promise<void> {
-    if ((await this.reads.listBatches()).some(batch => batch.name === plan.correlation.batchName) ||
-      (await this.reads.listDesigns()).some(design => design.designReference === plan.correlation.designReference)) {
+  private async confirmNewBatch(plan: SupervisedMockupifyPlan, stage = withoutBatchStages): Promise<void> {
+    if ((await stage('FINAL_BATCH_COLLISION', this.reads.listBatches)).some(batch => batch.name === plan.correlation.batchName) ||
+      (await stage('FINAL_DESIGN_COLLISION', () => this.reads.listDesigns())).some(design => design.designReference === plan.correlation.designReference)) {
       stop('MOCKUPIFY_RECONCILIATION_REQUIRED', 'The correlation is already visible in Mockupify.');
     }
   }
@@ -462,6 +465,7 @@ export class SupervisedMockupifyWriter {
   private async dispatchOperation(journal: MockupifyJournal, operation: MockupifyOperation,
     approval?: MockupifyApproval, png?: Uint8Array, register = false): Promise<MockupifyJournal> {
     const { plan } = journal;
+    const stage = plan.electricianBatch ? this.options.batchStage ?? withoutBatchStages : withoutBatchStages;
     assertMockupifyOperationScope(plan, operation);
     if (plan.electricianBatch) {
       assertElectricianBatchPlan(plan, this.clock());
@@ -481,7 +485,7 @@ export class SupervisedMockupifyWriter {
         stop('MOCKUPIFY_DURABLE_STORAGE_REQUIRED', 'Production requires verified durable journal and binding storage with tested restoration.');
       }
     };
-    checkDurability();
+    await stage('DURABILITY_INITIAL', checkDurability);
     if (plan.mode !== this.mode) stop('MOCKUPIFY_MODE_MISMATCH', 'The journal and dispatch mode must match.');
     assertReview(plan.source, plan.review, operation !== 'start_export');
     this.options.validatePlan?.(plan);
@@ -495,16 +499,16 @@ export class SupervisedMockupifyWriter {
       }
     };
     checkWindow();
-    if (plan.electricianBatch) await this.options.electricianBatchPreflight!(plan);
+    if (plan.electricianBatch) await stage('PHASE_C', () => this.options.electricianBatchPreflight!(plan));
     const bytes = png && Buffer.from(png);
     if (operation === 'upload_design') {
       assertWriterArtwork(bytes ?? Buffer.alloc(0), plan.correlation.preparedArtworkSha256, plan.source);
     }
-    await this.verifyPlanSource(plan);
-    await this.verifyCatalog(plan);
+    await stage('WRITER_SOURCE_INITIAL', () => this.verifyPlanSource(plan));
+    await this.verifyCatalog(plan, stage);
     let remoteActive: number[] = [];
     if (operation === 'create_batch') {
-      await this.confirmNewBatch(plan);
+      await this.confirmNewBatch(plan, stage);
     } else if (operation === 'start_export') {
       await this.options.shopify.verifyExportPublicationAccess();
       const exports = await this.reads.listExports();
@@ -516,24 +520,25 @@ export class SupervisedMockupifyWriter {
     }
 
     if (operation !== 'create_batch') await this.confirmBatch(journal, operation === 'start_export' ? 1 : 0);
-    await this.verifyPlanSource(plan);
+    await stage('WRITER_SOURCE_FINAL', () => this.verifyPlanSource(plan));
     const claim: MockupifyClaim = {
       request: preview.request, requestDigest: preview.requestDigest, approval: reviewedApproval,
       state: 'dispatching', claimedAt: this.clock(), designId: journal.designId,
     };
-    const post = this.makePost(claim.request, bytes);
     const checkClaim = () => {
       checkWindow();
       if (plan.electricianBatch) assertElectricianBatchPlan(plan, this.clock());
       assertApproval(reviewedApproval, operation, preview.approvalDigest, this.clock());
     };
-    checkClaim();
-    if (register) this.options.store.registerMockupifyPlan(plan, this.clock());
-    const claimed = this.options.store.claimMockupifyOperation(journal, claim, remoteActive, checkClaim);
+    const claimed = await stage('JOURNAL_CLAIM', () => {
+      checkClaim();
+      if (register) this.options.store.registerMockupifyPlan(plan, this.clock());
+      return this.options.store.claimMockupifyOperation(journal, claim, remoteActive, checkClaim);
+    });
     let saved: MockupifyJournal;
     let exportAcknowledgment: ExportEvidence | undefined;
     try {
-      checkDurability();
+      await stage('DURABILITY_FINAL', checkDurability);
       checkWindow();
       if (plan.electricianBatch) assertElectricianBatchPlan(plan, this.clock());
       assertApproval(reviewedApproval, operation, preview.approvalDigest, this.clock());
@@ -542,13 +547,17 @@ export class SupervisedMockupifyWriter {
       throw error;
     }
     try {
-      const response = await this.transport(new URL(claim.request.path, this.origin), post);
-      if (response.status === 429) this.recordRateLimit(response);
-      if (response.status !== (operation === 'start_export' ? 202 : 201)) {
-        await response.body?.cancel();
-        stop('MOCKUPIFY_POST_HTTP', `Mockupify returned HTTP ${response.status}. Reconcile the claim using reads.`);
-      }
-      const raw: unknown = await response.json();
+      const raw: unknown = await stage('POST', async signal => {
+        const post = this.makePost(claim.request, bytes);
+        if (plan.electricianBatch && this.options.batchStage) post.signal = signal;
+        const response = await this.transport(new URL(claim.request.path, this.origin), post);
+        if (response.status === 429) this.recordRateLimit(response);
+        if (response.status !== (operation === 'start_export' ? 202 : 201)) {
+          await response.body?.cancel();
+          stop('MOCKUPIFY_POST_HTTP', `Mockupify returned HTTP ${response.status}. Reconcile the claim using reads.`);
+        }
+        return response.json();
+      });
       const outcome = { ...claimed };
       switch (operation) {
         case 'create_batch': {
@@ -558,7 +567,7 @@ export class SupervisedMockupifyWriter {
             stop('MOCKUPIFY_BATCH_MEMBERSHIP', 'The batch acknowledgment does not establish a new isolated batch.');
           }
           outcome.batchId = batch.id;
-          if (plan.electricianBatch) await this.confirmBatch(outcome, 0);
+          if (plan.electricianBatch) await this.confirmBatch(outcome, 0, stage);
           break;
         }
         case 'upload_design': {

@@ -1,4 +1,6 @@
 import { parseArgs } from 'node:util';
+import { writeSync } from 'node:fs';
+import { isBatchStageTimeout } from './batch-stages.js';
 import type { ParseArgsConfig } from 'node:util';
 import { simulatedAdapters } from './adapters.js';
 import { object, onlyKeys, parseMode, readJson, settings } from './config.js';
@@ -177,7 +179,13 @@ async function main(): Promise<void> {
   }
   const { positionals, values } = parsed;
   if (command === 'mockupify-writer-electrician-batch') {
-    console.log(JSON.stringify(await runElectricianBatch(positionals, values), null, 2));
+    const result = await runElectricianBatch(positionals, values);
+    const output = JSON.stringify(result, null, 2);
+    if ('claims' in result && isBatchStageTimeout(result.claims?.create_batch?.outcomeCode)) {
+      writeSync(1, `${output}\n`);
+      process.exit(1); // A stuck provider may still hold an event-loop handle after the durable outcome is saved.
+    }
+    console.log(output);
     return;
   }
   if (command === 'mockupify-writer-electrician-preview') {
@@ -353,6 +361,11 @@ async function main(): Promise<void> {
 
 main().catch(caught => {
   const error = asWorkerError(caught);
-  console.error(JSON.stringify({ at: Date.now(), level: 'error', event: 'command_failed', code: error.code, message: error.message }));
+  const diagnostic = JSON.stringify({ at: Date.now(), level: 'error', event: 'command_failed', code: error.code, message: error.message });
+  if (isBatchStageTimeout(error.code)) {
+    writeSync(2, `${diagnostic}\n`);
+    process.exit(1);
+  }
+  console.error(diagnostic);
   process.exitCode = 1;
 });

@@ -1,4 +1,5 @@
 import { integer, object, onlyKeys, readJson, requiredText, settings } from './config.js';
+import { batchStages, withoutBatchStages } from './batch-stages.js';
 import { assertElectricianBatchPlan, electricianPilot, inspectElectricianPhaseCPlan, readElectricianPhaseCPacket,
   reviewElectricianUploadMetadata } from './electrician-mockupify-pilot.js';
 import { mockupifyCorrelation, readApprovedMockupifyConfig } from './mockupify-preparation.js';
@@ -28,6 +29,7 @@ export function assertFreshElectricianPhaseC(accepted: Record<string, unknown>, 
 
 export async function runElectricianBatch(args: string[], values: Record<string, unknown>, env = process.env, clock = Date.now) {
   const execute = values.execute === true;
+  const stage = execute ? batchStages() : withoutBatchStages;
   if (args.length !== 3 || (execute ? !values.approval || !values.manifest : ['approval', 'manifest', 'config'].some(key => values[key] !== undefined))) {
     throw new WorkerError('CLI_USAGE', 'Supply the accepted Phase C packet, exact PNG and batch evidence. Execution also requires an approval and preparation manifest.');
   }
@@ -39,7 +41,7 @@ export async function runElectricianBatch(args: string[], values: Record<string,
   }
   const pilot = electricianPilot;
   const source = packet.plan.source as SupervisedMockupifyPlan['source']; // The accepted packet binds the exact typed Phase C row.
-  const metadata = await reviewElectricianUploadMetadata(packet.description, packet.sourceTags, packet.png);
+  const metadata = await stage('LOCAL_MULTIPART', () => reviewElectricianUploadMetadata(packet.description, packet.sourceTags, packet.png));
   const plan: SupervisedMockupifyPlan = {
     mode: 'production', source, sourceEvidence: packet.sourceDigest,
     electricianBatch: { phaseCPlanDigest: pilot.phaseCPlanDigest,
@@ -71,13 +73,13 @@ export async function runElectricianBatch(args: string[], values: Record<string,
 
   const approval = readApproval(requiredText(values.approval, 'Batch approval path'));
   const config = shopifyReadConfig(env);
-  const store = new Store(settings(env).databasePath, { existing: true });
+  const store = await stage('OPEN_JOURNAL', () => new Store(settings(env).databasePath, { existing: true }));
   try {
-    const writer = new SupervisedMockupifyWriter({ store, env, mode: 'production', shopify: new ShopifyReadonlyClient(config), clock,
+    const writer = new SupervisedMockupifyWriter({ store, env, mode: 'production', shopify: new ShopifyReadonlyClient(config), clock, batchStage: stage,
       electricianBatchPreflight: async registered => {
         const fresh = await runProductionCommand('production-prepare', [pilot.productSku], {
           evidence: requiredText(values.manifest, 'Production preparation manifest'), config: values.config,
-        }, env, clock, registered);
+        }, env, clock, registered, stage);
         assertFreshElectricianPhaseC(packet.plan, fresh);
       } });
     return await writer.dispatchElectricianBatch(plan, approval);
