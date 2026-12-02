@@ -98,7 +98,7 @@ const help = `Tees-4 Production Worker
   mockupify-writer-electrician-preview [<accepted-phase-c.json> <approved.png> [--inspect-live]]
   mockupify-writer-electrician-batch <accepted-phase-c.json> <approved.png> <batch-evidence.json>
     [--execute --approval <file> --manifest <file> [--config <file>]]
-  mockupify-writer-electrician-export-readiness [--inspect-live [--reference-export <id> | --discover-history <limit> [--history-offset <count>] [--history-linked-sample]]]
+  mockupify-writer-electrician-export-readiness [--inspect-live [--check-shopify-duplicates] [--reference-export <id> | --discover-history <limit> [--history-offset <count>] [--history-linked-sample]]]
   mockupify-writer-electrician-upload <accepted-phase-c.json> <approved.png> <fresh-upload-evidence.json>
     [--manifest <file> [--config <file>]] [--execute --approval <file>]
   mockupify-writer-register <preparation.json> <review.png> <metadata-review.json>
@@ -165,7 +165,7 @@ async function main(): Promise<void> {
     'mockupify-writer-electrician-preview': { 'inspect-live': { type: 'boolean' } },
     'mockupify-writer-electrician-batch': { execute: { type: 'boolean' }, approval: { type: 'string' },
       manifest: { type: 'string' }, config: { type: 'string' } },
-    'mockupify-writer-electrician-export-readiness': { 'inspect-live': { type: 'boolean' }, 'reference-export': { type: 'string' }, 'discover-history': { type: 'string' }, 'history-offset': { type: 'string' }, 'history-linked-sample': { type: 'boolean' } },
+    'mockupify-writer-electrician-export-readiness': { 'inspect-live': { type: 'boolean' }, 'check-shopify-duplicates': { type: 'boolean' }, 'reference-export': { type: 'string' }, 'discover-history': { type: 'string' }, 'history-offset': { type: 'string' }, 'history-linked-sample': { type: 'boolean' } },
     'mockupify-writer-electrician-upload': { execute: { type: 'boolean' }, approval: { type: 'string' },
       manifest: { type: 'string' }, config: { type: 'string' } },
     submit: { mode: { type: 'string' } },
@@ -216,7 +216,7 @@ async function main(): Promise<void> {
   if (command === 'mockupify-writer-electrician-export-readiness') {
     positional(positionals, 0);
     console.log(JSON.stringify(await runElectricianExportReadiness({
-      inspectLive: values['inspect-live'] === true,
+      inspectLive: values['inspect-live'] === true, checkShopifyDuplicates: values['check-shopify-duplicates'] === true,
       referenceExport: typeof values['reference-export'] === 'string' ? values['reference-export'] : undefined,
       historyLimit: typeof values['discover-history'] === 'string' ? values['discover-history'] : undefined,
       historyOffset: typeof values['history-offset'] === 'string' ? values['history-offset'] : undefined,

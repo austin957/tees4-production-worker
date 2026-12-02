@@ -5,12 +5,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import sharp from 'sharp';
-import { batchStages } from '../src/batch-stages.js';
+import { batchStages, withoutBatchStages } from '../src/batch-stages.js';
 import type { BatchStageEvent } from '../src/batch-stages.js';
 import { compareEarliestRecordedExport, discoverElectricianExportHistory, traceElectricianTemplateExport } from '../src/electrician-export-history.js';
 import type { ProductRead } from '../src/shopify-readonly.js';
 import { parseExportDetail } from '../src/mockupify-readonly.js';
 import { WorkerError } from '../src/model.js';
+import { inspectElectricianShopifyDuplicates, verifyElectricianExportSource } from '../src/electrician-export-preflight.js';
 import { assessElectricianExport, runElectricianExportReadiness } from '../src/electrician-export-readiness.js';
 import { assertFreshElectricianPhaseC, runElectricianUpload } from '../src/electrician-batch-cli.js';
 import { electricianMockupifyPilotPreview, electricianPilot, inspectElectricianLiveEvidence, inspectElectricianPhaseCPlan, reviewElectricianUploadMetadata } from '../src/electrician-mockupify-pilot.js';
@@ -452,6 +453,14 @@ test('electrician export readiness binds the exact uploaded design and compares 
     assert.equal(result.requestDigest, mockupifyRequestDigest(result.proposedRequest));
     assert.equal(result.approvalDigest, null);
     assert.equal(result.catalog.finalRetailPricesVerified, false);
+    const checked = assessElectricianExport(uploaded, now, 30, remote, true, {
+      sourceVerified: true, errors: { source: null, duplicates: null },
+      duplicates: { checkedAt: now, coverage: { ...emptyCoverage(), complete: true }, candidateCount: 0, candidates: [] },
+    });
+    assert.ok(!checked.blockers.includes('FRESH_SHOPIFY_DUPLICATE_AND_SOURCE_CHECK_REQUIRED'));
+    assert.ok(checked.blockers.includes('ELECTRICIAN_VARIANT_COUNT_MISMATCH'));
+    assert.ok(checked.blockers.includes('ELECTRICIAN_EXPORT_BLOCKED'));
+    assert.equal(checked.approvalDigest, null);
     assert.equal(result.shopifyExpectation.initialBehaviorVerified, false);
     for (const required of ['ELECTRICIAN_EXPORT_BLOCKED', 'FINALIZE_EXPORT_REVIEW', 'EXPORT_MARGIN_REQUIRED',
       'VERIFY_INITIAL_AND_CONTINUED_ZERO_SALES_CHANNEL_PUBLICATIONS', 'SUPPLY_HEXTOM_SAFE_INTERVAL']) {
@@ -589,4 +598,37 @@ test('linked history sampling spans older linked exports and reports empty detai
     images: { total: 2, done: 2 }, errors: 0 }]);
   assert.deepEqual(result.productRows, { pending: 0, created: 2, failed: 0, explicitGid: 1, numericOnly: 1, noShopifyId: 0 });
   assert.deepEqual(result.candidates.map(trace => trace.exportId), [1]);
+});
+
+test('electrician export preflight scans the complete shop for composed-title and design-SKU duplicates', async t => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const { plan } = await electricianWriterFixture(store, new FakeMockupify());
+  plan.sourceEvidence = mockupifyDigest([masterInput, [plan.source]]);
+  plan.review.design.title = plan.source.title!;
+  plan.review.design.extra_title = '';
+  await verifyElectricianExportSource(plan, async () => [plan.source]);
+  await assert.rejects(verifyElectricianExportSource(plan, async () => [{ ...plan.source, description: 'Changed' }]),
+    { code: 'MOCKUPIFY_SOURCE_CHANGED' });
+  await assert.rejects(verifyElectricianExportSource(plan, async () => [plan.source, { ...plan.source, sourceRow: 12 }]),
+    { code: 'MOCKUPIFY_SOURCE_CHANGED' });
+  const product = (id: number, title: string, sku: string): ProductRead => ({
+    id: `gid://shopify/Product/${id}`, title, handle: `test-${id}`, vendor: '', status: 'ACTIVE',
+    productType: '', tags: [], createdAt: '2026-12-02T18:00:00Z', updatedAt: '2026-12-02T18:00:00Z', publishedAt: null, options: [],
+    variants: [{ id: `gid://shopify/ProductVariant/${id}`, sku, selectedOptions: [] }],
+  });
+  const products = [product(1, 'American Experience Electrician Tee', 'other'),
+    product(2, 'Renamed after export', '70279-Black-Small'), product(3, 'Unrelated', '702799-Black-Small')];
+  let indexReads = 0;
+  const client = {
+    async verifyShop() { return { ...plan.review.shop, scopes: ['read_products'], apiVersion: '2026-10' }; },
+    async catalog() { indexReads++; return products.map(({ id, updatedAt }) => ({ id, updatedAt })); },
+    async product(id: string) { return products.find(item => item.id === id)!; },
+  };
+  const result = await inspectElectricianShopifyDuplicates(plan, client, Date.now, withoutBatchStages);
+  assert.equal(indexReads, 2);
+  assert.equal(result.coverage.complete, true);
+  assert.equal(result.candidateCount, 2);
+  assert.ok(result.candidates[0]?.reasons.includes('TITLE_MATCH'));
+  assert.ok(result.candidates[1]?.reasons.includes('ELECTRICIAN_SKU_OR_DESIGN_PREFIX'));
 });

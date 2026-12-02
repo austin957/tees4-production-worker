@@ -111,8 +111,12 @@ The configured Shopify read client identified the expected shop and passed its p
 Use the existing Windows worker database that acknowledged Batch 6139 and Design 70279. The command opens the database read-only. With `--inspect-live`, it compares the 18 selected color IDs, exact per-color sizes and catalog base prices with template 10679, checks that the batch has exactly the acknowledged design and no existing export, and probes Shopify sales-channel publication reads. The checkout must use a credential that can read the connected Mockupify account. Omit `--inspect-live` to review the recorded evidence locally.
 
 ```powershell
-node.exe .\dist\src\observed-worker.js mockupify-writer-electrician-export-readiness --inspect-live
+node.exe .\dist\src\observed-worker.js mockupify-writer-electrician-export-readiness --inspect-live --check-shopify-duplicates
 ```
+
+The duplicate option runs the complete Shopify catalog check using both indexes and full variant reads. It flags candidate titles, handles, supplier and artwork SKUs, and the exact design ID's SKU prefix. It also compares the current physical Master Input row with the acknowledged plan. A clean result has complete catalog coverage, zero candidates, and `sourceVerified: true`. This is a read-only observation. A future worker dispatch must repeat the relevant checks before claiming the operation.
+
+The documented API payload for `POST /api/exports/` contains only `batch` and `colors`. The selected colors identify the template through its globally unique color IDs, and the current template supplies the size matrix. The readiness report holds if the reviewed matrix does not contain 140 variants. The documented payload has no size overrides or publication controls. The installed account must be independently shown to produce the reviewed size matrix, final retail prices, and zero live or staged Shopify sales-channel publications.
 
 The report displays the candidate export request and its request digest. It leaves the approval digest unset and reports the electrician export gate as blocked. Successful catalog, design and Shopify scope checks establish those observations only. Completing the remaining review requires account- and template-specific evidence for the exact initial Shopify title, rendered description, Vendor, combined tags, full option matrix and final per-variant retail prices. The uploaded `extra_price` is one design-level value. The catalog's base prices and that value do not establish the initial Shopify retail prices.
 
