@@ -160,12 +160,12 @@ export function assessElectricianExport(journal: MockupifyJournal, now: number, 
 }
 
 export async function runElectricianExportReadiness(options: {
-  inspectLive: boolean; referenceExport?: string | undefined; historyLimit?: string | undefined; historyOffset?: string | undefined;
+  inspectLive: boolean; referenceExport?: string | undefined; historyLimit?: string | undefined; historyOffset?: string | undefined; sampleLinkedHistory?: boolean;
 }, env = process.env, clock = Date.now) {
-  const { inspectLive, referenceExport, historyLimit, historyOffset } = options;
+  const { inspectLive, referenceExport, historyLimit, historyOffset, sampleLinkedHistory } = options;
   if ((!inspectLive && (referenceExport !== undefined || historyLimit !== undefined)) ||
-      (referenceExport !== undefined && historyLimit !== undefined) || (historyOffset !== undefined && historyLimit === undefined)) {
-    throw new WorkerError('CLI_USAGE', 'Use --inspect-live with either --reference-export or --discover-history. An offset requires --discover-history.');
+      (referenceExport !== undefined && historyLimit !== undefined) || ((historyOffset !== undefined || sampleLinkedHistory) && historyLimit === undefined)) {
+    throw new WorkerError('CLI_USAGE', 'Use --inspect-live with either --reference-export or --discover-history. An offset or linked sample requires --discover-history.');
   }
   const referenceId = referenceExport === undefined ? null :
     integer(/^\d+$/u.test(referenceExport) ? Number(referenceExport) : NaN, 'Reference Mockupify export ID', 1, Number.MAX_SAFE_INTEGER);
@@ -218,7 +218,7 @@ export async function runElectricianExportReadiness(options: {
     try {
       if (inventory.status !== 'fulfilled') throw inventory.reason;
       historyDiscovery = await stage('EXPORT_HISTORY_DISCOVERY', (signal, progress) =>
-        discoverElectricianExportHistory(inventory.value, limit, mockupifyReadOnly(env).getExport, signal, progress, offset));
+        discoverElectricianExportHistory(inventory.value, limit, mockupifyReadOnly(env).getExport, signal, progress, offset, sampleLinkedHistory));
       trace = historyDiscovery.candidates[0] ?? null;
     } catch (error) { historyDiscovery = { error: asWorkerError(error).code }; }
   } else if (referenceId !== null) {

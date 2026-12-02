@@ -564,3 +564,29 @@ test('historical comparison uses the earliest retained exact-shop reconciliation
   assert.equal(compareEarliestRecordedExport(store, trace, { ...plan.review.shop, id: 'gid://shopify/Shop/1' }, current), null);
   assert.deepEqual(store.inspectMockupifyJournal(plan.correlation.correlationId), before);
 });
+
+test('linked history sampling spans older linked exports and reports empty details without inferring an outcome', async () => {
+  const inventory = Array.from({ length: 12 }, (_, i) => historicalExportFixture(i + 1, 10679));
+  inventory[8]!.batch = null; // ID 9
+  inventory[1]!.batch = null; // ID 2
+  const readIds: number[] = [];
+  const result = await discoverElectricianExportHistory(inventory, 3, async id => {
+    readIds.push(id);
+    const detail = inventory.find(entry => entry.id === id)!;
+    if (id === 10) return { ...detail, products: [] };
+    if (id === 5) return { ...detail, products: detail.products.map(row => ({ ...row, shopifyProductGid: null })) };
+    return detail;
+  }, new AbortController().signal, () => {}, 2, true);
+  assert.deepEqual(readIds, [10, 5, 1]);
+  assert.deepEqual(result.selectedExportIds, readIds);
+  assert.equal(result.remainingWithBatch, 8);
+  assert.equal(result.remainingWithoutBatch, 2);
+  assert.equal(result.uninspected, 9);
+  assert.equal(result.allFinishedDetailsChecked, false);
+  assert.equal(result.nextOffset, null);
+  assert.equal(result.detailsWithoutProducts, 1);
+  assert.deepEqual(result.emptyExamples, [{ exportId: 10, batchId: 71, createdAt: inventory[9]!.created,
+    images: { total: 2, done: 2 }, errors: 0 }]);
+  assert.deepEqual(result.productRows, { pending: 0, created: 2, failed: 0, explicitGid: 1, numericOnly: 1, noShopifyId: 0 });
+  assert.deepEqual(result.candidates.map(trace => trace.exportId), [1]);
+});

@@ -169,3 +169,21 @@ test('Mockupify rejects malformed or inconsistent export IDs and never sends an 
     await assert.rejects(client.getExport(1), { code: 'MOCKUPIFY_INVALID_RESPONSE' });
   }
 });
+
+test('export parsing distinguishes an empty array from malformed or unsupported legacy response shapes', async () => {
+  const responses = [
+    { ...detail, products: [] },
+    { ...detail, products: null },
+    { ...detail, products: undefined },
+    { ...detail, products: [{ ...exportProduct, shopify_product_id: 123 }] },
+  ];
+  const client = mockupifyReadOnly(env, async (input, init) => {
+    assert.equal(init?.method, 'GET');
+    assert.equal(new URL(String(input)).pathname, '/api/exports/1/');
+    return Response.json(responses.shift()!);
+  });
+  assert.deepEqual((await client.getExport(1)).products, []);
+  for (let index = 0; index < 3; index++) {
+    await assert.rejects(client.getExport(1), { code: 'MOCKUPIFY_INVALID_RESPONSE' });
+  }
+});

@@ -24,7 +24,7 @@ export function traceElectricianTemplateExport(detail: Detail) {
 }
 
 export async function discoverElectricianExportHistory(inventory: Summary[], limit: number, read: Reader['getExport'],
-  signal: AbortSignal, progress: (counts: Record<string, number>) => void, offset = 0) {
+  signal: AbortSignal, progress: (counts: Record<string, number>) => void, offset = 0, sampleLinked = false) {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > maxHistoryDetails) {
     throw new WorkerError('CLI_USAGE', `Inspect between 1 and ${maxHistoryDetails} historical export details.`);
   }
@@ -36,12 +36,21 @@ export async function discoverElectricianExportHistory(inventory: Summary[], lim
   }
   const finished = inventory.filter(entry => entry.status === 'finished')
     .sort((left, right) => Date.parse(right.created) - Date.parse(left.created) || right.id - left.id);
+  const remaining = finished.slice(offset);
+  const linked = remaining.filter(entry => entry.batch !== null);
+  const sampleSize = Math.min(limit, linked.length);
+  // Sample across the remaining ordered history, including both ends when possible.
+  const selected = sampleLinked ? Array.from({ length: sampleSize }, (_, index) =>
+    linked[Math.round(sampleSize === 1 ? (linked.length - 1) / 2 : index * (linked.length - 1) / (sampleSize - 1))]!) :
+    remaining.slice(0, limit);
+  const emptyExamples: { exportId: number; batchId: number | null; createdAt: string; images: Summary['images']; errors: number }[] = [];
+  const productRows = { pending: 0, created: 0, failed: 0, explicitGid: 0, numericOnly: 0, noShopifyId: 0 };
   const candidates: NonNullable<ReturnType<typeof traceElectricianTemplateExport>>[] = [];
   const errors: { exportId: number; code: string }[] = [];
   let attempted = 0;
   let detailsWithoutProducts = 0;
   let sameTemplateWithoutGid = 0;
-  for (const entry of finished.slice(offset, offset + limit)) {
+  for (const entry of selected) {
     signal.throwIfAborted();
     attempted++;
     try {
@@ -50,7 +59,17 @@ export async function discoverElectricianExportHistory(inventory: Summary[], lim
           detail.batch?.id !== entry.batch?.id || detail.batch?.name !== entry.batch?.name) {
         throw new WorkerError('MOCKUPIFY_EXPORT_HISTORY_CHANGED', 'The export detail differs from the inventory.');
       }
-      if (!detail.products.length) detailsWithoutProducts++;
+      if (!detail.products.length) {
+        detailsWithoutProducts++;
+        if (emptyExamples.length < 5) emptyExamples.push({ exportId: detail.id, batchId: detail.batch?.id ?? null,
+          createdAt: detail.created, images: detail.images, errors: detail.errors.length });
+      }
+      for (const row of detail.products) {
+        productRows[row.status]++;
+        if (row.shopifyProductGid) productRows.explicitGid++;
+        else if (row.shopifyProductId) productRows.numericOnly++;
+        else productRows.noShopifyId++;
+      }
       if (detail.products.some(product => product.product.id === electricianPilot.templateId && !product.shopifyProductGid)) {
         sameTemplateWithoutGid++;
       }
@@ -64,9 +83,11 @@ export async function discoverElectricianExportHistory(inventory: Summary[], lim
     progress({ attempted, traceable: candidates.length, finished: finished.length, errors: errors.length });
   }
   const nextOffset = offset + attempted;
-  return { finishedInInventory: finished.length, offset, nextOffset: nextOffset < finished.length ? nextOffset : null,
-    attempted, uninspected: finished.length - attempted,
-    detailsWithoutProducts, sameTemplateWithoutGid, errors, candidates,
+  return { strategy: sampleLinked ? 'linked_sample' : 'sequential', finishedInInventory: finished.length, offset,
+    nextOffset: !sampleLinked && nextOffset < finished.length ? nextOffset : null,
+    remainingWithBatch: linked.length, remainingWithoutBatch: remaining.length - linked.length,
+    selectedExportIds: selected.map(entry => entry.id), attempted, uninspected: finished.length - attempted,
+    detailsWithoutProducts, emptyExamples, productRows, sameTemplateWithoutGid, errors, candidates,
     allFinishedDetailsChecked: offset === 0 && attempted === finished.length && errors.length === 0 };
 }
 
