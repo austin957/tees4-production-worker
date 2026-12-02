@@ -19,7 +19,7 @@ import type { Store } from './store.js';
 export const bindingCommands = {
   'binding-list': {},
   'binding-inspect': {},
-  'shopify-post-hextom': {},
+  'shopify-post-hextom': { 'read-only': { type: 'boolean' } },
   'shopify-post-hextom-recovery-plan': { 'header-row': { type: 'string' } },
   'shopify-post-hextom-recovery-inspect': {},
   'shopify-post-hextom-recovery-approve': {
@@ -157,7 +157,7 @@ export async function runBindingCommand(store: Store, command: string, args: str
   }
   if (command === 'shopify-post-hextom') {
     const { shopId, shopify } = shopifyEvidence();
-    return reportPostHextom(store, shopify, shopId, args[0]!);
+    return reportPostHextom(store, shopify, shopId, args[0]!, Date.now, { readOnly: values['read-only'] === true });
   }
   const by = requiredText(values.by, 'Operator supplied with --by');
   if (command === 'binding-propose') {

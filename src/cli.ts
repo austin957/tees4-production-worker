@@ -79,7 +79,7 @@ const help = `Tees-4 Production Worker
   binding-review <binding-id> approve --by <owner> --source <evidence-ref> [--header-row <number>]
   binding-review <binding-id> reject --by <operator> --reason <reason>
   binding-review <binding-id> recheck --by <operator> [--header-row <number>]
-  shopify-post-hextom <binding-id>
+  shopify-post-hextom <binding-id> [--read-only]
   shopify-post-hextom-recovery-plan <binding-id> [--header-row <number>]
   shopify-post-hextom-recovery-inspect <operation-id>
   shopify-post-hextom-recovery-approve <operation-id> --plan-digest <digest> --by <owner> --source <ref>
@@ -284,9 +284,10 @@ async function main(): Promise<void> {
   const recoveryJournalWrites = command === 'shopify-post-hextom-recovery-approve' ||
     (command === 'shopify-post-hextom-recovery-execute' && values.execute === true &&
       process.env.TEES4_SHOPIFY_SKU_RECOVERY_ENABLE === 'true');
+  const hextomAudit = command === 'shopify-post-hextom' && values['read-only'] === true;
   const store = new Store(databasePath, {
-    readOnly: (recovery && !recoveryJournalWrites) || (skuReplacement && !skuJournalWrites),
-    existing: skuReplacement || recovery,
+    readOnly: hextomAudit || (recovery && !recoveryJournalWrites) || (skuReplacement && !skuJournalWrites),
+    existing: skuReplacement || recovery || hextomAudit,
   });
   try {
     if (Object.hasOwn(bindingCommands, command)) {

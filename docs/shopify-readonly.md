@@ -123,6 +123,27 @@ The command compares two complete Shopify reads. It builds each expected SKU fro
 
 Actionable findings receive local alert IDs. The same binding, variant, SKU values, and reasons reuse an alert ID and its original first-seen time across processes. Each result indicates whether an alert was newly recorded. Pre-Hextom preparation, ordinary pending processing, and changing Shopify snapshots create no alerts. The command writes alert records only to SQLite. It performs Shopify reads, leaves the binding unchanged, and does not send notifications or make corrections. The daily **4:20 PM inclusive to 9:10 PM exclusive America/Chicago** write protection still applies to the production workflow.
 
+### Read-only completion and partial-result audit
+
+Use an existing approved binding from the verified Shopify shop.
+
+```powershell
+node.exe .\dist\src\cli.js shopify-post-hextom "$bindingId" --read-only
+```
+
+This mode opens the existing registry read-only and skips local alert recording. The approval supplies the original base Product SKU. The worker compares two full Shopify reads and then checks the approved variant GIDs and exact Color and Size pairs, using the same identity check as production discovery. Only a stable approved set with every exact once-transformed SKU and the exact lowercase `adjust` tag absent returns `VERIFIED_COMPLETE`. A count of zero from `shopify-adjust` never substitutes for auditing already-bound products by GID.
+
+| Observation | Handling |
+| --- | --- |
+| Exact final SKUs mixed with exact base SKUs while `adjust` remains | Verify readiness independently, then repeat the audit after the expected processing window. |
+| Exact final SKUs mixed with unfinished SKUs after tag removal | Hold for reconciliation. The report lists the final variant GIDs to preserve and the variant GIDs and exact SKU values to review. |
+| Only base SKUs remain after tag removal | Processing is unconfirmed. |
+| Shopify reads disagree, the binding changes, or the approved variant identities differ | Reconcile the evidence before relying on the result. |
+
+The report checks Shopify state and the stored approval. Column I records readiness for Hextom and is not a completion signal. Cross-check the live physical row with `shopify-production-audit --verified-source ... --read-master-input` when needed. Check unresolved SKU dispatches before considering any recovery. The existing recovery planner is a separately supervised, allowlisted flow for a specific repeated-suffix pattern. A partial result does not authorize that planner or any SKU correction.
+
+The dated account evidence shows separate SKU transformation and tag removal schedules displayed at 6:15 PM and 9:00 PM. The archived Channel Availability task targeted Active products with `adjust` that were unpublished to selected channels, with a displayed 7:00 PM America/Chicago schedule. Two recorded run-history entries showed about 6:00 PM, with their display timezone unverified. Shopify credentials expose current product and publication data. The current Hextom task configuration, case matching, queue, timezone display, and earliest eligible run require independent Hextom evidence. The worker's fixed export protection is 4:20 PM inclusive through 9:10 PM exclusive in America/Chicago. Dispatch uses the larger of the configured margin and reviewed verification time before cutoff. [Archived Hextom observations](mockupify-pilot-row-9.md#hextom-publication-timing)
+
 ## Preview initial SKU assignments
 
 ```sh
