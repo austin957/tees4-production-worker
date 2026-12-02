@@ -4,9 +4,11 @@ import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { assertFreshElectricianPhaseC } from '../src/electrician-batch-cli.js';
 import { electricianMockupifyPilotPreview, inspectElectricianLiveEvidence, inspectElectricianPhaseCPlan, reviewElectricianUploadMetadata } from '../src/electrician-mockupify-pilot.js';
 import { mockupifyCorrelation, readApprovedMockupifyConfig } from '../src/mockupify-preparation.js';
-import { mockupifyDigest } from '../src/mockupify-writer-model.js';
+import { mockupifyDigest, unclaimedMockupifyJournal } from '../src/mockupify-writer-model.js';
+import { previewMockupifyOperation } from '../src/mockupify-writer.js';
 import { masterInput } from '../src/sheets.js';
 import { Store } from '../src/store.js';
 import { FakeMockupify, input, png, review } from './mockupify-writer-fixture.js';
@@ -64,6 +66,10 @@ test('electrician preview reports three blocked operations and zero verified pub
   const rejected = spawnSync(process.execPath, [...command, '--execute'], { encoding: 'utf8', env });
   assert.notEqual(rejected.status, 0);
   assert.match(rejected.stderr, /CLI_USAGE/);
+  const missingApproval = spawnSync(process.execPath, [...command.slice(0, 2), 'mockupify-writer-electrician-batch',
+    'missing-phase-c.json', 'missing.png', 'missing-evidence.json', '--execute', '--manifest', 'missing-manifest.json'], { encoding: 'utf8', env });
+  assert.notEqual(missingApproval.status, 0);
+  assert.match(missingApproval.stderr, /CLI_USAGE/);
   assert.deepEqual(readdirSync(directory), []);
 });
 
@@ -159,4 +165,70 @@ test('production registration and dispatch reject electrician admission even wit
   assert.deepEqual(store.getMockupifyJournal(journal.plan.correlation.correlationId).claims, {});
   assert.equal(fetch.mock.callCount(), 0);
   assert.deepEqual(api.posts, []);
+});
+
+test('electrician fresh preflight compares source and artwork while allowing unrelated catalog digest changes', () => {
+  const accepted = phaseCFixture();
+  const fresh = { state: 'AWAITING_OWNER_REVIEW', executionAuthorized: false,
+    plan: { ...structuredClone(accepted), catalogEvidenceDigest: 'different catalog digest' } };
+  assert.doesNotThrow(() => assertFreshElectricianPhaseC(accepted, fresh));
+  fresh.plan.artwork.originalSha256 = 'b'.repeat(64);
+  assert.throws(() => assertFreshElectricianPhaseC(accepted, fresh), { code: 'MOCKUPIFY_ELECTRICIAN_PREFLIGHT_CHANGED' });
+});
+
+test('electrician batch-only dispatch requires fresh checks, persists a single claim and recovers without resending', async t => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const api = new FakeMockupify();
+  const { plan } = await api.writer(store).prepare(input, review, png);
+  const fixture = phaseCFixture();
+  const source = fixture.source;
+  const identity = mockupifyCorrelation(masterInput.spreadsheetId, source.productSku);
+  plan.source = source;
+  plan.correlation = { ...plan.correlation, ...identity, productSku: source.productSku, artworkSku: source.artworkSku,
+    sourceRow: source.sourceRow, mockupifyTemplateId: preview.template.templateId, mockupifyColorIds: fixture.mockupify.correlation.mockupifyColorIds,
+    preparedArtworkSha256: preview.artwork.sha256, planFingerprint: preview.phaseC.acceptedPlanDigest };
+  plan.artwork.preparedSha256 = preview.artwork.sha256;
+  plan.electricianBatch = { phaseCPlanDigest: preview.phaseC.acceptedPlanDigest, connectionObservedAt: api.now };
+  plan.catalogColors = fixture.colors.map(color => ({ id: color.mockupifyColorId, name: color.name, price: color.price, sizes: color.sizes }));
+  plan.review.design.vendor = plan.review.product.vendor = source.vendor;
+  plan.review.artworkRegistryName = source.sheetArtworkName;
+  api.catalog.find(template => template.id === preview.template.templateId)!.colors = plan.catalogColors;
+  api.rows = [source];
+  let preflightRuns = 0;
+  let rejectPreflight = true;
+  const writer = api.writer(store, 'simulate', 30, async () => {
+    preflightRuns++;
+    if (rejectPreflight) throw new Error('Fixture found a duplicate');
+  });
+  const batch = previewMockupifyOperation(unclaimedMockupifyJournal(plan, true), 'create_batch');
+  assert.equal(batch.requestDigest, 'd0ecf3f772f17edaa435decb703cf63577fc0967777ce8db0677517c5cf87c54');
+  const approval = { operation: 'create_batch' as const, digest: batch.approvalDigest, by: 'Fixture owner', evidence: 'Fixture batch approval',
+    expiresAt: api.now + 20 * 60_000 };
+  await assert.rejects(writer.dispatchElectricianBatch({ ...plan, source: { ...plan.source, sourceRow: 12 } }, approval),
+    { code: 'MOCKUPIFY_ELECTRICIAN_BATCH_SCOPE' });
+  await assert.rejects(writer.dispatchElectricianBatch(plan, { ...approval, expiresAt: api.now }), { code: 'MOCKUPIFY_APPROVAL_REQUIRED' });
+  await assert.rejects(writer.dispatchElectricianBatch(plan, { ...approval, digest: batch.requestDigest }), { code: 'MOCKUPIFY_APPROVAL_REQUIRED' });
+  await assert.rejects(writer.dispatchElectricianBatch(plan, approval), /Fixture found a duplicate/);
+  assert.equal(preflightRuns, 1);
+  assert.throws(() => store.getMockupifyJournal(identity.correlationId), { code: 'MOCKUPIFY_JOURNAL_NOT_FOUND' });
+  assert.deepEqual(api.posts, []);
+  rejectPreflight = false;
+  api.afterPost = async () => {
+    assert.equal(store.getMockupifyJournal(identity.correlationId).claims.create_batch?.state, 'dispatching');
+    throw new Error('Fixture lost server acknowledgment');
+  };
+  const result = await writer.dispatchElectricianBatch(plan, approval);
+  assert.equal(result.claims.create_batch?.state, 'uncertain');
+  assert.equal(preflightRuns, 2);
+  for (const operation of ['upload_design', 'start_export'] as const) {
+    assert.throws(() => previewMockupifyOperation(result, operation), { code: 'MOCKUPIFY_ELECTRICIAN_BATCH_ONLY' });
+    await assert.rejects(writer.dispatch(identity.correlationId, operation), { code: 'MOCKUPIFY_ELECTRICIAN_BATCH_ONLY' });
+  }
+  await assert.rejects(writer.dispatchElectricianBatch(plan, approval), { code: 'MOCKUPIFY_ALREADY_CLAIMED' });
+  const recovered = await writer.reconcile(identity.correlationId, { operation: 'create_batch', remoteId: 71, requestDigest: batch.requestDigest,
+    by: 'Fixture operator', evidence: 'Fixture verified unique empty batch', dispatcherStoppedEvidence: 'Fixture original process exited' });
+  assert.equal(recovered.claims.create_batch?.state, 'recovered');
+  assert.equal(recovered.batchId, 71);
+  assert.deepEqual(api.posts, ['/api/batches/']);
 });

@@ -4,17 +4,40 @@ import { encodeMockupifyDesignMultipart, isMockupifyDesignText, mockupifyDesignT
 import { assertMockupifyPng, mockupifyCorrelation, mockupifyDesignPngMaxBytes, readApprovedMockupifyConfig, readMockupifyPng } from './mockupify-preparation.js';
 import { mockupifyReadOnly } from './mockupify-readonly.js';
 import { mockupifyDigest, mockupifyRequestDigest, sha256 } from './mockupify-writer-model.js';
-import type { MockupifyPost } from './mockupify-writer-model.js';
+import type { MockupifyPost, SupervisedMockupifyPlan } from './mockupify-writer-model.js';
 import { asWorkerError, WorkerError } from './model.js';
 import { masterInput } from './sheets.js';
 import { ShopifyReadonlyClient, shopifyExportReadConfig, shopifyGid } from './shopify-readonly.js';
 
-const pilot = {
+export const electricianPilot = {
   row: 11, productSku: '7392638536-202', artworkSku: '7392638536', title: 'American Experience Electrician',
   vendor: 'Tees 4', garment: 'Adult Shirt', templateId: 10679, attribution: 'Tees-4',
   pngSha256: 'da9324437950b2353763486e30a6ff814a07428d40d80b194075c75f72d78d51',
   phaseCPlanDigest: '3b4d1b9a3ac8cca8f48bd871f43c97fa10fb526b01b578e5875f95468f454c0c',
 } as const;
+const pilot = electricianPilot;
+export const electricianBatchName = 'tees4-2bc2130b15f534bdaa8f7bbc78399bb3';
+export const electricianBatchRequestDigest = 'd0ecf3f772f17edaa435decb703cf63577fc0967777ce8db0677517c5cf87c54';
+
+export function assertElectricianBatchPlan(plan: SupervisedMockupifyPlan, now: number) {
+  const { correlation, source, electricianBatch: scope } = plan;
+  const identity = mockupifyCorrelation(masterInput.spreadsheetId, pilot.productSku);
+  const request = { operation: 'create_batch', path: '/api/batches/', json: { name: correlation.batchName } } as const;
+  if (!scope || scope.phaseCPlanDigest !== pilot.phaseCPlanDigest || correlation.batchName !== electricianBatchName ||
+      mockupifyRequestDigest(request) !== electricianBatchRequestDigest || correlation.correlationId !== identity.correlationId ||
+      correlation.designReference !== identity.designReference || correlation.spreadsheetId !== masterInput.spreadsheetId ||
+      correlation.sourceRow !== pilot.row || correlation.productSku !== pilot.productSku || correlation.artworkSku !== pilot.artworkSku ||
+      correlation.mockupifyTemplateId !== pilot.templateId || correlation.preparedArtworkSha256 !== pilot.pngSha256 ||
+      correlation.planFingerprint !== pilot.phaseCPlanDigest || source.title !== pilot.title || source.vendor !== pilot.vendor ||
+      plan.artwork.preparedSha256 !== pilot.pngSha256 || source.sourceRow !== pilot.row || source.productSku !== pilot.productSku ||
+      source.artworkSku !== pilot.artworkSku || source.garment !== pilot.garment || source.completion !== null) {
+    throw new WorkerError('MOCKUPIFY_ELECTRICIAN_BATCH_SCOPE', 'The batch plan must match the exact allowlisted assignment, artwork and request.');
+  }
+  if (!Number.isSafeInteger(scope.connectionObservedAt) || scope.connectionObservedAt > now ||
+      now - scope.connectionObservedAt >= 30 * 60_000) {
+    throw new WorkerError('MOCKUPIFY_ELECTRICIAN_CONNECTION_STALE', 'Refresh the independently observed shop connection and exclusive control evidence.');
+  }
+}
 
 const approvedColors = new Map<string, number>([
   ['Black', 20083], ['Coal', 20093], ['Charcoal', 20092], ['Navy', 20132], ['Deep Blue', 20095], ['Indigo', 20124],
@@ -28,7 +51,7 @@ const invalid = (message: string): never => { throw new WorkerError('MOCKUPIFY_E
 
 export function assertElectricianPilotReviewOnly(productSku: string | null) {
   if (productSku === pilot.productSku) {
-    throw new WorkerError('MOCKUPIFY_ELECTRICIAN_REVIEW_ONLY', 'The electrician pilot is limited to the authorization preview. Live admission is unavailable.');
+    throw new WorkerError('MOCKUPIFY_ELECTRICIAN_REVIEW_ONLY', 'Use the dedicated electrician batch workflow. This route cannot admit the electrician pilot.');
   }
 }
 
@@ -108,7 +131,7 @@ export function inspectElectricianPhaseCPlan(value: unknown) {
     pngBytes: Number(artwork.bytes) };
 }
 
-function readElectricianPhaseCPacket(path: string, pngPath: string) {
+export function readElectricianPhaseCPacket(path: string, pngPath: string) {
   const packet = object(readJson(path, 'accepted Phase C packet'), 'Accepted Phase C packet');
   const plan = object(packet.plan, 'Phase C plan');
   if (packet.mode !== 'read_only' || packet.executionAuthorized !== false || packet.state !== 'AWAITING_OWNER_REVIEW' ||
@@ -120,7 +143,7 @@ function readElectricianPhaseCPacket(path: string, pngPath: string) {
   assertMockupifyPng(png, pilot.pngSha256);
   const { width, height } = inspectLossyPalettePng(png);
   if (png.length !== evidence.pngBytes || width !== 3300 || height !== 3410) return invalid('The approved PNG metadata disagrees with Phase C.');
-  return { ...evidence, png };
+  return { ...evidence, png, plan };
 }
 
 export async function reviewElectricianUploadMetadata(description: string, tags: string | null, png: Buffer) {
@@ -239,7 +262,7 @@ export async function electricianMockupifyPilotPreview(args: string[], inspectLi
           'FRESH_SHOPIFY_DUPLICATE_AND_PUBLICATION_ACCESS_CHECKS', 'VERIFIED_EXACT_SHOPIFY_METADATA_AND_VARIANT_PRICES',
           'VERIFIED_ZERO_CURRENT_OR_STAGED_PUBLICATIONS_AND_HEXTOM_SAFETY', 'NO_EXISTING_EXPORT', 'EXPORT_WINDOW_MARGIN_CAPACITY_AND_QUOTA'] },
     ],
-    blockers: ['ELECTRICIAN_LIVE_ADMISSION_UNAVAILABLE', ...(!evidence ? ['ACCEPTED_PHASE_C_PACKET_AND_PNG_REQUIRED'] : []),
+    blockers: ['USE_SEPARATE_BATCH_ONLY_AUTHORIZATION_PREVIEW', ...(!evidence ? ['ACCEPTED_PHASE_C_PACKET_AND_PNG_REQUIRED'] : []),
       ...(catalogPricesMatchApproved === false ? ['RESOLVE_CATALOG_PRICE_MISMATCH'] : []),
       ...(metadata?.blockers ?? []), ...(live && !live.template.matchesAcceptedColorsSizesAndApprovedPrices ? ['REFRESH_VERIFIED_TEMPLATE_CATALOG'] : []),
       ...(live && !live.shopify.publicationReadAccess ? ['VERIFY_TARGET_SHOP_PUBLICATION_READ_ACCESS'] : []),

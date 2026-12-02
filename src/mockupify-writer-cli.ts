@@ -95,7 +95,7 @@ function mockupifyOperation(value: unknown): MockupifyOperation {
   return operation;
 }
 
-function readApproval(path: string): MockupifyApproval {
+export function readApproval(path: string): MockupifyApproval {
   const value = object(readJson(path, 'Owner approval'), 'Owner approval');
   onlyKeys(value, ['operation', 'digest', 'by', 'evidence', 'expiresAt'], 'Owner approval');
   return {

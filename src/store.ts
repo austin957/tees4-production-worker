@@ -7,7 +7,7 @@ import { integer, object, onlyKeys } from './config.js';
 import { databaseIdentity, durabilityStatus, sqliteBackupTo, verifyDurability } from './mockupify-durability.js';
 import type { GarmentCompletionTarget, SheetsCompletionAdapter } from './garment-completion.js';
 import type { MockupifyPreparationRecord } from './mockupify-preparation.js';
-import { assertMockupifyOperationReview, mockupifyDigest, unresolvedMockupifyReview } from './mockupify-writer-model.js';
+import { assertMockupifyOperationReview, mockupifyDigest, unclaimedMockupifyJournal, unresolvedMockupifyReview } from './mockupify-writer-model.js';
 import type { MockupifyClaim, MockupifyJournal, SupervisedMockupifyPlan } from './mockupify-writer-model.js';
 import { parseExportEvidence } from './mockupify.js';
 import type { ExportJob, ExportPlan } from './mockupify.js';
@@ -145,11 +145,7 @@ export class Store {
     return this.transaction(() => {
       const { correlationId, productSku } = plan.correlation;
       this.assertMockupifyBindingClear(plan);
-      const journal: MockupifyJournal = {
-        plan, ...(pendingAt === undefined ? {} : { registrationState: 'pending_review' as const }),
-        revision: 0, batchId: null, designId: null, exportId: null, exportTerminal: false,
-        exportStatus: 'unobserved', observedProductGids: [], shopifyProductGid: null, claims: {},
-      };
+      const journal = unclaimedMockupifyJournal(plan, pendingAt !== undefined);
       const result = this.db.prepare(`
         INSERT INTO mockupify_writer_journal (correlation_id, product_sku, body) VALUES (?, ?, ?)
         ON CONFLICT(correlation_id) DO NOTHING
@@ -274,6 +270,15 @@ export class Store {
       }
       assertMockupifyOperationReview(current, operation);
       this.assertMockupifyBindingClear(current.plan);
+      if (current.plan.electricianBatch) {
+        const { correlationId, spreadsheetId, sourceRow, productSku } = current.plan.correlation;
+        const other = this.db.prepare(`SELECT 1 FROM mockupify_writer_journal WHERE correlation_id <> ? AND
+          (product_sku = ? OR (json_extract(body, '$.plan.correlation.spreadsheetId') = ? AND
+          json_extract(body, '$.plan.correlation.sourceRow') = ?)) LIMIT 1`).get(correlationId, productSku, spreadsheetId, sourceRow);
+        const draft = this.db.prepare(`SELECT 1 FROM mockupify_export_preparations WHERE spreadsheet_id = ? AND
+          (product_sku = ? OR json_extract(body, '$.sourceRow') = ?) LIMIT 1`).get(spreadsheetId, productSku, sourceRow);
+        if (other || draft) throw new WorkerError('MOCKUPIFY_JOURNAL_CONFLICT', 'Reconcile conflicting journals or preparations before claiming the batch.');
+      }
       const newExport = operation === 'start_export';
       if (newExport) {
         const active = this.db.prepare(`

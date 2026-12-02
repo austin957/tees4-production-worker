@@ -42,7 +42,36 @@ $result = ($json -join "`n") | ConvertFrom-Json
 $result | Select-Object executionAuthorized, metadata, live, resolved, blockers, missingEvidence | ConvertTo-Json -Depth 15
 ```
 
-If the original accepted JSON is unavailable or a fresh read-only Phase C run returns a different digest, retain the prior digest and bring the new packet to the owner for review. A Phase C plan is business and source evidence. The supervised writer requires a separate operation approval for its own request and side effects. The electrician assignment is explicitly held at the writer, including when entered through the numeric preparation route or loaded from a journal. The existing row 9 pilot keeps its own admission rules.
+If the original accepted JSON is unavailable, retain the prior digest and bring the new packet to the owner for review. The electrician assignment stays blocked on the generic writer route. The dedicated workflow below can admit only an independently authorized empty batch. Upload and export remain blocked by the electrician journal scope. The existing row 9 pilot keeps its own admission rules.
+
+## Review the isolated batch only
+
+Use the same `$phaseC` and `$png` files from the electrician verification. Create a local `$batchEvidence` JSON file with these fields. Supply real references from an independent read-only Mockupify dashboard check of the connected Shopify shop and exclusive control of the proposed batch. Use `observedAt` as the observation time in Unix epoch milliseconds. The worker requires the observation to be less than 30 minutes old through the claim. The JSON provides evidence for review and does not record an approval.
+
+```json
+{
+  "shopId": "gid://shopify/Shop/76973965603",
+  "shopDomain": "64c645.myshopify.com",
+  "observedAt": 0,
+  "connectionEvidence": "Reference to the current Mockupify connection observation",
+  "exclusiveBatchControlEvidence": "Reference to the verified exclusive operator control"
+}
+```
+
+Replace the example `observedAt` with the actual observation time. Run the read-only preview from the updated Windows checkout.
+
+```powershell
+npm.cmd run build
+if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
+npm.cmd run --silent worker -- mockupify-writer-electrician-batch "$phaseC" "$png" "$batchEvidence"
+if ($LASTEXITCODE -ne 0) { throw 'Batch-only preview failed.' }
+```
+
+Expect `executionAuthorized: false`, the empty batch `tees4-2bc2130b15f534bdaa8f7bbc78399bb3`, and request digest `d0ecf3f772f17edaa435decb703cf63577fc0967777ce8db0677517c5cf87c54`. The separate `approvalDigest` binds the full reviewed plan, the request, the shop and batch evidence, and the expected side effect. A changed observation requires a new preview and new approval. The eventual owner approval must specify `operation: create_batch`, the `approvalDigest`, approving owner (`by`), explicit approval reference (`evidence`), and future `expiresAt` in Unix epoch milliseconds. Stop at owner review.
+
+A separately permitted supervised dispatch uses the same three evidence files, the reviewed preparation manifest and artwork configuration, the existing isolated production queue and verified durable worker database, and the distinct owner approval file. It reruns Phase C against live Sheets, Drive, Shopify and Mockupify, including the artwork approval and fresh Shopify duplicate scan. It compares the current pilot-specific evidence to the accepted packet and checks the catalog, source and batch collisions again before recording the one-time claim. The general catalog digest may change as unrelated products change. No other pilot evidence can change. The only possible remote write in this scope is creation of the exact empty batch.
+
+**Recovery.** Inspect the journal first. If the claim is in flight or uncertain, retain it and reconcile using the existing read-only Mockupify recovery procedure. Recovery requires the exact request digest, a unique matching batch name and independently verified remote ID, verified empty membership, and an attestation that the original dispatcher stopped. A missing or ambiguous candidate stays held. There is no automatic rollback, remote deletion, or retry. [Writer reconciliation procedure](mockupify-writer.md#recovery-and-binding-review)
 
 ## Metadata and publication observations
 

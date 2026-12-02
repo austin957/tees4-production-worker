@@ -6,8 +6,8 @@ import { integer, requiredText } from './config.js';
 import { mockupifyCorrelation, parsePhaseCMockupifyInput, preparePhaseCMockupifyExport } from './mockupify-preparation.js';
 import type { readApprovedMockupifyConfig } from './mockupify-preparation.js';
 import type { mockupifyReadOnly } from './mockupify-readonly.js';
-import { mockupifyDigest } from './mockupify-writer-model.js';
-import type { SupervisedSourceRow } from './mockupify-writer-model.js';
+import { mockupifyDigest, unclaimedMockupifyJournal } from './mockupify-writer-model.js';
+import type { SupervisedMockupifyPlan, SupervisedSourceRow } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
 import { emptyCoverage, observeCatalog } from './production-catalog.js';
 import { pendingProductionItems } from './production-discovery.js';
@@ -178,6 +178,7 @@ type Evidence = {
   inputs: Map<string, PreparationEvidence>;
   approved: ApprovedMappings;
   attributions?: readonly ArtworkAttribution[] | undefined;
+  electricianBatchPlan?: SupervisedMockupifyPlan | undefined;
   exportMarginMinutes: number | undefined;
 };
 
@@ -203,7 +204,17 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
   const item = matching[0]!;
   const registry = evidence.readRegistry();
   const local = evidence.inputs.get(productSku);
-  const readiness = preparationEligibility(item, snapshot, registry, local, evidence.approved, clock());
+  const batchPlan = evidence.electricianBatchPlan;
+  let eligibilityRegistry = registry;
+  if (batchPlan?.electricianBatch && batchPlan.correlation.productSku === productSku) {
+    const expected = mockupifyDigest(unclaimedMockupifyJournal(batchPlan, true));
+    if (registry.exports.some(({ journal }) => journal.plan.correlation.spreadsheetId === masterInput.spreadsheetId &&
+        journal.plan.correlation.sourceRow === batchPlan.source.sourceRow && mockupifyDigest(journal) !== expected)) {
+      return blocked('PREPARATION_EXISTING_MOCKUPIFY_OPERATION', 'Reconcile conflicting supervised journals for the physical source row.');
+    }
+    eligibilityRegistry = { ...registry, exports: registry.exports.filter(({ journal }) => mockupifyDigest(journal) !== expected) };
+  }
+  const readiness = preparationEligibility(item, snapshot, eligibilityRegistry, local, evidence.approved, clock());
   if (readiness.state !== 'READY_FOR_PREPARATION') {
     return blocked(readiness.reason, `Preparation is blocked for this assignment (${readiness.state}).`);
   }

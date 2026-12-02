@@ -100,6 +100,7 @@ export function unresolvedMockupifyReview(review: MockupifyReviewInput, operatio
 }
 
 export function assertMockupifyOperationReview(journal: MockupifyJournal, operation: MockupifyOperation): void {
+  assertMockupifyOperationScope(journal.plan, operation);
   const missing = unresolvedMockupifyReview(journal.plan.review, operation);
   if (missing.length) {
     throw new WorkerError('MOCKUPIFY_PENDING_REVIEW', `Supply verified evidence for ${missing.join(', ')} before ${operation}.`);
@@ -109,9 +110,17 @@ export function assertMockupifyOperationReview(journal: MockupifyJournal, operat
   }
 }
 
+export function assertMockupifyOperationScope(plan: SupervisedMockupifyPlan, operation: MockupifyOperation): void {
+  if (plan.electricianBatch && operation !== 'create_batch') {
+    throw new WorkerError('MOCKUPIFY_ELECTRICIAN_BATCH_ONLY', 'The electrician journal permits only isolated batch creation.');
+  }
+}
+
 export interface SupervisedMockupifyPlan {
   mode: 'simulate' | 'production';
-  correlation: MockupifyPreparationRecord;
+  correlation: Omit<MockupifyPreparationRecord, 'supplierStyle' | 'supplierColorCodes'> &
+    Partial<Pick<MockupifyPreparationRecord, 'supplierStyle' | 'supplierColorCodes'>>;
+  electricianBatch?: { phaseCPlanDigest: string; connectionObservedAt: number };
   source: SupervisedSourceRow;
   sourceEvidence?: string;
   review: MockupifyReviewInput;
@@ -158,6 +167,12 @@ export interface MockupifyJournal {
   shopifyProductGid: string | null;
   publicationObserved?: boolean;
   claims: Partial<Record<MockupifyOperation, MockupifyClaim>>;
+}
+
+export function unclaimedMockupifyJournal(plan: SupervisedMockupifyPlan, pending = false): MockupifyJournal {
+  return { plan, ...(pending ? { registrationState: 'pending_review' as const } : {}), revision: 0,
+    batchId: null, designId: null, exportId: null, exportTerminal: false, exportStatus: 'unobserved',
+    observedProductGids: [], shopifyProductGid: null, claims: {} };
 }
 
 export function sha256(value: string | Uint8Array): string {

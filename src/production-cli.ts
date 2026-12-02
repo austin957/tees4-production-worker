@@ -10,6 +10,7 @@ import { runArtworkDiagnostic } from './production-artwork-diagnostic.js';
 import { readArtworkConfig } from './production-artwork-config.js';
 import { planProductionQueue } from './production-queue-plan.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
+import type { SupervisedMockupifyPlan } from './mockupify-writer-model.js';
 import { readApprovedMockupifyConfig } from './mockupify-preparation.js';
 import { mockupifyReadOnly } from './mockupify-readonly.js';
 import { discoverProduction, pendingProductionItems } from './production-discovery.js';
@@ -253,7 +254,7 @@ async function queuePlan(snapshot: Snapshot, queue: ProductionQueue | undefined,
 }
 
 export async function runProductionCommand(command: string, positionals: string[], values: Record<string, unknown>,
-  env = process.env, clock = Date.now) {
+  env = process.env, clock = Date.now, electricianBatchPlan?: SupervisedMockupifyPlan) {
   const prepare = command === 'production-prepare';
   if (positionals.length !== (prepare ? 1 : 0)) {
     throw new WorkerError('CLI_USAGE', 'Wrong number of arguments. Run worker help for usage.');
@@ -311,7 +312,8 @@ export async function runProductionCommand(command: string, positionals: string[
             readSource: readConfiguredSource(values), readRegistry: () => readProductionRegistry(workerPath, config.shopId, true),
             readLossyApproval: path => runLocalLossyArtwork('production-artwork-lossy-status', { ...values, report: path },
               env, readConfiguredSource(values), clock, googleDriveArtwork, digest => queue.readSourceObservations([digest]).get(digest)),
-            readQueue: () => queue.snapshot(), inputs, approved, attributions, exportMarginMinutes: settings(env).exportMarginMinutes,
+            readQueue: () => queue.snapshot(), inputs, approved, attributions, electricianBatchPlan,
+            exportMarginMinutes: settings(env).exportMarginMinutes,
           }, clock);
         }
         const shopId = snapshot.scan?.shopId;

@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { isIndexedArtworkPng } from './artwork-png.js';
-import { assertElectricianPilotReviewOnly } from './electrician-mockupify-pilot.js';
+import { assertElectricianBatchPlan, assertElectricianPilotReviewOnly } from './electrician-mockupify-pilot.js';
 import { WorkerError } from './model.js';
 import { readMasterInputSupervisedRows } from './google-sheets.js';
 import { matchesInitialDescription } from './mockupify-description.js';
@@ -12,7 +12,8 @@ import {
 } from './mockupify-readonly.js';
 import { assertMockupifyPng, mockupifyCorrelation, parseMockupifyPreparationInput, prepareMockupifyExport, readApprovedMockupifyConfig } from './mockupify-preparation.js';
 import {
-  assertMockupifyOperationReview, hasUploadedDescriptionReview, mockupifyDigest, mockupifyInitialSku, mockupifyRequestDigest, unresolvedMockupifyReview,
+  assertMockupifyOperationReview, assertMockupifyOperationScope, hasUploadedDescriptionReview, mockupifyDigest, mockupifyInitialSku,
+  mockupifyRequestDigest, unclaimedMockupifyJournal, unresolvedMockupifyReview,
 } from './mockupify-writer-model.js';
 import type {
   MockupifyApproval, MockupifyClaim, MockupifyExportReviewInput, MockupifyJournal, MockupifyOperation, MockupifyPost,
@@ -116,6 +117,7 @@ function assertReview(source: SupervisedSourceRow, review: MockupifyReviewInput,
 }
 
 export function previewMockupifyOperation(journal: MockupifyJournal, operation: MockupifyOperation) {
+  assertMockupifyOperationScope(journal.plan, operation);
   const expectedSideEffects = expectedEffects[operation];
   const claim = journal.claims[operation];
   if (claim) return { request: claim.request, requestDigest: claim.requestDigest,
@@ -228,6 +230,7 @@ export class SupervisedMockupifyWriter {
     sleep?: (ms: number) => Promise<void>;
     exportMarginMinutes?: number;
     validatePlan?: (plan: SupervisedMockupifyPlan) => void;
+    electricianBatchPreflight?: (plan: SupervisedMockupifyPlan) => Promise<void>;
   }) {
     this.mode = options.mode ?? 'dry_run';
     this.clock = options.clock ?? Date.now;
@@ -435,15 +438,41 @@ export class SupervisedMockupifyWriter {
     }
   }
 
+  async dispatchElectricianBatch(plan: SupervisedMockupifyPlan, approval: MockupifyApproval): Promise<MockupifyJournal> {
+    if (this.mode === 'dry_run' || this.mode !== plan.mode || !this.options.electricianBatchPreflight) {
+      stop('MOCKUPIFY_ELECTRICIAN_PREFLIGHT_REQUIRED', 'Use the dedicated electrician batch workflow with a fresh execution preflight.');
+    }
+    assertElectricianBatchPlan(plan, this.clock());
+    const unclaimed = unclaimedMockupifyJournal(plan, true);
+    let existing: MockupifyJournal | undefined;
+    try { existing = this.options.store.getMockupifyJournal(plan.correlation.correlationId); }
+    catch (error) { if (!(error instanceof WorkerError) || error.code !== 'MOCKUPIFY_JOURNAL_NOT_FOUND') throw error; }
+    if (existing?.claims.create_batch) stop('MOCKUPIFY_ALREADY_CLAIMED', 'This batch already has a durable claim. Reconcile it using reads.');
+    if (existing && mockupifyDigest(existing) !== mockupifyDigest(unclaimed)) {
+      stop('MOCKUPIFY_JOURNAL_CONFLICT', 'A different supervised journal already owns this assignment. Inspect it before proceeding.');
+    }
+    return this.dispatchOperation(unclaimed, 'create_batch', approval, undefined, !existing);
+  }
+
   async dispatch(id: string, operation: MockupifyOperation, approval?: MockupifyApproval, png?: Uint8Array): Promise<MockupifyJournal> {
     if (this.mode === 'dry_run') stop('MOCKUPIFY_DRY_RUN', 'Dry-run mode bypasses all POST requests.');
-    const journal = this.options.store.getMockupifyJournal(id);
-    if (this.mode === 'production') {
+    return this.dispatchOperation(this.options.store.getMockupifyJournal(id), operation, approval, png);
+  }
+
+  private async dispatchOperation(journal: MockupifyJournal, operation: MockupifyOperation,
+    approval?: MockupifyApproval, png?: Uint8Array, register = false): Promise<MockupifyJournal> {
+    const { plan } = journal;
+    assertMockupifyOperationScope(plan, operation);
+    if (plan.electricianBatch) {
+      assertElectricianBatchPlan(plan, this.clock());
+      if (!this.options.electricianBatchPreflight) {
+        stop('MOCKUPIFY_ELECTRICIAN_PREFLIGHT_REQUIRED', 'Use the dedicated electrician batch workflow with a fresh execution preflight.');
+      }
+    } else if (this.mode === 'production') {
       assertElectricianPilotReviewOnly(journal.plan.source.productSku);
       assertElectricianPilotReviewOnly(journal.plan.correlation.productSku);
     }
     if (journal.claims[operation]) stop('MOCKUPIFY_ALREADY_CLAIMED', 'This operation already has a durable claim. Reconcile it using reads.');
-    const { plan } = journal;
     const preview = previewMockupifyOperation(journal, operation);
     const reviewedApproval = structuredClone(approval);
     assertApproval(reviewedApproval, operation, preview.approvalDigest, this.clock());
@@ -466,6 +495,7 @@ export class SupervisedMockupifyWriter {
       }
     };
     checkWindow();
+    if (plan.electricianBatch) await this.options.electricianBatchPreflight!(plan);
     const bytes = png && Buffer.from(png);
     if (operation === 'upload_design') {
       assertWriterArtwork(bytes ?? Buffer.alloc(0), plan.correlation.preparedArtworkSha256, plan.source);
@@ -492,15 +522,20 @@ export class SupervisedMockupifyWriter {
       state: 'dispatching', claimedAt: this.clock(), designId: journal.designId,
     };
     const post = this.makePost(claim.request, bytes);
-    const claimed = this.options.store.claimMockupifyOperation(journal, claim, remoteActive, () => {
+    const checkClaim = () => {
       checkWindow();
+      if (plan.electricianBatch) assertElectricianBatchPlan(plan, this.clock());
       assertApproval(reviewedApproval, operation, preview.approvalDigest, this.clock());
-    });
+    };
+    checkClaim();
+    if (register) this.options.store.registerMockupifyPlan(plan, this.clock());
+    const claimed = this.options.store.claimMockupifyOperation(journal, claim, remoteActive, checkClaim);
     let saved: MockupifyJournal;
     let exportAcknowledgment: ExportEvidence | undefined;
     try {
       checkDurability();
       checkWindow();
+      if (plan.electricianBatch) assertElectricianBatchPlan(plan, this.clock());
       assertApproval(reviewedApproval, operation, preview.approvalDigest, this.clock());
     } catch (error) {
       this.options.store.abortUnsentMockupifyOperation(claimed, journal.claims, claim, this.clock());
@@ -523,6 +558,7 @@ export class SupervisedMockupifyWriter {
             stop('MOCKUPIFY_BATCH_MEMBERSHIP', 'The batch acknowledgment does not establish a new isolated batch.');
           }
           outcome.batchId = batch.id;
+          if (plan.electricianBatch) await this.confirmBatch(outcome, 0);
           break;
         }
         case 'upload_design': {
@@ -587,6 +623,7 @@ export class SupervisedMockupifyWriter {
     }
     const { claims, plan } = journal;
     const operation = claims.start_export ? 'start_export' : claims.upload_design ? 'upload_design' : 'create_batch';
+    assertMockupifyOperationScope(plan, operation);
     const claim = claims[operation];
     if (!claim) return journal;
     if (claim.state === 'dispatching' && this.clock() - claim.claimedAt < requestTimeout) {

@@ -87,7 +87,8 @@ export class FakeMockupify {
   includePublicationEvidence = true;
   verifyPublicationAccess: () => Promise<void> = async () => {};
 
-  writer(store: Store, mode: 'simulate' | 'dry_run' | 'production' = 'simulate', exportMarginMinutes = 30) {
+  writer(store: Store, mode: 'simulate' | 'dry_run' | 'production' = 'simulate', exportMarginMinutes = 30,
+    electricianBatchPreflight?: NonNullable<ConstructorParameters<typeof SupervisedMockupifyWriter>[0]['electricianBatchPreflight']>) {
     return new SupervisedMockupifyWriter({
       store, env, shopify: {
         verifyShop: async () => ({ ...this.shop, scopes: ['read_products'], apiVersion: '2026-10' }),
@@ -111,6 +112,7 @@ export class FakeMockupify {
       },
       readSource: async () => structuredClone(this.rows), mode, simulationFetch: this.fetch,
       clock: () => this.now, sleep: async ms => { this.now += ms; }, exportMarginMinutes,
+      ...(electricianBatchPreflight ? { electricianBatchPreflight } : {}),
     });
   }
 
