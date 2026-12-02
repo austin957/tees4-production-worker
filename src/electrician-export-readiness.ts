@@ -1,6 +1,8 @@
 import { isDeepStrictEqual } from 'node:util';
 import { batchStages } from './batch-stages.js';
 import { integer, settings } from './config.js';
+import { compareEarliestRecordedExport, discoverElectricianExportHistory, maxHistoryDetails,
+  traceElectricianTemplateExport } from './electrician-export-history.js';
 import { assertElectricianBatchPlan, electricianApprovedColors, electricianPilot } from './electrician-mockupify-pilot.js';
 import { readApprovedMockupifyConfig, mockupifyCorrelation } from './mockupify-preparation.js';
 import { mockupifyReadOnly } from './mockupify-readonly.js';
@@ -157,11 +159,20 @@ export function assessElectricianExport(journal: MockupifyJournal, now: number, 
   };
 }
 
-export async function runElectricianExportReadiness(inspectLive: boolean, referenceExport: string | undefined,
-  env = process.env, clock = Date.now) {
-  if (referenceExport !== undefined && !inspectLive) throw new WorkerError('CLI_USAGE', 'A reference export requires --inspect-live.');
+export async function runElectricianExportReadiness(options: {
+  inspectLive: boolean; referenceExport?: string | undefined; historyLimit?: string | undefined; historyOffset?: string | undefined;
+}, env = process.env, clock = Date.now) {
+  const { inspectLive, referenceExport, historyLimit, historyOffset } = options;
+  if ((!inspectLive && (referenceExport !== undefined || historyLimit !== undefined)) ||
+      (referenceExport !== undefined && historyLimit !== undefined) || (historyOffset !== undefined && historyLimit === undefined)) {
+    throw new WorkerError('CLI_USAGE', 'Use --inspect-live with either --reference-export or --discover-history. An offset requires --discover-history.');
+  }
   const referenceId = referenceExport === undefined ? null :
     integer(/^\d+$/u.test(referenceExport) ? Number(referenceExport) : NaN, 'Reference Mockupify export ID', 1, Number.MAX_SAFE_INTEGER);
+  const limit = historyLimit === undefined ? null :
+    integer(/^\d+$/u.test(historyLimit) ? Number(historyLimit) : NaN, 'Historical export detail limit', 1, maxHistoryDetails);
+  const offset = historyOffset === undefined ? 0 :
+    integer(/^\d+$/u.test(historyOffset) ? Number(historyOffset) : NaN, 'Historical export detail offset', 0, Number.MAX_SAFE_INTEGER);
   const { databasePath, exportMarginMinutes } = settings(env);
   const stage = batchStages(reportWorkerStage);
   const { journal, durabilityAdmitted } = await stage('OPEN_JOURNAL_READ_ONLY', () => {
@@ -186,37 +197,58 @@ export async function runElectricianExportReadiness(inspectLive: boolean, refere
     await shopify.verifyExportPublicationAccess();
     return shopify;
   };
-  const [remote, shop] = await Promise.allSettled([
+  const [remote, inventory, shop] = await Promise.allSettled([
     stage('EXPORT_MOCKUPIFY_READINESS', async () => {
       const mockupify = mockupifyReadOnly(env);
-      const [catalog, batches, designs, exports] = await Promise.all([
-        mockupify.listProducts(), mockupify.listBatches(), mockupify.listDesignEvidence(batchId), mockupify.listExports(),
+      const [catalog, batches, designs] = await Promise.all([
+        mockupify.listProducts(), mockupify.listBatches(), mockupify.listDesignEvidence(batchId),
       ]);
-      return { catalog, batches, designs, exports };
+      return { catalog, batches, designs };
     }),
+    stage('EXPORT_MOCKUPIFY_INVENTORY', () => mockupifyReadOnly(env).listExports()),
     stage('EXPORT_SHOPIFY_PUBLICATION_ACCESS', readShop),
   ]);
-  const report = assessElectricianExport(journal, clock(), exportMarginMinutes,
-    remote.status === 'fulfilled' ? remote.value : undefined, shop.status === 'fulfilled');
+  const observations = remote.status === 'fulfilled' && inventory.status === 'fulfilled' ?
+    { ...remote.value, exports: inventory.value } : undefined;
+  const report = assessElectricianExport(journal, clock(), exportMarginMinutes, observations, shop.status === 'fulfilled');
+  let historyDiscovery: Awaited<ReturnType<typeof discoverElectricianExportHistory>> | { error: string } | null = null;
+  let trace: ReturnType<typeof traceElectricianTemplateExport> = null;
   let historicalReference: unknown = null;
-  if (referenceId !== null) {
+  if (limit !== null) {
     try {
-      if (shop.status !== 'fulfilled') throw shop.reason;
-      historicalReference = await stage('EXPORT_HISTORICAL_REFERENCE', async () => {
-        const detail = await mockupifyReadOnly(env).getExport(referenceId);
-        const matching = detail.products.filter(product => product.product.id === electricianPilot.templateId && product.status === 'created');
-        if (detail.status !== 'finished' || detail.errors.length || matching.length !== 1 || !matching[0]!.shopifyProductGid) {
-          throw new WorkerError('MOCKUPIFY_EXPORT_REFERENCE_UNVERIFIED', 'Use a finished same-template export with a provider-returned Shopify Product GID.');
-        }
-        const snapshot = await readStableShopifyProduct({ product: id => shop.value.productForExport(id) }, matching[0]!.shopifyProductGid!);
-        if (!snapshot) throw new WorkerError('SHOPIFY_PRODUCT_CHANGED', 'The historical Shopify product changed during readback.');
-        return { exportId: detail.id, templateId: electricianPilot.templateId, currentShopifySnapshot: snapshot,
-          initialStateVerified: false };
-      });
+      if (inventory.status !== 'fulfilled') throw inventory.reason;
+      historyDiscovery = await stage('EXPORT_HISTORY_DISCOVERY', (signal, progress) =>
+        discoverElectricianExportHistory(inventory.value, limit, mockupifyReadOnly(env).getExport, signal, progress, offset));
+      trace = historyDiscovery.candidates[0] ?? null;
+    } catch (error) { historyDiscovery = { error: asWorkerError(error).code }; }
+  } else if (referenceId !== null) {
+    try {
+      trace = await stage('EXPORT_HISTORICAL_TRACE', async () =>
+        traceElectricianTemplateExport(await mockupifyReadOnly(env).getExport(referenceId)));
+      if (!trace) {
+        throw new WorkerError('MOCKUPIFY_EXPORT_REFERENCE_UNVERIFIED', 'Use a finished same-template export with a provider-returned Shopify Product GID.');
+      }
     } catch (error) { historicalReference = { error: asWorkerError(error).code, initialStateVerified: false }; }
   }
-  return { ...appendDurability(report), historicalReference, readErrors: {
-    mockupify: remote.status === 'rejected' ? asWorkerError(remote.reason).code : null,
+  if (trace) {
+    const reference = trace;
+    try {
+      if (shop.status !== 'fulfilled') throw shop.reason;
+      historicalReference = await stage('EXPORT_HISTORICAL_READBACK', async () => {
+        const snapshot = await readStableShopifyProduct({ product: id => shop.value.productForExport(id) }, reference.shopifyProductGid);
+        if (!snapshot) throw new WorkerError('SHOPIFY_PRODUCT_CHANGED', 'The historical Shopify product changed during readback.');
+        const store = new Store(databasePath, { existing: true, readOnly: true });
+        try {
+          return { ...reference, currentShopifySnapshot: snapshot, currentCheckedAt: clock(), initialStateVerified: false,
+            earliestRecordedReadback: compareEarliestRecordedExport(store, reference, journal.plan.review.shop, snapshot) };
+        } finally { store.close(); }
+      });
+    } catch (error) { historicalReference = { ...reference, error: asWorkerError(error).code, initialStateVerified: false }; }
+  }
+  return { ...appendDurability(report), historyDiscovery, historicalReference, readErrors: {
+    mockupify: remote.status === 'rejected' ? asWorkerError(remote.reason).code :
+      inventory.status === 'rejected' ? asWorkerError(inventory.reason).code : null,
+    mockupifyExportInventory: inventory.status === 'rejected' ? asWorkerError(inventory.reason).code : null,
     shopify: shop.status === 'rejected' ? asWorkerError(shop.reason).code : null,
   } };
 }

@@ -133,6 +133,11 @@ export class Store {
     return JSON.parse(row.body as string) as MockupifyJournal;
   }
 
+  mockupifyJournalsForExport(id: number): MockupifyJournal[] {
+    return this.db.prepare('SELECT body FROM mockupify_writer_journal WHERE export_id = ? ORDER BY correlation_id')
+      .all(id).map(row => JSON.parse(row.body as string) as MockupifyJournal);
+  }
+
   inspectMockupifyJournal(id: string) {
     return {
       journal: this.getMockupifyJournal(id),

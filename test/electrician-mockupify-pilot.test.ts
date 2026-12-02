@@ -7,6 +7,10 @@ import test from 'node:test';
 import sharp from 'sharp';
 import { batchStages } from '../src/batch-stages.js';
 import type { BatchStageEvent } from '../src/batch-stages.js';
+import { compareEarliestRecordedExport, discoverElectricianExportHistory, traceElectricianTemplateExport } from '../src/electrician-export-history.js';
+import type { ProductRead } from '../src/shopify-readonly.js';
+import { parseExportDetail } from '../src/mockupify-readonly.js';
+import { WorkerError } from '../src/model.js';
 import { assessElectricianExport, runElectricianExportReadiness } from '../src/electrician-export-readiness.js';
 import { assertFreshElectricianPhaseC, runElectricianUpload } from '../src/electrician-batch-cli.js';
 import { electricianMockupifyPilotPreview, electricianPilot, inspectElectricianLiveEvidence, inspectElectricianPhaseCPlan, reviewElectricianUploadMetadata } from '../src/electrician-mockupify-pilot.js';
@@ -470,7 +474,7 @@ test('electrician export readiness binds the exact uploaded design and compares 
       created: new Date(api.now).toISOString(), images: { total: 0, done: 0 } }] };
     assert.ok(assessElectricianExport(uploaded, now, 30, duplicate).blockers.includes('RECONCILE_EXISTING_EXPORT'));
     const before = store.inspectMockupifyJournal(identity.correlationId);
-    const local = await runElectricianExportReadiness(false, undefined, { TEES4_DATABASE: databasePath }, () => now);
+    const local = await runElectricianExportReadiness({ inspectLive: false }, { TEES4_DATABASE: databasePath }, () => now);
     assert.equal(local.executionAuthorized, false);
     assert.ok(local.blockers.includes('CURRENT_MOCKUPIFY_READBACK_REQUIRED'));
     assert.deepEqual(store.inspectMockupifyJournal(identity.correlationId), before);
@@ -480,4 +484,83 @@ test('electrician export readiness binds the exact uploaded design and compares 
     assert.notEqual(execute.status, 0);
     assert.match(execute.stderr, /CLI_USAGE/);
   } finally { store.close(); }
+});
+
+function historicalExportFixture(id: number, templateId: number, productGid: string | null = 'gid://shopify/Product/101') {
+  return parseExportDetail({ id, created: '2026-11-24T11:00:00Z', status: 'finished',
+    batch: { id: 71, name: 'archive-fixture', designs_count: 1 }, images: { total: 2, done: 2 },
+    products: [{ design: { id: 72, title: 'Fixture', design_id: 'archive-design-fixture' },
+      product: { id: templateId, title: 'Fixture' }, status: 'created', colors: [20083],
+      shopify_product_id: '101', shopify_product_gid: productGid }], errors: [] });
+}
+
+test('bounded historical discovery requires a same-template explicit GID and reports incomplete coverage', async () => {
+  const older = historicalExportFixture(1, 10679);
+  const hold = historicalExportFixture(2, 10679, null);
+  const newest = historicalExportFixture(3, 10779);
+  const traceable = historicalExportFixture(4, 10679);
+  const records = [older, hold, newest, traceable];
+  const attempted: number[] = [];
+  const scan = await discoverElectricianExportHistory(records, 3, async id => {
+    attempted.push(id);
+    if (id === 3) throw new WorkerError('MOCKUPIFY_INVALID_RESPONSE', 'Fixture');
+    return records.find(record => record.id === id)!;
+  }, new AbortController().signal, () => {});
+  assert.deepEqual(attempted, [4, 3, 2]);
+  assert.equal(scan.uninspected, 1);
+  assert.equal(scan.nextOffset, 3);
+  assert.equal(scan.allFinishedDetailsChecked, false);
+  assert.equal(scan.sameTemplateWithoutGid, 1);
+  assert.deepEqual(scan.errors, [{ exportId: 3, code: 'MOCKUPIFY_INVALID_RESPONSE' }]);
+  assert.deepEqual(scan.candidates.map(result => [result.exportId, result.shopifyProductGid]), [[4, 'gid://shopify/Product/101']]);
+  assert.equal(traceElectricianTemplateExport(hold), null);
+  const resumed = await discoverElectricianExportHistory(records, 3, async id => {
+    assert.equal(id, older.id);
+    return older;
+  }, new AbortController().signal, () => {}, scan.nextOffset!);
+  assert.equal(resumed.nextOffset, null);
+  assert.equal(resumed.allFinishedDetailsChecked, false);
+  assert.deepEqual(resumed.candidates.map(result => result.exportId), [older.id]);
+  await assert.rejects(discoverElectricianExportHistory([older, older], 2, async () => assert.fail(), new AbortController().signal, () => {}),
+    { code: 'MOCKUPIFY_INVENTORY_AMBIGUOUS' });
+});
+
+test('history discovery stops after an authentication error without reporting full coverage', async () => {
+  const records = [historicalExportFixture(1, 10679), historicalExportFixture(2, 10679)];
+  const scan = await discoverElectricianExportHistory(records, 2, async () => {
+    throw new WorkerError('MOCKUPIFY_AUTH_FAILED', 'Fixture');
+  }, new AbortController().signal, () => {});
+  assert.equal(scan.attempted, 1);
+  assert.equal(scan.uninspected, 1);
+  assert.equal(scan.allFinishedDetailsChecked, false);
+  assert.deepEqual(scan.candidates, []);
+});
+
+test('historical comparison uses the earliest retained exact-shop reconciliation without modifying SQLite', async t => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const { plan } = await electricianWriterFixture(store, new FakeMockupify());
+  plan.mode = 'production';
+  plan.correlation.batchName = 'archive-fixture';
+  plan.correlation.designReference = 'archive-design-fixture';
+  const registration = store.registerMockupifyPlan(plan);
+  const trace = traceElectricianTemplateExport(historicalExportFixture(3, 10679))!;
+  const current = { id: trace.shopifyProductGid, title: 'Revised title', descriptionHtml: '<p>Revised</p>',
+    vendor: 'Fixture', tags: ['adjust'], handle: 'fixture', productType: 'Shirt', status: 'ACTIVE',
+    createdAt: trace.exportCreatedAt, updatedAt: trace.exportCreatedAt, publishedAt: null, options: [],
+    hasSalesChannelPublication: true, variants: [] } satisfies ProductRead;
+  const snapshot = { ...current, title: 'Earlier title', descriptionHtml: '<p>Earlier</p>', hasSalesChannelPublication: false };
+  const at = Date.parse(trace.exportCreatedAt) + 3_000;
+  const event = { event: 'shopify_reconciliation', at, shop: plan.review.shop,
+    verified: [{ gid: current.id, snapshot }] };
+  const archived = store.updateMockupifyJournal({ ...registration, batchId: trace.batchId, designId: trace.designId,
+    exportId: trace.exportId }, event);
+  store.updateMockupifyJournal(archived, { ...event, at: at + 1000, verified: [{ gid: current.id, snapshot: current }] });
+  const before = store.inspectMockupifyJournal(plan.correlation.correlationId);
+  assert.deepEqual(compareEarliestRecordedExport(store, trace, plan.review.shop, current), {
+    source: 'earliest_reconciliation_readback_in_journal', recordedAt: at, snapshot,
+    changedFields: ['title', 'descriptionHtml', 'hasSalesChannelPublication'], unavailableFields: [],
+  });
+  assert.equal(compareEarliestRecordedExport(store, trace, { ...plan.review.shop, id: 'gid://shopify/Shop/1' }, current), null);
+  assert.deepEqual(store.inspectMockupifyJournal(plan.correlation.correlationId), before);
 });
