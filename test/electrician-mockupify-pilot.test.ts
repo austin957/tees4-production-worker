@@ -4,14 +4,14 @@ import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { electricianMockupifyPilotPreview, inspectElectricianPhaseCPlan } from '../src/electrician-mockupify-pilot.js';
+import { electricianMockupifyPilotPreview, inspectElectricianLiveEvidence, inspectElectricianPhaseCPlan, reviewElectricianUploadMetadata } from '../src/electrician-mockupify-pilot.js';
 import { mockupifyCorrelation, readApprovedMockupifyConfig } from '../src/mockupify-preparation.js';
 import { mockupifyDigest } from '../src/mockupify-writer-model.js';
 import { masterInput } from '../src/sheets.js';
 import { Store } from '../src/store.js';
 import { FakeMockupify, input, png, review } from './mockupify-writer-fixture.js';
 
-const preview = electricianMockupifyPilotPreview([]);
+const preview = await electricianMockupifyPilotPreview([]);
 
 function phaseCFixture() {
   const { sourceRow, productSku, artworkSku, title, vendor, garment } = preview.assignment;
@@ -86,14 +86,57 @@ test('validates exact electrician copy, color order, sizes, template and lossy e
   }
 });
 
-test('a caller cannot paste the accepted digest over a different Phase C packet', t => {
+test('a caller cannot paste the accepted digest over a different Phase C packet', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'tees4 electrician packet '));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const path = join(directory, 'phase-c.json');
   writeFileSync(path, JSON.stringify({ mode: 'read_only', executionAuthorized: false, state: 'AWAITING_OWNER_REVIEW',
     plan: phaseCFixture(), planDigest: preview.phaseC.acceptedPlanDigest }));
-  assert.throws(() => electricianMockupifyPilotPreview([path, join(directory, 'no-file.png')]),
+  await assert.rejects(electricianMockupifyPilotPreview([path, join(directory, 'no-file.png')]),
     { code: 'MOCKUPIFY_ELECTRICIAN_EVIDENCE_MISMATCH' });
+});
+
+test('appends the credit verbatim and round-trips the exact multipart fields without sending a request', async t => {
+  const fetch = t.mock.method(globalThis, 'fetch', async () => { throw new Error('Unexpected network'); });
+  const source = 'First line\r\n  Second line with café & braces.\n';
+  const tags = 'A & B, Exact tags';
+  const result = await reviewElectricianUploadMetadata(source, tags, png);
+  assert.deepEqual(result.sourceIssues, ['DESCRIPTION_MISSING_ATTRIBUTION']);
+  assert.equal(result.fields.description, `${source}\n\nDesigned by Tees-4`);
+  assert.equal(result.fields.search_tags, tags);
+  assert.equal(result.fields.title, preview.assignment.title);
+  assert.equal(result.fields.vendor, preview.assignment.vendor);
+  assert.equal(result.fields.extra_price, '0.00');
+  assert.equal(result.localMultipartVerified, true);
+  assert.deepEqual(result.blockers, []);
+  assert.equal((await reviewElectricianUploadMetadata(result.fields.description, tags, png)).appendedCredit, false);
+  const edge = await reviewElectricianUploadMetadata('a'.repeat(235), tags, png);
+  assert.equal(edge.uploadDescriptionLength, 255);
+  assert.equal(edge.localMultipartVerified, true);
+  const overflow = await reviewElectricianUploadMetadata('a'.repeat(236), tags, png);
+  assert.equal(overflow.uploadDescriptionLength, 256);
+  assert.equal(overflow.localMultipartVerified, false);
+  assert.deepEqual(overflow.blockers, ['INVALID_UPLOAD_FIELD:description']);
+  assert.deepEqual((await reviewElectricianUploadMetadata(source, 'tag, adjust', png)).blockers, ['HEXTOM_TRIGGER_TAG_IN_DESIGN']);
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+test('distinguishes a successful catalog and shop read from exported prices and publication safety', async () => {
+  const evidence = inspectElectricianPhaseCPlan(phaseCFixture());
+  const { templateId, templateTitle, templateType } = preview.template;
+  const product = { id: templateId, title: templateTitle, type: templateType, library: false,
+    colors: evidence.colors.map(({ id, name, sizes, approvedPrice }) => ({ id, name, sizes, price: approvedPrice })) };
+  const readShop = async () => ({ ...evidence.shop, scopes: ['read_products', 'read_publications'], apiVersion: '2026-10' });
+  const verified = await inspectElectricianLiveEvidence(evidence, async () => [product], readShop);
+  assert.equal(verified.template.matchesAcceptedColorsSizesAndApprovedPrices, true);
+  assert.equal(verified.template.tagsExposedByCatalog, false);
+  assert.equal(verified.shopify.publicationReadAccess, true);
+  assert.equal(preview.shopify.verifiedElectricianPublicationBehavior, false);
+  const black = product.colors.find(color => color.name === 'Black')!;
+  black.price = '19.99';
+  const drift = await inspectElectricianLiveEvidence(evidence, async () => [product], async () => ({ ...await readShop(), id: 'gid://shopify/Shop/99' }));
+  assert.equal(drift.template.matchesAcceptedColorsSizesAndApprovedPrices, false);
+  assert.equal(drift.shopify.publicationReadAccess, false);
 });
 
 test('production registration and dispatch reject electrician admission even with a preexisting journal', async t => {

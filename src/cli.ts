@@ -86,7 +86,7 @@ const help = `Tees-4 Production Worker
   mockupify-exports
   mockupify-export <export-id>
   mockupify-writer-dry-run
-  mockupify-writer-electrician-preview [<accepted-phase-c.json> <approved.png>]
+  mockupify-writer-electrician-preview [<accepted-phase-c.json> <approved.png> [--inspect-live]]
   mockupify-writer-register <preparation.json> <review.png> <metadata-review.json>
   mockupify-writer-register-pending <preparation.json> <review.png> <pending-review.json>
   mockupify-writer-review-batch <correlation-id> <batch-review.json>
@@ -147,7 +147,7 @@ async function main(): Promise<void> {
     ...mockupifyWriterCommands,
     ...bindingCommands,
     ...productionCommands,
-    'mockupify-writer-electrician-preview': {},
+    'mockupify-writer-electrician-preview': { 'inspect-live': { type: 'boolean' } },
     submit: { mode: { type: 'string' } },
     'submit-sheet': { mode: { type: 'string' } },
     'preview-google-sheet': {},
@@ -172,7 +172,7 @@ async function main(): Promise<void> {
   }
   const { positionals, values } = parsed;
   if (command === 'mockupify-writer-electrician-preview') {
-    console.log(JSON.stringify(electricianMockupifyPilotPreview(positionals), null, 2));
+    console.log(JSON.stringify(await electricianMockupifyPilotPreview(positionals, values['inspect-live'] === true), null, 2));
     return;
   }
   if (Object.hasOwn(productionCommands, command)) {

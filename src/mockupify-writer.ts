@@ -1,10 +1,10 @@
-import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { isIndexedArtworkPng } from './artwork-png.js';
 import { assertElectricianPilotReviewOnly } from './electrician-mockupify-pilot.js';
 import { WorkerError } from './model.js';
 import { readMasterInputSupervisedRows } from './google-sheets.js';
 import { matchesInitialDescription } from './mockupify-description.js';
+import { encodeMockupifyDesignMultipart, isMockupifyDesignText } from './mockupify-design-upload.js';
 import { mockupifyPilot } from './mockupify-pilot.js';
 import {
   mockupifyOrigin, mockupifyReadOnly, mockupifyRetryDelay,
@@ -93,8 +93,7 @@ function assertReview(source: SupervisedSourceRow, review: MockupifyReviewInput,
   }
   const designKeys = ['description', 'extra_price', 'extra_title', 'search_tags', 'title', 'vendor'];
   const validDesign = isDeepStrictEqual(Object.keys(design).sort(), designKeys) &&
-    Object.values(design).every(value => typeof value === 'string' && value.isWellFormed() &&
-      value.length <= 255 && !value.includes('\u0000')) &&
+    Object.values(design).every(isMockupifyDesignText) &&
     nonblank(design.title) && design.description.includes(review.designerAttribution) &&
     !design.search_tags.split(',').some(tag => tag.trim() === 'adjust') && /^-?\d{1,8}(?:\.\d{1,2})?$/.test(design.extra_price);
   const validDescription = review.expectedInitialDescription ? hasUploadedDescriptionReview(review) :
@@ -565,22 +564,9 @@ export class SupervisedMockupifyWriter {
       headers.set('Content-Type', 'application/json');
       body = JSON.stringify(request.json);
     } else {
-      // FormData serialization normalizes line endings in fields. Write the approved strings verbatim.
-      const boundary = `tees4-${randomUUID()}`;
-      const fields = Object.entries(request.fields);
-      if (fields.some(([, value]) => String(value).includes(boundary)) || bytes!.includes(boundary)) {
-        stop('MOCKUPIFY_MULTIPART_BOUNDARY', 'Could not encode the reviewed PNG and exact design fields.');
-      }
-      headers.set('Content-Type', `multipart/form-data; boundary=${boundary}`);
-      const parts = fields.map(([key, value]) =>
-        `--${boundary}\r\nContent-Disposition: form-data; name="${key}"\r\n\r\n${value}\r\n`);
-      body = new Blob([
-        ...parts,
-        `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${request.file.name}"\r\n` +
-          `Content-Type: ${request.file.type}\r\n\r\n`,
-        new Uint8Array(bytes!),
-        `\r\n--${boundary}--\r\n`,
-      ]);
+      const encoded = encodeMockupifyDesignMultipart(request, bytes!);
+      headers.set('Content-Type', encoded.contentType);
+      body = encoded.body;
     }
     return { method: 'POST', headers, body, redirect: 'error', signal: AbortSignal.timeout(requestTimeout) };
   }

@@ -1,6 +1,6 @@
 # Electrician Mockupify pilot review
 
-This is a read-only authorization preview for Master Input row 11, Product SKU `7392638536-202`, Artwork SKU `7392638536`, and Adult Shirt template `10679` (`Tee`, `Unisex T-Shirt`). The owner-approved title is `American Experience Electrician`, the Vendor is `Tees 4`, and the exact current Master Input description must be preserved. Sizes come from the accepted catalog evidence for each of the 18 named colors. The approved final Shopify prices are Black `$19.98` and every other selected color `$19.99`.
+This is a read-only authorization preview for Master Input row 11, Product SKU `7392638536-202`, Artwork SKU `7392638536`, and Adult Shirt template `10679` (`Tee`, `Unisex T-Shirt`). The owner-approved title is `American Experience Electrician`, the Vendor is `Tees 4`, and the exact current Master Input wording must be preserved. Sizes come from the accepted catalog evidence for each of the 18 named colors. The approved final Shopify prices are Black `$19.98` and every other selected color `$19.99`.
 
 The accepted Phase C digest is `3b4d1b9a3ac8cca8f48bd871f43c97fa10fb526b01b578e5875f95468f454c0c`. The approved lossy PNG digest is `da9324437950b2353763486e30a6ff814a07428d40d80b194075c75f72d78d51`. The preview can verify those local files, including the recomputed Phase C digest, named color order, pinned Drive source reference and checksum, and indexed Adult PNG dimensions, 300 DPI and the 1,500,000-byte ceiling. A successful local comparison does not refresh the live evidence. The preview opens no journal and performs zero HTTP requests. Keep the existing review files and receipts in place.
 
@@ -33,7 +33,24 @@ if ($packet.executionAuthorized -ne $false -or $packet.phaseC.state -cne 'local_
 $packet | ConvertTo-Json -Depth 40
 ```
 
+Using the same `$phaseC` and `$png`, run the optional read-only checks with the installed-account credentials and the Shopify publication read scopes. Set `$env:NODE_USE_ENV_PROXY = '1'` if the worker uses an HTTPS proxy. The command verifies the current template, selected color IDs, names, sizes and exact catalog price strings, and probes publication read access in the shop identified by the packet. It performs no writes and retains the electrician admission block.
+
+```powershell
+$json = npm.cmd run --silent worker -- mockupify-writer-electrician-preview "$phaseC" "$png" --inspect-live
+if ($LASTEXITCODE -ne 0) { throw 'Pilot evidence did not verify.' }
+$result = ($json -join "`n") | ConvertFrom-Json
+$result | Select-Object executionAuthorized, metadata, live, resolved, blockers, missingEvidence | ConvertTo-Json -Depth 15
+```
+
 If the original accepted JSON is unavailable or a fresh read-only Phase C run returns a different digest, retain the prior digest and bring the new packet to the owner for review. A Phase C plan is business and source evidence. The supervised writer requires a separate operation approval for its own request and side effects. The electrician assignment is explicitly held at the writer, including when entered through the numeric preparation route or loaded from a journal. The existing row 9 pilot keeps its own admission rules.
+
+## Metadata and publication observations
+
+Master Input row 11 has a 148-character description without the required `Tees-4` attribution, so `descriptionFitsWriter` is false. The separately labeled upload candidate preserves the full source description and appends a blank line and `Designed by Tees-4`. The candidate is 168 characters, within the 255-character design description limit. The preview uses the writer's multipart encoder and decodes the result locally to verify exact title, description, tags, Vendor, pricing field and PNG bytes. No field is shortened or normalized. The writer keeps its existing NUL, malformed text, length and `adjust` tag checks. The local result verifies serialization only. [Authenticated Mockupify OpenAPI](https://mockupify.io/api/schema/)
+
+Authenticated Mockupify reads returned the non-library template `10679` with all 18 approved base prices. The OpenAPI design schema says that the design description follows the template description, `search_tags` are added to template tags, and `extra_price` is added to every variant price. The upload candidate uses `extra_price: "0.00"`. The design title is followed by the template title and optional `extra_title`, so an exact Shopify title of `American Experience Electrician` needs independent evidence of an applicable account setting or supported behavior. Catalog detail omitted template tags and description. Review the installed template settings and obtain evidence of exact initial Shopify copy, title projection and exported variant prices. [Authenticated Mockupify OpenAPI](https://mockupify.io/api/schema/)
+
+The configured Shopify read client identified the expected shop and passed its publication-access probe. In a bounded read of 48 finished Mockupify exports, 47 exposed no product records and none established a template `10679` export. That read did not establish an initial Shopify product state or exported variant price for this template. Supply a traceable same-template export with its design, export ID, exact Shopify Product GID and timestamped initial readback, or obtain equivalent account-specific confirmation from Mockupify. Current Shopify state alone cannot establish initial publication. Review the exact template tags and the current Hextom rules, eligibility, schedules and queued runs separately.
 
 ## Authorization gates
 
