@@ -58,6 +58,7 @@ const help = `Tees-4 Production Worker
   production-artwork-review --row <number> --product-sku <sku> --artwork-sku <sku> --file-id <id> --source-name <name>
     --attribution <text> --variation <size> --output <new-directory> [--config <file>] [--header-row <number>] [--garment-header <name>]
   production-artwork-approve --report <file> --approved-by <owner> --approved-on <YYYY-MM-DD> --worker-commit <sha> --sha256 <sha> [--config <file>]
+  production-artwork-version-propose --report <file> --config <approved-file> --observed-version <number> --output <new-file>
   production-artwork-approval-status --report <file> [--config <file>]
   production-artwork-optimize --report <original-review.json> --output <new-directory> [--config <file>]
   production-artwork-optimization-approve --report <optimization.json> --approved-by <owner> --approved-on <YYYY-MM-DD>

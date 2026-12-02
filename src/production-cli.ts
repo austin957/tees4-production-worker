@@ -5,7 +5,7 @@ import { integer, requiredText, settings } from './config.js';
 import { readMasterInputSupervisedRows } from './google-sheets.js';
 import { asWorkerError, WorkerError } from './model.js';
 import { googleDriveArtwork } from './google-drive-artwork.js';
-import { configuredArtworkOutput, readCurrentArtworkInventory, readLatestArtworkReport, readQueueArtworkReview, runArtworkCommand, runArtworkInventory, runLocalArtworkApproval, runLocalArtworkOptimization, runLocalArtworkReview, runLocalLossyArtwork } from './production-artwork-cli.js';
+import { configuredArtworkOutput, proposeArtworkDriveVersion, readCurrentArtworkInventory, readLatestArtworkReport, readQueueArtworkReview, runArtworkCommand, runArtworkInventory, runLocalArtworkApproval, runLocalArtworkOptimization, runLocalArtworkReview, runLocalLossyArtwork } from './production-artwork-cli.js';
 import { runArtworkSourceReconcile } from './production-artwork-source.js';
 import { runArtworkDiagnostic } from './production-artwork-diagnostic.js';
 import { readArtworkConfig } from './production-artwork-config.js';
@@ -50,6 +50,8 @@ export const productionCommands = {
   'production-artwork-approve': { report: { type: 'string' }, config: { type: 'string' },
     'approved-by': { type: 'string' }, 'approved-on': { type: 'string' }, 'worker-commit': { type: 'string' }, sha256: { type: 'string' },
     'header-row': { type: 'string' }, 'garment-header': { type: 'string' } },
+  'production-artwork-version-propose': { report: { type: 'string' }, config: { type: 'string' },
+    'observed-version': { type: 'string' }, output: { type: 'string' } },
   'production-artwork-approval-status': { report: { type: 'string' }, config: { type: 'string' },
     'header-row': { type: 'string' }, 'garment-header': { type: 'string' } },
   'production-artwork-optimize': { report: { type: 'string' }, config: { type: 'string' }, output: { type: 'string' },
@@ -263,6 +265,10 @@ export async function runProductionCommand(command: string, positionals: string[
   if (command === 'production-artwork-source-reconcile') return runArtworkSourceReconcile(values, env);
   if (command === 'production-artwork-review') {
     return runLocalArtworkReview(values, env, readConfiguredSource(values), clock);
+  }
+  if (command === 'production-artwork-version-propose') {
+    return proposeArtworkDriveVersion(values, env, readConfiguredSource(values), clock,
+      googleDriveArtwork, digest => readArtworkHistory(env, digest));
   }
   if (command === 'production-artwork-approve' || command === 'production-artwork-approval-status') {
     return runLocalArtworkApproval(command === 'production-artwork-approve', values, env, readConfiguredSource(values), clock,

@@ -11,7 +11,7 @@ import { googleDriveArtwork, maxArtworkBytes } from './google-drive-artwork.js';
 import { mockupifyDesignPngMaxBytes, readApprovedMockupifyConfig } from './mockupify-preparation.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
 import { asWorkerError, WorkerError } from './model.js';
-import { artworkVariations, productionArtworkName, readArtworkConfig } from './production-artwork-config.js';
+import { artworkVariations, parseArtworkConfig, productionArtworkName, readArtworkConfig } from './production-artwork-config.js';
 import { artworkSourceDigest, discoverProductionArtwork, reviewProductionArtwork, verifyLocalArtworkSource } from './production-artwork.js';
 import type { ArtworkAssignment, Candidate } from './production-artwork.js';
 import type { SupervisedSourceRow } from './mockupify-writer-model.js';
@@ -195,6 +195,7 @@ export async function runLocalArtworkReview(values: Record<string, unknown>, env
 }
 
 const maxLocalReviewPngBytes = 260_000_000;
+const driveVersionPattern = /^[1-9][0-9]{0,19}$/u;
 const hash = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 export type ReadArtworkSourceHistory = (digest: string) => SupervisedSourceRow[] | undefined;
 
@@ -213,7 +214,7 @@ function approvalDetails(value: Record<string, unknown>) {
 
 export async function runLocalArtworkApproval(record: boolean, values: Record<string, unknown>, env: NodeJS.ProcessEnv,
   readSource: Parameters<typeof verifyLocalArtworkSource>[3], clock: () => number, createDrive = googleDriveArtwork,
-  readHistory?: ReadArtworkSourceHistory) {
+  readHistory?: ReadArtworkSourceHistory, proposedConfig?: ReturnType<typeof parseArtworkConfig>) {
   const reportPath = resolve(requiredText(values.report, 'Path to local-artwork-review.json'));
   const directory = dirname(reportPath);
   const identity = checkArtworkDirectory(directory);
@@ -245,7 +246,7 @@ export async function runLocalArtworkApproval(record: boolean, values: Record<st
   }
   if (saved && saved.reportSha256 !== reportSha256) return invalid('The reviewed report changed after approval.');
   const request = localArtworkRequest(object(report.request, 'Local artwork request'));
-  const config = readArtworkConfig(requiredText(values.config ?? env.TEES4_PRODUCTION_ARTWORK_CONFIG,
+  const config = proposedConfig ?? readArtworkConfig(requiredText(values.config ?? env.TEES4_PRODUCTION_ARTWORK_CONFIG,
     'TEES4_PRODUCTION_ARTWORK_CONFIG or --config'));
   const checked = await verifyLocalArtworkSource(request, config, createDrive(config.folders), readSource, clock);
   const { sourceDigest: currentSourceDigest, artworkDigest, original, attribution } = checked;
@@ -265,9 +266,8 @@ export async function runLocalArtworkApproval(record: boolean, values: Record<st
     const earlier = reportedOriginal.version;
     const current = original.version;
     const revision = original.revisionId;
-    const versionPattern = /^[1-9][0-9]{0,19}$/u;
-    if (!saved || typeof earlier !== 'string' || typeof current !== 'string' || !versionPattern.test(earlier) ||
-        !versionPattern.test(current) || BigInt(current) <= BigInt(earlier) || checked.originalPin.version !== current ||
+    if (!saved || typeof earlier !== 'string' || typeof current !== 'string' || !driveVersionPattern.test(earlier) ||
+        !driveVersionPattern.test(current) || BigInt(current) <= BigInt(earlier) || checked.originalPin.version !== current ||
         !revision || revision !== reportedOriginal.revisionId || !original.sha256 || original.sha256 !== reportedOriginal.sha256) {
       return invalid('A metadata-only change requires an approved prior review, a pinned newer version and the exact verified revision and SHA-256.');
     }
@@ -336,6 +336,61 @@ export async function runLocalArtworkApproval(record: boolean, values: Record<st
   }
   return { ...receipt, status: 'visual_approval_current', receiptPath, currentSourceDigest, sourceVerification,
     ...(driveVersionVerification ? { driveVersionVerification } : {}) };
+}
+
+export async function proposeArtworkDriveVersion(values: Record<string, unknown>, env: NodeJS.ProcessEnv,
+  readSource: Parameters<typeof verifyLocalArtworkSource>[3], clock: () => number, createDrive = googleDriveArtwork,
+  readHistory?: ReadArtworkSourceHistory) {
+  const previousPath = resolve(requiredText(values.config, 'Preserved approved artwork configuration'));
+  const reportPath = resolve(requiredText(values.report, 'Approved local artwork review report'));
+  const output = resolve(requiredText(values.output, 'New proposed configuration JSON path'));
+  const current = requiredText(values['observed-version'], 'Observed Drive version');
+  const directory = dirname(output);
+  const identity = checkArtworkDirectory(directory);
+  if (!identity || !output.endsWith('.json') || lstatSync(output, { throwIfNoEntry: false })) {
+    throw new WorkerError('ARTWORK_VERSION_PROPOSAL_OUTPUT', 'Supply a new JSON filename in an existing local directory.');
+  }
+  if (basename(reportPath) !== 'local-artwork-review.json' || !checkArtworkDirectory(dirname(reportPath)) ||
+      !checkArtworkFile(reportPath, 256_000) || !checkArtworkFile(previousPath)) {
+    throw new WorkerError('ARTWORK_VISUAL_APPROVAL_INVALID', 'Use the intact local artwork review and preserved approved configuration.');
+  }
+
+  const priorBytes = await readFile(previousPath);
+  const raw = object(JSON.parse(priorBytes.toString('utf8')), 'Approved artwork configuration');
+  const previous = parseArtworkConfig(raw);
+  const review = object(readJson(reportPath, 'Local artwork review'), 'Local artwork review');
+  const request = localArtworkRequest(object(review.request, 'Local artwork request'));
+  const matches = previous.approvedLinks.filter(pin => pin.artworkSku === request.artworkSku && pin.slot === 'original');
+  const original = matches[0];
+  const earlier = original?.version;
+  const reportedOriginal = object(review.original, 'Reviewed original');
+  if (matches.length !== 1 || !original || original.fileId !== request.fileId || !original.revisionId ||
+      !earlier || reportedOriginal.version !== earlier || !driveVersionPattern.test(earlier) ||
+      !driveVersionPattern.test(current) || BigInt(current) <= BigInt(earlier)) {
+    throw new WorkerError('ARTWORK_VERSION_PROPOSAL_INVALID', 'The preserved original pin must match the approved review and have a strictly older version.');
+  }
+  const links = raw.approvedLinks as Record<string, unknown>[];
+  const pinIndex = previous.approvedLinks.indexOf(original);
+  const proposed = { ...raw, approvedLinks: links.map((link, index) => index === pinIndex ? { ...link, version: current } : link) };
+  const parsed = parseArtworkConfig(proposed);
+  const verified = await runLocalArtworkApproval(false, { report: reportPath }, {
+    ...env, TEES4_PRODUCTION_ARTWORK_PREVIOUS_CONFIG: previousPath,
+  }, readSource, clock, createDrive, readHistory, parsed);
+  const audit = verified.driveVersionVerification;
+  if (!audit || audit.reviewedVersion !== earlier || audit.verifiedVersion !== current ||
+      audit.reviewedPinDigest !== mockupifyDigest(original) || hash(await readFile(previousPath)) !== hash(priorBytes)) {
+    throw new WorkerError('ARTWORK_VERSION_PROPOSAL_INVALID', 'The preserved configuration or verified version evidence changed.');
+  }
+  if (checkArtworkDirectory(directory) !== identity) {
+    throw new WorkerError('ARTWORK_VERSION_PROPOSAL_OUTPUT', 'The proposal directory changed during verification.');
+  }
+  try { await publishReport(output, proposed); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    throw new WorkerError('ARTWORK_VERSION_PROPOSAL_OUTPUT', 'The proposed configuration already exists.');
+  }
+  return { status: 'awaiting_owner_review' as const, executionAuthorized: false, proposalPath: output,
+    request, original: { ...verified.original, version: current }, driveVersionVerification: audit };
 }
 
 function parentApprovalDigest({ currentSourceDigest: _current, sourceVerification: _verification, driveVersionVerification: _drive, ...approval }:

@@ -74,6 +74,15 @@ Use the reviewed artwork config for both commands via `--config` or `TEES4_PRODU
 
 Keep the original source configuration, review and receipts intact. Compare the proposed current configuration with the preserved one and pin the exact current Drive version. For an existing approval, the worker independently reads Drive metadata before and after downloading the full source, recalculates SHA-256, and requires the same file, folder, ownership, head revision, approved source evidence and attribution. The Master Input checks and production PNG hash still apply. A newer version can carry forward the existing approval when the version alone changed. A stale pin, missing revision, or changed bytes or provenance blocks verification.
 
+To create a separate proposal without editing the preserved configuration, use the existing parent `local-artwork-review.json` and its recorded visual approval. This command changes only the version field of the matching original pin in memory, runs the existing approval-status verification against that proposal, and creates the requested JSON file only after verification succeeds. It neither generates artwork nor activates the proposed pin. A shared source with conflicting pins blocks the proposal.
+
+```powershell
+# Use the preserved Row 2 version-4 configuration and the existing parent review.
+node.exe .\dist\src\cli.js production-artwork-version-propose --report "$originalReport" --config "$approvedV4Config" --observed-version 5 --output "$proposedV5Config"
+```
+
+A successful proposal reports `awaiting_owner_review` and `executionAuthorized: false`. Compare the two files and obtain separate owner authorization before adopting the new pin. For a mixed folder, an overall Drive evidence error can leave the original slot unresolved even when a reviewed original link exists. The command rechecks the pin, source role, attribution, competing originals, and classification rules after verifying the current bytes. If you inspect the proposed configuration in inventory, use a fresh isolated inventory root so cached observations from the older version do not raise a separate version-change flag.
+
 Newer review reports contain the original pin digest. The worker checks that replacing only the new version with the reviewed version reconstructs that digest. For legacy reports without a pin digest, point `TEES4_PRODUCTION_ARTWORK_PREVIOUS_CONFIG` to the preserved historical configuration so the worker can compare both pins directly. Keep the existing scratch queue selected if the sheet’s title or description changed after approval.
 
 ```powershell

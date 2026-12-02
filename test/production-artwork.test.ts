@@ -15,7 +15,7 @@ import type { DriveRead } from '../src/google-drive-artwork.js';
 import { destinationArtworkUpload } from '../src/google-drive-artwork-upload.js';
 import { mockupifyDigest } from '../src/mockupify-writer-model.js';
 import type { SupervisedSourceRow } from '../src/mockupify-writer-model.js';
-import { readCurrentArtworkInventory, readQueueArtworkReview, runArtworkCommand, runArtworkInventory, runLocalArtworkApproval, runLocalArtworkOptimization, runLocalArtworkReview, runLocalLossyArtwork } from '../src/production-artwork-cli.js';
+import { proposeArtworkDriveVersion, readCurrentArtworkInventory, readQueueArtworkReview, runArtworkCommand, runArtworkInventory, runLocalArtworkApproval, runLocalArtworkOptimization, runLocalArtworkReview, runLocalLossyArtwork } from '../src/production-artwork-cli.js';
 import { runProductionCommand } from '../src/production-cli.js';
 import { runArtworkDiagnostic } from '../src/production-artwork-diagnostic.js';
 import { artworkVariations, parseArtworkConfig } from '../src/production-artwork-config.js';
@@ -762,6 +762,57 @@ test('rechecks every Drive byte and preserves visual approval across a strictly 
   writeFileSync(currentConfig, JSON.stringify({ ...proposed, approvedLinks: [{ ...currentPin, evidence: 'Changed approved pin evidence' }] }));
   await assert.rejects(run(), { code: 'ARTWORK_VISUAL_APPROVAL_INVALID' });
   assert.deepEqual(preserved.map(path => readFileSync(path)), snapshots);
+});
+
+test('proposes only the verified metadata version without replacing an approval or producing artwork', async t => {
+  const fixture = localArtworkFixture(t, png(3400, 15));
+  const { original, configPath, values, output, row, createDrive } = fixture;
+  const { automaticProduction: _automatic, ...prior } = fixture.config;
+  const config = { ...prior, folders: [{ id: automaticProduction.sourceFolderId, driveId: automaticProduction.sharedDriveId,
+    role: 'mixed', variations: ['Adult'] }], approvedLinks: prior.approvedLinks.map(link => ({ ...link, slot: 'original' })) };
+  writeFileSync(configPath, JSON.stringify(config));
+  const read = async () => [row];
+  const review = await runLocalArtworkReview(values, {}, read, () => now, createDrive);
+  const receipt = await runLocalArtworkApproval(true, { ...values, report: review.reportPath, 'approved-by': 'Fixture owner',
+    'approved-on': '2026-01-02', 'worker-commit': 'ab'.repeat(20), sha256: review.generated.sha256 }, {}, read, () => now, createDrive);
+  const retained = [configPath, review.reportPath, receipt.receiptPath, review.pngPath];
+  const snapshots = retained.map(path => readFileSync(path));
+  const proposalPath = join(output, '..', 'proposed-config.json');
+  const beforeVersion = original.raw.version;
+  const current = String(Number(beforeVersion) + 1);
+  const args = { report: review.reportPath, config: configPath, output: proposalPath, 'observed-version': current };
+  const propose = () => proposeArtworkDriveVersion(args, {}, read, () => now, createDrive);
+  await assert.rejects(propose(), { code: 'ARTWORK_APPROVED_REVISION_MISMATCH' });
+  assert.equal(existsSync(proposalPath), false);
+
+  original.raw.version = current;
+  const before = { ...original.raw };
+  const sourceBytes = original.bytes;
+  original.bytes = png(3400, 16);
+  original.raw.size = String(original.bytes.length);
+  await assert.rejects(propose(), { code: 'ARTWORK_APPROVED_CHECKSUM_MISMATCH' });
+  original.bytes = sourceBytes;
+  Object.assign(original.raw, before);
+  original.raw.headRevisionId = 'changed-head';
+  await assert.rejects(propose(), { code: 'ARTWORK_APPROVED_REVISION_MISMATCH' });
+  Object.assign(original.raw, before);
+  const contraryClassification = { artworkRole: 'production', artworkVariation: 'Adult' };
+  original.raw.properties = { ...original.raw.properties, ...contraryClassification };
+  await assert.rejects(propose(), { code: 'ARTWORK_LOCAL_METADATA_CONFLICT' });
+  assert.equal(existsSync(proposalPath), false);
+  Object.assign(original.raw, before);
+
+  const result = await propose();
+  assert.equal(result.status, 'awaiting_owner_review');
+  assert.equal(result.executionAuthorized, false);
+  assert.equal(result.original.sha256, sha(sourceBytes));
+  assert.equal(result.driveVersionVerification.reviewedVersion, beforeVersion);
+  assert.equal(result.driveVersionVerification.verifiedVersion, current);
+  assert.deepEqual(JSON.parse(readFileSync(proposalPath, 'utf8')),
+    { ...config, approvedLinks: [{ ...config.approvedLinks[0], version: current }] });
+  await assert.rejects(propose(), { code: 'ARTWORK_VERSION_PROPOSAL_OUTPUT' });
+  assert.deepEqual(retained.map(path => readFileSync(path)), snapshots);
+  assert.deepEqual(readdirSync(output).sort(), [`${artSku}-Adult.png`, 'local-artwork-approval.json', 'local-artwork-review.json']);
 });
 
 test('reviews a pinned mixed-folder original whose Drive filename differs from the live artwork name', async t => {
