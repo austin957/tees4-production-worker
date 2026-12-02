@@ -9,7 +9,7 @@ import { runMockupifyExport } from './export-runner.js';
 import { mockupifyCommands, previewMockupifyPlan, previewMockupifyPreparation, runMockupifyCommand } from './mockupify-cli.js';
 import { mockupifyWriterCommands, runMockupifyWriterCommand } from './mockupify-writer-cli.js';
 import { electricianMockupifyPilotPreview } from './electrician-mockupify-pilot.js';
-import { runElectricianBatch } from './electrician-batch-cli.js';
+import { runElectricianBatch, runElectricianUpload } from './electrician-batch-cli.js';
 import { planMockupifyExport, simulatedMockupifyExports } from './mockupify.js';
 import { asWorkerError, WorkerError } from './model.js';
 import { emptyCoverage, scanCatalog } from './production-catalog.js';
@@ -96,6 +96,8 @@ const help = `Tees-4 Production Worker
   mockupify-writer-electrician-preview [<accepted-phase-c.json> <approved.png> [--inspect-live]]
   mockupify-writer-electrician-batch <accepted-phase-c.json> <approved.png> <batch-evidence.json>
     [--execute --approval <file> --manifest <file> [--config <file>]]
+  mockupify-writer-electrician-upload <accepted-phase-c.json> <approved.png> <fresh-upload-evidence.json>
+    [--manifest <file> [--config <file>]] [--execute --approval <file>]
   mockupify-writer-register <preparation.json> <review.png> <metadata-review.json>
   mockupify-writer-register-pending <preparation.json> <review.png> <pending-review.json>
   mockupify-writer-review-batch <correlation-id> <batch-review.json>
@@ -160,6 +162,8 @@ async function main(): Promise<void> {
     'mockupify-writer-electrician-preview': { 'inspect-live': { type: 'boolean' } },
     'mockupify-writer-electrician-batch': { execute: { type: 'boolean' }, approval: { type: 'string' },
       manifest: { type: 'string' }, config: { type: 'string' } },
+    'mockupify-writer-electrician-upload': { execute: { type: 'boolean' }, approval: { type: 'string' },
+      manifest: { type: 'string' }, config: { type: 'string' } },
     submit: { mode: { type: 'string' } },
     'submit-sheet': { mode: { type: 'string' } },
     'preview-google-sheet': {},
@@ -193,13 +197,15 @@ async function main(): Promise<void> {
     console.log(JSON.stringify({ coverage, variants: [...products.values()].reduce((total, product) => total + (product.snapshot ?? 0), 0) }));
     return;
   }
-  if (command === 'mockupify-writer-electrician-batch') {
-    const result = await runElectricianBatch(positionals, values);
+  if (command === 'mockupify-writer-electrician-batch' || command === 'mockupify-writer-electrician-upload') {
+    const upload = command === 'mockupify-writer-electrician-upload';
+    const result = await (upload ? runElectricianUpload : runElectricianBatch)(positionals, values);
     const output = JSON.stringify(result, null, 2);
-    if ('claims' in result && isBatchStageTimeout(result.claims?.create_batch?.outcomeCode)) {
+    if ('claims' in result && isBatchStageTimeout(result.claims?.[upload ? 'upload_design' : 'create_batch']?.outcomeCode)) {
       writeSync(1, `${output}\n`);
       process.exit(1); // A stuck provider may still hold an event-loop handle after the durable outcome is saved.
     }
+    if (upload && 'claims' in result && result.claims.upload_design?.state === 'uncertain') process.exitCode = 1;
     console.log(output);
     return;
   }
@@ -374,7 +380,7 @@ async function main(): Promise<void> {
   }
 }
 
-if (['mockupify-writer-electrician-batch', 'shopify-catalog-check'].includes(process.argv[2] ?? '')) {
+if (['mockupify-writer-electrician-batch', 'mockupify-writer-electrician-upload', 'shopify-catalog-check'].includes(process.argv[2] ?? '')) {
   observeWorkerProcess();
 }
 

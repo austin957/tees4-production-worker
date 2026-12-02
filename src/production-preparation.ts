@@ -8,8 +8,8 @@ import { integer, requiredText } from './config.js';
 import { mockupifyCorrelation, parsePhaseCMockupifyInput, preparePhaseCMockupifyExport } from './mockupify-preparation.js';
 import type { readApprovedMockupifyConfig } from './mockupify-preparation.js';
 import type { mockupifyReadOnly } from './mockupify-readonly.js';
-import { mockupifyDigest, unclaimedMockupifyJournal } from './mockupify-writer-model.js';
-import type { SupervisedMockupifyPlan, SupervisedSourceRow } from './mockupify-writer-model.js';
+import { assertElectricianUploadJournal, mockupifyDigest } from './mockupify-writer-model.js';
+import type { MockupifyJournal, SupervisedSourceRow } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
 import { emptyCoverage, scanCatalog } from './production-catalog.js';
 import { pendingProductionItems } from './production-discovery.js';
@@ -180,7 +180,7 @@ type Evidence = {
   inputs: Map<string, PreparationEvidence>;
   approved: ApprovedMappings;
   attributions?: readonly ArtworkAttribution[] | undefined;
-  electricianBatchPlan?: SupervisedMockupifyPlan | undefined;
+  electricianJournal?: MockupifyJournal | undefined;
   batchStage?: RunBatchStage | undefined;
   exportMarginMinutes: number | undefined;
 };
@@ -208,10 +208,16 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
   const item = matching[0]!;
   const registry = evidence.readRegistry();
   const local = evidence.inputs.get(productSku);
-  const batchPlan = evidence.electricianBatchPlan;
+  const electrician = evidence.electricianJournal;
+  const batchPlan = electrician?.plan;
+  const existingBatchId = electrician?.batchId ?? null;
   let eligibilityRegistry = registry;
-  if (batchPlan?.electricianBatch && batchPlan.correlation.productSku === productSku) {
-    const expected = mockupifyDigest(unclaimedMockupifyJournal(batchPlan, true));
+  if (electrician && batchPlan?.electricianBatch && batchPlan.correlation.productSku === productSku) {
+    if (existingBatchId !== null) assertElectricianUploadJournal(electrician);
+    const expected = mockupifyDigest(electrician);
+    if (existingBatchId !== null && !registry.exports.some(({ journal }) => mockupifyDigest(journal) === expected)) {
+      return blocked('PREPARATION_EXISTING_MOCKUPIFY_OPERATION', 'The acknowledged electrician journal changed during preparation.');
+    }
     if (registry.exports.some(({ journal }) => journal.plan.correlation.spreadsheetId === masterInput.spreadsheetId &&
         journal.plan.correlation.sourceRow === batchPlan.source.sourceRow && mockupifyDigest(journal) !== expected)) {
       return blocked('PREPARATION_EXISTING_MOCKUPIFY_OPERATION', 'Reconcile conflicting supervised journals for the physical source row.');
@@ -271,14 +277,20 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
   if ([batches, designs, exports].some(records => new Set(records.map(record => record.id)).size !== records.length)) {
     return blocked('PREPARATION_MOCKUPIFY_INCOMPLETE', 'Mockupify returned duplicate records during the operation check.');
   }
-  if (batches.some(batch => batch.name === batchName) ||
-      designs.some(design => design.designReference === designReference || design.batchName === batchName || design.title === row.title) ||
-      exports.some(entry => entry.batch?.name === batchName || entry.status === 'generating_images' || entry.status === 'exporting')) {
+  const matchingBatches = batches.filter(batch => batch.name === batchName || batch.id === existingBatchId);
+  const validBatch = existingBatchId === null ? matchingBatches.length === 0 :
+    matchingBatches.length === 1 && matchingBatches[0]!.id === existingBatchId &&
+    matchingBatches[0]!.name === batchName && matchingBatches[0]!.designsCount === 0;
+  if (!validBatch ||
+      designs.some(design => (existingBatchId !== null && design.batchId === existingBatchId) ||
+        design.designReference === designReference || design.batchName === batchName || design.title === row.title) ||
+      exports.some(entry => (existingBatchId !== null && entry.batch?.id === existingBatchId) ||
+        entry.batch?.name === batchName || entry.status === 'generating_images' || entry.status === 'exporting')) {
     return blocked('PREPARATION_MOCKUPIFY_RECONCILIATION_REQUIRED', 'Reconcile matching Mockupify records and any active exports before preparing.');
   }
   const catalog = await stage('PHASE_C_TEMPLATES', mockupify.listProducts);
   const report = preparePhaseCMockupifyExport(evidence.approved, parsed, png, {
-    catalog, batches, batchDesigns: designs.filter(design => design.batchId === evidence.approved.config.observedBatch.id),
+    catalog, batches: batches.filter(batch => batch.id !== existingBatchId), batchDesigns: designs.filter(design => design.batchId === evidence.approved.config.observedBatch.id),
     bindings: registry.bindings,
   }, designs.map(design => design.designReference));
   const template = catalog.find(entry => entry.id === report.correlation.mockupifyTemplateId)!;

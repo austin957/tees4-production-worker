@@ -1,15 +1,16 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import sharp from 'sharp';
 import { batchStages } from '../src/batch-stages.js';
 import type { BatchStageEvent } from '../src/batch-stages.js';
-import { assertFreshElectricianPhaseC } from '../src/electrician-batch-cli.js';
-import { electricianMockupifyPilotPreview, inspectElectricianLiveEvidence, inspectElectricianPhaseCPlan, reviewElectricianUploadMetadata } from '../src/electrician-mockupify-pilot.js';
+import { assertFreshElectricianPhaseC, runElectricianUpload } from '../src/electrician-batch-cli.js';
+import { electricianMockupifyPilotPreview, electricianPilot, inspectElectricianLiveEvidence, inspectElectricianPhaseCPlan, reviewElectricianUploadMetadata } from '../src/electrician-mockupify-pilot.js';
 import { mockupifyCorrelation, readApprovedMockupifyConfig } from '../src/mockupify-preparation.js';
-import { mockupifyDigest, unclaimedMockupifyJournal } from '../src/mockupify-writer-model.js';
+import { electricianUploadBatchId, mockupifyDigest, mockupifyRequestDigest, sha256, unclaimedMockupifyJournal } from '../src/mockupify-writer-model.js';
 import { emptyCoverage, observeCatalog } from '../src/production-catalog.js';
 import { previewMockupifyOperation } from '../src/mockupify-writer.js';
 import { masterInput } from '../src/sheets.js';
@@ -219,10 +220,7 @@ test('a hung Shopify product read is attributed to the catalog details stage and
     { code: 'MOCKUPIFY_BATCH_SHOPIFY_PRODUCT_DETAILS_TIMEOUT' });
 });
 
-test('electrician batch-only dispatch requires fresh checks, persists a single claim and recovers without resending', async t => {
-  const store = new Store(':memory:');
-  t.after(() => store.close());
-  const api = new FakeMockupify();
+async function electricianWriterFixture(store: Store, api: FakeMockupify) {
   const { plan } = await api.writer(store).prepare(input, review, png);
   const fixture = phaseCFixture();
   const source = fixture.source;
@@ -230,14 +228,22 @@ test('electrician batch-only dispatch requires fresh checks, persists a single c
   plan.source = source;
   plan.correlation = { ...plan.correlation, ...identity, productSku: source.productSku, artworkSku: source.artworkSku,
     sourceRow: source.sourceRow, mockupifyTemplateId: preview.template.templateId, mockupifyColorIds: fixture.mockupify.correlation.mockupifyColorIds,
-    preparedArtworkSha256: preview.artwork.sha256, planFingerprint: preview.phaseC.acceptedPlanDigest };
-  plan.artwork.preparedSha256 = preview.artwork.sha256;
-  plan.electricianBatch = { phaseCPlanDigest: preview.phaseC.acceptedPlanDigest, connectionObservedAt: api.now };
+    preparedArtworkSha256: electricianPilot.pngSha256, planFingerprint: electricianPilot.phaseCPlanDigest };
+  plan.artwork.preparedSha256 = electricianPilot.pngSha256;
+  plan.electricianBatch = { phaseCPlanDigest: electricianPilot.phaseCPlanDigest, connectionObservedAt: api.now };
   plan.catalogColors = fixture.colors.map(color => ({ id: color.mockupifyColorId, name: color.name, price: color.price, sizes: color.sizes }));
   plan.review.design.vendor = plan.review.product.vendor = source.vendor;
   plan.review.artworkRegistryName = source.sheetArtworkName;
   api.catalog.find(template => template.id === preview.template.templateId)!.colors = plan.catalogColors;
   api.rows = [source];
+  return { plan, identity };
+}
+
+test('electrician batch dispatch requires fresh checks, persists a single claim and recovers without resending', async t => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const api = new FakeMockupify();
+  const { plan, identity } = await electricianWriterFixture(store, api);
   let preflightRuns = 0;
   let rejectPreflight = true;
   const writer = api.writer(store, 'simulate', 30, async () => {
@@ -279,14 +285,128 @@ test('electrician batch-only dispatch requires fresh checks, persists a single c
   assert.ok(trace.indexOf('JOURNAL_CLAIM') < trace.indexOf('MOCKUPIFY_BATCH_POST_TIMEOUT'));
   assert.ok(!trace.includes('Fixture owner') && !trace.includes('Fixture batch approval'));
   assert.equal(preflightRuns, 2);
-  for (const operation of ['upload_design', 'start_export'] as const) {
-    assert.throws(() => previewMockupifyOperation(result, operation), { code: 'MOCKUPIFY_ELECTRICIAN_BATCH_ONLY' });
-    await assert.rejects(writer.dispatch(identity.correlationId, operation), { code: 'MOCKUPIFY_ELECTRICIAN_BATCH_ONLY' });
-  }
+  assert.throws(() => previewMockupifyOperation(result, 'upload_design'), { code: 'MOCKUPIFY_ELECTRICIAN_UPLOAD_PREREQUISITE' });
+  assert.throws(() => previewMockupifyOperation(result, 'start_export'), { code: 'MOCKUPIFY_ELECTRICIAN_BATCH_ONLY' });
+  await assert.rejects(writer.dispatch(identity.correlationId, 'upload_design'), { code: 'MOCKUPIFY_ELECTRICIAN_PREFLIGHT_REQUIRED' });
+  await assert.rejects(writer.dispatch(identity.correlationId, 'start_export'), { code: 'MOCKUPIFY_ELECTRICIAN_BATCH_ONLY' });
   await assert.rejects(writer.dispatchElectricianBatch(plan, approval), { code: 'MOCKUPIFY_ALREADY_CLAIMED' });
   const recovered = await writer.reconcile(identity.correlationId, { operation: 'create_batch', remoteId: 71, requestDigest: batch.requestDigest,
     by: 'Fixture operator', evidence: 'Fixture verified unique empty batch', dispatcherStoppedEvidence: 'Fixture original process exited' });
   assert.equal(recovered.claims.create_batch?.state, 'recovered');
   assert.equal(recovered.batchId, 71);
   assert.deepEqual(api.posts, ['/api/batches/']);
+});
+
+test('electrician upload requires a new exact approval, checks batch 6139 and verifies independent readback', async t => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const originalSha = electricianPilot.pngSha256;
+  // Substitute only the allowlisted checksum in this isolated simulation so no production PNG is required in tests.
+  Object.assign(electricianPilot, { pngSha256: sha256(png) });
+  t.after(() => Object.assign(electricianPilot, { pngSha256: originalSha }));
+  const api = new FakeMockupify();
+  api.nextBatchId = electricianUploadBatchId;
+  const { plan, identity } = await electricianWriterFixture(store, api);
+  const id = identity.correlationId;
+  const batchPreview = previewMockupifyOperation(unclaimedMockupifyJournal(plan, true), 'create_batch');
+  const batchApproval = { operation: 'create_batch' as const, digest: batchPreview.approvalDigest, by: 'Fixture owner',
+    evidence: 'Batch only', expiresAt: api.now + 20 * 60_000 };
+  const batch = await api.writer(store, 'simulate', 30, async () => {}).dispatchElectricianBatch(plan, batchApproval);
+  assert.equal(batch.batchId, 6139);
+  const upload = previewMockupifyOperation(batch, 'upload_design');
+  assert.equal(upload.request.operation, 'upload_design');
+  if (upload.request.operation !== 'upload_design') assert.fail();
+  assert.equal(upload.request.fields.batch, 6139);
+  assert.equal(upload.request.fields.design_id, identity.designReference);
+  assert.equal(upload.request.file.sha256, sha256(png));
+  assert.notEqual(upload.approvalDigest, batchApproval.digest);
+  assert.throws(() => previewMockupifyOperation({ ...batch, batchId: 71 }, 'upload_design'),
+    { code: 'MOCKUPIFY_ELECTRICIAN_UPLOAD_PREREQUISITE' });
+
+  const events: BatchStageEvent[] = [];
+  const writer = api.writer(store, 'simulate', 30, undefined, batchStages(event => events.push(event)),
+    { observedAt: api.now, verify: async journal => assert.deepEqual(journal, batch) });
+  const approve = { ...batchApproval, operation: 'upload_design' as const, digest: upload.approvalDigest };
+  await assert.rejects(api.writer(store).dispatch(id, 'upload_design', approve, png),
+    { code: 'MOCKUPIFY_ELECTRICIAN_PREFLIGHT_REQUIRED' });
+  for (const invalid of [undefined, batchApproval, { ...approve, digest: upload.requestDigest }, { ...approve, expiresAt: api.now }]) {
+    await assert.rejects(writer.dispatch(id, 'upload_design', invalid, png), { code: 'MOCKUPIFY_APPROVAL_REQUIRED' });
+  }
+  const changed = Buffer.from(png);
+  changed[changed.length - 1]! ^= 1;
+  await assert.rejects(writer.dispatch(id, 'upload_design', approve, changed), { code: 'MOCKUPIFY_PNG_EVIDENCE_MISMATCH' });
+  api.batches[1]!.designs_count = 1;
+  await assert.rejects(writer.dispatch(id, 'upload_design', approve, png), { code: 'MOCKUPIFY_BATCH_MEMBERSHIP' });
+  api.batches[1]!.designs_count = 0;
+  assert.deepEqual(api.posts, ['/api/batches/']);
+  assert.deepEqual(store.getMockupifyJournal(id), batch);
+  api.expectedDesign = plan.review.design;
+  api.afterPost = async () => {
+    assert.equal(store.getMockupifyJournal(id).claims.upload_design?.state, 'dispatching');
+  };
+  const result = await writer.dispatch(id, 'upload_design', approve, png);
+  assert.deepEqual(api.posts, ['/api/batches/', '/api/designs/']);
+  assert.deepEqual(result.claims.create_batch, batch.claims.create_batch);
+  assert.equal(result.claims.upload_design?.state, 'acknowledged');
+  assert.equal(result.designId, api.designId);
+  assert.ok(events.some(event => event.stage === 'BATCH_MEMBERSHIP_READBACK' && event.state === 'completed'));
+  await assert.rejects(writer.dispatch(id, 'upload_design', approve, png), { code: 'MOCKUPIFY_ALREADY_CLAIMED' });
+  await assert.rejects(writer.dispatch(id, 'start_export'), { code: 'MOCKUPIFY_ELECTRICIAN_BATCH_ONLY' });
+});
+
+test('the dedicated upload preview verifies actual multipart bytes and leaves the SQLite file untouched', async t => {
+  const network = t.mock.method(globalThis, 'fetch', async () => { throw new Error('Unplanned network'); });
+  const directory = mkdtempSync(join(tmpdir(), 'tees4 upload preview '));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const databasePath = join(directory, 'worker.sqlite');
+  const artwork = await sharp({ create: { width: 3300, height: 3410, channels: 4,
+    background: { r: 5, g: 9, b: 14, alpha: 0 } } }).withDensity(300).png({ palette: true }).toBuffer();
+  const digest = sha256(artwork);
+  const phaseC = phaseCFixture();
+  Object.assign(phaseC.artwork, { preparedSha256: digest, bytes: artwork.length });
+  Object.assign(phaseC.artwork.lossyApproval.derivative, { sha256: digest, sizeBytes: artwork.length });
+  phaseC.artwork.lossyApproval.approval.sha256 = digest;
+  phaseC.mockupify.correlation.preparedArtworkSha256 = digest;
+  const planDigest = mockupifyDigest(phaseC);
+  const original = { ...electricianPilot };
+  Object.assign(electricianPilot, { pngSha256: digest, phaseCPlanDigest: planDigest });
+  t.after(() => { Object.assign(electricianPilot, original); });
+  const api = new FakeMockupify();
+  const store = new Store(databasePath);
+  try {
+    const { plan } = await electricianWriterFixture(store, api);
+    const metadata = await reviewElectricianUploadMetadata(phaseC.source.description, phaseC.source.tags, artwork);
+    plan.mode = 'production';
+    plan.sourceEvidence = phaseC.sourceDigest;
+    plan.review.design = metadata.fields;
+    plan.review.designerAttribution = 'Tees-4';
+    plan.review.shop = { id: phaseC.expectedShopify.shopId, domain: phaseC.expectedShopify.domain, connectionEvidence: 'Historical evidence' };
+    plan.artwork.originalRef = phaseC.artwork.originalRef;
+    plan.artwork.originalSha256 = phaseC.artwork.originalSha256;
+    const stored = store.registerMockupifyPlan(plan, api.now);
+    const batch = previewMockupifyOperation(stored, 'create_batch');
+    store.updateMockupifyJournal({ ...stored, batchId: 6139, claims: { create_batch: {
+      state: 'acknowledged', request: batch.request, requestDigest: batch.requestDigest, claimedAt: api.now, designId: null,
+      approval: { operation: 'create_batch', digest: batch.approvalDigest, by: 'Fixture owner', evidence: 'Batch only', expiresAt: api.now + 1 },
+    } } }, { event: 'fixture_acknowledged' });
+  } finally { store.close(); }
+  const phaseCPath = join(directory, 'phase-c.json');
+  const pngPath = join(directory, 'review.png');
+  const proofPath = join(directory, 'evidence.json');
+  writeFileSync(phaseCPath, JSON.stringify({ plan: phaseC, planDigest, mode: 'read_only', state: 'AWAITING_OWNER_REVIEW', executionAuthorized: false }));
+  writeFileSync(pngPath, artwork);
+  writeFileSync(proofPath, JSON.stringify({ shopId: phaseC.expectedShopify.shopId, shopDomain: phaseC.expectedShopify.domain,
+    observedAt: api.now, connectionEvidence: 'Independent connection', exclusiveBatchControlEvidence: 'Independent batch control' }));
+  const before = readFileSync(databasePath);
+  const result = await runElectricianUpload([phaseCPath, pngPath, proofPath], {}, { TEES4_DATABASE: databasePath }, () => api.now);
+  assert.ok('request' in result && result.request.operation === 'upload_design');
+  assert.equal(result.executionAuthorized, false);
+  assert.equal(result.multipartVerified, true);
+  assert.deepEqual(result.request.fields, { ...(await reviewElectricianUploadMetadata(phaseC.source.description, phaseC.source.tags, artwork)).fields,
+    batch: 6139, design_id: phaseC.mockupify.correlation.designReference });
+  assert.equal(result.request.file.sha256, digest);
+  assert.equal(result.requestDigest, mockupifyRequestDigest(result.request));
+  assert.notEqual(result.approvalDigest, result.requestDigest);
+  assert.deepEqual(readFileSync(databasePath), before);
+  assert.equal(network.mock.callCount(), 0);
 });

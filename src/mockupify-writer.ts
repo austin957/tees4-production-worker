@@ -233,6 +233,7 @@ export class SupervisedMockupifyWriter {
     exportMarginMinutes?: number;
     validatePlan?: (plan: SupervisedMockupifyPlan) => void;
     electricianBatchPreflight?: (plan: SupervisedMockupifyPlan) => Promise<void>;
+    electricianUploadPreflight?: { observedAt: number; verify: (journal: MockupifyJournal) => Promise<void> };
     batchStage?: RunBatchStage;
   }) {
     this.mode = options.mode ?? 'dry_run';
@@ -467,11 +468,17 @@ export class SupervisedMockupifyWriter {
     const { plan } = journal;
     const stage = plan.electricianBatch ? this.options.batchStage ?? withoutBatchStages : withoutBatchStages;
     assertMockupifyOperationScope(plan, operation);
-    if (plan.electricianBatch) {
-      assertElectricianBatchPlan(plan, this.clock());
-      if (!this.options.electricianBatchPreflight) {
-        stop('MOCKUPIFY_ELECTRICIAN_PREFLIGHT_REQUIRED', 'Use the dedicated electrician batch workflow with a fresh execution preflight.');
+    const electricianUpload = !!plan.electricianBatch && operation === 'upload_design';
+    const checkElectricianPlan = () => {
+      if (plan.electricianBatch) {
+        assertElectricianBatchPlan(plan, this.clock(), electricianUpload ? this.options.electricianUploadPreflight?.observedAt : undefined);
       }
+    };
+    if (plan.electricianBatch) {
+      if (electricianUpload ? !this.options.electricianUploadPreflight : !this.options.electricianBatchPreflight) {
+        stop('MOCKUPIFY_ELECTRICIAN_PREFLIGHT_REQUIRED', 'Use the dedicated electrician workflow with a fresh execution preflight.');
+      }
+      checkElectricianPlan();
     } else if (this.mode === 'production') {
       assertElectricianPilotReviewOnly(journal.plan.source.productSku);
       assertElectricianPilotReviewOnly(journal.plan.correlation.productSku);
@@ -499,11 +506,15 @@ export class SupervisedMockupifyWriter {
       }
     };
     checkWindow();
-    if (plan.electricianBatch) await stage('PHASE_C', () => this.options.electricianBatchPreflight!(plan));
     const bytes = png && Buffer.from(png);
     if (operation === 'upload_design') {
-      assertWriterArtwork(bytes ?? Buffer.alloc(0), plan.correlation.preparedArtworkSha256, plan.source);
+      await stage('UPLOAD_ARTWORK_BYTES', () => {
+        if (electricianUpload) assertMockupifyPng(bytes ?? Buffer.alloc(0), plan.correlation.preparedArtworkSha256);
+        else assertWriterArtwork(bytes ?? Buffer.alloc(0), plan.correlation.preparedArtworkSha256, plan.source);
+      });
     }
+    if (electricianUpload) await stage('PHASE_C', () => this.options.electricianUploadPreflight!.verify(journal));
+    else if (plan.electricianBatch) await stage('PHASE_C', () => this.options.electricianBatchPreflight!(plan));
     await stage('WRITER_SOURCE_INITIAL', () => this.verifyPlanSource(plan));
     await this.verifyCatalog(plan, stage);
     let remoteActive: number[] = [];
@@ -519,15 +530,26 @@ export class SupervisedMockupifyWriter {
         .map(entry => entry.id);
     }
 
-    if (operation !== 'create_batch') await this.confirmBatch(journal, operation === 'start_export' ? 1 : 0);
+    if (operation !== 'create_batch' && !electricianUpload) await this.confirmBatch(journal, operation === 'start_export' ? 1 : 0);
     await stage('WRITER_SOURCE_FINAL', () => this.verifyPlanSource(plan));
+    if (electricianUpload) {
+      const designs = await stage('FINAL_DESIGN_COLLISION', () => this.reads.listDesigns());
+      const exports = await stage('FINAL_EXPORT_COLLISION', this.reads.listExports);
+      if (designs.some(design => design.designReference === plan.correlation.designReference || design.title === plan.review.design.title ||
+          design.batchId === journal.batchId || design.batchName === plan.correlation.batchName) ||
+          exports.some(entry => entry.batch?.id === journal.batchId || entry.batch?.name === plan.correlation.batchName ||
+            entry.status === 'generating_images' || entry.status === 'exporting')) {
+        stop('MOCKUPIFY_RECONCILIATION_REQUIRED', 'Reconcile existing designs or exports before uploading to the isolated batch.');
+      }
+      await this.confirmBatch(journal, 0, stage);
+    }
     const claim: MockupifyClaim = {
       request: preview.request, requestDigest: preview.requestDigest, approval: reviewedApproval,
       state: 'dispatching', claimedAt: this.clock(), designId: journal.designId,
     };
     const checkClaim = () => {
       checkWindow();
-      if (plan.electricianBatch) assertElectricianBatchPlan(plan, this.clock());
+      checkElectricianPlan();
       assertApproval(reviewedApproval, operation, preview.approvalDigest, this.clock());
     };
     const claimed = await stage('JOURNAL_CLAIM', () => {
@@ -540,7 +562,7 @@ export class SupervisedMockupifyWriter {
     try {
       await stage('DURABILITY_FINAL', checkDurability);
       checkWindow();
-      if (plan.electricianBatch) assertElectricianBatchPlan(plan, this.clock());
+      checkElectricianPlan();
       assertApproval(reviewedApproval, operation, preview.approvalDigest, this.clock());
     } catch (error) {
       this.options.store.abortUnsentMockupifyOperation(claimed, journal.claims, claim, this.clock());
@@ -574,6 +596,7 @@ export class SupervisedMockupifyWriter {
           const design = parseDesignEvidence(raw);
           assertDesign(design, plan, journal.batchId!);
           outcome.designId = design.id;
+          if (electricianUpload) await this.confirmBatch(outcome, 1, stage);
           break;
         }
         case 'start_export': {
@@ -642,11 +665,12 @@ export class SupervisedMockupifyWriter {
     if (claim.state === 'acknowledged' || claim.state === 'recovered') return journal;
 
     const recoveringBatch = operation === 'create_batch';
-    const batches = (await this.reads.listBatches()).filter(batch => batch.name === plan.correlation.batchName);
+    const batches = (await this.reads.listBatches()).filter(batch => batch.name === plan.correlation.batchName ||
+      (!recoveringBatch && batch.id === journal.batchId));
     const batch = batches.length === 1 ? batches[0] : undefined;
     const designs = batch ? await this.reads.listDesignEvidence(batch.id) : [];
     let confirmedId: number | undefined;
-    if (batch && batch.id !== readApprovedMockupifyConfig().config.observedBatch.id) {
+    if (batch && batch.name === plan.correlation.batchName && batch.id !== readApprovedMockupifyConfig().config.observedBatch.id) {
       if (recoveringBatch && batch.designsCount === 0 && designs.length === 0) confirmedId = batch.id;
       if (!recoveringBatch && batch.id === journal.batchId && batch.designsCount === 1 && designs.length === 1) {
         try {

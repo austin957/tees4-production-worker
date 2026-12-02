@@ -75,6 +75,7 @@ export class FakeMockupify {
   exports: ReturnType<FakeMockupify['makeExport']>[] = [];
   expectedDesign = review.design;
   designId = 72;
+  nextBatchId = 71;
   shopifyVariants = review.product.variants;
   shopifySkus?: (string | null)[];
   afterPost?: (path: string, data: unknown) => Promise<void>;
@@ -89,7 +90,8 @@ export class FakeMockupify {
 
   writer(store: Store, mode: 'simulate' | 'dry_run' | 'production' = 'simulate', exportMarginMinutes = 30,
     electricianBatchPreflight?: NonNullable<ConstructorParameters<typeof SupervisedMockupifyWriter>[0]['electricianBatchPreflight']>,
-    batchStage?: NonNullable<ConstructorParameters<typeof SupervisedMockupifyWriter>[0]['batchStage']>) {
+    batchStage?: NonNullable<ConstructorParameters<typeof SupervisedMockupifyWriter>[0]['batchStage']>,
+    electricianUploadPreflight?: NonNullable<ConstructorParameters<typeof SupervisedMockupifyWriter>[0]['electricianUploadPreflight']>) {
     return new SupervisedMockupifyWriter({
       store, env, shopify: {
         verifyShop: async () => ({ ...this.shop, scopes: ['read_products'], apiVersion: '2026-10' }),
@@ -115,6 +117,7 @@ export class FakeMockupify {
       clock: () => this.now, sleep: async ms => { this.now += ms; }, exportMarginMinutes,
       ...(electricianBatchPreflight ? { electricianBatchPreflight } : {}),
       ...(batchStage ? { batchStage } : {}),
+      ...(electricianUploadPreflight ? { electricianUploadPreflight } : {}),
     });
   }
 
@@ -174,7 +177,7 @@ export class FakeMockupify {
     if (path === '/api/batches/') {
       assert.equal(new Headers(init.headers).get('content-type'), 'application/json');
       const { name } = JSON.parse(init.body as string) as { name: string };
-      data = { id: 71, name, designs_count: 0 };
+      data = { id: this.nextBatchId, name, designs_count: 0 };
       this.batches.push(data as FakeMockupify['batches'][number]);
     } else if (path === '/api/designs/') {
       assert.ok(init.body instanceof Blob);

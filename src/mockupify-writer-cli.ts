@@ -166,6 +166,8 @@ function operationReadiness(store: Store, id: string, exportMarginMinutes: numbe
         claimState: null,
         blockers: [
           ...common,
+          ...(plan.electricianBatch && operation === 'upload_design' ? ['DEDICATED_ELECTRICIAN_UPLOAD_PREFLIGHT'] : []),
+          ...(plan.electricianBatch && operation === 'start_export' ? ['ELECTRICIAN_EXPORT_BLOCKED'] : []),
           ...(missingReviewFields.includes('exclusiveBatchControlEvidence') ? ['VERIFY_EXCLUSIVE_BATCH_CONTROL'] : []),
           ...(operation === 'start_export' && (pending || missingReviewFields.length) ? ['FINALIZE_EXPORT_REVIEW'] : []),
           ...(operation !== 'create_batch' && journal.batchId === null ? ['VERIFY_ISOLATED_BATCH'] : []),

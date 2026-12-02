@@ -3,7 +3,7 @@ import { object, readJson } from './config.js';
 import { encodeMockupifyDesignMultipart, isMockupifyDesignText, mockupifyDesignTextMaxLength } from './mockupify-design-upload.js';
 import { assertMockupifyPng, mockupifyCorrelation, mockupifyDesignPngMaxBytes, readApprovedMockupifyConfig, readMockupifyPng } from './mockupify-preparation.js';
 import { mockupifyReadOnly } from './mockupify-readonly.js';
-import { mockupifyDigest, mockupifyRequestDigest, sha256 } from './mockupify-writer-model.js';
+import { electricianBatchName, electricianBatchRequestDigest, mockupifyDigest, mockupifyRequestDigest, sha256 } from './mockupify-writer-model.js';
 import type { MockupifyPost, SupervisedMockupifyPlan } from './mockupify-writer-model.js';
 import { asWorkerError, WorkerError } from './model.js';
 import { masterInput } from './sheets.js';
@@ -16,10 +16,9 @@ export const electricianPilot = {
   phaseCPlanDigest: '3b4d1b9a3ac8cca8f48bd871f43c97fa10fb526b01b578e5875f95468f454c0c',
 } as const;
 const pilot = electricianPilot;
-export const electricianBatchName = 'tees4-2bc2130b15f534bdaa8f7bbc78399bb3';
-export const electricianBatchRequestDigest = 'd0ecf3f772f17edaa435decb703cf63577fc0967777ce8db0677517c5cf87c54';
+export { electricianBatchName, electricianBatchRequestDigest };
 
-export function assertElectricianBatchPlan(plan: SupervisedMockupifyPlan, now: number) {
+export function assertElectricianBatchPlan(plan: SupervisedMockupifyPlan, now: number, observedAt = plan.electricianBatch?.connectionObservedAt) {
   const { correlation, source, electricianBatch: scope } = plan;
   const identity = mockupifyCorrelation(masterInput.spreadsheetId, pilot.productSku);
   const request = { operation: 'create_batch', path: '/api/batches/', json: { name: correlation.batchName } } as const;
@@ -33,8 +32,7 @@ export function assertElectricianBatchPlan(plan: SupervisedMockupifyPlan, now: n
       source.artworkSku !== pilot.artworkSku || source.garment !== pilot.garment || source.completion !== null) {
     throw new WorkerError('MOCKUPIFY_ELECTRICIAN_BATCH_SCOPE', 'The batch plan must match the exact allowlisted assignment, artwork and request.');
   }
-  if (!Number.isSafeInteger(scope.connectionObservedAt) || scope.connectionObservedAt > now ||
-      now - scope.connectionObservedAt >= 30 * 60_000) {
+  if (typeof observedAt !== 'number' || !Number.isSafeInteger(observedAt) || observedAt > now || now - observedAt >= 30 * 60_000) {
     throw new WorkerError('MOCKUPIFY_ELECTRICIAN_CONNECTION_STALE', 'Refresh the independently observed shop connection and exclusive control evidence.');
   }
 }
@@ -146,6 +144,16 @@ export function readElectricianPhaseCPacket(path: string, pngPath: string) {
   return { ...evidence, png, plan };
 }
 
+export async function verifyElectricianMultipart(request: Extract<MockupifyPost, { operation: 'upload_design' }>, png: Buffer) {
+  const encoded = encodeMockupifyDesignMultipart(request, png);
+  const decoded = await new Response(encoded.body, { headers: { 'content-type': encoded.contentType } }).formData();
+  const file = decoded.get('file');
+  return [...decoded.keys()].length === Object.keys(request.fields).length + 1 &&
+    Object.entries(request.fields).every(([name, value]) => decoded.get(name) === String(value)) &&
+    file instanceof File && file.name === request.file.name && file.type === request.file.type && file.size === png.length &&
+    sha256(Buffer.from(await file.arrayBuffer())) === request.file.sha256;
+}
+
 export async function reviewElectricianUploadMetadata(description: string, tags: string | null, png: Buffer) {
   const credit = `Designed by ${pilot.attribution}`;
   const alreadyCredited = description.split(/\r\n|\n|\r/u).includes(credit);
@@ -165,12 +173,7 @@ export async function reviewElectricianUploadMetadata(description: string, tags:
     const request: Extract<MockupifyPost, { operation: 'upload_design' }> = { operation: 'upload_design', path: '/api/designs/',
       fields: { ...fields, batch: 1, design_id: 'local-encoding-check' },
       file: { name: 'review.png', type: 'image/png', sha256: sha256(png) } };
-    const encoded = encodeMockupifyDesignMultipart(request, png);
-    const decoded = await new Response(encoded.body, { headers: { 'content-type': encoded.contentType } }).formData();
-    const file = decoded.get('file');
-    localMultipartVerified = Object.entries(request.fields).every(([name, value]) => decoded.get(name) === String(value)) &&
-      file instanceof File && file.name === request.file.name && file.type === request.file.type &&
-      sha256(Buffer.from(await file.arrayBuffer())) === request.file.sha256;
+    localMultipartVerified = await verifyElectricianMultipart(request, png);
     if (!localMultipartVerified) blockers.push('LOCAL_MULTIPART_ROUND_TRIP_FAILED');
   }
   return { sourceDescriptionLength: description.length, uploadDescriptionLength: uploadDescription.length,
