@@ -6,6 +6,7 @@ import { googleSheets, parseSheetPolicy, previewSheetArtwork } from './google-sh
 import { runMockupifyExport } from './export-runner.js';
 import { mockupifyCommands, previewMockupifyPlan, previewMockupifyPreparation, runMockupifyCommand } from './mockupify-cli.js';
 import { mockupifyWriterCommands, runMockupifyWriterCommand } from './mockupify-writer-cli.js';
+import { electricianMockupifyPilotPreview } from './electrician-mockupify-pilot.js';
 import { planMockupifyExport, simulatedMockupifyExports } from './mockupify.js';
 import { asWorkerError, WorkerError } from './model.js';
 import { productionCommands, runProductionCommand } from './production-cli.js';
@@ -85,6 +86,7 @@ const help = `Tees-4 Production Worker
   mockupify-exports
   mockupify-export <export-id>
   mockupify-writer-dry-run
+  mockupify-writer-electrician-preview [<accepted-phase-c.json> <approved.png>]
   mockupify-writer-register <preparation.json> <review.png> <metadata-review.json>
   mockupify-writer-register-pending <preparation.json> <review.png> <pending-review.json>
   mockupify-writer-review-batch <correlation-id> <batch-review.json>
@@ -145,6 +147,7 @@ async function main(): Promise<void> {
     ...mockupifyWriterCommands,
     ...bindingCommands,
     ...productionCommands,
+    'mockupify-writer-electrician-preview': {},
     submit: { mode: { type: 'string' } },
     'submit-sheet': { mode: { type: 'string' } },
     'preview-google-sheet': {},
@@ -168,6 +171,10 @@ async function main(): Promise<void> {
     throw new WorkerError('CLI_USAGE', error instanceof Error ? error.message : 'Invalid command options.');
   }
   const { positionals, values } = parsed;
+  if (command === 'mockupify-writer-electrician-preview') {
+    console.log(JSON.stringify(electricianMockupifyPilotPreview(positionals), null, 2));
+    return;
+  }
   if (Object.hasOwn(productionCommands, command)) {
     console.log(JSON.stringify(await runProductionCommand(command, positionals, values), null, 2));
     return;

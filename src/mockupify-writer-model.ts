@@ -181,3 +181,7 @@ function canonicalJson(value: unknown): string {
 export function mockupifyDigest(value: unknown): string {
   return sha256(canonicalJson(value));
 }
+
+export function mockupifyRequestDigest(request: MockupifyPost): string {
+  return mockupifyDigest({ method: 'POST', request });
+}

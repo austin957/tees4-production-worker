@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { isIndexedArtworkPng } from './artwork-png.js';
+import { assertElectricianPilotReviewOnly } from './electrician-mockupify-pilot.js';
 import { WorkerError } from './model.js';
 import { readMasterInputSupervisedRows } from './google-sheets.js';
 import { matchesInitialDescription } from './mockupify-description.js';
@@ -11,7 +12,7 @@ import {
 } from './mockupify-readonly.js';
 import { assertMockupifyPng, mockupifyCorrelation, parseMockupifyPreparationInput, prepareMockupifyExport, readApprovedMockupifyConfig } from './mockupify-preparation.js';
 import {
-  assertMockupifyOperationReview, hasUploadedDescriptionReview, mockupifyDigest, mockupifyInitialSku, unresolvedMockupifyReview,
+  assertMockupifyOperationReview, hasUploadedDescriptionReview, mockupifyDigest, mockupifyInitialSku, mockupifyRequestDigest, unresolvedMockupifyReview,
 } from './mockupify-writer-model.js';
 import type {
   MockupifyApproval, MockupifyClaim, MockupifyExportReviewInput, MockupifyJournal, MockupifyOperation, MockupifyPost,
@@ -142,7 +143,7 @@ export function previewMockupifyOperation(journal: MockupifyJournal, operation: 
       break;
     default: return stop('MOCKUPIFY_OPERATION', 'Unknown supervised Mockupify operation.');
   }
-  const requestDigest = mockupifyDigest({ method: 'POST', request });
+  const requestDigest = mockupifyRequestDigest(request);
   const approvalDigest = mockupifyDigest({ plan, requestDigest, batchId, designId, expectedSideEffects });
   return { request, requestDigest, expectedSideEffects, approvalDigest };
 }
@@ -281,6 +282,7 @@ export class SupervisedMockupifyWriter {
     registration?: 'pending_review' | 'finalize'): Promise<MockupifyJournal> {
     if (this.mode === 'dry_run') stop('MOCKUPIFY_DRY_RUN', 'Dry-run mode does not register a dispatchable plan.');
     const prepared = parseMockupifyPreparationInput(input);
+    if (this.mode === 'production') assertElectricianPilotReviewOnly(prepared.source.productSku);
     assertWriterArtwork(png, prepared.png.preparedSha256, prepared.source);
     const { correlationId } = mockupifyCorrelation(prepared.source.spreadsheetId, prepared.source.productSku);
     const current = registration === 'finalize' ? this.options.store.getMockupifyJournal(correlationId) : undefined;
@@ -437,6 +439,10 @@ export class SupervisedMockupifyWriter {
   async dispatch(id: string, operation: MockupifyOperation, approval?: MockupifyApproval, png?: Uint8Array): Promise<MockupifyJournal> {
     if (this.mode === 'dry_run') stop('MOCKUPIFY_DRY_RUN', 'Dry-run mode bypasses all POST requests.');
     const journal = this.options.store.getMockupifyJournal(id);
+    if (this.mode === 'production') {
+      assertElectricianPilotReviewOnly(journal.plan.source.productSku);
+      assertElectricianPilotReviewOnly(journal.plan.correlation.productSku);
+    }
     if (journal.claims[operation]) stop('MOCKUPIFY_ALREADY_CLAIMED', 'This operation already has a durable claim. Reconcile it using reads.');
     const { plan } = journal;
     const preview = previewMockupifyOperation(journal, operation);

@@ -1,5 +1,7 @@
 # Supervised Mockupify writer
 
+For the electrician assignment, use the separate [read-only pilot authorization preview](mockupify-pilot-electrician.md).
+
 See the [Phase 21 row 9 approval record and preflight](mockupify-pilot-row-9.md) for current pilot evidence.
 
 The existing export queue uses its simulator. The supervised CLI uses the same writer and SQLite journal for the Bold Arrow Emblem pilot. Registration reads the providers and records the plan locally. The pending registration path records the evidence already available and reports what is missing. A dispatch invocation needs an explicit `--execute` flag and the owner approval for one operation.
