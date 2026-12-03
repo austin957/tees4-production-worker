@@ -5,6 +5,7 @@ import type { ShopIdentity } from './shopify-readonly.js';
 
 export const skuWriteScope = 'write_products';
 export const mutationTimeoutMs = 15_000;
+export const maxSkuBulkVariants = 250;
 
 const mutation = `mutation Tees4ReplaceVariantSkus($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
   productVariantsBulkUpdate(productId: $productId, variants: $variants, allowPartialUpdates: false) {
@@ -16,7 +17,7 @@ const mutation = `mutation Tees4ReplaceVariantSkus($productId: ID!, $variants: [
 
 export function skuBulkUpdateRequest(productId: string, variants: readonly { variantId: string; targetSku: string }[]) {
   // GraphQL list inputs are limited to 250 entries. Use a single synchronous mutation.
-  if (variants.length < 1 || variants.length > 250) {
+  if (variants.length < 1 || variants.length > maxSkuBulkVariants) {
     throw new WorkerError('SKU_REPLACEMENT_BATCH_SIZE', 'The full variant set must fit in one Shopify mutation.');
   }
   return {

@@ -41,12 +41,20 @@ function exactText(value: unknown, label: string): string {
 }
 
 function parsePublicationSafety(value: unknown) {
-  const safety = section(value, ['evidence', 'startsAt', 'endsAt', 'minimumMinutes'], 'Publication safety');
+  const safety = section(value, ['evidence', 'startsAt', 'endsAt', 'minimumMinutes', 'hextomHold'], 'Publication safety');
+  const hold = safety.hextomHold === undefined ? undefined : section(safety.hextomHold,
+    ['source', 'verifiedAt', 'noPendingWork', 'noInFlightWork'], 'Pre-export Hextom hold');
+  if (hold && (hold.noPendingWork !== true || hold.noInFlightWork !== true)) {
+    throw new WorkerError('SKU_HANDOFF_HEXTOM_HOLD_REQUIRED', 'Verify that Hextom has no pending or in-flight work that can affect the product.');
+  }
   return {
     evidence: requiredText(safety.evidence, 'Publication safety evidence'),
     startsAt: integer(safety.startsAt, 'Publication safety startsAt', 1, Number.MAX_SAFE_INTEGER),
     endsAt: integer(safety.endsAt, 'Publication safety endsAt', 1, Number.MAX_SAFE_INTEGER),
     minimumMinutes: integer(safety.minimumMinutes, 'Publication safety minimumMinutes', 1, Number.MAX_SAFE_INTEGER),
+    ...(hold ? { hextomHold: { source: requiredText(hold.source, 'Hextom dashboard or support evidence'),
+      verifiedAt: integer(hold.verifiedAt, 'Hextom hold verifiedAt', 1, Number.MAX_SAFE_INTEGER),
+      noPendingWork: true as const, noInFlightWork: true as const } } : {}),
   };
 }
 

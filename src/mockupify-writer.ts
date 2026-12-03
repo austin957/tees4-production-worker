@@ -7,6 +7,7 @@ import { assertElectricianBatchPlan, assertElectricianPilotReviewOnly, electrici
 import { WorkerError } from './model.js';
 import { readMasterInputSupervisedRows } from './google-sheets.js';
 import { matchesInitialDescription } from './mockupify-description.js';
+import { postExportSkuHandoff } from './mockupify-sku-replacement.js';
 import { encodeMockupifyDesignMultipart, isMockupifyDesignText } from './mockupify-design-upload.js';
 import { mockupifyPilot } from './mockupify-pilot.js';
 import {
@@ -26,6 +27,7 @@ import { assertExportWindow, exportVerificationMargin, hasExportVerificationTime
 import type { CatalogReader } from './production-catalog.js';
 import { readStableShopifyProduct, shopifyGid } from './shopify-readonly.js';
 import type { ProductRead, ShopifyReadonlyClient } from './shopify-readonly.js';
+import { maxSkuBulkVariants } from './shopify-sku-write-adapter.js';
 import { masterInput } from './sheets.js';
 import type { Store } from './store.js';
 
@@ -527,6 +529,16 @@ export class SupervisedMockupifyWriter {
       if (!safety || !hasExportVerificationTime(now, safety.startsAt, safety.endsAt, margin)) {
         stop('MOCKUPIFY_PUBLICATION_WINDOW', 'The verified Hextom-safe window cannot cover the planned export and test.');
       }
+      if (!pilot && this.mode === 'production' && plan.review.product.tags.includes('adjust')) {
+        if ((plan.review.product.variants?.length ?? 0) > maxSkuBulkVariants) {
+          stop('SKU_REPLACEMENT_BATCH_SIZE', 'The post-export variant set must fit in one Shopify mutation.');
+        }
+        const hold = safety.hextomHold;
+        if (!hold || !nonblank(hold.source) || hold.noPendingWork !== true || hold.noInFlightWork !== true ||
+          !Number.isSafeInteger(hold.verifiedAt) || hold.verifiedAt < safety.startsAt || hold.verifiedAt > now) {
+          stop('SKU_HANDOFF_HEXTOM_HOLD_REQUIRED', 'Record a current provider-side Hextom hold through base-SKU verification before exporting an adjust-tagged product.');
+        }
+      }
     };
     checkWindow();
     const bytes = png && Buffer.from(png);
@@ -735,6 +747,11 @@ export class SupervisedMockupifyWriter {
   }
 
   private async reconcileExport(journal: MockupifyJournal, claim: MockupifyClaim) {
+    const assignment = journal.skuHandoff?.assignment;
+    if (assignment && this.options.store.shopifySkuJournal.hasProductDispatch(assignment.shopId, assignment.productId)) {
+      // A downstream claim owns SKU and publication readback, including any uncertain result.
+      return journal;
+    }
     const pilot = claim.electricianExportPilot;
     const windowContains = (time: number) => pilot ?
       time >= pilot.observationWindow.startsAt && time < pilot.observationWindow.endsAt : withinPublicationWindow(journal.plan, time);
@@ -772,7 +789,10 @@ export class SupervisedMockupifyWriter {
     // Numeric IDs are lookup candidates. They never substitute for a provider-returned Product GID.
     const lookups = [...new Set(detail.products.flatMap(row => row.shopifyProductGid ? [row.shopifyProductGid] :
       row.shopifyProductId ? [`gid://shopify/Product/${row.shopifyProductId}`] : []))];
-    if (!lookups.length) return observed;
+    if (!lookups.length) {
+      return !pilot && terminal ? this.options.store.updateMockupifyJournal(observed, { event: 'sku_handoff_held',
+        at: this.clock(), skuHandoffIssue: 'SKU_HANDOFF_EXPORT_PRODUCT_GID_MISSING' }) : observed;
+    }
     const verified: { gid: string; metadataMatches: boolean; initialDescriptionMatches?: boolean;
       snapshot: ProductRead | null; issue?: string; artwork?: { acknowledgedUploadSha256: string; exactExportDesign: boolean;
         featuredMedia: Awaited<ReturnType<ShopifyReadonlyClient['exportFeaturedMedia']>>; renderedArtworkBytesVerified: false } }[] = [];
@@ -829,9 +849,21 @@ export class SupervisedMockupifyWriter {
     if (publicationObserved) {
       return this.options.store.holdMockupifyPublication(journal.plan.correlation.correlationId, event);
     }
-    return this.options.store.updateMockupifyJournal({
+    const result: MockupifyJournal = {
       ...observed, shopifyProductGid: ready ? gid : null,
       exportStatus: ready ? 'validated_for_binding_review' : 'held',
-    }, event);
+    };
+    if (!ready || !verified[0]?.snapshot) return this.options.store.updateMockupifyJournal(result,
+      !pilot && terminal ? { ...event, skuHandoffStatus: 'HELD_FOR_REVIEW', skuHandoffIssue: 'SKU_HANDOFF_EXPORT_READBACK_UNVERIFIED' } : event);
+    let handoff;
+    try {
+      await this.verifyPlanSource(journal.plan);
+      if (!windowContains(this.clock())) stop('MOCKUPIFY_PUBLICATION_WINDOW', 'The reviewed interval expired before the SKU handoff.');
+      handoff = postExportSkuHandoff(result, verified[0].snapshot, exportId);
+    } catch (error) {
+      return this.options.store.updateMockupifyJournal({ ...result, shopifyProductGid: null, exportStatus: 'held' },
+        { ...event, skuHandoffStatus: 'HELD_FOR_REVIEW', skuHandoffIssue: error instanceof WorkerError ? error.code : 'SKU_HANDOFF_READ_FAILED' });
+    }
+    return this.options.store.recordPostExportSkuHandoff(result, handoff, event);
   }
 }

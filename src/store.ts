@@ -8,7 +8,7 @@ import { databaseIdentity, durabilityStatus, sqliteBackupTo, verifyDurability } 
 import type { GarmentCompletionTarget, SheetsCompletionAdapter } from './garment-completion.js';
 import type { MockupifyPreparationRecord } from './mockupify-preparation.js';
 import { assertMockupifyOperationReview, mockupifyDigest, unclaimedMockupifyJournal, unresolvedMockupifyReview } from './mockupify-writer-model.js';
-import type { MockupifyClaim, MockupifyJournal, SupervisedMockupifyPlan } from './mockupify-writer-model.js';
+import type { MockupifyClaim, MockupifyJournal, PostExportSkuHandoff, SupervisedMockupifyPlan } from './mockupify-writer-model.js';
 import { parseExportEvidence } from './mockupify.js';
 import type { ExportJob, ExportPlan } from './mockupify.js';
 import { completionAction, isProduction, WorkerError } from './model.js';
@@ -240,6 +240,39 @@ export class Store {
 
   updateMockupifyJournal(journal: MockupifyJournal, event: unknown): MockupifyJournal {
     return this.transaction(() => this.saveMockupifyJournal(journal, event));
+  }
+
+  assertPostExportSkuAssignment(id: string, { assignment }: PostExportSkuHandoff): void {
+    const { spreadsheetId, rowNumber, productSku, artworkSku, shopId, productId } = assignment;
+    const conflictingJournal = this.db.prepare(`SELECT 1 FROM mockupify_writer_journal
+      WHERE correlation_id <> ? AND json_extract(body, '$.plan.review.shop.id') = ? AND
+      (json_extract(body, '$.shopifyProductGid') = ? OR EXISTS
+      (SELECT 1 FROM json_each(body, '$.observedProductGids') WHERE value = ?))`).get(id, shopId, productId, productId);
+    const bindings = this.db.prepare(`SELECT spreadsheet_id, row_number, product_sku, shop_id, product_id,
+        json_extract(body, '$.artworkSku') AS artwork_sku FROM product_bindings WHERE status IN ('proposed', 'approved') AND
+        ((shop_id = ? AND product_id = ?) OR (spreadsheet_id = ? AND (row_number = ? OR product_sku = ?))) LIMIT 2`)
+      .all(shopId, productId, spreadsheetId, rowNumber, productSku);
+    if (conflictingJournal || bindings.length > 1 || bindings.some(binding =>
+      binding.spreadsheet_id !== spreadsheetId || binding.row_number !== rowNumber || binding.product_sku !== productSku ||
+      binding.artwork_sku !== artworkSku || binding.shop_id !== shopId || binding.product_id !== productId)) {
+      throw new WorkerError('SKU_HANDOFF_ASSIGNMENT_CONFLICT', 'Another journal or active binding conflicts with the verified export assignment.');
+    }
+  }
+
+  recordPostExportSkuHandoff(journal: MockupifyJournal, handoff: PostExportSkuHandoff, event: object): MockupifyJournal {
+    return this.transaction(() => {
+      try {
+        this.assertPostExportSkuAssignment(journal.plan.correlation.correlationId, handoff);
+        if (journal.skuHandoff && mockupifyDigest(journal.skuHandoff) !== mockupifyDigest(handoff)) {
+          throw new WorkerError('SKU_HANDOFF_CHANGED', 'The handoff differs from its first verified export snapshot.');
+        }
+      } catch (error) {
+        if (!(error instanceof WorkerError)) throw error;
+        return this.saveMockupifyJournal({ ...journal, shopifyProductGid: null, exportStatus: 'held' },
+          { ...event, skuHandoffStatus: 'HELD_FOR_REVIEW', skuHandoffIssue: error.code });
+      }
+      return this.saveMockupifyJournal({ ...journal, skuHandoff: handoff }, { ...event, skuHandoffStatus: 'AWAITING_OWNER_REVIEW' });
+    });
   }
 
   holdMockupifyPublication(id: string, event: unknown): MockupifyJournal {

@@ -112,3 +112,21 @@ Add `--mode simulate` to the submission command to exercise local variant update
 - Confirm the relationship between column F and the actual Shopify option names, sizes, and colors.
 - Define how operators review preserved nonblank SKUs and reconcile legitimate catalog or sheet edits after a job has been submitted.
 - Verify that a future Shopify adapter can prevent a concurrent external change between checking a blank SKU and updating it, including any Shopify or Hextom work that spans the protected boundary.
+
+## Supervised handoff from a verified Mockupify export
+
+When the worker reconciles a finished supervised export, it records the provider export ID, Shopify shop and Product GIDs, exact variant IDs and initial SKUs, and the current physical Design Input Master row with its exact column H and K values. Reconciliation holds published, ambiguous or already changed products for review. It compares the full exported product snapshot during SKU preflight, allowing a timestamp-only change. This path uses the existing SQLite export and SKU journals.
+
+Before approving an export expected to carry `adjust`, independently verify in Hextom that the hold will cover export through base-SKU verification and that no queued or running work can reach the product. Record the real dashboard or support evidence under `publicationSafety.hextomHold` in the export review. Supply `source` (evidence reference), `verifiedAt` (Unix milliseconds, inside the reviewed interval), `noPendingWork: true` and `noInFlightWork: true`. Neither a schedule alone nor an unsigned local file proves the provider-side hold. The worker does not pause or resume Hextom.
+
+After the existing export reconciliation verifies the product, inspect the handoff from a built checkout:
+
+```powershell
+node.exe .\dist\src\observed-worker.js mockupify-sku-replacement-handoff $correlationId
+```
+
+The result supplies the exact binding assignment for owner review. Use the normal binding proposal and approval controls. With the binding approved, run the same read-only command to obtain the exact SKU plan and request. A separate expiring approval of that plan and explicit execution are still required. Before execution, refresh the verified product-specific Hextom pause evidence, including `noPendingWork: true` and `noInFlightWork: true`. Keep Hextom held until the SKU readback reports `AWAITING_HEXTOM`. The protected 4:20 PM–9:10 PM America/Chicago interval still applies.
+
+The worker sends one SKU-only update with partial updates disabled. It requires the full set to fit in Shopify's 250-variant request limit and verifies every variant against a separate Shopify read. A durable claim is preserved on a timeout, interrupted request or ambiguous result. Follow the existing SKU reconciliation and exception-review procedure before taking any further action. The post-Hextom verifier is a separate read-only check of every `ProductSKU-Color-Size` and removal of the exact `adjust` tag.
+
+Roll out in order through offline fixtures, sandbox validation, one separately approved supervised export, and a reviewed monitored mode. Unattended production dispatch is disabled.

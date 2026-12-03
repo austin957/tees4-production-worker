@@ -3,7 +3,7 @@ import type { MasterInputSkuRow } from './google-sheets.js';
 import { mockupifyCorrelation } from './mockupify-preparation.js';
 import type { parseExportDetail } from './mockupify-readonly.js';
 import { assertElectricianExportIdentity, mockupifyDigest, mockupifyInitialSku, mockupifyRequestDigest, electricianExportRequestDigest, electricianExportRiskAcceptance } from './mockupify-writer-model.js';
-import type { MockupifyClaim, MockupifyJournal } from './mockupify-writer-model.js';
+import type { MockupifyClaim, MockupifyJournal, PostExportSkuHandoff } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
 import { sameBindingProductSnapshot } from './product-bindings.js';
 import type { BindingAssignment, ProductBinding } from './product-bindings.js';
@@ -12,7 +12,7 @@ import { masterInput } from './sheets.js';
 import { adjustTag, readStableShopifyProduct, shopifyGid } from './shopify-readonly.js';
 import type { ProductRead, ShopifyReadonlyClient } from './shopify-readonly.js';
 import { findMasterInputSkuRow } from './shopify-reconciliation.js';
-import { skuBulkUpdateRequest } from './shopify-sku-write-adapter.js';
+import { maxSkuBulkVariants, skuBulkUpdateRequest } from './shopify-sku-write-adapter.js';
 import type { Store } from './store.js';
 
 type ExportDetail = ReturnType<typeof parseExportDetail>;
@@ -76,7 +76,7 @@ function optionPair(options: Record<string, string>) {
   return { color: Color, size: Size, key: JSON.stringify([Color, Size]) };
 }
 
-function mapVariants(product: ProductRead, expected: MockupifyJournal['plan']['review']['product']['variants'],
+export function mapVariants(product: ProductRead, expected: MockupifyJournal['plan']['review']['product']['variants'],
   designId: number, targetSku: string) {
   const colorOption = product.options.find(option => option.position === 1 && option.name === 'Color');
   const sizeOption = product.options.find(option => option.position === 2 && option.name === 'Size');
@@ -107,6 +107,30 @@ function mapVariants(product: ProductRead, expected: MockupifyJournal['plan']['r
     skus.add(variant.sku);
     return { variantId, color, size, currentSku: variant.sku, targetSku };
   });
+}
+
+export function postExportSkuHandoff(journal: MockupifyJournal, product: ProductRead, exportId: number): PostExportSkuHandoff {
+  if (product.variants.length > maxSkuBulkVariants) {
+    throw new WorkerError('SKU_REPLACEMENT_BATCH_SIZE', 'The full variant set must fit in one Shopify mutation.');
+  }
+  if (product.status !== 'ACTIVE' || product.publishedAt !== null || product.hasSalesChannelPublication !== false || !product.tags.includes(adjustTag)) {
+    throw new WorkerError('SKU_HANDOFF_STAGE_CHANGED', 'The exported product must be Active, unpublished, and tagged adjust.');
+  }
+  const { correlation, review } = journal.plan;
+  const { spreadsheetId, sourceRow: rowNumber, productSku, artworkSku } = correlation;
+  const assignment = { spreadsheetId, rowNumber, productSku, artworkSku, shopId: review.shop.id, productId: shopifyGid(product.id, 'Product') };
+  return { exportId, assignment, productSnapshotDigest: handoffSnapshotDigest(product),
+    variants: mapVariants(product, review.product.variants, journal.designId!, productSku)
+    .sort((a, b) => a.variantId.localeCompare(b.variantId)) };
+}
+
+function handoffSnapshotDigest({ updatedAt: _timestamp, ...product }: ProductRead) {
+  return mockupifyDigest({ ...product, variants: [...product.variants].sort((a, b) => (a.id ?? '').localeCompare(b.id ?? '')) });
+}
+
+export function sameHandoffVariants(before: PostExportSkuHandoff['variants'], after: PostExportSkuHandoff['variants']) {
+  const keyed = (variants: PostExportSkuHandoff['variants']) => [...variants].sort((a, b) => a.variantId.localeCompare(b.variantId));
+  return isDeepStrictEqual(keyed(before), keyed(after));
 }
 
 export type SkuReplacementEvidence = {
@@ -207,6 +231,11 @@ export async function validateMockupifySkuReplacement(
     throw new WorkerError('SKU_REPLACEMENT_STAGE_CHANGED', 'An Active product with the exact lowercase adjust tag is required.');
   }
   const variants = mapVariants(product, expectedVariants, provenance.designId, source.targetSku);
+  if (journal.skuHandoff && (!publicationProduct || journal.skuHandoff.exportId !== provenance.exportId ||
+      handoffSnapshotDigest(publicationProduct) !== journal.skuHandoff.productSnapshotDigest ||
+      !sameHandoffVariants(journal.skuHandoff.variants, variants))) {
+    throw new WorkerError('SKU_HANDOFF_CHANGED', 'The product or variants changed after the verified export.');
+  }
   if (!sameBindingProductSnapshot(binding.shopifySnapshot, product)) {
     throw new WorkerError('SKU_REPLACEMENT_BINDING_DRIFT', 'The live Shopify product differs from the approved binding snapshot.');
   }
@@ -216,7 +245,8 @@ export async function validateMockupifySkuReplacement(
   if (skuEvidenceDigest(store.getProductBinding(bindingId), store.inspectMockupifyJournal(correlationId)) !== evidenceDigest) {
     throw new WorkerError('SKU_REPLACEMENT_BINDING_DRIFT', 'The binding or export journal changed during the preview.');
   }
-  return { binding, provenance, variants, evidenceDigest, source: source.finding, publicationProduct };
+  return { binding, provenance, variants, evidenceDigest, source: source.finding, publicationProduct,
+    postExportHandoff: journal.skuHandoff !== undefined };
 }
 
 function bindingProductSnapshot(product: ProductRead): ProductRead {

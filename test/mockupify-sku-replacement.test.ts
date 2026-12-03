@@ -67,7 +67,8 @@ async function seed(store: Store, approve = true) {
   const journal = await writer.reconcile(correlationId);
   assert.equal(journal.exportStatus, 'validated_for_binding_review');
   // Build persisted production-shaped evidence using only simulated provider calls.
-  store.updateMockupifyJournal({ ...journal, plan: { ...journal.plan, mode: 'production' } }, { event: 'fixture' });
+  const { skuHandoff: _handoff, ...legacyJournal } = journal;
+  store.updateMockupifyJournal({ ...legacyJournal, plan: { ...journal.plan, mode: 'production' } }, { event: 'fixture' });
   const snapshot: ProductRead = {
     id: productGid, title: review.product.title, handle: 'fixture', status: 'ACTIVE', vendor: review.product.vendor,
     tags: review.product.tags, productType: 'Tank Top', publishedAt: null,
@@ -851,4 +852,111 @@ test('Phase A recognizes the pilot’s validated original and repeated supplier 
   assert.ok(afterHextom.issues.includes('REPEATED_MOCKUPIFY_SUFFIX'));
   assert.equal(afterHextom.shopifyVariantIds.length, 14);
   assert.deepEqual([store.inspectProductBinding(id), store.inspectMockupifyJournal(correlationId)], before);
+});
+
+for (const count of [1, 14, 140, 141]) {
+  test(`verified export hands off ${count} variants to one independently verified SKU update`, async t => {
+    const { openStore } = databaseFixture(t);
+    const store = openStore();
+    const api = new FakeMockupify();
+    const variants = Array.from({ length: count }, (_, index) => ({
+      options: { Color: index % 2 ? 'White' : 'Black', Size: `Fixture size ${index + 1}` }, price: '18.99',
+    }));
+    api.shopifyVariants = variants;
+    const writer = api.writer(store);
+    const { correlationId } = (await writer.prepare(input, { ...review, product: { ...review.product, variants } }, png)).plan.correlation;
+    for (const operation of mockupifyOperations) {
+      await writer.dispatch(correlationId, operation, api.approve(store, correlationId, operation), png);
+    }
+    api.finish();
+    const reconciled = await writer.reconcile(correlationId);
+    const handoff = reconciled.skuHandoff!;
+    assert.equal(handoff.exportId, reconciled.exportId);
+    assert.deepEqual(handoff.assignment, assignment);
+    assert.equal(handoff.variants.length, count);
+    assert.equal((await writer.reconcile(correlationId)).skuHandoff?.productSnapshotDigest, handoff.productSnapshotDigest);
+    const current = store.getMockupifyJournal(correlationId);
+    const event = store.inspectMockupifyJournal(correlationId).history.at(-1) as { verified: { snapshot: ProductRead }[] };
+    // Exercise the existing supervised approval on a production-shaped synthetic journal.
+    store.updateMockupifyJournal({ ...current, plan: { ...current.plan, mode: 'production' } }, { event: 'fixture' });
+    const product = event.verified[0]!.snapshot;
+    const { descriptionHtml: _html, hasSalesChannelPublication: _publication, variants: snapshotVariants, ...base } = product;
+    const binding = store.createProductBinding(handoff.assignment, 'Fixture owner', {
+      ...base, variants: snapshotVariants.map(({ price: _price, ...variant }) => variant),
+    }, api.now);
+    store.recordProductBindingReview(binding.id, { event: 'approved', by: 'Fixture owner', source: 'Fixture binding', at: api.now });
+    const evidence = { ...liveEvidence(product), readPublicationProduct: async () => structuredClone(product) };
+    const clock = () => api.now;
+    const { plan } = await dryRunSkuReplacement(store, binding.id, evidence, clock);
+    assert.equal(plan.postExportHandoff, true);
+    product.updatedAt = new Date(api.now + 1).toISOString();
+    assert.equal((await dryRunSkuReplacement(store, binding.id, evidence, clock)).plan.id, plan.id);
+    product.hasSalesChannelPublication = true;
+    await assert.rejects(dryRunSkuReplacement(store, binding.id, evidence, clock), { code: 'SKU_REPLACEMENT_PUBLICATION_REQUIRED' });
+    product.hasSalesChannelPublication = false;
+    const first = product.variants[0]!;
+    const variantId = first.id;
+    first.id = 'gid://shopify/ProductVariant/999';
+    await assert.rejects(dryRunSkuReplacement(store, binding.id, evidence, clock), { code: 'SKU_HANDOFF_CHANGED' });
+    first.id = variantId;
+    let mutations = 0;
+    const adapter: SimulatedSkuWriter = {
+      async verifyShop() { return { ...shop, scopes: ['write_products'], installationId: 'gid://shopify/AppInstallation/42' }; },
+      hextomPaused: () => true,
+      async updateSkus(request) {
+        mutations++;
+        assert.match(request.query, /allowPartialUpdates: false/);
+        assert.equal(request.variables.variants.length, count);
+        const updated = request.variables.variants.map(({ id, inventoryItem }) => {
+          assert.equal(inventoryItem.sku, assignment.productSku);
+          product.variants.find(variant => variant.id === id)!.sku = inventoryItem.sku;
+          return { id, sku: inventoryItem.sku };
+        });
+        return { httpStatus: 200, productId: productGid, variants: updated, userErrors: [] };
+      },
+    };
+    if (count === 1) {
+      const detail = store.inspectMockupifyJournal(correlationId).history.findLast(row =>
+        row && typeof row === 'object' && 'event' in row && row.event === 'mockupify_export_read') as
+        { detail: ReturnType<typeof parseExportDetail> };
+      const readExport = async () => detail.detail;
+      const { approvalSequence } = await approveSkuReplacement(store, binding.id, plan.id, 'Fixture owner', 'Fixture live approval',
+        evidence, clock, true, readExport);
+      t.mock.method(store, 'hasVerifiedMockupifyDurability', () => true);
+      await assert.rejects(executeSkuReplacement(store, { execute: true, bindingId: binding.id, planId: plan.id, approvalSequence }, {
+        ...evidence, readExport, readPause: () => ({ shopId: shop.id, productId: productGid, paused: true,
+          verifiedBy: 'Fixture owner', source: 'Fixture dashboard observation', verifiedAt: api.now, holdUntil: api.now + 60_000,
+          noPendingWork: false, noInFlightWork: true }),
+      }, adapter, clock), { code: 'SKU_EXECUTION_HEXTOM_HOLD' });
+      assert.equal(mutations, 0);
+    }
+    const { approvalSequence } = await approveSkuReplacement(store, binding.id, plan.id, 'Fixture owner', 'Fixture execution', evidence, clock);
+    const resumed = openStore({ existing: true });
+    const result = await simulateSkuReplacement(resumed, plan.id, approvalSequence, evidence, adapter, clock);
+    assert.equal(result.status, 'AWAITING_HEXTOM');
+    assert.equal(result.variants.filter(variant => variant.status === 'AT_TARGET').length, count);
+    await assert.rejects(simulateSkuReplacement(resumed, plan.id, approvalSequence, evidence, adapter, clock), { code: 'SKU_EXECUTION_ALREADY_CLAIMED' });
+    assert.equal(mutations, 1);
+    assert.deepEqual(product.tags, review.product.tags);
+    assert.equal(product.hasSalesChannelPublication, false);
+  });
+}
+
+test('a conflicting binding records a handoff exception without replacing an existing SKU stage', async t => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const api = new FakeMockupify();
+  const writer = api.writer(store);
+  const { correlationId } = (await writer.prepare(input, review, png)).plan.correlation;
+  for (const operation of mockupifyOperations) await writer.dispatch(correlationId, operation, api.approve(store, correlationId, operation), png);
+  api.finish();
+  const unrelated = { ...assignment, rowNumber: 99, productSku: 'fixture-other', artworkSku: 'fixture-other' };
+  store.createProductBinding(unrelated, 'Fixture conflict', { id: productGid, variants: [] } as unknown as ProductRead, api.now);
+  const result = await writer.reconcile(correlationId);
+  assert.equal(result.exportStatus, 'held');
+  assert.equal(result.skuHandoff, undefined);
+  assert.equal(store.listProductBindings().length, 1);
+  assert.partialDeepStrictEqual(store.inspectMockupifyJournal(correlationId).history.at(-1), {
+    skuHandoffStatus: 'HELD_FOR_REVIEW', skuHandoffIssue: 'SKU_HANDOFF_ASSIGNMENT_CONFLICT',
+  });
 });

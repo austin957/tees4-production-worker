@@ -71,6 +71,7 @@ export interface MockupifyReview {
     startsAt: number;
     endsAt: number;
     minimumMinutes: number;
+    hextomHold?: { source: string; verifiedAt: number; noPendingWork: true; noInFlightWork: true };
   };
 }
 
@@ -177,6 +178,13 @@ export interface MockupifyClaim {
   electricianExportPilot?: ElectricianExportPilot;
 }
 
+export interface PostExportSkuHandoff {
+  exportId: number;
+  productSnapshotDigest: string;
+  assignment: { spreadsheetId: string; rowNumber: number; productSku: string; artworkSku: string; shopId: string; productId: string };
+  variants: { variantId: string; color: string; size: string; currentSku: string; targetSku: string }[];
+}
+
 export interface MockupifyJournal {
   plan: SupervisedMockupifyPlan;
   registrationState?: 'pending_review' | 'finalized';
@@ -189,6 +197,7 @@ export interface MockupifyJournal {
   observedProductGids: string[];
   shopifyProductGid: string | null;
   publicationObserved?: boolean;
+  skuHandoff?: PostExportSkuHandoff;
   claims: Partial<Record<MockupifyOperation, MockupifyClaim>>;
 }
 

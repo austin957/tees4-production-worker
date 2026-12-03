@@ -37,6 +37,9 @@ export const bindingCommands = {
   'mockupify-sku-replacement-run': {
     execute: { type: 'boolean' }, 'plan-id': { type: 'string' }, 'approval-sequence': { type: 'string' }, 'header-row': { type: 'string' },
   },
+  'mockupify-sku-replacement-handoff': {
+    execute: { type: 'boolean' }, 'plan-id': { type: 'string' }, 'approval-sequence': { type: 'string' }, 'header-row': { type: 'string' },
+  },
   'mockupify-sku-replacement-approve': { 'for-live': { type: 'boolean' }, by: { type: 'string' }, source: { type: 'string' }, 'header-row': { type: 'string' } },
   'mockupify-sku-replacement-inspect': {},
   'mockupify-sku-replacement-reconcile': {},
@@ -102,6 +105,31 @@ async function runRecoveryCommand(store: Store, command: string, id: string, val
   }, shopifyRecoveryWriter(process.env));
 }
 
+async function runSkuExecution(store: Store, bindingId: string, values: Record<string, unknown>) {
+  const headerRow = masterInputHeaderRow(values['header-row']);
+  if (values.execute !== true) {
+    if (values['plan-id'] !== undefined || values['approval-sequence'] !== undefined) {
+      throw new WorkerError('CLI_USAGE', 'Supply --plan-id and --approval-sequence only with --execute.');
+    }
+    return dryRunSkuReplacement(store, bindingId, skuReadEvidence(headerRow), Date.now, readSkuExport);
+  }
+  const planId = values['plan-id'];
+  const sequence = values['approval-sequence'];
+  if (typeof planId !== 'string' || !/^[a-f0-9]{64}$/.test(planId) || typeof sequence !== 'string' || !/^[1-9][0-9]*$/.test(sequence)) {
+    throw new WorkerError('CLI_USAGE', 'Live execution requires --execute, --plan-id and --approval-sequence.');
+  }
+  const plan = store.shopifySkuJournal.getPlan(planId);
+  if (plan.bindingId !== bindingId || !plan.hextomShapeDigest) {
+    throw new WorkerError('SKU_EXECUTION_PLAN_CHANGED', 'The exact approved binding and reviewed publication evidence are required.');
+  }
+  store.shopifySkuJournal.assertApproval(planId, Number(sequence), Date.now(), true);
+  const result = await executeSkuReplacement(store, { execute: true, bindingId, planId, approvalSequence: Number(sequence) }, {
+    ...skuReadEvidence(headerRow), readExport: readSkuExport, readPause: hextomPauseReader(process.env),
+  }, shopifySkuWriter(process.env));
+  if (result.status !== 'AWAITING_HEXTOM') process.exitCode = 1;
+  return result;
+}
+
 export async function runBindingCommand(store: Store, command: string, args: string[], values: Record<string, unknown>) {
   const expectedCount = command === 'binding-list' ? 0 : command === 'mockupify-sku-replacement-preview-export' ? 3 :
     ['binding-review', 'mockupify-sku-replacement-approve'].includes(command) ? 2 : 1;
@@ -110,6 +138,28 @@ export async function runBindingCommand(store: Store, command: string, args: str
   if (command === 'binding-list') return store.listProductBindings();
   if (command === 'binding-inspect') return store.inspectProductBinding(args[0]!);
   if (command === 'mockupify-sku-replacement-inspect') return store.shopifySkuJournal.inspect(args[0]!);
+  if (command === 'mockupify-sku-replacement-handoff') {
+    const id = args[0]!;
+    const { journal, history } = store.inspectMockupifyJournal(id);
+    const handoff = journal.skuHandoff;
+    if (!handoff || journal.exportStatus !== 'validated_for_binding_review' || journal.publicationObserved) {
+      if (values.execute === true) throw new WorkerError('SKU_HANDOFF_NOT_READY', 'Reconcile the finished export before requesting SKU execution.');
+      const lastEvent = history.at(-1);
+      return { executionAuthorized: false, status: 'HELD_FOR_REVIEW', correlationId: id, exportId: journal.exportId,
+        issue: lastEvent && typeof lastEvent === 'object' && 'skuHandoffIssue' in lastEvent ? lastEvent.skuHandoffIssue : 'SKU_HANDOFF_NOT_READY' };
+    }
+    store.assertPostExportSkuAssignment(id, handoff);
+    const { assignment } = handoff;
+    if (values.execute !== true && store.shopifySkuJournal.hasProductDispatch(assignment.shopId, assignment.productId)) {
+      return { executionAuthorized: false, status: 'SKU_DISPATCH_RECORDED', correlationId: id, exportId: handoff.exportId };
+    }
+    const binding = store.listProductBindings().find(entry => entry.shopId === assignment.shopId && entry.productId === assignment.productId && entry.status === 'approved');
+    if (!binding) {
+      if (values.execute === true) throw new WorkerError('SKU_HANDOFF_BINDING_REQUIRED', 'Review and approve the exact handoff binding first.');
+      return { ...handoff, correlationId: id, executionAuthorized: false, status: 'AWAITING_BINDING_APPROVAL' };
+    }
+    return runSkuExecution(store, binding.id, values);
+  }
   if (command === 'mockupify-sku-replacement-preview-export') {
     const [productSku, exportId, productId] = args;
     return previewExportSkuReplacement(store, { productSku: requiredText(productSku, 'Product SKU'),
@@ -123,29 +173,7 @@ export async function runBindingCommand(store: Store, command: string, args: str
     return reconcileSkuReplacement(store, args[0]!, skuReadEvidence(1));
   }
   if (command === 'mockupify-sku-replacement-run') {
-    const bindingId = args[0]!;
-    const headerRow = masterInputHeaderRow(values['header-row']);
-    if (values.execute !== true) {
-      if (values['plan-id'] !== undefined || values['approval-sequence'] !== undefined) {
-        throw new WorkerError('CLI_USAGE', 'Supply --plan-id and --approval-sequence only with --execute.');
-      }
-      return dryRunSkuReplacement(store, bindingId, skuReadEvidence(headerRow), Date.now, readSkuExport);
-    }
-    const planId = values['plan-id'];
-    const sequence = values['approval-sequence'];
-    if (typeof planId !== 'string' || !/^[a-f0-9]{64}$/.test(planId) || typeof sequence !== 'string' || !/^[1-9][0-9]*$/.test(sequence)) {
-      throw new WorkerError('CLI_USAGE', 'Live execution requires --execute, --plan-id and --approval-sequence.');
-    }
-    const plan = store.shopifySkuJournal.getPlan(planId);
-    if (plan.bindingId !== bindingId || !plan.hextomShapeDigest) {
-      throw new WorkerError('SKU_EXECUTION_PLAN_CHANGED', 'The exact approved binding and reviewed publication evidence are required.');
-    }
-    store.shopifySkuJournal.assertApproval(planId, Number(sequence), Date.now(), true);
-    const result = await executeSkuReplacement(store, { execute: true, bindingId, planId, approvalSequence: Number(sequence) }, {
-      ...skuReadEvidence(headerRow), readExport: readSkuExport, readPause: hextomPauseReader(process.env),
-    }, shopifySkuWriter(process.env));
-    if (result.status !== 'AWAITING_HEXTOM') process.exitCode = 1;
-    return result;
+    return runSkuExecution(store, args[0]!, values);
   }
   if (command === 'mockupify-sku-replacement-preview' || command === 'mockupify-sku-replacement-dry-run' ||
     command === 'mockupify-sku-replacement-approve') {

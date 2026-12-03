@@ -141,6 +141,10 @@ function operationReadiness(store: Store, id: string, exportMarginMinutes: numbe
   else if (now < safety.startsAt || safety.endsAt - now <= safety.minimumMinutes * 60_000) {
     exportBlockers.push('MOCKUPIFY_PUBLICATION_WINDOW');
   }
+  if (plan.mode === 'production' && !plan.electricianBatch && plan.review.product.tags.includes('adjust') &&
+    (!safety?.hextomHold || safety.hextomHold.verifiedAt < safety.startsAt || safety.hextomHold.verifiedAt > now)) {
+    exportBlockers.push('SKU_HANDOFF_HEXTOM_HOLD_REQUIRED');
+  }
   if (exportMarginMinutes === undefined) exportBlockers.push('EXPORT_MARGIN_REQUIRED');
   try {
     assertExportWindow(now, exportMarginMinutes);

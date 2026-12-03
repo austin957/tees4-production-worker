@@ -75,6 +75,7 @@ const help = `Tees-4 Production Worker
   mockupify-sku-replacement-preview-export <product-sku> <export-id> <shopify-product-gid> [--header-row <number>]
   mockupify-sku-replacement-verify-hextom <plan-id> [--header-row <number>]
   mockupify-sku-replacement-dry-run <binding-id> [--header-row <number>]
+  mockupify-sku-replacement-handoff <correlation-id> [--execute --plan-id <plan-id> --approval-sequence <number>] [--header-row <number>]
   mockupify-sku-replacement-run <binding-id> [--execute --plan-id <plan-id> --approval-sequence <number>] [--header-row <number>]
   mockupify-sku-replacement-approve <binding-id> <plan-id> --by <owner> --source <evidence-ref> [--for-live] [--header-row <number>]
   mockupify-sku-replacement-inspect <plan-id>
@@ -292,7 +293,7 @@ async function main(): Promise<void> {
   }
   const skuReplacement = command.startsWith('mockupify-sku-replacement-');
   const skuJournalWrites = ['mockupify-sku-replacement-approve', 'mockupify-sku-replacement-reconcile'].includes(command) ||
-    (command === 'mockupify-sku-replacement-run' && values.execute === true);
+    (['mockupify-sku-replacement-run', 'mockupify-sku-replacement-handoff'].includes(command) && values.execute === true);
   const recovery = command.startsWith('shopify-post-hextom-recovery-');
   const recoveryJournalWrites = command === 'shopify-post-hextom-recovery-approve' ||
     (command === 'shopify-post-hextom-recovery-execute' && values.execute === true &&

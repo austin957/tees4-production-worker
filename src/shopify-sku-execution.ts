@@ -9,15 +9,15 @@ import { assertSkuWindow, protectedUntil } from './production-schedule.js';
 import { adjustTag, readStableShopifyProduct } from './shopify-readonly.js';
 import { verifyHextom } from './shopify-hextom.js';
 import type { ProductRead } from './shopify-readonly.js';
-import { verifyHextomPause } from './shopify-sku-hextom.js';
+import { verifyHextomPause, verifyRecoveryHextomPause } from './shopify-sku-hextom.js';
 import type { HextomPauseReader } from './shopify-sku-hextom.js';
 import type { Dispatch, LiveDispatchEvidence } from './shopify-sku-journal.js';
 import { mutationTimeoutMs, responseAccepted, skuBulkUpdateRequest, skuUpdateAcknowledged, skuWriteScope } from './shopify-sku-write-adapter.js';
 import type { SimulatedSkuWriter, SkuBulkResponse, SkuWriter } from './shopify-sku-write-adapter.js';
 import type { Store } from './store.js';
 
-type PlanStore = Pick<Store, 'getProductBinding' | 'inspectMockupifyJournal'>;
-type ExecutionStore = PlanStore & Pick<Store, 'shopifySkuJournal'>;
+type PlanStore = Pick<Store, 'getProductBinding' | 'inspectMockupifyJournal' | 'assertPostExportSkuAssignment'>;
+type ExecutionStore = PlanStore & Pick<Store, 'shopifySkuJournal' | 'hasVerifiedMockupifyDurability'>;
 type Variant = { variantId: string; color: string; size: string; currentSku: string; targetSku: string };
 export type SkuReplacementPlan = {
   id: string;
@@ -33,6 +33,7 @@ export type SkuReplacementPlan = {
   sourceDigest: string;
   productShapeDigest: string;
   hextomShapeDigest?: string;
+  postExportHandoff?: true;
   requestDigest: string;
   variants: readonly Variant[];
 };
@@ -57,7 +58,7 @@ type LiveEvidence = {
 async function buildPlan(
   store: PlanStore, bindingId: string, evidence: SkuReplacementEvidence, shopifyLast = false, readExport?: LiveEvidence['readExport'],
 ) {
-  const { binding, provenance, variants, evidenceDigest, source, publicationProduct } =
+  const { binding, provenance, variants, evidenceDigest, source, publicationProduct, postExportHandoff } =
     await validateMockupifySkuReplacement(store, bindingId, evidence, shopifyLast, readExport);
   const { shopId, productId, rowNumber, productSku, artworkSku } = binding;
   const request = skuBulkUpdateRequest(productId, variants);
@@ -65,6 +66,7 @@ async function buildPlan(
     version: 1 as const, bindingId, shopId, productId, rowNumber, productSku, artworkSku, provenance, evidenceDigest,
     sourceDigest: digest(source), productShapeDigest: productShapeDigest(publicationProduct ?? binding.shopifySnapshot),
     ...(publicationProduct ? { hextomShapeDigest: postHextomShapeDigest(publicationProduct) } : {}),
+    ...(postExportHandoff ? { postExportHandoff: true as const } : {}),
     requestDigest: digest(request), variants,
   };
   return { plan: { id: digest(body), ...body }, request };
@@ -84,10 +86,11 @@ export async function dryRunSkuReplacement(
 }
 
 function assertEvidenceCurrent(store: PlanStore, plan: SkuReplacementPlan) {
-  if (skuEvidenceDigest(store.getProductBinding(plan.bindingId),
-    store.inspectMockupifyJournal(plan.provenance.correlationId)) !== plan.evidenceDigest) {
+  const record = store.inspectMockupifyJournal(plan.provenance.correlationId);
+  if (skuEvidenceDigest(store.getProductBinding(plan.bindingId), record) !== plan.evidenceDigest) {
     throw new WorkerError('SKU_EXECUTION_PLAN_CHANGED', 'The binding or Mockupify evidence changed after review.');
   }
+  if (record.journal.skuHandoff) store.assertPostExportSkuAssignment(plan.provenance.correlationId, record.journal.skuHandoff);
 }
 
 export async function approveSkuReplacement(
@@ -145,12 +148,16 @@ async function dispatchSkuReplacement(
 ) {
   const journal = store.shopifySkuJournal;
   const plan = journal.getPlan(planId);
+  const verifyPause = plan.postExportHandoff ? verifyRecoveryHextomPause : verifyHextomPause;
   let request: ReturnType<typeof skuBulkUpdateRequest>;
   let dispatch: Dispatch | undefined;
   let liveDispatch: LiveDispatchEvidence | undefined;
   try {
     journal.assertNoDispatch(plan);
     journal.assertApproval(planId, approvalSequence, clock(), live !== undefined);
+    if (live && plan.postExportHandoff && !store.hasVerifiedMockupifyDurability()) {
+      throw new WorkerError('MOCKUPIFY_DURABLE_STORAGE_REQUIRED', 'The post-export handoff requires verified, restorable journal storage.');
+    }
     assertSkuWindow(clock());
     const shop = await writer.verifyShop();
     if (shop.id !== plan.shopId) throw new WorkerError('SHOPIFY_SHOP_MISMATCH', 'The writer is authenticated to a different shop.');
@@ -161,7 +168,7 @@ async function dispatchSkuReplacement(
       if (!shop.installationId) {
         throw new WorkerError('SKU_EXECUTION_INSTALLATION_UNAUTHORIZED', 'The acting Shopify installation must be verified.');
       }
-      liveDispatch = { installationId: shop.installationId, hextomPause: verifyHextomPause(live.readPause, plan, clock, mutationTimeoutMs) };
+      liveDispatch = { installationId: shop.installationId, hextomPause: verifyPause(live.readPause, plan, clock, mutationTimeoutMs) };
     }
     const fresh = await buildPlan(store, plan.bindingId, evidence, true, live?.readExport);
     const { id, ...body } = plan;
@@ -173,7 +180,7 @@ async function dispatchSkuReplacement(
     assertSkuWindow(clock());
     dispatch = journal.claim(plan, approvalSequence, clock(), () => assertEvidenceCurrent(store, plan), liveDispatch);
     checkSimulatedPause?.(plan.productId);
-    if (live && verifyHextomPause(live.readPause, plan, clock, mutationTimeoutMs).digest !== liveDispatch?.hextomPause.digest) {
+    if (live && verifyPause(live.readPause, plan, clock, mutationTimeoutMs).digest !== liveDispatch?.hextomPause.digest) {
       throw new WorkerError('SKU_EXECUTION_HEXTOM_HOLD', 'Hextom pause evidence changed during verification.');
     }
     const beforeSend = clock();
@@ -227,7 +234,8 @@ async function readbackSkuReplacement(
   function pauseConfirmed() {
     if (!live || !readPause) return false;
     try {
-      return verifyHextomPause(readPause, plan, clock).digest === live.hextomPause.digest;
+      const verifyPause = plan.postExportHandoff ? verifyRecoveryHextomPause : verifyHextomPause;
+      return verifyPause(readPause, plan, clock).digest === live.hextomPause.digest;
     } catch {
       return false;
     }
@@ -275,7 +283,9 @@ async function readbackSkuReplacement(
     }
     journal.append(planId, { event: 'readback', at: clock(), dispatchId: dispatch.id, status, variants,
       ...(live ? { hextomPauseVerified } : {}) });
-    return { planId, dispatchId: dispatch.id, status, variants };
+    const counts = { AT_TARGET: 0, AT_ORIGINAL: 0, UNEXPECTED: 0, MISSING: 0, DUPLICATE: 0 };
+    for (const variant of variants) counts[variant.status]++;
+    return { planId, dispatchId: dispatch.id, status, variantCount: variants.length, counts, variants };
   } catch (error) {
     journal.append(planId, { event: 'readback_error', at: clock(), dispatchId: dispatch.id,
       code: errorCode(error, 'SKU_EXECUTION_READBACK_FAILED') });

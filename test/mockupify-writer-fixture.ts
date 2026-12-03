@@ -106,7 +106,9 @@ export class FakeMockupify {
           return {
             id, title: review.product.title, descriptionHtml: review.product.descriptionHtml, vendor: review.product.vendor,
             status: 'ACTIVE', ...(this.includePublicationEvidence ? { hasSalesChannelPublication: false } : {}), tags: review.product.tags, handle: 'fixture', productType: '', publishedAt: null,
-            createdAt: new Date(this.now).toISOString(), updatedAt: new Date(this.now).toISOString(), options: [],
+            createdAt: new Date(this.now).toISOString(), updatedAt: new Date(this.now).toISOString(), options: (['Color', 'Size'] as const).map((name, index) => ({
+              id: `gid://shopify/ProductOption/${index + 1}`, name, position: index + 1, values: [...new Set(this.shopifyVariants.map(variant => variant.options[name]!))],
+            })),
             variants: this.shopifyVariants.map((variant, index) => ({
               id: `gid://shopify/ProductVariant/${index + 8}`,
               sku: this.shopifySkus ? this.shopifySkus[index] ?? null : `${this.designId}-${variant.options.Color}-${variant.options.Size}`,
