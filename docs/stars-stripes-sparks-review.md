@@ -37,3 +37,20 @@ node.exe .\scripts\prepare-stars-stripes-sparks-admission.mjs .\stars-admission-
 ```
 
 The command writes only its report through the shell. A successful packet binds row 15, both SKUs, the exact source revision and file hashes, current Phase C digest, the export review, and the reviewed upload fields. It leaves all operation approval digests unset. Review the packet and bind that exact scope before any future dispatch. The writer's production allowlist remains in force.
+
+## Record the already-approved optimized file on Windows
+
+Use the checkout that contains `scripts/record-stars-stripes-sparks-artwork.mjs` and build it once with `npm.cmd run build`. Copy [the receipt input template](../examples/stars-receipt-input.json) into the local evidence directory as `stars-receipt-input.json`. Set the paths to the known transferred PNG, existing resized Adult worker review and reviewed artwork config. Keep the already approved bytes and evidence files in place.
+
+```powershell
+node.exe .\scripts\record-stars-stripes-sparks-artwork.mjs .\stars-receipt-input.json
+```
+
+The helper enforces the confirmed SHA-256 `c26788ae32ba768bafd766f13471ad45e0c87d2f4af824e518fe715a539f979b`, 3,300-pixel Adult width, 300 DPI and the upload size ceiling. It detects indexed PNGs from the bytes. The indexed path uses the existing lossy review. The lossless path checks exact decoded pixels and PNG metadata against the approved resized parent. Both stage a copy of the transferred bytes. Existing receipts are verified and reused.
+
+- If a derivative report already exists, supply its path as `artworkReport`. If only the derivative receipt is missing, add `ownerApproval` to the input with the actual `approvedBy`, `approvedOn`, and `evidence` from the confirmed visual review. The lossless receipt additionally needs the actual `workerCommit` used for the approved output under the existing receipt format. Omit fields that are already in a usable receipt. Approval date format is YYYY-MM-DD.
+- If the resized parent receipt is missing, use its existing approval details under `parentApproval`. It requires `approvedBy`, `approvedOn`, `workerCommit` and the exact approved **resized parent** `sha256`. The transferred derivative hash cannot stand in for the parent hash. An existing parent receipt needs no new owner review.
+- Optionally supply the already reviewed Phase C `manifest` or the Windows `catalogReport`. The helper reuses applicable named colors and expected title or reads the live Mockupify catalog if needed. It uses the verified Drive original bytes and links the derivative approval without replacing the existing manifest.
+- A verified receipt produces `stars-admission-input.json` and points to the new Phase C manifest. The helper reports outstanding files and writes a draft manifest when the independently reviewed title is still missing. Use the existing `metadataReview` and `exportEvidence` paths if those records are already available. Otherwise supply actual account-specific initial metadata, all 156 retail prices, publication evidence, and the current Hextom hold before running the admission checker. Re-run the same helper after the missing evidence is supplied.
+
+Local receipts record the owner's existing visual approval. They grant no upload, export, Shopify write, or automatic-mode authorization.

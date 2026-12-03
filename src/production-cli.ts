@@ -54,7 +54,7 @@ export const productionCommands = {
     'observed-version': { type: 'string' }, output: { type: 'string' } },
   'production-artwork-approval-status': { report: { type: 'string' }, config: { type: 'string' },
     'header-row': { type: 'string' }, 'garment-header': { type: 'string' } },
-  'production-artwork-optimize': { report: { type: 'string' }, config: { type: 'string' }, output: { type: 'string' },
+  'production-artwork-optimize': { report: { type: 'string' }, config: { type: 'string' }, output: { type: 'string' }, candidate: { type: 'string' },
     'header-row': { type: 'string' }, 'garment-header': { type: 'string' } },
   'production-artwork-optimization-approve': { report: { type: 'string' }, config: { type: 'string' },
     'approved-by': { type: 'string' }, 'approved-on': { type: 'string' }, 'worker-commit': { type: 'string' }, sha256: { type: 'string' },

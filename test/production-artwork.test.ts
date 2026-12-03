@@ -1178,6 +1178,13 @@ test('requires a distinct visual review for the optimized PNG and keeps an overs
   assert.equal(staged.destination.maxBytes, 1_500_000);
   assert.ok(staged.derived.sizeBytes > 1_500_000 && staged.derived.sizeBytes < source.length);
   assert.equal(staged.derived.sha256, sha(readFileSync(staged.pngPath)));
+  const imported = await derive('production-artwork-optimize', { ...options, output: join(output, '..', 'imported'), candidate: staged.pngPath });
+  assert.ok('pngPath' in imported && typeof imported.pngPath === 'string');
+  assert.deepEqual(readFileSync(imported.pngPath), readFileSync(staged.pngPath));
+  const mismatch = join(output, '..', 'imported-mismatch');
+  await assert.rejects(derive('production-artwork-optimize', { ...options, output: mismatch, candidate: originalReview.pngPath }),
+    { code: 'ARTWORK_OPTIMIZATION_MISMATCH' });
+  assert.equal(existsSync(mismatch), false);
   await assert.rejects(derive('production-artwork-optimize', options), { code: 'ARTWORK_OUTPUT_DIRECTORY' });
   const report = staged.reportPath;
   await assert.rejects(derive('production-artwork-optimization-status', { report }), { code: 'ARTWORK_OPTIMIZATION_EVIDENCE' });

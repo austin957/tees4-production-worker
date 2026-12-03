@@ -61,7 +61,7 @@ const help = `Tees-4 Production Worker
   production-artwork-approve --report <file> --approved-by <owner> --approved-on <YYYY-MM-DD> --worker-commit <sha> --sha256 <sha> [--config <file>]
   production-artwork-version-propose --report <file> --config <approved-file> --observed-version <number> --output <new-file>
   production-artwork-approval-status --report <file> [--config <file>]
-  production-artwork-optimize --report <original-review.json> --output <new-directory> [--config <file>]
+  production-artwork-optimize --report <original-review.json> --output <new-directory> [--candidate <verified-lossless.png>] [--config <file>]
   production-artwork-optimization-approve --report <optimization.json> --approved-by <owner> --approved-on <YYYY-MM-DD>
     --worker-commit <sha> --sha256 <derived-sha> [--config <file>]
   production-artwork-optimization-status --report <optimization.json> [--config <file>]

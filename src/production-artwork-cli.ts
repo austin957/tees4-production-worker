@@ -536,7 +536,10 @@ export async function runLocalArtworkOptimization(command: OptimizationCommand, 
   const base = { schemaVersion: 1, mode: 'local_artwork_optimization', executionAuthorized: false,
     productSku, artworkSku, variation, original };
 
-  const derived = generate ? optimizeArtworkPng(source) : await readLocalFile(pngPath, maxLocalReviewPngBytes);
+  const candidatePath = generate && values.candidate !== undefined ?
+    resolve(requiredText(values.candidate, 'Previously reviewed lossless PNG path')) : null;
+  const derived = generate && candidatePath === null ? optimizeArtworkPng(source) :
+    await readLocalFile(candidatePath ?? pngPath, maxLocalReviewPngBytes);
   if (!derived) return { ...base, status: 'no_smaller_lossless_png', derived: null, reportPath: null };
   assertLosslessArtworkPng(source, derived);
   const report = { ...base,
