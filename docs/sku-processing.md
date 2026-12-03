@@ -112,3 +112,38 @@ Add `--mode simulate` to the submission command to exercise local variant update
 - Confirm the relationship between column F and the actual Shopify option names, sizes, and colors.
 - Define how operators review preserved nonblank SKUs and reconcile legitimate catalog or sheet edits after a job has been submitted.
 - Verify that a future Shopify adapter can prevent a concurrent external change between checking a blank SKU and updating it, including any Shopify or Hextom work that spans the protected boundary.
+
+## Supervised handoff from a verified Mockupify export
+
+When the worker reconciles a finished supervised export, it records the provider export ID, Shopify shop and Product GIDs, exact variant IDs and initial SKUs, and the current physical Design Input Master row with its exact column H and K values. Reconciliation holds published, ambiguous or already changed products for review. It compares the full exported product snapshot during SKU preflight, allowing a timestamp-only change. This path uses the existing SQLite export and SKU journals.
+
+Before approving an export expected to carry `adjust`, independently verify in Hextom that the hold will cover export through base-SKU verification and that no queued or running work can reach the product. Record the real dashboard or support evidence under `publicationSafety.hextomHold` in the export review. Supply `source` (evidence reference), `verifiedAt` (Unix milliseconds, inside the reviewed interval), `noPendingWork: true` and `noInFlightWork: true`. Neither a schedule alone nor an unsigned local file proves the provider-side hold. The worker does not pause or resume Hextom.
+
+After the existing export reconciliation verifies the product, inspect the handoff from a built checkout:
+
+```powershell
+node.exe .\dist\src\observed-worker.js mockupify-sku-replacement-handoff $correlationId
+```
+
+The result supplies the exact binding assignment for owner review. Use the normal binding proposal and approval controls. With the binding approved, run the same read-only command to obtain the exact SKU plan and request. A separate expiring approval of that plan and explicit execution are still required. Before execution, refresh the verified product-specific Hextom pause evidence, including `noPendingWork: true` and `noInFlightWork: true`. Keep Hextom held until the SKU readback reports `AWAITING_HEXTOM`. The protected 4:20 PM–9:10 PM America/Chicago interval still applies.
+
+The worker sends one SKU-only update with partial updates disabled. It requires the full set to fit in Shopify's 250-variant request limit and verifies every variant against a separate Shopify read. A durable claim is preserved on a timeout, interrupted request or ambiguous result. Follow the existing SKU reconciliation and exception-review procedure before taking any further action. The post-Hextom verifier is a separate read-only check of every `ProductSKU-Color-Size` and removal of the exact `adjust` tag.
+
+Roll out in order through offline fixtures, sandbox validation, one separately approved supervised export, and a reviewed monitored mode. Unattended production dispatch is disabled by default.
+
+### Enable automatic SKU processing after the supervised pilot
+
+Automatic mode is off when `TEES4_AUTOMATIC_SKU_POLICY_FILE` is unset. It applies only to newly authorized, independently verified exports in the selected shop. It does not create or approve exports, run a polling service, publish products, change tags, or start Hextom. The existing worker reconciliation invocation advances the handoff without a per-product SKU approval when the configuration below is active.
+
+1. Complete one separately approved, supervised live SKU update on the target shop and writer installation. Retain the SKU plan ID and its journal, including the live approval, provider acknowledgment, and `AWAITING_HEXTOM` readback with a verified Hextom pause. Keep the verified SQLite and backup configuration.
+2. The owner records a time-limited authorization in a JSON file with `enabled: true`, `shopId`, `installationId`, `owner`, `approvalReference`, `pilotPlanId`, `approvedAt`, and `expiresAt`. All timestamps are Unix milliseconds. Exports dispatched before approval are excluded. Restrict the file and its directory to owner-approved administrative writers and give the service read access. Keep approval references and files outside the repository.
+3. Obtain the actual shop-wide Hextom hold before the export. Review it against queued and running work and record the corresponding export review evidence. Maintain a separate JSON file with `shopId`, `paused: true`, `verifiedBy`, `source`, `heldSince`, `verifiedAt`, `holdUntil`, `noPendingWork: true`, and `noInFlightWork: true`. The hold must have been continuous since before the export. Refresh the dated provider observation as needed. The latest observation and its expiry must be within a 15-minute interval. These files record external verification. They cannot pause jobs or establish safety on their own.
+4. After owner authorization, configure the reconciler process with both file paths and the existing authorized Shopify writer credentials. Run the normal supervised export workflow. The reconciler uses header row 1 for the authoritative H/K lookup, applies the 4:20 PM–9:10 PM Central block, and checks approval and Hextom again immediately before sending.
+
+```powershell
+$env:TEES4_AUTOMATIC_SKU_POLICY_FILE = $ownerApprovedPolicyPath
+$env:TEES4_AUTOMATIC_SKU_HEXTOM_FILE = $verifiedHextomHoldPath
+node.exe .\dist\src\observed-worker.js mockupify-writer-reconcile $correlationId
+```
+
+Disable immediately by atomically renaming or removing the policy file at its configured path. The worker rereads the file at the last write gate. Unset the environment variable for future launches. A request already sent remains subject to independent readback and journal reconciliation. If the worker committed a claim and stopped, inspect the export journal with `mockupify-writer-inspect`. The automatic mode never resends a claimed mutation. Only a verified `automatic_sku_readback` with `AWAITING_HEXTOM` records readiness for human handoff.

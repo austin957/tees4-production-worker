@@ -74,11 +74,16 @@ export class ShopifySkuJournal {
   }
 
   assertNoDispatch(plan: SkuReplacementPlan): void {
-    if (this.db.prepare(`
-      SELECT id FROM shopify_sku_dispatches WHERE shop_id = ? AND product_id = ? AND cancelled_before_send = 0
-    `).get(plan.shopId, plan.productId)) {
+    if (this.hasProductDispatch(plan.shopId, plan.productId)) {
       throw new WorkerError('SKU_EXECUTION_ALREADY_CLAIMED', 'A dispatch already exists for this Shopify product. Use read-only reconciliation.');
     }
+  }
+
+  hasProductDispatch(shopId: string, productId: string): boolean {
+    if (!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'shopify_sku_dispatches'").get()) return false;
+    return !!this.db.prepare(`
+      SELECT id FROM shopify_sku_dispatches WHERE shop_id = ? AND product_id = ? AND cancelled_before_send = 0
+    `).get(shopId, productId);
   }
 
   claim(plan: SkuReplacementPlan, sequence: number, now: number, assertEvidence: () => void, live?: LiveDispatchEvidence): Dispatch {

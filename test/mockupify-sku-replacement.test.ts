@@ -15,6 +15,8 @@ import { mockupifyOperations } from '../src/mockupify-writer-model.js';
 import { masterInput } from '../src/sheets.js';
 import { approveSkuReplacement, dryRunSkuReplacement, executeSkuReplacement, reconcileSkuReplacement, simulateSkuReplacement } from '../src/shopify-sku-execution.js';
 import { shopifySkuWriter } from '../src/shopify-sku-write-adapter.js';
+import { processAutomaticSku } from '../src/shopify-sku-automatic.js';
+import { reportSupervisedSkuPilot } from '../src/shopify-sku-pilot-report.js';
 import type { SimulatedSkuWriter } from '../src/shopify-sku-write-adapter.js';
 import { WorkerError } from '../src/model.js';
 import type { ProductRead } from '../src/shopify-readonly.js';
@@ -67,7 +69,8 @@ async function seed(store: Store, approve = true) {
   const journal = await writer.reconcile(correlationId);
   assert.equal(journal.exportStatus, 'validated_for_binding_review');
   // Build persisted production-shaped evidence using only simulated provider calls.
-  store.updateMockupifyJournal({ ...journal, plan: { ...journal.plan, mode: 'production' } }, { event: 'fixture' });
+  const { skuHandoff: _handoff, ...legacyJournal } = journal;
+  store.updateMockupifyJournal({ ...legacyJournal, plan: { ...journal.plan, mode: 'production' } }, { event: 'fixture' });
   const snapshot: ProductRead = {
     id: productGid, title: review.product.title, handle: 'fixture', status: 'ACTIVE', vendor: review.product.vendor,
     tags: review.product.tags, productType: 'Tank Top', publishedAt: null,
@@ -851,4 +854,277 @@ test('Phase A recognizes the pilot’s validated original and repeated supplier 
   assert.ok(afterHextom.issues.includes('REPEATED_MOCKUPIFY_SUFFIX'));
   assert.equal(afterHextom.shopifyVariantIds.length, 14);
   assert.deepEqual([store.inspectProductBinding(id), store.inspectMockupifyJournal(correlationId)], before);
+});
+
+for (const count of [1, 14, 140, 141]) {
+  test(`verified export hands off ${count} variants to one independently verified SKU update`, async t => {
+    const { openStore } = databaseFixture(t);
+    const store = openStore();
+    const api = new FakeMockupify();
+    const variants = Array.from({ length: count }, (_, index) => ({
+      options: { Color: index % 2 ? 'White' : 'Black', Size: `Fixture size ${index + 1}` }, price: '18.99',
+    }));
+    api.shopifyVariants = variants;
+    const writer = api.writer(store);
+    const { correlationId } = (await writer.prepare(input, { ...review, product: { ...review.product, variants } }, png)).plan.correlation;
+    for (const operation of mockupifyOperations) {
+      await writer.dispatch(correlationId, operation, api.approve(store, correlationId, operation), png);
+    }
+    api.finish();
+    const reconciled = await writer.reconcile(correlationId);
+    const handoff = reconciled.skuHandoff!;
+    assert.equal(handoff.exportId, reconciled.exportId);
+    assert.deepEqual(handoff.assignment, assignment);
+    assert.equal(handoff.variants.length, count);
+    assert.equal((await writer.reconcile(correlationId)).skuHandoff?.productSnapshotDigest, handoff.productSnapshotDigest);
+    const current = store.getMockupifyJournal(correlationId);
+    const event = store.inspectMockupifyJournal(correlationId).history.at(-1) as { verified: { snapshot: ProductRead }[] };
+    // Exercise the existing supervised approval on a production-shaped synthetic journal.
+    store.updateMockupifyJournal({ ...current, plan: { ...current.plan, mode: 'production' } }, { event: 'fixture' });
+    const product = event.verified[0]!.snapshot;
+    const { descriptionHtml: _html, hasSalesChannelPublication: _publication, variants: snapshotVariants, ...base } = product;
+    const binding = store.createProductBinding(handoff.assignment, 'Fixture owner', {
+      ...base, variants: snapshotVariants.map(({ price: _price, ...variant }) => variant),
+    }, api.now);
+    store.recordProductBindingReview(binding.id, { event: 'approved', by: 'Fixture owner', source: 'Fixture binding', at: api.now });
+    const evidence = { ...liveEvidence(product), readPublicationProduct: async () => structuredClone(product) };
+    const clock = () => api.now;
+    const { plan } = await dryRunSkuReplacement(store, binding.id, evidence, clock);
+    assert.equal(plan.postExportHandoff, true);
+    product.updatedAt = new Date(api.now + 1).toISOString();
+    assert.equal((await dryRunSkuReplacement(store, binding.id, evidence, clock)).plan.id, plan.id);
+    product.hasSalesChannelPublication = true;
+    await assert.rejects(dryRunSkuReplacement(store, binding.id, evidence, clock), { code: 'SKU_REPLACEMENT_PUBLICATION_REQUIRED' });
+    product.hasSalesChannelPublication = false;
+    const first = product.variants[0]!;
+    const variantId = first.id;
+    first.id = 'gid://shopify/ProductVariant/999';
+    await assert.rejects(dryRunSkuReplacement(store, binding.id, evidence, clock), { code: 'SKU_HANDOFF_CHANGED' });
+    first.id = variantId;
+    let mutations = 0;
+    const adapter: SimulatedSkuWriter = {
+      async verifyShop() { return { ...shop, scopes: ['write_products'], installationId: 'gid://shopify/AppInstallation/42' }; },
+      hextomPaused: () => true,
+      async updateSkus(request) {
+        mutations++;
+        assert.match(request.query, /allowPartialUpdates: false/);
+        assert.equal(request.variables.variants.length, count);
+        const updated = request.variables.variants.map(({ id, inventoryItem }) => {
+          assert.equal(inventoryItem.sku, assignment.productSku);
+          product.variants.find(variant => variant.id === id)!.sku = inventoryItem.sku;
+          return { id, sku: inventoryItem.sku };
+        });
+        return { httpStatus: 200, productId: productGid, variants: updated, userErrors: [] };
+      },
+    };
+    if (count === 1) {
+      const detail = store.inspectMockupifyJournal(correlationId).history.findLast(row =>
+        row && typeof row === 'object' && 'event' in row && row.event === 'mockupify_export_read') as
+        { detail: ReturnType<typeof parseExportDetail> };
+      const readExport = async () => detail.detail;
+      const { approvalSequence } = await approveSkuReplacement(store, binding.id, plan.id, 'Fixture owner', 'Fixture live approval',
+        evidence, clock, true, readExport);
+      t.mock.method(store, 'hasVerifiedMockupifyDurability', () => true);
+      await assert.rejects(executeSkuReplacement(store, { execute: true, bindingId: binding.id, planId: plan.id, approvalSequence }, {
+        ...evidence, readExport, readPause: () => ({ shopId: shop.id, productId: productGid, paused: true,
+          verifiedBy: 'Fixture owner', source: 'Fixture dashboard observation', verifiedAt: api.now, holdUntil: api.now + 60_000,
+          noPendingWork: false, noInFlightWork: true }),
+      }, adapter, clock), { code: 'SKU_EXECUTION_HEXTOM_HOLD' });
+      assert.equal(mutations, 0);
+    }
+    const resumed = openStore({ existing: true });
+    let result;
+    if (count === 140) {
+      const detail = store.inspectMockupifyJournal(correlationId).history.findLast(row =>
+        row && typeof row === 'object' && 'event' in row && row.event === 'mockupify_export_read') as
+        { detail: ReturnType<typeof parseExportDetail> };
+      const readExport = async () => detail.detail;
+      const { approvalSequence } = await approveSkuReplacement(store, binding.id, plan.id, 'Fixture owner', 'Fixture live approval',
+        evidence, clock, true, readExport);
+      t.mock.method(resumed, 'hasVerifiedMockupifyDurability', () => true);
+      result = await executeSkuReplacement(resumed, { execute: true, bindingId: binding.id, planId: plan.id, approvalSequence }, {
+        ...evidence, readExport, readPause: () => ({ shopId: shop.id, productId: productGid, paused: true,
+          verifiedBy: 'Fixture owner', source: 'Fixture dashboard observation', verifiedAt: api.now, holdUntil: api.now + 60_000,
+          noPendingWork: true, noInFlightWork: true }),
+      }, adapter, clock);
+      const reader = openStore({ existing: true, readOnly: true });
+      const passed = await reportSupervisedSkuPilot(reader, plan.id, evidence, readExport, clock);
+      assert.equal(passed.status, 'PASS');
+      assert.deepEqual(passed.counts, { expected: count, observed: count, matched: count });
+      assert.equal(passed.automaticPolicyDraft?.enabled, false);
+      assert.equal(passed.automaticPolicyDraft?.expiresAt, null);
+      assert.ok(passed.variants.every(variant => variant.observedSku === assignment.productSku));
+      const first = product.variants[0]!;
+      first.sku = 'Changed fixture SKU';
+      product.hasSalesChannelPublication = true;
+      const failed = await reportSupervisedSkuPilot(reader, plan.id, evidence, readExport, clock);
+      assert.equal(failed.status, 'FAIL');
+      assert.equal(failed.checks.unpublished, false);
+      assert.equal(failed.counts.matched, count - 1);
+      assert.equal(failed.variants[0]?.observedSku, first.sku);
+      assert.equal(failed.automaticPolicyDraft, null);
+      first.sku = assignment.productSku;
+      product.hasSalesChannelPublication = false;
+    } else {
+      const { approvalSequence } = await approveSkuReplacement(store, binding.id, plan.id, 'Fixture owner', 'Fixture execution', evidence, clock);
+      result = await simulateSkuReplacement(resumed, plan.id, approvalSequence, evidence, adapter, clock);
+      await assert.rejects(simulateSkuReplacement(resumed, plan.id, approvalSequence, evidence, adapter, clock), { code: 'SKU_EXECUTION_ALREADY_CLAIMED' });
+    }
+    assert.equal(result.status, 'AWAITING_HEXTOM');
+    assert.equal(result.variants.filter(variant => variant.status === 'AT_TARGET').length, count);
+    assert.equal(mutations, 1);
+    assert.deepEqual(product.tags, review.product.tags);
+    assert.equal(product.hasSalesChannelPublication, false);
+  });
+}
+
+test('a conflicting binding records a handoff exception without replacing an existing SKU stage', async t => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const api = new FakeMockupify();
+  const writer = api.writer(store);
+  const { correlationId } = (await writer.prepare(input, review, png)).plan.correlation;
+  for (const operation of mockupifyOperations) await writer.dispatch(correlationId, operation, api.approve(store, correlationId, operation), png);
+  api.finish();
+  const unrelated = { ...assignment, rowNumber: 99, productSku: 'fixture-other', artworkSku: 'fixture-other' };
+  store.createProductBinding(unrelated, 'Fixture conflict', { id: productGid, variants: [] } as unknown as ProductRead, api.now);
+  const result = await writer.reconcile(correlationId);
+  assert.equal(result.exportStatus, 'held');
+  assert.equal(result.skuHandoff, undefined);
+  assert.equal(store.listProductBindings().length, 1);
+  assert.partialDeepStrictEqual(store.inspectMockupifyJournal(correlationId).history.at(-1), {
+    skuHandoffStatus: 'HELD_FOR_REVIEW', skuHandoffIssue: 'SKU_HANDOFF_ASSIGNMENT_CONFLICT',
+  });
+});
+
+async function automaticFixture(t: TestContext) {
+  const { openStore } = databaseFixture(t);
+  const store = openStore();
+  const api = new FakeMockupify();
+  const { publicationSafety } = review;
+  const writer = api.writer(store);
+  const prepared = await writer.prepare(input, { ...review, publicationSafety: {
+    ...publicationSafety, hextomHold: { source: 'Fixture provider hold', verifiedAt: api.now - 500,
+      noPendingWork: true, noInFlightWork: true },
+  } }, png);
+  const id = prepared.plan.correlation.correlationId;
+  for (const operation of mockupifyOperations) await writer.dispatch(id, operation, api.approve(store, id, operation), png);
+  api.finish();
+  const reconciled = await writer.reconcile(id);
+  const proof = store.inspectMockupifyJournal(id).history;
+  const exportEvent = proof.findLast(event => event && typeof event === 'object' && 'event' in event &&
+    event.event === 'mockupify_export_read') as { detail: ReturnType<typeof parseExportDetail> };
+  const { verified } = proof.at(-1) as { verified: { snapshot: ProductRead }[] };
+  const product = verified[0]!.snapshot;
+  const journal = store.updateMockupifyJournal({ ...reconciled, plan: { ...reconciled.plan, mode: 'production' } }, { event: 'fixture' });
+  const pilotProductId = 'gid://shopify/Product/123';
+  const binding = store.createProductBinding({ ...assignment, rowNumber: 123, productId: pilotProductId, productSku: 'Pilot SKU' },
+    'Fixture owner', { ...product, id: pilotProductId }, api.now - 1000);
+  const pilot = {
+    id: 'fixture-supervised-plan', version: 1 as const, bindingId: binding.id, shopId: shop.id, productId: pilotProductId,
+    rowNumber: 123, productSku: 'Pilot SKU', artworkSku: assignment.artworkSku,
+    provenance: { correlationId: 'fixture-previous-export', batchId: 12, designId: 13, exportId: 14 },
+    evidenceDigest: 'fixture', sourceDigest: 'fixture', productShapeDigest: 'fixture', hextomShapeDigest: 'fixture',
+    requestDigest: 'fixture', variants: [{ variantId: 'gid://shopify/ProductVariant/123', color: 'Black', size: 'M',
+      currentSku: '13-Black-M', targetSku: 'Pilot SKU' }],
+  };
+  const approvalAt = api.now - 1000;
+  const { approvalSequence } = store.shopifySkuJournal.approve(pilot, { by: 'Fixture owner', source: 'Fixture approval',
+    approvedAt: approvalAt, expiresAt: api.now, forLive: true }, () => {});
+  const pilotDispatch = store.shopifySkuJournal.claim(pilot, approvalSequence, approvalAt, () => {}, { installationId: skuWriterInstallation,
+    hextomPause: { digest: 'fixture', paused: true, shopId: shop.id, productId: pilotProductId, verifiedBy: 'Fixture owner', source: 'Fixture hold',
+      verifiedAt: approvalAt, holdUntil: api.now } });
+  store.shopifySkuJournal.append(pilot.id, { event: 'shopify_response', dispatchId: pilotDispatch.id, at: approvalAt,
+    response: { httpStatus: 200, productId: pilotProductId, userErrors: [], variants: [{ id: pilot.variants[0]!.variantId, sku: pilot.productSku }] } });
+  store.shopifySkuJournal.append(pilot.id, { event: 'readback', dispatchId: pilotDispatch.id, at: approvalAt,
+    status: 'AWAITING_HEXTOM', hextomPauseVerified: true,
+    variants: [{ variantId: pilot.variants[0]!.variantId, observedSku: pilot.productSku, status: 'AT_TARGET' }] });
+  t.mock.method(store, 'hasVerifiedMockupifyDurability', () => true);
+  const policy = { enabled: true, shopId: shop.id, installationId: skuWriterInstallation, owner: 'Fixture owner',
+    approvalReference: 'Fixture rollout approval', pilotPlanId: pilot.id, approvedAt: api.now - 500, expiresAt: api.now + 90_000 };
+  const hold = { shopId: shop.id, paused: true, verifiedBy: 'Fixture owner', source: 'Fixture dashboard', heldSince: api.now - 500,
+    verifiedAt: api.now, holdUntil: api.now + 90_000, noPendingWork: true, noInFlightWork: true };
+  const evidence = { ...liveEvidence(product), readPublicationProduct: async () => structuredClone(product),
+    readExport: async () => exportEvent.detail, readPolicy: () => policy, readShopHold: () => hold };
+  const adapter = { async verifyShop() { return { ...shop, scopes: ['write_products'], installationId: skuWriterInstallation }; },
+    async updateSkus(request: Parameters<SimulatedSkuWriter['updateSkus']>[0]) {
+      assert.deepEqual(Object.keys(request.variables).sort(), ['productId', 'variants']);
+      assert.match(request.query, /allowPartialUpdates: false/);
+      const variants = request.variables.variants.map(({ id, inventoryItem }) => {
+        assert.equal(inventoryItem.sku, sourceRow.productSku);
+        product.variants.find(variant => variant.id === id)!.sku = inventoryItem.sku;
+        return { id, sku: inventoryItem.sku };
+      });
+      return { httpStatus: 200, productId: productGid, variants, userErrors: [] };
+    } };
+  const send = t.mock.method(adapter, 'updateSkus');
+  const run = (db = store) => processAutomaticSku(db, db.getMockupifyJournal(id), evidence, () => adapter, () => api.now);
+  return { run, openStore, send, api, id, store, journal, policy, hold, product, evidence };
+}
+
+test('automatic SKU mode requires owner authorization, verified live pilot and a held unpublished export', async t => {
+  const f = await automaticFixture(t);
+  f.policy.enabled = false;
+  assert.equal((await f.run()).issue, 'AUTOMATIC_SKU_DISABLED');
+  f.policy.enabled = true;
+  const pilotPlanId = f.policy.pilotPlanId;
+  f.policy.pilotPlanId = 'missing';
+  assert.equal((await f.run()).status, 'HELD_FOR_REVIEW');
+  f.policy.pilotPlanId = pilotPlanId;
+  f.hold.noPendingWork = false;
+  assert.equal((await f.run()).issue, 'SKU_EXECUTION_HEXTOM_HOLD');
+  f.hold.noPendingWork = true;
+  f.product.hasSalesChannelPublication = true;
+  assert.equal((await f.run()).issue, 'SKU_REPLACEMENT_PUBLICATION_REQUIRED');
+  f.product.hasSalesChannelPublication = false;
+  const sku = f.product.variants[0]!.sku;
+  f.product.variants[0]!.sku = 'unexpected';
+  assert.equal((await f.run()).issue, 'SKU_HANDOFF_CHANGED');
+  f.product.variants[0]!.sku = sku;
+  assert.equal(f.send.mock.callCount(), 0);
+  assert.deepEqual(await f.run(), { status: 'AWAITING_HEXTOM', verifiedCount: f.product.variants.length });
+  assert.equal(f.send.mock.callCount(), 1);
+  assert.equal((await f.run(f.openStore({ existing: true }))).status, 'SKU_DISPATCH_RECORDED');
+  assert.equal(f.send.mock.callCount(), 1);
+});
+
+test('automatic SKU window and last-moment disable prevent a mutation', async t => {
+  const f = await automaticFixture(t);
+  const initial = f.api.now;
+  f.api.now = Date.parse('2026-11-27T22:20:00Z');
+  f.policy.expiresAt = f.api.now + 1;
+  assert.equal((await f.run()).issue, 'HEXTOM_WINDOW');
+  f.api.now = initial;
+  const claim = f.store.claimAutomaticSku.bind(f.store);
+  t.mock.method(f.store, 'claimAutomaticSku', (...args: Parameters<typeof claim>) => {
+    const result = claim(...args);
+    f.policy.enabled = false;
+    return result;
+  });
+  assert.equal((await f.run()).issue, 'AUTOMATIC_SKU_DISABLED');
+  assert.equal(f.send.mock.callCount(), 0);
+  assert.ok(f.store.getMockupifyJournal(f.id).automaticSkuClaim);
+});
+
+test('automatic SKU timeout leaves a durable claim and requires human reconciliation', async t => {
+  const f = await automaticFixture(t);
+  f.send.mock.mockImplementation(async () => { throw new Error('Fixture timeout'); });
+  assert.equal((await f.run()).status, 'RECONCILIATION_REQUIRED');
+  assert.equal((await f.run(f.openStore({ existing: true }))).status, 'SKU_DISPATCH_RECORDED');
+  assert.equal(f.send.mock.callCount(), 1);
+  assert.partialDeepStrictEqual(f.store.inspectMockupifyJournal(f.id).history.at(-1), {
+    event: 'automatic_sku_held', status: 'RECONCILIATION_REQUIRED',
+  });
+});
+
+test('an automatic Shopify acknowledgment cannot substitute for independent SKU readback', async t => {
+  const f = await automaticFixture(t);
+  f.send.mock.mockImplementation(async request => ({
+    httpStatus: 200, productId: productGid, userErrors: [],
+    variants: request.variables.variants.map(({ id, inventoryItem }) => ({ id, sku: inventoryItem.sku })),
+  }));
+  assert.deepEqual(await f.run(), { status: 'RECONCILIATION_REQUIRED', issue: 'AUTOMATIC_SKU_READBACK_HELD' });
+  const events = f.store.inspectMockupifyJournal(f.id).history;
+  assert.ok(events.some(event => event && typeof event === 'object' && 'event' in event && event.event === 'automatic_sku_acknowledged'));
+  assert.ok(events.every(event => !event || typeof event !== 'object' || !('event' in event) || event.event !== 'automatic_sku_readback'));
 });
