@@ -50,6 +50,12 @@ export function exportVerificationMargin(configured: number | undefined, minimum
   return Math.max(configured, minimumMinutes);
 }
 
+export function hasExportVerificationTime(now: number, startsAt: number, endsAt: number, marginMinutes: number | undefined) {
+  return Number.isSafeInteger(startsAt) && Number.isSafeInteger(endsAt) && startsAt <= now &&
+    marginMinutes !== undefined && Number.isSafeInteger(marginMinutes) && marginMinutes > 0 &&
+    marginMinutes < (endsAt - now) / minuteMs;
+}
+
 export function assertExportWindow(now: number, marginMinutes: number | undefined): void {
   const until = protectedUntil(now);
   if (until !== undefined) {

@@ -19,6 +19,20 @@ import { FakeMockupify, initialTime, input, png, prepare, productGid, readyToExp
 
 const { initialDescriptionEvidence: _initialHtmlEvidence, ...reviewWithoutHtmlEvidence } = review;
 
+test('an existing Shopify export candidate blocks the supervised request before a durable claim', async t => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const api = new FakeMockupify();
+  const id = await readyToExport(store, api);
+  const approval = api.approve(store, id, 'start_export');
+  api.shopifyCatalog.push({ id: productGid, title: 'Renamed product', handle: 'renamed-product', vendor: '', status: 'ACTIVE',
+    productType: '', tags: [], createdAt: new Date(initialTime).toISOString(), updatedAt: new Date(initialTime).toISOString(),
+    publishedAt: null, options: [], variants: [{ id: 'gid://shopify/ProductVariant/8', sku: '72-Black-M', selectedOptions: [] }] });
+  await assert.rejects(api.writer(store).dispatch(id, 'start_export', approval), { code: 'SHOPIFY_EXPORT_DUPLICATE_CANDIDATES' });
+  assert.equal(store.getMockupifyJournal(id).claims.start_export, undefined);
+  assert.deepEqual(api.posts, ['/api/batches/', '/api/designs/']);
+});
+
 test('pending review preserves supplied evidence and blocks previews, dispatch and durable claims', async t => {
   const store = new Store(':memory:');
   t.after(() => store.close());

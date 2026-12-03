@@ -68,6 +68,7 @@ export class FakeMockupify {
   catalog = structuredClone(catalog);
   shop = { ...shop };
   shopifyReads: string[] = [];
+  shopifyCatalog: import('../src/shopify-readonly.js').ProductRead[] = [];
   posts: string[] = [];
   requests: string[] = [];
   batches: { id: number; name: string; designs_count: number }[] = [{ id: 6100, name: 'Design Input', designs_count: 0 }];
@@ -95,6 +96,8 @@ export class FakeMockupify {
     return new SupervisedMockupifyWriter({
       store, env, shopify: {
         verifyShop: async () => ({ ...this.shop, scopes: ['read_products'], apiVersion: '2026-10' }),
+        catalog: async () => this.shopifyCatalog.map(({ id, updatedAt }) => ({ id, updatedAt })),
+        product: async id => this.shopifyCatalog.find(product => product.id === id)!,
         verifyExportPublicationAccess: () => this.verifyPublicationAccess(),
         productForExport: async id => {
           this.shopifyReads.push(id);

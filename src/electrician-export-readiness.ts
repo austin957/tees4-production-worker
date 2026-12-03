@@ -1,9 +1,10 @@
 import { isDeepStrictEqual } from 'node:util';
 import { batchStages } from './batch-stages.js';
-import { integer, settings } from './config.js';
+import { integer, readJson, settings } from './config.js';
+import { reviewElectricianExportEvidence } from './electrician-export-evidence.js';
 import { compareEarliestRecordedExport, discoverElectricianExportHistory, maxHistoryDetails,
   traceElectricianTemplateExport } from './electrician-export-history.js';
-import { inspectElectricianShopifyDuplicates, verifyElectricianExportSource } from './electrician-export-preflight.js';
+import { inspectMockupifyShopifyDuplicates, verifyElectricianExportSource } from './mockupify-export-preflight.js';
 import { readMasterInputSupervisedRows } from './google-sheets.js';
 import { assertElectricianBatchPlan, electricianApprovedColors, electricianPilot } from './electrician-mockupify-pilot.js';
 import { readApprovedMockupifyConfig, mockupifyCorrelation } from './mockupify-preparation.js';
@@ -13,7 +14,7 @@ import { assertElectricianBatchAcknowledged, electricianExportDesignId, electric
   mockupifyRequestDigest, unresolvedMockupifyReview } from './mockupify-writer-model.js';
 import type { MockupifyJournal, MockupifyPost } from './mockupify-writer-model.js';
 import { asWorkerError, WorkerError } from './model.js';
-import { assertExportWindow, exportVerificationMargin, ProductionWriteDeferred } from './production-schedule.js';
+import { assertExportWindow, exportVerificationMargin, hasExportVerificationTime, ProductionWriteDeferred } from './production-schedule.js';
 import { reportWorkerStage } from './process-diagnostics.js';
 import { masterInput } from './sheets.js';
 import { readStableShopifyProduct, ShopifyReadonlyClient, shopifyExportReadConfig } from './shopify-readonly.js';
@@ -62,10 +63,10 @@ export function assessElectricianExport(journal: MockupifyJournal, now: number, 
   designs: Awaited<ReturnType<Reader['listDesignEvidence']>>;
   exports: Awaited<ReturnType<Reader['listExports']>>;
 }, publicationReadAccessVerified = false, preflight?: {
-  duplicates: Awaited<ReturnType<typeof inspectElectricianShopifyDuplicates>> | null;
+  duplicates: Awaited<ReturnType<typeof inspectMockupifyShopifyDuplicates>> | null;
   sourceVerified: boolean;
   errors: { duplicates: string | null; source: string | null };
-}) {
+}, evidence?: unknown) {
   assertAcknowledgedDesign(journal);
   const { plan } = journal;
   const colors = approvedSelections(journal);
@@ -98,8 +99,7 @@ export function assessElectricianExport(journal: MockupifyJournal, now: number, 
   }
   if (margin === undefined && timingBlocker !== 'EXPORT_MARGIN_REQUIRED') blockers.push('EXPORT_MARGIN_REQUIRED');
   if (!safety || !safety.evidence.trim() || !Number.isSafeInteger(safety.minimumMinutes) || safety.minimumMinutes < 1 ||
-      !Number.isSafeInteger(safety.startsAt) || !Number.isSafeInteger(safety.endsAt) ||
-      now < safety.startsAt || safety.endsAt - now <= safety.minimumMinutes * 60_000) blockers.push('SUPPLY_HEXTOM_SAFE_INTERVAL');
+      !hasExportVerificationTime(now, safety.startsAt, safety.endsAt, effectiveMargin)) blockers.push('SUPPLY_HEXTOM_SAFE_INTERVAL');
 
   let catalogMatches = false;
   let batchAndDesignMatch = false;
@@ -148,6 +148,9 @@ export function assessElectricianExport(journal: MockupifyJournal, now: number, 
     }
   } else blockers.push('CURRENT_MOCKUPIFY_READBACK_REQUIRED');
   const request: MockupifyPost = { operation: 'start_export', path: '/api/exports/', json: { batch: batchId, colors: colors.map(color => color.id) } };
+  const requestDigest = mockupifyRequestDigest(request);
+  const expectedVariants = colors.flatMap(color => color.sizes.map(size => ({ color: color.name, size, price: color.approvedPrice })));
+  const evidenceReview = evidence === undefined ? null : reviewElectricianExportEvidence(evidence, journal, requestDigest, expectedVariants, now, margin);
   return { mode: 'read_only', executionAuthorized: false, checkedAt: now, state: 'blocked',
     assignment: { productSku: plan.source.productSku, artworkSku: plan.source.artworkSku, row: plan.source.sourceRow },
     batchId, batchName: plan.correlation.batchName, designId, templateId: electricianPilot.templateId,
@@ -162,9 +165,10 @@ export function assessElectricianExport(journal: MockupifyJournal, now: number, 
     publicationReadAccessVerified, currentSourceAndDuplicatePreflight: preflight ?? null,
     selection: { templateSelection: 'globally unique catalog color IDs', sizeSelection: 'current per-color template size matrix',
       documentedRequestFields: ['batch', 'colors'] },
-    shopifyExpectation: { title: electricianPilot.title, vendor: electricianPilot.vendor, status: 'ACTIVE',
+    shopifyExpectation: { title: electricianPilot.title, vendor: electricianPilot.vendor, status: 'ACTIVE', expectedVariants,
+      shopId: plan.review.shop.id, tags: plan.review.product.tags,
       salesChannelPublications: 0, initialBehaviorVerified: false },
-    proposedRequest: request, requestDigest: mockupifyRequestDigest(request), approvalDigest: null,
+    proposedRequest: request, requestDigest, evidenceReview, approvalDigest: null,
     evidenceRequired: [
       'Account- and template-specific evidence of the exact initial Shopify title, description, vendor, template and design tags, option names, sizes and retail prices.',
       'Evidence of initial ACTIVE status with zero sales-channel publications, including staged publications, and continued exclusion from automatic publication.',
@@ -175,6 +179,7 @@ export function assessElectricianExport(journal: MockupifyJournal, now: number, 
 
 export async function runElectricianExportReadiness(options: {
   inspectLive: boolean; checkShopifyDuplicates?: boolean; referenceExport?: string | undefined; historyLimit?: string | undefined; historyOffset?: string | undefined; sampleLinkedHistory?: boolean;
+  evidenceFile?: string | undefined;
 }, env = process.env, clock = Date.now) {
   const { inspectLive, checkShopifyDuplicates, referenceExport, historyLimit, historyOffset, sampleLinkedHistory } = options;
   if (checkShopifyDuplicates && !inspectLive) {
@@ -200,10 +205,11 @@ export async function runElectricianExportReadiness(options: {
     } finally { store.close(); }
   });
   assertAcknowledgedDesign(journal);
+  const evidence = options.evidenceFile === undefined ? undefined : readJson(options.evidenceFile, 'electrician export evidence');
   const appendDurability = (report: ReturnType<typeof assessElectricianExport>) => ({
     ...report, durabilityAdmitted, blockers: durabilityAdmitted ? report.blockers : [...report.blockers, 'VERIFY_SQLITE_DURABILITY'],
   });
-  if (!inspectLive) return appendDurability(assessElectricianExport(journal, clock(), exportMarginMinutes));
+  if (!inspectLive) return appendDurability(assessElectricianExport(journal, clock(), exportMarginMinutes, undefined, false, undefined, evidence));
 
   const readShop = async () => {
     const shopify = new ShopifyReadonlyClient(shopifyExportReadConfig(env));
@@ -234,7 +240,7 @@ export async function runElectricianExportReadiness(options: {
     let sourceVerified = false;
     try {
       if (shop.status !== 'fulfilled') throw shop.reason;
-      duplicates = await inspectElectricianShopifyDuplicates(journal.plan, shop.value, clock, stage);
+      duplicates = await inspectMockupifyShopifyDuplicates(journal.plan, designId, shop.value, clock, stage);
     } catch (error) { errors.duplicates = asWorkerError(error).code; }
     try {
       await stage('EXPORT_CURRENT_MASTER_INPUT', () => verifyElectricianExportSource(journal.plan, readMasterInputSupervisedRows));
@@ -242,7 +248,7 @@ export async function runElectricianExportReadiness(options: {
     } catch (error) { errors.source = asWorkerError(error).code; }
     preflight = { duplicates, sourceVerified, errors };
   }
-  const report = assessElectricianExport(journal, clock(), exportMarginMinutes, observations, shop.status === 'fulfilled', preflight);
+  const report = assessElectricianExport(journal, clock(), exportMarginMinutes, observations, shop.status === 'fulfilled', preflight, evidence);
   let historyDiscovery: Awaited<ReturnType<typeof discoverElectricianExportHistory>> | { error: string } | null = null;
   let trace: ReturnType<typeof traceElectricianTemplateExport> = null;
   let historicalReference: unknown = null;

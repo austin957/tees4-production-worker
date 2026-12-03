@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { RunBatchStage } from './batch-stages.js';
 import { electricianPilot } from './electrician-mockupify-pilot.js';
 import { readApprovedMockupifyConfig } from './mockupify-preparation.js';
-import { electricianExportDesignId, mockupifyDigest } from './mockupify-writer-model.js';
+import { mockupifyDigest } from './mockupify-writer-model.js';
 import type { SupervisedMockupifyPlan, SupervisedSourceRow } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
 import { emptyCoverage, scanCatalog } from './production-catalog.js';
@@ -20,22 +20,22 @@ export async function verifyElectricianExportSource(plan: SupervisedMockupifyPla
   }
 }
 
-export async function inspectElectricianShopifyDuplicates(plan: SupervisedMockupifyPlan, shopify: CatalogReader,
+export async function inspectMockupifyShopifyDuplicates(plan: SupervisedMockupifyPlan, designId: number, shopify: CatalogReader,
   clock: () => number, stage: RunBatchStage) {
-  const pilot = electricianPilot;
-  const template = readApprovedMockupifyConfig().config.mappings.find(mapping => mapping.templateId === pilot.templateId);
-  if (!template) throw new WorkerError('MOCKUPIFY_CATALOG_CHANGED', 'The approved electrician template is unavailable.');
+  const { productSku, artworkSku, mockupifyTemplateId } = plan.correlation;
+  const template = readApprovedMockupifyConfig().config.mappings.find(mapping => mapping.templateId === mockupifyTemplateId);
+  if (!template) throw new WorkerError('MOCKUPIFY_CATALOG_CHANGED', 'The approved export template is unavailable.');
   const composedTitle = [plan.review.design.title, template.templateTitle, plan.review.design.extra_title].filter(Boolean).join(' ');
-  const match = indexProductionSources(new Map([[pilot.productSku, { rows: [
+  const match = indexProductionSources(new Map([[productSku, { rows: [
     plan.source, { ...plan.source, title: composedTitle },
     ...(plan.review.product.title ? [{ ...plan.source, title: plan.review.product.title }] : []),
-  ] }]]), new Set([pilot.productSku]));
-  const identifiers = [pilot.productSku, pilot.artworkSku, String(electricianExportDesignId)];
+  ] }]]), new Set([productSku]));
+  const identifiers = [productSku, artworkSku, String(designId)];
   const coverage = emptyCoverage();
   const products = await scanCatalog(shopify, plan.review.shop.id, [], new Set(), coverage, clock, product => {
-    const reasons = new Set(match(product, false).get(pilot.productSku)?.reasons);
+    const reasons = new Set(match(product, false).get(productSku)?.reasons);
     if (product.variants.some(variant => identifiers.some(id => variant.sku === id || variant.sku?.startsWith(id + '-')))) {
-      reasons.add('ELECTRICIAN_SKU_OR_DESIGN_PREFIX');
+      reasons.add('MOCKUPIFY_SKU_OR_DESIGN_PREFIX');
     }
     return [...reasons].sort();
   }, stage);

@@ -1,7 +1,8 @@
 import { isDeepStrictEqual } from 'node:util';
-import { withoutBatchStages } from './batch-stages.js';
+import { batchStages, withoutBatchStages } from './batch-stages.js';
 import type { RunBatchStage } from './batch-stages.js';
 import { isIndexedArtworkPng } from './artwork-png.js';
+import { inspectMockupifyShopifyDuplicates } from './mockupify-export-preflight.js';
 import { assertElectricianBatchPlan, assertElectricianPilotReviewOnly } from './electrician-mockupify-pilot.js';
 import { WorkerError } from './model.js';
 import { readMasterInputSupervisedRows } from './google-sheets.js';
@@ -21,7 +22,8 @@ import type {
   MockupifyApproval, MockupifyClaim, MockupifyExportReviewInput, MockupifyJournal, MockupifyOperation, MockupifyPost,
   MockupifyReviewInput, SupervisedMockupifyPlan, SupervisedSourceRow,
 } from './mockupify-writer-model.js';
-import { assertExportWindow, exportVerificationMargin } from './production-schedule.js';
+import { assertExportWindow, exportVerificationMargin, hasExportVerificationTime } from './production-schedule.js';
+import type { CatalogReader } from './production-catalog.js';
 import { readStableShopifyProduct, shopifyGid } from './shopify-readonly.js';
 import type { ProductRead, ShopifyReadonlyClient } from './shopify-readonly.js';
 import { masterInput } from './sheets.js';
@@ -46,7 +48,7 @@ const expectedEffects = {
 type Reader = ReturnType<typeof mockupifyReadOnly>;
 type DesignEvidence = ReturnType<typeof parseDesignEvidence>;
 type ExportEvidence = ReturnType<typeof parseExportDetail>;
-type ShopifyReader = Pick<ShopifyReadonlyClient, 'verifyShop' | 'productForExport' | 'verifyExportPublicationAccess'>;
+type ShopifyReader = CatalogReader & Pick<ShopifyReadonlyClient, 'productForExport' | 'verifyExportPublicationAccess'>;
 type SourceIdentity = Pick<SupervisedSourceRow, 'sourceRow' | 'productSku' | 'artworkSku' | 'garment'>;
 export type MockupifyRecoveryEvidence = {
   operation: 'create_batch' | 'upload_design'; remoteId: number; requestDigest: string;
@@ -466,7 +468,8 @@ export class SupervisedMockupifyWriter {
   private async dispatchOperation(journal: MockupifyJournal, operation: MockupifyOperation,
     approval?: MockupifyApproval, png?: Uint8Array, register = false): Promise<MockupifyJournal> {
     const { plan } = journal;
-    const stage = plan.electricianBatch ? this.options.batchStage ?? withoutBatchStages : withoutBatchStages;
+    const stage = plan.electricianBatch ? this.options.batchStage ?? withoutBatchStages :
+      operation === 'start_export' && this.mode === 'production' ? batchStages() : withoutBatchStages;
     assertMockupifyOperationScope(plan, operation);
     const electricianUpload = !!plan.electricianBatch && operation === 'upload_design';
     const checkElectricianPlan = () => {
@@ -500,9 +503,10 @@ export class SupervisedMockupifyWriter {
       if (operation !== 'start_export') return;
       const now = this.clock();
       const safety = publicationSafety(plan);
-      assertExportWindow(now, exportVerificationMargin(this.options.exportMarginMinutes, safety?.minimumMinutes));
+      const margin = exportVerificationMargin(this.options.exportMarginMinutes, safety?.minimumMinutes);
+      assertExportWindow(now, margin);
 
-      if (!safety || now < safety.startsAt || safety.endsAt - now <= safety.minimumMinutes * 60_000) {
+      if (!safety || !hasExportVerificationTime(now, safety.startsAt, safety.endsAt, margin)) {
         stop('MOCKUPIFY_PUBLICATION_WINDOW', 'The verified Hextom-safe window cannot cover the planned export and test.');
       }
     };
@@ -544,6 +548,19 @@ export class SupervisedMockupifyWriter {
       }
       await this.confirmBatch(journal, 0, stage);
     }
+    if (operation === 'start_export') {
+      const duplicates = await inspectMockupifyShopifyDuplicates(plan, journal.designId!, this.options.shopify, this.clock, stage);
+      if (!duplicates.coverage.complete) stop('SHOPIFY_CATALOG_INCOMPLETE', 'Complete Shopify coverage is required immediately before claiming an export.');
+      if (duplicates.candidateCount) stop('SHOPIFY_EXPORT_DUPLICATE_CANDIDATES', 'Reconcile existing Shopify candidates before claiming an export.');
+      // The catalog scan can take minutes. Refresh the remote inventory and source before claiming.
+      const exports = await stage('FINAL_EXPORT_COLLISION', this.reads.listExports);
+      if (exports.some(entry => entry.batch?.id === journal.batchId || entry.batch?.name === plan.correlation.batchName)) {
+        stop('MOCKUPIFY_RECONCILIATION_REQUIRED', 'An export already exists for the isolated batch.');
+      }
+      remoteActive = exports.filter(entry => entry.status === 'generating_images' || entry.status === 'exporting').map(entry => entry.id);
+      await this.confirmBatch(journal, 1, stage);
+      await stage('WRITER_SOURCE_AFTER_DUPLICATE_SCAN', () => this.verifyPlanSource(plan));
+    }
     const claim: MockupifyClaim = {
       request: preview.request, requestDigest: preview.requestDigest, approval: reviewedApproval,
       state: 'dispatching', claimedAt: this.clock(), designId: journal.designId,
@@ -572,7 +589,7 @@ export class SupervisedMockupifyWriter {
     try {
       const raw: unknown = await stage('POST', async signal => {
         const post = this.makePost(claim.request, bytes);
-        if (plan.electricianBatch && this.options.batchStage) post.signal = signal;
+        if ((plan.electricianBatch && this.options.batchStage) || operation === 'start_export' && this.mode === 'production') post.signal = signal;
         const response = await this.transport(new URL(claim.request.path, this.origin), post);
         if (response.status === 429) this.recordRateLimit(response);
         if (response.status !== (operation === 'start_export' ? 202 : 201)) {
