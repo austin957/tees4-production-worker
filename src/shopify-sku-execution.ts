@@ -41,7 +41,7 @@ export type SkuReplacementPlan = {
 const approvalLifetime = 15 * 60_000;
 const digest = (value: unknown) => mockupifyDigest(JSON.stringify(value));
 
-function productShapeDigest({ updatedAt: _updatedAt, variants, ...product }: ProductRead) {
+export function productShapeDigest({ updatedAt: _updatedAt, variants, ...product }: ProductRead) {
   // SKU changes can advance updatedAt. All other data in the complete Phase 22A snapshot must match.
   return digest({ ...product, variants: variants.map(({ sku: _sku, ...variant }) => variant) });
 }

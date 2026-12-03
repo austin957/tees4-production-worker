@@ -79,6 +79,7 @@ const help = `Tees-4 Production Worker
   mockupify-sku-replacement-run <binding-id> [--execute --plan-id <plan-id> --approval-sequence <number>] [--header-row <number>]
   mockupify-sku-replacement-approve <binding-id> <plan-id> --by <owner> --source <evidence-ref> [--for-live] [--header-row <number>]
   mockupify-sku-replacement-inspect <plan-id>
+  mockupify-sku-replacement-pilot-report <plan-id> [--header-row <number>]
   mockupify-sku-replacement-reconcile <plan-id>
   binding-propose <assignment.json> --by <operator>
   binding-review <binding-id> approve --by <owner> --source <evidence-ref> [--header-row <number>]

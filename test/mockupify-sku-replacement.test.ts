@@ -16,6 +16,7 @@ import { masterInput } from '../src/sheets.js';
 import { approveSkuReplacement, dryRunSkuReplacement, executeSkuReplacement, reconcileSkuReplacement, simulateSkuReplacement } from '../src/shopify-sku-execution.js';
 import { shopifySkuWriter } from '../src/shopify-sku-write-adapter.js';
 import { processAutomaticSku } from '../src/shopify-sku-automatic.js';
+import { reportSupervisedSkuPilot } from '../src/shopify-sku-pilot-report.js';
 import type { SimulatedSkuWriter } from '../src/shopify-sku-write-adapter.js';
 import { WorkerError } from '../src/model.js';
 import type { ProductRead } from '../src/shopify-readonly.js';
@@ -931,12 +932,46 @@ for (const count of [1, 14, 140, 141]) {
       }, adapter, clock), { code: 'SKU_EXECUTION_HEXTOM_HOLD' });
       assert.equal(mutations, 0);
     }
-    const { approvalSequence } = await approveSkuReplacement(store, binding.id, plan.id, 'Fixture owner', 'Fixture execution', evidence, clock);
     const resumed = openStore({ existing: true });
-    const result = await simulateSkuReplacement(resumed, plan.id, approvalSequence, evidence, adapter, clock);
+    let result;
+    if (count === 140) {
+      const detail = store.inspectMockupifyJournal(correlationId).history.findLast(row =>
+        row && typeof row === 'object' && 'event' in row && row.event === 'mockupify_export_read') as
+        { detail: ReturnType<typeof parseExportDetail> };
+      const readExport = async () => detail.detail;
+      const { approvalSequence } = await approveSkuReplacement(store, binding.id, plan.id, 'Fixture owner', 'Fixture live approval',
+        evidence, clock, true, readExport);
+      t.mock.method(resumed, 'hasVerifiedMockupifyDurability', () => true);
+      result = await executeSkuReplacement(resumed, { execute: true, bindingId: binding.id, planId: plan.id, approvalSequence }, {
+        ...evidence, readExport, readPause: () => ({ shopId: shop.id, productId: productGid, paused: true,
+          verifiedBy: 'Fixture owner', source: 'Fixture dashboard observation', verifiedAt: api.now, holdUntil: api.now + 60_000,
+          noPendingWork: true, noInFlightWork: true }),
+      }, adapter, clock);
+      const reader = openStore({ existing: true, readOnly: true });
+      const passed = await reportSupervisedSkuPilot(reader, plan.id, evidence, readExport, clock);
+      assert.equal(passed.status, 'PASS');
+      assert.deepEqual(passed.counts, { expected: count, observed: count, matched: count });
+      assert.equal(passed.automaticPolicyDraft?.enabled, false);
+      assert.equal(passed.automaticPolicyDraft?.expiresAt, null);
+      assert.ok(passed.variants.every(variant => variant.observedSku === assignment.productSku));
+      const first = product.variants[0]!;
+      first.sku = 'Changed fixture SKU';
+      product.hasSalesChannelPublication = true;
+      const failed = await reportSupervisedSkuPilot(reader, plan.id, evidence, readExport, clock);
+      assert.equal(failed.status, 'FAIL');
+      assert.equal(failed.checks.unpublished, false);
+      assert.equal(failed.counts.matched, count - 1);
+      assert.equal(failed.variants[0]?.observedSku, first.sku);
+      assert.equal(failed.automaticPolicyDraft, null);
+      first.sku = assignment.productSku;
+      product.hasSalesChannelPublication = false;
+    } else {
+      const { approvalSequence } = await approveSkuReplacement(store, binding.id, plan.id, 'Fixture owner', 'Fixture execution', evidence, clock);
+      result = await simulateSkuReplacement(resumed, plan.id, approvalSequence, evidence, adapter, clock);
+      await assert.rejects(simulateSkuReplacement(resumed, plan.id, approvalSequence, evidence, adapter, clock), { code: 'SKU_EXECUTION_ALREADY_CLAIMED' });
+    }
     assert.equal(result.status, 'AWAITING_HEXTOM');
     assert.equal(result.variants.filter(variant => variant.status === 'AT_TARGET').length, count);
-    await assert.rejects(simulateSkuReplacement(resumed, plan.id, approvalSequence, evidence, adapter, clock), { code: 'SKU_EXECUTION_ALREADY_CLAIMED' });
     assert.equal(mutations, 1);
     assert.deepEqual(product.tags, review.product.tags);
     assert.equal(product.hasSalesChannelPublication, false);

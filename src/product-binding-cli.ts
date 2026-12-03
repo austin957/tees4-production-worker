@@ -12,6 +12,7 @@ import { reportPostHextom } from './shopify-post-hextom.js';
 import { shopifyExportReadConfig, shopifyGid, shopifyReadConfig, ShopifyReadonlyClient } from './shopify-readonly.js';
 import { approveSkuReplacement, dryRunSkuReplacement, executeSkuReplacement, reconcileSkuReplacement, verifySkuReplacementHextom } from './shopify-sku-execution.js';
 import { hextomPauseReader } from './shopify-sku-hextom.js';
+import { reportSupervisedSkuPilot } from './shopify-sku-pilot-report.js';
 import { shopifyRecoveryWriter, shopifySkuWriter } from './shopify-sku-write-adapter.js';
 import type { Store } from './store.js';
 
@@ -42,6 +43,7 @@ export const bindingCommands = {
   },
   'mockupify-sku-replacement-approve': { 'for-live': { type: 'boolean' }, by: { type: 'string' }, source: { type: 'string' }, 'header-row': { type: 'string' } },
   'mockupify-sku-replacement-inspect': {},
+  'mockupify-sku-replacement-pilot-report': { 'header-row': { type: 'string' } },
   'mockupify-sku-replacement-reconcile': {},
   'binding-propose': { by: { type: 'string' } },
   'binding-review': {
@@ -138,6 +140,11 @@ export async function runBindingCommand(store: Store, command: string, args: str
   if (command === 'binding-list') return store.listProductBindings();
   if (command === 'binding-inspect') return store.inspectProductBinding(args[0]!);
   if (command === 'mockupify-sku-replacement-inspect') return store.shopifySkuJournal.inspect(args[0]!);
+  if (command === 'mockupify-sku-replacement-pilot-report') {
+    const report = await reportSupervisedSkuPilot(store, args[0]!, skuReadEvidence(masterInputHeaderRow(values['header-row'])), readSkuExport);
+    if (report.status !== 'PASS') process.exitCode = 1;
+    return report;
+  }
   if (command === 'mockupify-sku-replacement-handoff') {
     const id = args[0]!;
     const { journal, history } = store.inspectMockupifyJournal(id);
