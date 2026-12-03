@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -11,11 +11,13 @@ import { mockupifyReadOnly } from '../dist/src/mockupify-readonly.js';
 import { readMockupifyPng, assertMockupifyPng } from '../dist/src/mockupify-preparation.js';
 import { readPreparationEvidence } from '../dist/src/production-preparation-input.js';
 import { runProductionCommand } from '../dist/src/production-cli.js';
-import { readArtworkConfig } from '../dist/src/production-artwork-config.js';
+import { parseArtworkConfig, readArtworkConfig } from '../dist/src/production-artwork-config.js';
 import { verifyLocalArtworkSource } from '../dist/src/production-artwork.js';
 import { assignment, verifyCatalog } from './review-stars-stripes-sparks.mjs';
 
 export const approvedSha256 = 'c26788ae32ba768bafd766f13471ad45e0c87d2f4af824e518fe715a539f979b';
+const originalSha256 = 'f2e5c54c9af76be54aa5e63617bd6435c8297218551881a1c7f619dd54dcf2a7';
+const derivativeApprovedOn = '2026-12-03';
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 const emit = value => console.log(JSON.stringify(value, null, 2));
 const format = value => JSON.stringify(value, null, 2) + '\n';
@@ -42,6 +44,30 @@ async function saveNew(path, content) {
   return path;
 }
 
+export function planParentReview(rawConfig, enlargementApproval) {
+  const reviewed = parseArtworkConfig(rawConfig);
+  const pins = reviewed.approvedLinks.filter(pin => pin.artworkSku === assignment.artworkSku && pin.slot === 'original');
+  const attributions = reviewed.attributions.filter(record => record.artworkSku === assignment.artworkSku);
+  const pin = pins[0];
+  if (pins.length !== 1 || !pin.revisionId || pin.sha256 !== originalSha256) fail('STARS_REVIEWED_ORIGINAL_PIN_REQUIRED');
+  if (attributions.length !== 1) fail('STARS_REVIEWED_ATTRIBUTION_REQUIRED');
+  if (reviewed.garmentVariations.get(assignment.garment) !== 'Adult') fail('STARS_ADULT_GARMENT_MAPPING_REQUIRED');
+  const request = { row: String(assignment.row), 'product-sku': assignment.productSku, 'artwork-sku': assignment.artworkSku,
+    'file-id': pin.fileId, 'source-name': assignment.sheetArtworkName + '.png', attribution: attributions[0].value, variation: 'Adult' };
+  if (pin.upscaleApproval?.variations.includes('Adult')) return { request, isolatedConfig: null };
+  if (!enlargementApproval) fail('STARS_ENLARGEMENT_APPROVER_AND_REFERENCE_REQUIRED');
+  const approval = object(enlargementApproval, 'Recorded enlargement approval');
+  onlyKeys(approval, ['approvedBy', 'evidence'], 'Recorded enlargement approval');
+  const upscaleApproval = { approvedBy: requiredText(approval.approvedBy, 'Recorded enlargement approver'),
+    evidence: requiredText(approval.evidence, 'Recorded enlargement evidence reference'), variations: ['Adult'] };
+  // Preserve other links in the copy so shared-source conflict checks still apply.
+  const pinIndex = reviewed.approvedLinks.indexOf(pin);
+  const isolatedConfig = { ...rawConfig, approvedLinks: rawConfig.approvedLinks.map((entry, index) =>
+    index === pinIndex ? { ...entry, upscaleApproval } : entry) };
+  parseArtworkConfig(isolatedConfig);
+  return { request, isolatedConfig };
+}
+
 function approvalFields(ownerApproval, needsCommit, needsReference) {
   const entry = object(ownerApproval, 'Existing owner visual approval details');
   const by = requiredText(entry.approvedBy, 'Recorded approver');
@@ -59,22 +85,34 @@ async function run(path) {
   delete process.env.TEES4_AUTOMATIC_SKU_HEXTOM_FILE;
   const input = object(readJson(path, 'Stars receipt setup'), 'Stars receipt setup');
   onlyKeys(input, ['png', 'parentReport', 'config', 'manifest', 'artworkReport', 'metadataReview', 'exportEvidence',
-    'ownerApproval', 'parentApproval', 'catalogReport'], 'Stars receipt setup');
+    'ownerApproval', 'parentApproval', 'catalogReport', 'enlargementApproval'], 'Stars receipt setup');
   const root = dirname(resolve(path));
   const at = (key, fallback) => resolve(root, requiredText(input[key] ?? fallback, key));
   const png = at('png', '9412568726-Adult-Mockupify-REVIEW.png');
   const kind = checkCandidate(readMockupifyPng(png));
   const lossy = kind === 'lossy';
-  const config = at('config', process.env.TEES4_PRODUCTION_ARTWORK_CONFIG);
+  let config = at('config', process.env.TEES4_PRODUCTION_ARTWORK_CONFIG);
   const output = join(root, 'stars-approved-' + approvedSha256.slice(0, 12));
-  const parent = at('parentReport');
+  const parentOutput = join(root, 'stars-row-15-parent-review');
+  const parent = at('parentReport', join(parentOutput, 'local-artwork-review.json'));
   if (basename(parent) !== 'local-artwork-review.json') fail('STARS_PARENT_REVIEW_REQUIRED');
+  const planned = planParentReview(readJson(config, 'Reviewed source configuration'), input.enlargementApproval);
+  if (planned.isolatedConfig) {
+    config = await saveNew(join(root, 'stars-row-15-artwork-config.json'), format(planned.isolatedConfig));
+  }
+  if (!existsSync(parent)) {
+    if (input.parentReport) fail('STARS_NAMED_PARENT_REVIEW_NOT_FOUND');
+    await runProductionCommand('production-artwork-review', [], { ...planned.request, config, output: parentOutput });
+  }
   const parentData = object(readJson(parent, 'Approved Adult parent review'), 'Approved Adult parent review');
   checkParentRequest(parentData.request);
+  if (parentData.original?.sha256 !== originalSha256) fail('STARS_PARENT_ORIGINAL_SHA256_MISMATCH');
   const parentReceiptPath = join(dirname(parent), 'local-artwork-approval.json');
   if (!existsSync(parentReceiptPath)) {
     if (!input.parentApproval || !input.parentApproval.sha256 || input.parentApproval.sha256 !== parentData.generated?.sha256) {
-      return { state: 'PARENT_VISUAL_RECEIPT_REQUIRED', verifiedTransferredSha256: approvedSha256 };
+      return { state: 'PARENT_VISUAL_RECEIPT_REQUIRED', verifiedTransferredSha256: approvedSha256,
+        parentReport: parent, parentPng: parentData.pngPath, parentSha256: parentData.generated?.sha256,
+        missing: ['OWNER_VISUAL_APPROVAL_BOUND_TO_EXACT_RESIZED_PARENT_SHA256'] };
     }
     await runProductionCommand('production-artwork-approve', [], {
       config, report: parent, ...approvalFields(input.parentApproval, true, false), sha256: input.parentApproval.sha256,
@@ -96,9 +134,11 @@ async function run(path) {
   }
   const receipt = join(dirname(report), lossy ? 'local-artwork-lossy-approval.json' : 'local-artwork-optimization-approval.json');
   if (!existsSync(receipt)) {
-    if (!input.ownerApproval) return { state: 'DERIVATIVE_REVIEW_STAGED', verifiedTransferredSha256: approvedSha256, artworkReport: report };
+    if (!input.ownerApproval) return { state: 'DERIVATIVE_REVIEW_STAGED', verifiedTransferredSha256: approvedSha256,
+      artworkReport: report, derivativeApprovedOn, missing: lossy ? ['DERIVATIVE_APPROVER_AND_EVIDENCE_REFERENCE'] :
+        ['DERIVATIVE_APPROVER_AND_GENERATING_WORKER_COMMIT'] };
     await runProductionCommand(lossy ? 'production-artwork-lossy-approve' : 'production-artwork-optimization-approve', [], {
-      config, report, ...approvalFields(input.ownerApproval, !lossy, lossy), sha256: approvedSha256,
+      config, report, ...approvalFields({ approvedOn: derivativeApprovedOn, ...input.ownerApproval }, !lossy, lossy), sha256: approvedSha256,
       ...(lossy ? { 'original-sha256': parentStatus.approval.sha256 } : {}),
     });
   }
