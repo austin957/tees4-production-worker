@@ -38,6 +38,19 @@ export function checkParentRequest(request) {
   }
 }
 
+// Source titles come from the same live, verified Master Input row that supplies
+// description, vendor and tags for the production plan. Metadata review remains an
+// independent check, never an alternate source for the title.
+export function reviewedStarsTitle(rows, sourceDigest, priorTitle, metadataReview) {
+  const liveRow = verifySource(rows);
+  if (priorTitle && priorTitle.value !== liveRow.title) fail('STARS_EXISTING_TITLE_EVIDENCE_MISMATCH');
+  if (metadataReview && metadataReview.product?.title !== liveRow.title) fail('STARS_REVIEWED_TITLE_MISMATCH');
+  return {
+    value: liveRow.title,
+    evidence: `Master Input ${masterInput.spreadsheetId}, physical row ${assignment.row}, Column B (Product Title); verified source digest ${sourceDigest}`,
+  };
+}
+
 async function saveNew(path, content) {
   try { await writeFile(path, content, { flag: 'wx', mode: 0o600 }); }
   catch (error) {
@@ -214,17 +227,9 @@ async function run(path) {
       colors: observedColors.map(color => ({ name: color.name, mockupifyColorId: color.id, evidence })) };
     // Master Input Column B is the authoritative intended product title. The independently
     // reviewed initial Shopify output remains a separate admission gate, not a title source.
-    const liveRow = verifySource(await readMasterInputSupervisedRows());
-    const expectedShopifyTitle = {
-      value: liveRow.title,
-      evidence: `Master Input ${masterInput.spreadsheetId}, physical row ${assignment.row}, Column B (Product Title); verified source digest ${checked.currentSourceDigest}`,
-    };
-    if (prior?.expectedShopifyTitle && prior.expectedShopifyTitle.value !== liveRow.title) {
-      fail('STARS_EXISTING_TITLE_EVIDENCE_MISMATCH');
-    }
-    if (existsSync(metadataReview) && readJson(metadataReview, 'Stars metadata review').product?.title !== liveRow.title) {
-      fail('STARS_REVIEWED_TITLE_MISMATCH');
-    }
+    const expectedShopifyTitle = reviewedStarsTitle(await readMasterInputSupervisedRows(), checked.currentSourceDigest,
+      prior?.expectedShopifyTitle, existsSync(metadataReview) && readJson(metadataReview, 'Stars metadata review'));
+
     const body = {
       schemaVersion: 1,
       assignments: [{
