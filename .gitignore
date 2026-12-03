@@ -155,3 +155,33 @@ vite.config.ts.timestamp-*
 .nx/cache
 .nx/workspace-data
 .nx/migrate-runs
+
+# Local worker state
+.tees4/
+
+# Local production credentials, data, backups, and operator attestations
+credentials/
+backups/
+attestations/
+credentials.json
+application_default_credentials.json
+*service-account*.json
+*.pem
+*.key
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.bak
+*.backup
+*hextom*pause*.json
+*hextom*hold*.json
+*hextom*attest*.json
+*recovery-attestation*.json
+
+# Phase D local artwork configuration and generated scan evidence
+artwork-config.json
+phase-c-evidence.json
+scan-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]/
