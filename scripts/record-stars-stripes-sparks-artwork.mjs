@@ -14,7 +14,8 @@ import { runProductionCommand } from '../dist/src/production-cli.js';
 import { parseArtworkConfig, readArtworkConfig } from '../dist/src/production-artwork-config.js';
 import { verifyLocalArtworkSource } from '../dist/src/production-artwork.js';
 import { bootstrapStarsArtworkConfig } from './bootstrap-stars-artwork-config.mjs';
-import { assignment, verifyCatalog } from './review-stars-stripes-sparks.mjs';
+import { assignment, verifyCatalog, verifySource } from './review-stars-stripes-sparks.mjs';
+import { masterInput } from '../dist/src/sheets.js';
 
 export const approvedSha256 = 'c26788ae32ba768bafd766f13471ad45e0c87d2f4af824e518fe715a539f979b';
 const originalSha256 = 'f2e5c54c9af76be54aa5e63617bd6435c8297218551881a1c7f619dd54dcf2a7';
@@ -35,6 +36,19 @@ export function checkParentRequest(request) {
       request.rowNumber !== assignment.row || request.variation !== 'Adult' || request.sourceName !== assignment.sheetArtworkName + '.png') {
     fail('STARS_PARENT_ARTWORK_SCOPE_MISMATCH');
   }
+}
+
+// Source titles come from the same live, verified Master Input row that supplies
+// description, vendor and tags for the production plan. Metadata review remains an
+// independent check, never an alternate source for the title.
+export function reviewedStarsTitle(rows, sourceDigest, priorTitle, metadataReview) {
+  const liveRow = verifySource(rows);
+  if (priorTitle && priorTitle.value !== liveRow.title) fail('STARS_EXISTING_TITLE_EVIDENCE_MISMATCH');
+  if (metadataReview && metadataReview.product?.title !== liveRow.title) fail('STARS_REVIEWED_TITLE_MISMATCH');
+  return {
+    value: liveRow.title,
+    evidence: `Master Input ${masterInput.spreadsheetId}, physical row ${assignment.row}, Column B (Product Title); verified source digest ${sourceDigest}`,
+  };
 }
 
 async function saveNew(path, content) {
@@ -211,10 +225,11 @@ async function run(path) {
     }
     namedColors ??= { templateId: assignment.templateId,
       colors: observedColors.map(color => ({ name: color.name, mockupifyColorId: color.id, evidence })) };
-    const expected = existsSync(metadataReview) && readJson(metadataReview, 'Stars metadata review');
-    const title = expected && expected.product?.title;
-    const titleEvidence = existsSync(exportEvidence) && readJson(exportEvidence, 'Independent expected Shopify output').reference;
-    const expectedShopifyTitle = title && titleEvidence ? { value: title, evidence: titleEvidence } : prior?.expectedShopifyTitle ?? null;
+    // Master Input Column B is the authoritative intended product title. The independently
+    // reviewed initial Shopify output remains a separate admission gate, not a title source.
+    const expectedShopifyTitle = reviewedStarsTitle(await readMasterInputSupervisedRows(), checked.currentSourceDigest,
+      prior?.expectedShopifyTitle, existsSync(metadataReview) && readJson(metadataReview, 'Stars metadata review'));
+
     const body = {
       schemaVersion: 1,
       assignments: [{
