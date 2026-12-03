@@ -24,7 +24,7 @@ function idFromReference(value: string) {
   } catch { return null; }
 }
 
-function parseNotes(notes: string | null) {
+export function parseArtworkSourceNotes(notes: string | null) {
   const ids: string[] = [];
   const filenames: string[] = [];
   const submissions: string[] = [];
@@ -60,7 +60,7 @@ type Config = ReturnType<typeof readArtworkConfig>;
 
 function assessGroup(artworkSku: string, rows: MasterInputArtworkSourceRow[], files: DriveArtworkFile[], config: Config,
   folder: Config['folders'][number], productSkuCounts: ReadonlyMap<string, number>) {
-  const parsed = rows.map(row => ({ row, notes: parseNotes(row.notes) }));
+  const parsed = rows.map(row => ({ row, notes: parseArtworkSourceNotes(row.notes) }));
   const ids = unique(parsed.flatMap(entry => entry.notes.ids));
   const filenames = unique(parsed.flatMap(entry => entry.notes.filenames));
   const artworkNames = unique(rows.flatMap(row => row.artworkName ? [row.artworkName] : []));

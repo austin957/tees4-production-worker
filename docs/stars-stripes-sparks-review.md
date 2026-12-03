@@ -56,3 +56,23 @@ The helper enforces the confirmed SHA-256 `c26788ae32ba768bafd766f13471ad45e0c87
 - A verified receipt produces `stars-admission-input.json` and points to the new Phase C manifest. The helper reports outstanding files and writes a draft manifest when the independently reviewed title is still missing. Use the existing `metadataReview` and `exportEvidence` paths if those records are already available. Otherwise supply actual account-specific initial metadata, all 156 retail prices, publication evidence, and the current Hextom hold before running the admission checker. Re-run the same helper after the missing evidence is supplied.
 
 Local receipts record the owner's existing visual approval. They grant no upload, export, Shopify write, or automatic-mode authorization.
+
+## Bootstrap Row 15 from the supervised Windows checkout
+
+Use `scripts/setup-stars-row-15.ps1` from a pinned commit containing the Row 15 helper. Pass the existing supervised checkout as `-Worker`, that full Git commit as `-Commit`, and the independently verified My Drive folder ID, file ID, revision ID, and Drive owner's display name as `-FolderId`, `-FileId`, `-RevisionId`, and `-DriveOwnerName`. The setup finds the transferred PNG by its exact filename. If more than one exists, pass its absolute path with `-PngPath`.
+
+The script stages and builds the pinned worker in a separate checkout inside the `stars-row-15` directory next to the existing worker checkout. It leaves the existing checkout, databases, journals and artwork receipts intact. It clears automatic SKU policy variables in the current PowerShell session. Use the same setup command to resume. The script keeps the existing `stars-receipt-input.json`.
+
+The helper checks the exact current Master Input row, both SKUs, garment, source name and Notes references. It rejects conflicting references and references to the same original from other Artwork SKUs. It checks the Drive folder and file, original revision, owner and bytes through the read-only Drive adapter. The isolated configuration pins the reviewed revision and checksum. Drive metadata version may change while the verified revision stays identical.
+
+If the result is `SOURCE_REVIEW_EVIDENCE_REQUIRED`, fill only the listed fields in the generated input, using existing recorded evidence:
+
+| JSON field | Existing record to use |
+| --- | --- |
+| `bootstrapSource.sourceApproval` | `approvedBy` and `evidence` recording the review of this exact file, folder and revision as the original for this Artwork SKU. |
+| `bootstrapSource.attribution` | `value` and `evidence` for the reviewed designer credit. Add `sheetVendor: "Tees 4"` only for the reviewed company-owned `Tees-4` relationship. A Drive owner or Vendor value alone does not establish designer credit. |
+| `enlargementApproval` | `approvedBy` and `evidence` from the recorded Adult enlargement approval. |
+
+Once those records pass verification, the helper saves `stars-row-15-artwork-config.json` and runs the worker's existing local review. When it reports `PARENT_VISUAL_RECEIPT_REQUIRED`, review the exact `parentPng` and `parentSha256`. Record the approving owner, date and exact hash in `parentApproval` after visual approval. When the setup generated this parent, it records the worker commit and uses it for the receipt. The optimized PNG's earlier approval is recorded separately under `ownerApproval` as described above. Existing matching receipts are reused.
+
+The setup does not open a worker database, upload artwork, execute a Mockupify export, modify Shopify, or activate automatic SKU processing.

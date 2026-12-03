@@ -13,6 +13,7 @@ import { readPreparationEvidence } from '../dist/src/production-preparation-inpu
 import { runProductionCommand } from '../dist/src/production-cli.js';
 import { parseArtworkConfig, readArtworkConfig } from '../dist/src/production-artwork-config.js';
 import { verifyLocalArtworkSource } from '../dist/src/production-artwork.js';
+import { bootstrapStarsArtworkConfig } from './bootstrap-stars-artwork-config.mjs';
 import { assignment, verifyCatalog } from './review-stars-stripes-sparks.mjs';
 
 export const approvedSha256 = 'c26788ae32ba768bafd766f13471ad45e0c87d2f4af824e518fe715a539f979b';
@@ -85,13 +86,21 @@ async function run(path) {
   delete process.env.TEES4_AUTOMATIC_SKU_HEXTOM_FILE;
   const input = object(readJson(path, 'Stars receipt setup'), 'Stars receipt setup');
   onlyKeys(input, ['png', 'parentReport', 'config', 'manifest', 'artworkReport', 'metadataReview', 'exportEvidence',
-    'ownerApproval', 'parentApproval', 'catalogReport', 'enlargementApproval'], 'Stars receipt setup');
+    'ownerApproval', 'parentApproval', 'catalogReport', 'enlargementApproval', 'bootstrapSource'], 'Stars receipt setup');
   const root = dirname(resolve(path));
   const at = (key, fallback) => resolve(root, requiredText(input[key] ?? fallback, key));
   const png = at('png', '9412568726-Adult-Mockupify-REVIEW.png');
   const kind = checkCandidate(readMockupifyPng(png));
   const lossy = kind === 'lossy';
-  let config = at('config', process.env.TEES4_PRODUCTION_ARTWORK_CONFIG);
+  let config;
+  if (input.bootstrapSource) {
+    if (input.config) fail('STARS_CHOOSE_REVIEWED_CONFIG_OR_BOOTSTRAP');
+    const bootstrap = await bootstrapStarsArtworkConfig(input.bootstrapSource, input.enlargementApproval);
+    if (!bootstrap.rawConfig) return { state: 'SOURCE_REVIEW_EVIDENCE_REQUIRED', verifiedTransferredSha256: approvedSha256, ...bootstrap };
+    config = await saveNew(join(root, 'stars-row-15-artwork-config.json'), format(bootstrap.rawConfig));
+  } else {
+    config = at('config', process.env.TEES4_PRODUCTION_ARTWORK_CONFIG);
+  }
   const output = join(root, 'stars-approved-' + approvedSha256.slice(0, 12));
   const parentOutput = join(root, 'stars-row-15-parent-review');
   const parent = at('parentReport', join(parentOutput, 'local-artwork-review.json'));
@@ -100,22 +109,32 @@ async function run(path) {
   if (planned.isolatedConfig) {
     config = await saveNew(join(root, 'stars-row-15-artwork-config.json'), format(planned.isolatedConfig));
   }
+  const generatorFile = join(parentOutput, 'generator-commit.json');
   if (!existsSync(parent)) {
     if (input.parentReport) fail('STARS_NAMED_PARENT_REVIEW_NOT_FOUND');
     await runProductionCommand('production-artwork-review', [], { ...planned.request, config, output: parentOutput });
+    const commit = process.env.TEES4_STARS_SETUP_COMMIT;
+    if (/^[a-f0-9]{40}$/u.test(commit ?? '')) await saveNew(generatorFile, format({ commit }));
   }
   const parentData = object(readJson(parent, 'Approved Adult parent review'), 'Approved Adult parent review');
   checkParentRequest(parentData.request);
   if (parentData.original?.sha256 !== originalSha256) fail('STARS_PARENT_ORIGINAL_SHA256_MISMATCH');
   const parentReceiptPath = join(dirname(parent), 'local-artwork-approval.json');
   if (!existsSync(parentReceiptPath)) {
+    const parentPng = join(dirname(parent), assignment.artworkSku + '-Adult.png');
+    if (parentData.pngPath !== parentPng || hash(await readFile(parentPng)) !== parentData.generated?.sha256) {
+      fail('STARS_PARENT_PNG_SHA256_MISMATCH');
+    }
+    const generator = !input.parentReport && existsSync(generatorFile) ? readJson(generatorFile, 'Recorded generator commit').commit : undefined;
     if (!input.parentApproval || !input.parentApproval.sha256 || input.parentApproval.sha256 !== parentData.generated?.sha256) {
       return { state: 'PARENT_VISUAL_RECEIPT_REQUIRED', verifiedTransferredSha256: approvedSha256,
-        parentReport: parent, parentPng: parentData.pngPath, parentSha256: parentData.generated?.sha256,
+        config, parentReport: parent, parentPng, parentSha256: parentData.generated.sha256, parentWorkerCommit: generator,
         missing: ['OWNER_VISUAL_APPROVAL_BOUND_TO_EXACT_RESIZED_PARENT_SHA256'] };
     }
+    if (generator && input.parentApproval.workerCommit && input.parentApproval.workerCommit !== generator) fail('STARS_PARENT_GENERATOR_MISMATCH');
     await runProductionCommand('production-artwork-approve', [], {
-      config, report: parent, ...approvalFields(input.parentApproval, true, false), sha256: input.parentApproval.sha256,
+      config, report: parent, ...approvalFields({ ...input.parentApproval, workerCommit: generator ?? input.parentApproval.workerCommit },
+        true, false), sha256: input.parentApproval.sha256,
     });
   }
   const parentStatus = await runProductionCommand('production-artwork-approval-status', [], { config, report: parent });
