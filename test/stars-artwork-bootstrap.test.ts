@@ -56,3 +56,26 @@ test('Row 15 bootstrap independently rejects modified bytes even when approval e
   const { deps } = fixture();
   await assert.rejects(bootstrapStarsArtworkConfig(source, undefined, deps), { code: 'STARS_DRIVE_SHA256_MISMATCH' });
 });
+
+test('Row 15 title is sourced from verified Master Input Column B, not pending output evidence', async () => {
+  const { reviewedStarsTitle } = await import(new URL('../../scripts/record-stars-stripes-sparks-artwork.mjs', import.meta.url).href);
+  const { rows } = fixture();
+  const accepted = reviewedStarsTitle(rows, 'verified-source-digest', undefined, undefined);
+  assert.equal(accepted.value, 'Stars, Stripes & Sparks');
+  assert.match(accepted.evidence, /Column B \(Product Title\)/);
+  assert.match(accepted.evidence, /physical row 15/);
+
+  assert.throws(() => reviewedStarsTitle(rows, 'verified-source-digest',
+    { value: 'Unreviewed title', evidence: 'old' }, undefined), { code: 'STARS_EXISTING_TITLE_EVIDENCE_MISMATCH' });
+  assert.throws(() => reviewedStarsTitle(rows, 'verified-source-digest', undefined,
+    { product: { title: 'Incorrect Shopify title' } }), { code: 'STARS_REVIEWED_TITLE_MISMATCH' });
+
+  const changed = fixture();
+  changed.rows[0]!.title = 'Tampered title';
+  assert.throws(() => reviewedStarsTitle(changed.rows, 'verified-source-digest', undefined, undefined),
+    { code: 'STARS_MASTER_INPUT_SCOPE_CHANGED' });
+  const missingDescription = fixture();
+  missingDescription.rows[0]!.description = '';
+  assert.throws(() => reviewedStarsTitle(missingDescription.rows, 'verified-source-digest', undefined, undefined),
+    { code: 'STARS_MASTER_INPUT_SCOPE_CHANGED' });
+});
