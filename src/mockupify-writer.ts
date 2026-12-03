@@ -748,7 +748,7 @@ export class SupervisedMockupifyWriter {
 
   private async reconcileExport(journal: MockupifyJournal, claim: MockupifyClaim) {
     const assignment = journal.skuHandoff?.assignment;
-    if (assignment && this.options.store.shopifySkuJournal.hasProductDispatch(assignment.shopId, assignment.productId)) {
+    if (journal.automaticSkuClaim || assignment && this.options.store.shopifySkuJournal.hasProductDispatch(assignment.shopId, assignment.productId)) {
       // A downstream claim owns SKU and publication readback, including any uncertain result.
       return journal;
     }

@@ -129,4 +129,21 @@ The result supplies the exact binding assignment for owner review. Use the norma
 
 The worker sends one SKU-only update with partial updates disabled. It requires the full set to fit in Shopify's 250-variant request limit and verifies every variant against a separate Shopify read. A durable claim is preserved on a timeout, interrupted request or ambiguous result. Follow the existing SKU reconciliation and exception-review procedure before taking any further action. The post-Hextom verifier is a separate read-only check of every `ProductSKU-Color-Size` and removal of the exact `adjust` tag.
 
-Roll out in order through offline fixtures, sandbox validation, one separately approved supervised export, and a reviewed monitored mode. Unattended production dispatch is disabled.
+Roll out in order through offline fixtures, sandbox validation, one separately approved supervised export, and a reviewed monitored mode. Unattended production dispatch is disabled by default.
+
+### Enable automatic SKU processing after the supervised pilot
+
+Automatic mode is off when `TEES4_AUTOMATIC_SKU_POLICY_FILE` is unset. It applies only to newly authorized, independently verified exports in the selected shop. It does not create or approve exports, run a polling service, publish products, change tags, or start Hextom. The existing worker reconciliation invocation advances the handoff without a per-product SKU approval when the configuration below is active.
+
+1. Complete one separately approved, supervised live SKU update on the target shop and writer installation. Retain the SKU plan ID and its journal, including the live approval, provider acknowledgment, and `AWAITING_HEXTOM` readback with a verified Hextom pause. Keep the verified SQLite and backup configuration.
+2. The owner records a time-limited authorization in a JSON file with `enabled: true`, `shopId`, `installationId`, `owner`, `approvalReference`, `pilotPlanId`, `approvedAt`, and `expiresAt`. All timestamps are Unix milliseconds. Exports dispatched before approval are excluded. Restrict the file and its directory to owner-approved administrative writers and give the service read access. Keep approval references and files outside the repository.
+3. Obtain the actual shop-wide Hextom hold before the export. Review it against queued and running work and record the corresponding export review evidence. Maintain a separate JSON file with `shopId`, `paused: true`, `verifiedBy`, `source`, `heldSince`, `verifiedAt`, `holdUntil`, `noPendingWork: true`, and `noInFlightWork: true`. The hold must have been continuous since before the export. Refresh the dated provider observation as needed. The latest observation and its expiry must be within a 15-minute interval. These files record external verification. They cannot pause jobs or establish safety on their own.
+4. After owner authorization, configure the reconciler process with both file paths and the existing authorized Shopify writer credentials. Run the normal supervised export workflow. The reconciler uses header row 1 for the authoritative H/K lookup, applies the 4:20 PM–9:10 PM Central block, and checks approval and Hextom again immediately before sending.
+
+```powershell
+$env:TEES4_AUTOMATIC_SKU_POLICY_FILE = $ownerApprovedPolicyPath
+$env:TEES4_AUTOMATIC_SKU_HEXTOM_FILE = $verifiedHextomHoldPath
+node.exe .\dist\src\observed-worker.js mockupify-writer-reconcile $correlationId
+```
+
+Disable immediately by atomically renaming or removing the policy file at its configured path. The worker rereads the file at the last write gate. Unset the environment variable for future launches. A request already sent remains subject to independent readback and journal reconciliation. If the worker committed a claim and stopped, inspect the export journal with `mockupify-writer-inspect`. The automatic mode never resends a claimed mutation. Only a verified `automatic_sku_readback` with `AWAITING_HEXTOM` records readiness for human handoff.

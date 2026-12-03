@@ -124,7 +124,7 @@ export function postExportSkuHandoff(journal: MockupifyJournal, product: Product
     .sort((a, b) => a.variantId.localeCompare(b.variantId)) };
 }
 
-function handoffSnapshotDigest({ updatedAt: _timestamp, ...product }: ProductRead) {
+export function handoffSnapshotDigest({ updatedAt: _timestamp, ...product }: ProductRead) {
   return mockupifyDigest({ ...product, variants: [...product.variants].sort((a, b) => (a.id ?? '').localeCompare(b.id ?? '')) });
 }
 

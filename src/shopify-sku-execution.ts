@@ -87,6 +87,9 @@ export async function dryRunSkuReplacement(
 
 function assertEvidenceCurrent(store: PlanStore, plan: SkuReplacementPlan) {
   const record = store.inspectMockupifyJournal(plan.provenance.correlationId);
+  if (record.journal.automaticSkuClaim) {
+    throw new WorkerError('SKU_EXECUTION_ALREADY_CLAIMED', 'The automatic SKU operation already has a durable claim. Inspect the export journal.');
+  }
   if (skuEvidenceDigest(store.getProductBinding(plan.bindingId), record) !== plan.evidenceDigest) {
     throw new WorkerError('SKU_EXECUTION_PLAN_CHANGED', 'The binding or Mockupify evidence changed after review.');
   }

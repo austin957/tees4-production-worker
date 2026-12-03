@@ -198,6 +198,8 @@ export interface MockupifyJournal {
   shopifyProductGid: string | null;
   publicationObserved?: boolean;
   skuHandoff?: PostExportSkuHandoff;
+  automaticSkuClaim?: { at: number; policyDigest: string; requestDigest: string; holdDigest: string;
+    owner: string; approvalReference: string; pilotPlanId: string; installationId: string };
   claims: Partial<Record<MockupifyOperation, MockupifyClaim>>;
 }
 

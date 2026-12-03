@@ -275,6 +275,19 @@ export class Store {
     });
   }
 
+  claimAutomaticSku(journal: MockupifyJournal, claim: NonNullable<MockupifyJournal['automaticSkuClaim']>) {
+    return this.transaction(() => {
+      const current = this.getMockupifyJournal(journal.plan.correlation.correlationId);
+      const handoff = current.skuHandoff;
+      if (!handoff || current.revision !== journal.revision || current.automaticSkuClaim ||
+          this.shopifySkuJournal.hasProductDispatch(handoff.assignment.shopId, handoff.assignment.productId)) {
+        throw new WorkerError('SKU_EXECUTION_ALREADY_CLAIMED', 'The export or its SKU claim changed. Inspect the existing journal.');
+      }
+      this.assertPostExportSkuAssignment(current.plan.correlation.correlationId, handoff);
+      return this.saveMockupifyJournal({ ...current, automaticSkuClaim: claim }, { event: 'automatic_sku_claimed', ...claim });
+    });
+  }
+
   holdMockupifyPublication(id: string, event: unknown): MockupifyJournal {
     return this.transaction(() => {
       const journal = this.getMockupifyJournal(id);

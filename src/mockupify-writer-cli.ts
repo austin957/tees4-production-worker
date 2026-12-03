@@ -1,4 +1,6 @@
 import { object, integer, onlyKeys, readJson, requiredText } from './config.js';
+import { readMasterInputSkuRows } from './google-sheets.js';
+import { mockupifyReadOnly } from './mockupify-readonly.js';
 import { assertMockupifyPng, mockupifyCorrelation, readApprovedMockupifyConfig, readMockupifyPng } from './mockupify-preparation.js';
 import {
   assertMockupifyPilotPlan, assertMockupifyPilotReview, mockupifyPilot, parseMockupifyExportReview, parseMockupifyReview,
@@ -12,6 +14,8 @@ import { WorkerError } from './model.js';
 import { assertExportWindow } from './production-schedule.js';
 import { masterInput } from './sheets.js';
 import { ShopifyReadonlyClient, shopifyExportReadConfig } from './shopify-readonly.js';
+import { processAutomaticSku } from './shopify-sku-automatic.js';
+import { shopifySkuWriter } from './shopify-sku-write-adapter.js';
 import { Store } from './store.js';
 
 export const mockupifyWriterCommands = {
@@ -291,10 +295,22 @@ export async function runMockupifyWriterCommand(
         await store.backupTo(id);
         return { backupPath: id, productionDurabilityVerified: false };
       case 'mockupify-writer-reconcile': {
+        const config = shopifyExportReadConfig(env);
+        const shopify = new ShopifyReadonlyClient(config);
         const writer = new SupervisedMockupifyWriter({
-          store, env, shopify: new ShopifyReadonlyClient(shopifyExportReadConfig(env)),
+          store, env, shopify,
         });
-        return await writer.reconcile(id, argument ? recoveryEvidence(argument) : undefined);
+        const journal = await writer.reconcile(id, argument ? recoveryEvidence(argument) : undefined);
+        const policy = env.TEES4_AUTOMATIC_SKU_POLICY_FILE;
+        if (!policy || argument) return journal;
+        const automaticSku = await processAutomaticSku(store, journal, {
+          shopId: config.shopId, shopify, readMasterInput: () => readMasterInputSkuRows(1),
+          readPublicationProduct: productId => shopify.productForExport(productId),
+          readExport: exportId => mockupifyReadOnly(env).getExport(exportId),
+          readPolicy: () => readJson(policy, 'Automatic SKU policy'),
+          readShopHold: () => readJson(requiredText(env.TEES4_AUTOMATIC_SKU_HEXTOM_FILE, 'Automatic Hextom hold file'), 'Automatic Hextom hold'),
+        }, () => shopifySkuWriter(env));
+        return { journal: store.getMockupifyJournal(id), automaticSku };
       }
     }
   } finally {
