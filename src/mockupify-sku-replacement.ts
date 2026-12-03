@@ -5,6 +5,7 @@ import type { parseExportDetail } from './mockupify-readonly.js';
 import { assertElectricianExportIdentity, mockupifyDigest, mockupifyInitialSku, mockupifyRequestDigest, electricianExportRequestDigest, electricianExportRiskAcceptance } from './mockupify-writer-model.js';
 import type { MockupifyClaim, MockupifyJournal } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
+import { sameBindingProductSnapshot } from './product-bindings.js';
 import type { BindingAssignment, ProductBinding } from './product-bindings.js';
 import { protectedUntil } from './production-schedule.js';
 import { masterInput } from './sheets.js';
@@ -206,7 +207,7 @@ export async function validateMockupifySkuReplacement(
     throw new WorkerError('SKU_REPLACEMENT_STAGE_CHANGED', 'An Active product with the exact lowercase adjust tag is required.');
   }
   const variants = mapVariants(product, expectedVariants, provenance.designId, source.targetSku);
-  if (!isDeepStrictEqual(product, binding.shopifySnapshot)) {
+  if (!sameBindingProductSnapshot(binding.shopifySnapshot, product)) {
     throw new WorkerError('SKU_REPLACEMENT_BINDING_DRIFT', 'The live Shopify product differs from the approved binding snapshot.');
   }
   if (!shopifyLast && !isDeepStrictEqual(source, await checkSource())) {

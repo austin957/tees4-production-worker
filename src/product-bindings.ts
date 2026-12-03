@@ -8,6 +8,17 @@ import { findMasterInputSkuRow } from './shopify-reconciliation.js';
 import type { SheetEvidence } from './shopify-reconciliation.js';
 import type { Store } from './store.js';
 
+/**
+ * Shopify can advance updatedAt without changing SKU-relevant product contents.
+ * Ignore only this top-level timestamp; preserve strict comparison of all other
+ * fields, including variant IDs/SKUs/options, tags, and publication metadata.
+ */
+export function sameBindingProductSnapshot(approved: ProductRead, live: ProductRead): boolean {
+  const { updatedAt: _approvedTimestamp, ...approvedContents } = approved;
+  const { updatedAt: _liveTimestamp, ...liveContents } = live;
+  return isDeepStrictEqual(approvedContents, liveContents);
+}
+
 export interface BindingAssignment {
   spreadsheetId: string;
   rowNumber: number;
@@ -116,7 +127,7 @@ async function verifyBinding(binding: ProductBinding, evidence: LiveEvidence): P
   if (sourceIssue) return sourceIssue;
   try {
     const product = await readBindingProduct(binding, evidence);
-    if (!isDeepStrictEqual(product, binding.shopifySnapshot)) return { event: 'stale', code: 'SHOPIFY_SNAPSHOT_CHANGED' };
+    if (!sameBindingProductSnapshot(binding.shopifySnapshot, product)) return { event: 'stale', code: 'SHOPIFY_SNAPSHOT_CHANGED' };
   } catch (error) {
     if (!(error instanceof WorkerError)) throw error;
     const changed = ['SHOPIFY_PRODUCT_CHANGED', 'SHOPIFY_PRODUCT_NOT_FOUND', 'SHOPIFY_PRODUCT_MISMATCH', 'SHOPIFY_VARIANT_IDS_INVALID'];
