@@ -450,6 +450,15 @@ test('electrician export readiness binds the exact uploaded design and compares 
     assert.equal(result.catalog.currentMatchesApproved, true);
     assert.equal(result.catalog.approvedVariantCount, 36);
     assert.equal(result.mockupify.currentBatchAndDesignMatch, true);
+    assert.equal(result.mockupify.documentedTitleProjection,
+      [plan.review.design.title, 'Tee', plan.review.design.extra_title].filter(Boolean).join(' '));
+    assert.equal(result.mockupify.templateFields, null);
+    const tagged = assessElectricianExport(uploaded, now, 30, { ...remote,
+      templateFields: { fields: ['id', 'tags'], description: null, tags: ['adjust'] } });
+    assert.ok(tagged.blockers.includes('HEXTOM_TRIGGER_TAG_FOUND'));
+    assert.ok(tagged.blockers.includes('VERIFY_HEXTOM_RULES_AND_QUEUED_RUNS'));
+    assert.equal(tagged.hextom.ownerObserved.skuTaskTag, 'adjust');
+    assert.equal(tagged.approvalDigest, null);
     assert.deepEqual(result.proposedRequest.json, { batch: 6139, colors: plan.catalogColors.map(color => color.id) });
     assert.equal(result.requestDigest, mockupifyRequestDigest(result.proposedRequest));
     assert.equal(result.approvalDigest, null);

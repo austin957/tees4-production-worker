@@ -62,6 +62,7 @@ export function assessElectricianExport(journal: MockupifyJournal, now: number, 
   batches: Awaited<ReturnType<Reader['listBatches']>>;
   designs: Awaited<ReturnType<Reader['listDesignEvidence']>>;
   exports: Awaited<ReturnType<Reader['listExports']>>;
+  templateFields?: Awaited<ReturnType<Reader['listProductsForExportReview']>>['templateFields'];
 }, publicationReadAccessVerified = false, preflight?: {
   duplicates: Awaited<ReturnType<typeof inspectMockupifyShopifyDuplicates>> | null;
   sourceVerified: boolean;
@@ -105,8 +106,12 @@ export function assessElectricianExport(journal: MockupifyJournal, now: number, 
   let batchAndDesignMatch = false;
   let existingExports: number[] | null = null;
   let observedColors: typeof colors[number][] | null = null;
+  let documentedTitleProjection: string | null = null;
+  const templateFields = observations?.templateFields ?? null;
   if (plan.review.design.search_tags.split(',').some(tag => tag.trim() === 'adjust') ||
-      plan.review.product.tags.includes('adjust')) blockers.push('HEXTOM_TRIGGER_TAG_FOUND');
+      plan.review.product.tags.includes('adjust') || templateFields?.tags?.some(tag => tag.trim() === 'adjust')) {
+    blockers.push('HEXTOM_TRIGGER_TAG_FOUND');
+  }
   if (observations) {
     if ([observations.catalog, observations.batches, observations.designs, observations.exports]
       .some(records => new Set(records.map(record => record.id)).size !== records.length)) {
@@ -115,6 +120,10 @@ export function assessElectricianExport(journal: MockupifyJournal, now: number, 
     const garment = readApprovedMockupifyConfig().config.mappings.find(mapping => mapping.templateId === electricianPilot.templateId);
     const templates = observations.catalog.filter(template => template.id === electricianPilot.templateId);
     const template = templates[0];
+    if (templates.length === 1 && template) {
+      const design = plan.review.design;
+      documentedTitleProjection = [design.title, template.title, design.extra_title].filter(Boolean).join(' ');
+    }
     observedColors = template ? template.colors.flatMap(color => {
       const approved = colors.find(entry => entry.id === color.id);
       return approved ? [{ ...color, approvedPrice: approved.approvedPrice }] : [];
@@ -161,7 +170,11 @@ export function assessElectricianExport(journal: MockupifyJournal, now: number, 
     catalog: { recordedColors: colors, currentSelectedColors: observedColors, currentMatchesApproved: observations ? catalogMatches : null,
       approvedVariantCount: variantCount, finalRetailPricesVerified: false },
     mockupify: { currentBatchAndDesignMatch: observations ? batchAndDesignMatch : null, existingExports,
-      uploadedFields: plan.review.design },
+      uploadedFields: plan.review.design, documentedTitleProjection, templateFields },
+    hextom: { ownerObserved: { skuTaskTag: 'adjust', skuTaskAppends: ['Color', 'Size'], cleanupRemovesTag: 'adjust',
+      scheduledRunsObserved: true },
+      needsCurrentVerification: ['configured schedule and timezone', 'queued and running work',
+        'publication rule and pilot eligibility before owner review'] },
     publicationReadAccessVerified, currentSourceAndDuplicatePreflight: preflight ?? null,
     selection: { templateSelection: 'globally unique catalog color IDs', sizeSelection: 'current per-color template size matrix',
       documentedRequestFields: ['batch', 'colors'] },
@@ -223,10 +236,10 @@ export async function runElectricianExportReadiness(options: {
   const [remote, inventory, shop] = await Promise.allSettled([
     stage('EXPORT_MOCKUPIFY_READINESS', async () => {
       const mockupify = mockupifyReadOnly(env);
-      const [catalog, batches, designs] = await Promise.all([
-        mockupify.listProducts(), mockupify.listBatches(), mockupify.listDesignEvidence(batchId),
+      const [products, batches, designs] = await Promise.all([
+        mockupify.listProductsForExportReview(electricianPilot.templateId), mockupify.listBatches(), mockupify.listDesignEvidence(batchId),
       ]);
-      return { catalog, batches, designs };
+      return { ...products, batches, designs };
     }),
     stage('EXPORT_MOCKUPIFY_INVENTORY', () => mockupifyReadOnly(env).listExports()),
     stage('EXPORT_SHOPIFY_PUBLICATION_ACCESS', readShop),

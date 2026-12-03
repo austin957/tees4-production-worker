@@ -18,6 +18,24 @@ function page(results: unknown[], next: string | null = null, count = results.le
   return Response.json({ results, next, count });
 }
 
+test('export catalog review exposes only the selected template metadata from the existing GET', async () => {
+  const selected = { ...product, description: '', tags: ' fixture, adjust ', publication: { opaque: 'not exported' } };
+  const other = { ...product, id: 10, description: 'unrelated template', tags: ['unrelated'] };
+  const client = mockupifyReadOnly(env, async (input, options) => {
+    assert.equal(new URL(String(input)).pathname, '/api/products/');
+    assert.equal(options?.method, 'GET');
+    return page([other, selected]);
+  });
+  const result = await client.listProductsForExportReview(product.id);
+  assert.equal(result.catalog.length, 2);
+  assert.deepEqual(result.templateFields, { fields: Object.keys(selected).sort(), description: '', tags: ['fixture', 'adjust'] });
+  const absent = await mockupifyReadOnly(env, async () => page([product])).listProductsForExportReview(product.id);
+  assert.equal(absent.templateFields?.description, null);
+  assert.equal(absent.templateFields?.tags, null);
+  const ambiguous = await mockupifyReadOnly(env, async () => page([product, selected])).listProductsForExportReview(product.id);
+  assert.equal(ambiguous.templateFields, null);
+});
+
 test('Mockupify requires a credential and handles 401 and 403 without leaking response bodies', async () => {
   assert.throws(() => mockupifyReadOnly({}), { code: 'MOCKUPIFY_MISSING_CREDENTIAL' });
   for (const status of [401, 403]) {

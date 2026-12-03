@@ -288,6 +288,24 @@ export function mockupifyReadOnly(
     listDesigns: (batchId?: number) => list('/api/designs/', parseDesign, batchId),
     listDesignEvidence: (batchId: number) => list('/api/designs/', parseDesignEvidence, batchId),
     listProducts: () => list('/api/products/', parseProduct),
+    async listProductsForExportReview(templateId: number) {
+      requestedId(templateId);
+      const matches: { fields: string[]; description: string | null; tags: string[] | null }[] = [];
+      const catalog = await list('/api/products/', value => {
+        const product = parseProduct(value);
+        if (product.id === templateId) {
+          const raw = record(value, 'product');
+          matches.push({
+            fields: Object.keys(raw).sort(),
+            description: typeof raw.description === 'string' ? raw.description : null,
+            tags: typeof raw.tags === 'string' ? raw.tags.split(',').map(tag => tag.trim()).filter(Boolean) :
+              Array.isArray(raw.tags) && raw.tags.every(tag => typeof tag === 'string') ? raw.tags as string[] : null,
+          });
+        }
+        return product;
+      });
+      return { catalog, templateFields: matches.length === 1 ? matches[0]! : null };
+    },
     listExports: () => list('/api/exports/', value => parseExportSummary(record(value, 'export'))),
     async getExport(id: number) {
       const detail = parseExportDetail(await read(`/api/exports/${requestedId(id)}/`));
