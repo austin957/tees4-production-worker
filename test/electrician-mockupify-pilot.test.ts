@@ -18,6 +18,8 @@ import { assertFreshElectricianPhaseC, runElectricianUpload } from '../src/elect
 import { electricianApprovedColors, electricianMockupifyPilotPreview, electricianPilot, inspectElectricianLiveEvidence, inspectElectricianPhaseCPlan, reviewElectricianUploadMetadata } from '../src/electrician-mockupify-pilot.js';
 import { mockupifyCorrelation, readApprovedMockupifyConfig } from '../src/mockupify-preparation.js';
 import { electricianExportRequestDigest, electricianExportRiskAcceptance, electricianUploadBatchId, mockupifyDigest, mockupifyRequestDigest, sha256, unclaimedMockupifyJournal } from '../src/mockupify-writer-model.js';
+import { previewExportSkuReplacement } from '../src/mockupify-sku-replacement.js';
+import { approveSkuReplacement, dryRunSkuReplacement, executeSkuReplacement, verifySkuReplacementHextom } from '../src/shopify-sku-execution.js';
 import { emptyCoverage, observeCatalog } from '../src/production-catalog.js';
 import { previewMockupifyOperation } from '../src/mockupify-writer.js';
 import { masterInput } from '../src/sheets.js';
@@ -729,6 +731,87 @@ test('the risk-accepted electrician pilot claims the exact export once and holds
   assert.equal(result.shopifyProductGid, null);
   assert.partialDeepStrictEqual(store.inspectMockupifyJournal(id).history.at(-1), {
     pilotReviewRequired: true, pilotReadbackMatches: true, verified: [{ artwork: { exactExportDesign: true, renderedArtworkBytesVerified: false } }],
+  });
+  await t.test('previews, dispatches and independently verifies all 140 Electrician SKUs', async () => {
+    store.updateMockupifyJournal({ ...result, plan: { ...result.plan, mode: 'production' } }, { event: 'fixture' });
+    const { source } = plan;
+    const rows = [{ rowNumber: source.sourceRow, productSku: source.productSku, artworkSku: source.artworkSku }];
+    const product: ProductRead = {
+      id: productGid, title: 'American Experience Electrician Tee', handle: 'fixture', status: 'ACTIVE', vendor: 'Tees 4',
+      tags: ['adjust'], productType: 'Tee', publishedAt: null,
+      createdAt: new Date(api.now).toISOString(), updatedAt: new Date(api.now).toISOString(),
+      options: [{ id: 'fixture-color', name: 'Color', position: 1, values: plan.catalogColors.map(color => color.name) },
+        { id: 'fixture-size', name: 'Size', position: 2, values: [...new Set(plan.catalogColors.flatMap(color => color.sizes))] }],
+      variants: api.shopifyVariants.map(({ options }, index) => ({
+        id: `gid://shopify/ProductVariant/${index + 1}`, sku: `70279-${options.Color}-${options.Size}`,
+        selectedOptions: Object.entries(options).map(([name, value]) => ({ name, value })),
+      })),
+    };
+    let published = false;
+    const evidence = {
+      shopId: plan.review.shop.id,
+      shopify: { product: async () => structuredClone(product) },
+      readMasterInput: async () => structuredClone(rows),
+      readPublicationProduct: async () => ({ ...structuredClone(product), descriptionHtml: '<p>Fixture</p>', hasSalesChannelPublication: published,
+        variants: product.variants.map((variant, index) => ({ ...structuredClone(variant), price: api.shopifyVariants[index]!.price })) }),
+    };
+    const readExport = async () => parseExportDetail(api.exports[0]);
+    const target = { productSku: electricianPilot.productSku, productId: productGid, exportId: result.exportId! };
+    const previewSkus = () => previewExportSkuReplacement(store, target, evidence, readExport, () => api.now);
+    const preview = await previewSkus();
+    assert.equal(preview.executionAuthorized, false);
+    assert.equal(preview.variantCount, 140);
+    assert.ok(preview.request.variables.variants.every(variant => variant.inventoryItem.sku === '7392638536-202'));
+    assert.equal(store.listProductBindings().length, 0);
+    published = true;
+    await assert.rejects(previewSkus(), { code: 'SKU_REPLACEMENT_PUBLICATION_REQUIRED' });
+    published = false;
+    const original = product.variants[0]!.sku;
+    product.variants[0]!.sku = '7392638536-202-Black-XS';
+    await assert.rejects(previewSkus(), { code: 'SKU_REPLACEMENT_STAGE_CHANGED' });
+    product.variants[0]!.sku = original;
+    await assert.rejects(previewExportSkuReplacement(store, { ...target, productId: 'gid://shopify/Product/100' },
+      evidence, readExport), { code: 'MOCKUPIFY_PROVENANCE_REQUIRED' });
+    const binding = store.createProductBinding(preview.bindingAssignment, 'Fixture operator', product, api.now);
+    store.recordProductBindingReview(binding.id, { event: 'approved', by: 'Fixture owner', at: api.now, source: 'Fixture reviewed export' });
+    const { plan: skuPlan } = await dryRunSkuReplacement(store, binding.id, evidence, () => api.now, readExport);
+    const approval = await approveSkuReplacement(store, binding.id, skuPlan.id, 'Fixture owner', 'Fixture separate SKU approval',
+      evidence, () => api.now, true, readExport);
+    const writeOptions = { execute: true, bindingId: binding.id, planId: skuPlan.id, approvalSequence: approval.approvalSequence };
+    let sent = 0;
+    const run = (writeScope: boolean) => executeSkuReplacement(store, writeOptions, {
+      ...evidence, readExport, readPause: () => ({ shopId: evidence.shopId, productId: productGid, paused: true,
+        verifiedBy: 'Fixture operator', source: 'Fixture Hextom review', verifiedAt: api.now - 1000, holdUntil: api.now + 120_000 }),
+    }, {
+      verifyShop: async () => ({ id: evidence.shopId, scopes: writeScope ? ['write_products'] : [], installationId: 'gid://shopify/AppInstallation/1' }),
+      async updateSkus(request) {
+        sent++;
+        assert.deepEqual(request, preview.request);
+        const variants = request.variables.variants.map(({ id, inventoryItem }) => {
+          product.variants.find(variant => variant.id === id)!.sku = inventoryItem.sku;
+          return { id, sku: inventoryItem.sku };
+        });
+        return { requestId: 'fixture-sku', httpStatus: 200, productId: productGid, variants, userErrors: [] };
+      },
+    }, () => api.now);
+    await assert.rejects(run(false), { code: 'SKU_EXECUTION_WRITE_SCOPE_REQUIRED' });
+    assert.equal((await run(true)).status, 'AWAITING_HEXTOM');
+    await assert.rejects(run(true), { code: 'SKU_EXECUTION_ALREADY_CLAIMED' });
+    assert.equal(sent, 1);
+    const check = () => verifySkuReplacementHextom(store, skuPlan.id, evidence, readExport);
+    assert.equal((await check()).status, 'PENDING_HEXTOM');
+    const transform = (index: number) => {
+      const variant = product.variants[index]!;
+      variant.sku = `${electricianPilot.productSku}-${variant.selectedOptions.map(option => option.value).join('-')}`;
+    };
+    transform(0);
+    assert.equal((await check()).skuProcessingComplete, false);
+    product.variants.forEach((_, index) => transform(index));
+    assert.equal((await check()).skuProcessingComplete, false);
+    product.tags = [];
+    assert.equal((await check()).status, 'VERIFIED_COMPLETE');
+    published = true;
+    await assert.rejects(check(), { code: 'SKU_REPLACEMENT_PUBLICATION_REQUIRED' });
   });
   api.shopifyVariants[0]!.price = '20.00';
   await writer.reconcile(id);

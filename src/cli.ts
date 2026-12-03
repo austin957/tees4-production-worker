@@ -72,6 +72,8 @@ const help = `Tees-4 Production Worker
   binding-list
   binding-inspect <binding-id>
   mockupify-sku-replacement-preview <binding-id> [--header-row <number>]
+  mockupify-sku-replacement-preview-export <product-sku> <export-id> <shopify-product-gid> [--header-row <number>]
+  mockupify-sku-replacement-verify-hextom <plan-id> [--header-row <number>]
   mockupify-sku-replacement-dry-run <binding-id> [--header-row <number>]
   mockupify-sku-replacement-run <binding-id> [--execute --plan-id <plan-id> --approval-sequence <number>] [--header-row <number>]
   mockupify-sku-replacement-approve <binding-id> <plan-id> --by <owner> --source <evidence-ref> [--for-live] [--header-row <number>]

@@ -1,11 +1,13 @@
 import { requiredText } from './config.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
-import { skuEvidenceDigest, validateMockupifySkuReplacement } from './mockupify-sku-replacement.js';
+import { readUnpublishedSkuProduct, skuEvidenceDigest, validateMockupifySkuReplacement, verifiedExport, verifySkuSource } from './mockupify-sku-replacement.js';
+import { mockupifyCorrelation } from './mockupify-preparation.js';
 import type { parseExportDetail } from './mockupify-readonly.js';
 import type { SkuReplacementEvidence } from './mockupify-sku-replacement.js';
 import { WorkerError } from './model.js';
 import { assertSkuWindow, protectedUntil } from './production-schedule.js';
 import { adjustTag, readStableShopifyProduct } from './shopify-readonly.js';
+import { verifyHextom } from './shopify-hextom.js';
 import type { ProductRead } from './shopify-readonly.js';
 import { verifyHextomPause } from './shopify-sku-hextom.js';
 import type { HextomPauseReader } from './shopify-sku-hextom.js';
@@ -30,6 +32,7 @@ export type SkuReplacementPlan = {
   evidenceDigest: string;
   sourceDigest: string;
   productShapeDigest: string;
+  hextomShapeDigest?: string;
   requestDigest: string;
   variants: readonly Variant[];
 };
@@ -42,6 +45,10 @@ function productShapeDigest({ updatedAt: _updatedAt, variants, ...product }: Pro
   return digest({ ...product, variants: variants.map(({ sku: _sku, ...variant }) => variant) });
 }
 
+function postHextomShapeDigest(product: ProductRead) {
+  return productShapeDigest({ ...product, tags: product.tags.filter(tag => tag !== adjustTag) });
+}
+
 type LiveEvidence = {
   readExport: (id: number) => Promise<ReturnType<typeof parseExportDetail>>;
   readPause: HextomPauseReader;
@@ -50,13 +57,14 @@ type LiveEvidence = {
 async function buildPlan(
   store: PlanStore, bindingId: string, evidence: SkuReplacementEvidence, shopifyLast = false, readExport?: LiveEvidence['readExport'],
 ) {
-  const { binding, provenance, variants, evidenceDigest, source } =
+  const { binding, provenance, variants, evidenceDigest, source, publicationProduct } =
     await validateMockupifySkuReplacement(store, bindingId, evidence, shopifyLast, readExport);
   const { shopId, productId, rowNumber, productSku, artworkSku } = binding;
   const request = skuBulkUpdateRequest(productId, variants);
   const body = {
     version: 1 as const, bindingId, shopId, productId, rowNumber, productSku, artworkSku, provenance, evidenceDigest,
-    sourceDigest: digest(source), productShapeDigest: productShapeDigest(binding.shopifySnapshot),
+    sourceDigest: digest(source), productShapeDigest: productShapeDigest(publicationProduct ?? binding.shopifySnapshot),
+    ...(publicationProduct ? { hextomShapeDigest: postHextomShapeDigest(publicationProduct) } : {}),
     requestDigest: digest(request), variants,
   };
   return { plan: { id: digest(body), ...body }, request };
@@ -84,8 +92,9 @@ function assertEvidenceCurrent(store: PlanStore, plan: SkuReplacementPlan) {
 
 export async function approveSkuReplacement(
   store: ExecutionStore, bindingId: string, planId: string, by: string, source: string, evidence: SkuReplacementEvidence, clock = Date.now, forLive = false,
+  readExport?: LiveEvidence['readExport'],
 ) {
-  const { plan } = await buildPlan(store, bindingId, evidence);
+  const { plan } = await buildPlan(store, bindingId, evidence, false, readExport);
   if (plan.id !== planId) throw new WorkerError('SKU_EXECUTION_PLAN_CHANGED', 'The reviewed plan ID does not match current evidence.');
   const approvedAt = clock();
   return store.shopifySkuJournal.approve(plan, {
@@ -124,8 +133,8 @@ export async function executeSkuReplacement(
     throw new WorkerError('MOCKUPIFY_PROVENANCE_REQUIRED', 'Live Mockupify export verification is required.');
   }
   const plan = store.shopifySkuJournal.getPlan(options.planId);
-  if (plan.bindingId !== options.bindingId || plan.variants.length !== 14) {
-    throw new WorkerError('SKU_EXECUTION_PLAN_CHANGED', 'Live execution requires the exact binding and all 14 approved variants.');
+  if (plan.bindingId !== options.bindingId || evidence.readPublicationProduct && !plan.hextomShapeDigest) {
+    throw new WorkerError('SKU_EXECUTION_PLAN_CHANGED', 'Live execution requires the exact binding and reviewed publication evidence.');
   }
   return dispatchSkuReplacement(store, options.planId, options.approvalSequence, evidence, writer, clock, undefined, evidence);
 }
@@ -200,7 +209,7 @@ async function dispatchSkuReplacement(
   }
 }
 
-type ReadbackEvidence = Pick<SkuReplacementEvidence, 'shopId' | 'shopify'>;
+type ReadbackEvidence = Pick<SkuReplacementEvidence, 'shopId' | 'shopify' | 'readPublicationProduct'>;
 
 export function reconcileSkuReplacement(store: ExecutionStore, planId: string, evidence: ReadbackEvidence, clock = Date.now) {
   return readbackSkuReplacement(store, planId, evidence, clock);
@@ -226,7 +235,8 @@ async function readbackSkuReplacement(
   try {
     if (evidence.shopId !== plan.shopId) throw new WorkerError('SHOPIFY_SHOP_MISMATCH', 'The reader is configured for a different shop.');
     const pausedBefore = pauseConfirmed();
-    const product = await readStableShopifyProduct(evidence.shopify, plan.productId);
+    const product = plan.hextomShapeDigest ? await readUnpublishedSkuProduct(evidence, plan.productId) :
+      await readStableShopifyProduct(evidence.shopify, plan.productId);
     if (!product || product.id !== plan.productId) {
       throw new WorkerError('SHOPIFY_PRODUCT_CHANGED', 'Readback requires a stable snapshot of the exact Shopify product.');
     }
@@ -256,7 +266,7 @@ async function readbackSkuReplacement(
       status = 'HELD_PRODUCT_CHANGED';
     } else if (variants.every(variant => variant.status === 'AT_TARGET')) {
       status = !skuUpdateAcknowledged(plan, response) ? 'VERIFIED_TARGETS_DISPATCH_UNCONFIRMED'
-        : live && !hextomPauseVerified ? 'HELD_HEXTOM_PAUSE_UNVERIFIED' : 'VERIFIED_COMPLETE';
+        : live && !hextomPauseVerified ? 'HELD_HEXTOM_PAUSE_UNVERIFIED' : plan.hextomShapeDigest ? 'AWAITING_HEXTOM' : 'VERIFIED_COMPLETE';
     } else if (variants.some(variant => variant.status === 'AT_TARGET')) {
       status = 'HELD_PARTIAL_UPDATE';
     } else {
@@ -271,4 +281,36 @@ async function readbackSkuReplacement(
       code: errorCode(error, 'SKU_EXECUTION_READBACK_FAILED') });
     throw error;
   }
+}
+
+export async function verifySkuReplacementHextom(store: ExecutionStore, planId: string, evidence: SkuReplacementEvidence,
+  readExport: LiveEvidence['readExport']) {
+  const { plan, events } = store.shopifySkuJournal.inspect(planId);
+  const dispatch = store.shopifySkuJournal.dispatchFor(planId);
+  if (evidence.shopId !== plan.shopId || !plan.hextomShapeDigest || !events.some(event => event.event === 'readback' &&
+      event.dispatchId === dispatch.id && event.status === 'AWAITING_HEXTOM' && event.hextomPauseVerified === true)) {
+    throw new WorkerError('SKU_HEXTOM_VERIFICATION_REQUIRED', 'The exact live base-SKU update and unpublished readback must be verified first.');
+  }
+  const binding = store.getProductBinding(plan.bindingId);
+  const record = store.inspectMockupifyJournal(plan.provenance.correlationId);
+  const evidenceDigest = skuEvidenceDigest(binding, record);
+  const { provenance, matchesExport } = verifiedExport(binding, record, mockupifyCorrelation(binding.spreadsheetId, binding.productSku));
+  if (binding.status !== 'approved' || binding.productId !== plan.productId || digest(provenance) !== digest(plan.provenance) ||
+      !matchesExport(await readExport(provenance.exportId))) {
+    throw new WorkerError('MOCKUPIFY_PROVENANCE_REQUIRED', 'The approved binding and live export must still match the exact SKU plan.');
+  }
+  const source = await verifySkuSource(evidence, binding);
+  const product = await readUnpublishedSkuProduct(evidence, plan.productId);
+  if (digest(source.finding) !== plan.sourceDigest || source.targetSku !== plan.productSku ||
+      digest(source) !== digest(await verifySkuSource(evidence, binding))) {
+    throw new WorkerError('SKU_REPLACEMENT_SOURCE_CHANGED', 'Master Input changed after the approved base-SKU plan.');
+  }
+  if (skuEvidenceDigest(store.getProductBinding(plan.bindingId), store.inspectMockupifyJournal(plan.provenance.correlationId)) !== evidenceDigest) {
+    throw new WorkerError('SKU_REPLACEMENT_BINDING_DRIFT', 'The approved binding or export journal changed during Hextom verification.');
+  }
+  const result = verifyHextom(product, source.targetSku);
+  const shapeMatches = postHextomShapeDigest(product) === plan.hextomShapeDigest;
+  const complete = shapeMatches && !result.hasAdjustTag && result.status === 'VERIFIED_COMPLETE' && result.variantCount === plan.variants.length;
+  return { ...result, planId, shapeMatches, executionAuthorized: false, skuProcessingComplete: complete,
+    status: complete ? 'VERIFIED_COMPLETE' : result.status === 'PENDING_HEXTOM' && shapeMatches ? 'PENDING_HEXTOM' : 'HELD_FOR_REVIEW' };
 }

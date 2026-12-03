@@ -2,15 +2,16 @@ import { isDeepStrictEqual } from 'node:util';
 import type { MasterInputSkuRow } from './google-sheets.js';
 import { mockupifyCorrelation } from './mockupify-preparation.js';
 import type { parseExportDetail } from './mockupify-readonly.js';
-import { mockupifyDigest, mockupifyInitialSku } from './mockupify-writer-model.js';
+import { assertElectricianExportIdentity, mockupifyDigest, mockupifyInitialSku, mockupifyRequestDigest, electricianExportRequestDigest, electricianExportRiskAcceptance } from './mockupify-writer-model.js';
 import type { MockupifyClaim, MockupifyJournal } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
-import type { ProductBinding } from './product-bindings.js';
+import type { BindingAssignment, ProductBinding } from './product-bindings.js';
 import { protectedUntil } from './production-schedule.js';
 import { masterInput } from './sheets.js';
 import { adjustTag, readStableShopifyProduct, shopifyGid } from './shopify-readonly.js';
 import type { ProductRead, ShopifyReadonlyClient } from './shopify-readonly.js';
 import { findMasterInputSkuRow } from './shopify-reconciliation.js';
+import { skuBulkUpdateRequest } from './shopify-sku-write-adapter.js';
 import type { Store } from './store.js';
 
 type ExportDetail = ReturnType<typeof parseExportDetail>;
@@ -19,13 +20,15 @@ function settled(claim: MockupifyClaim | undefined) {
   return claim?.state === 'acknowledged' || claim?.state === 'recovered';
 }
 
-export function verifiedExport(binding: ProductBinding, { journal, history }: ReturnType<Store['inspectMockupifyJournal']>,
+export function verifiedExport(binding: BindingAssignment, { journal, history }: ReturnType<Store['inspectMockupifyJournal']>,
   { batchName, designReference, correlationId }: ReturnType<typeof mockupifyCorrelation>) {
   const { plan, claims, batchId, designId, exportId } = journal;
   const { correlation, source, review } = plan;
   const batch = claims.create_batch?.request;
   const upload = claims.upload_design?.request;
   const start = claims.start_export?.request;
+  const pilot = !!plan.electricianBatch && !!claims.start_export?.electricianExportPilot;
+  if (pilot) assertElectricianExportIdentity(journal);
   const sourceMatches = correlation.correlationId === correlationId && correlation.batchName === batchName &&
     correlation.designReference === designReference && correlation.spreadsheetId === binding.spreadsheetId &&
     correlation.sourceRow === binding.rowNumber && correlation.productSku === binding.productSku &&
@@ -35,24 +38,33 @@ export function verifiedExport(binding: ProductBinding, { journal, history }: Re
     batch?.operation === 'create_batch' && batch.json.name === batchName &&
     upload?.operation === 'upload_design' && upload.fields.batch === batchId && upload.fields.design_id === designReference &&
     start?.operation === 'start_export' && start.json.batch === batchId && claims.start_export?.designId === designId &&
-    isDeepStrictEqual(start.json.colors, correlation.mockupifyColorIds);
+    isDeepStrictEqual(start.json.colors, correlation.mockupifyColorIds) &&
+    [claims.create_batch, claims.upload_design, claims.start_export].every(claim => claim &&
+      claim.requestDigest === mockupifyRequestDigest(claim.request));
   const observation = history.findLast(event => event && typeof event === 'object' && 'event' in event &&
     event.event === 'mockupify_export_read' && 'detail' in event) as { detail: ExportDetail } | undefined;
   const matchesExport = (detail: ExportDetail | undefined) => {
     const product = detail?.products?.[0];
     return detail?.id === exportId && detail?.status === 'finished' && detail.errors?.length === 0 &&
+      Date.parse(detail.created) >= (claims.start_export?.claimedAt ?? Infinity) - 1000 &&
       detail.batch?.id === batchId && detail.batch?.name === batchName && detail.products?.length === 1 &&
       product?.status === 'created' && product.shopifyProductGid === binding.productId && product.design?.id === designId &&
       product.design.designReference === designReference && product.product?.id === correlation.mockupifyTemplateId &&
       Array.isArray(product.colorIds) && isDeepStrictEqual([...product.colorIds].sort(), [...correlation.mockupifyColorIds].sort());
   };
-  if (plan.mode !== 'production' || journal.registrationState === 'pending_review' || !journal.exportTerminal ||
-    journal.exportStatus !== 'validated_for_binding_review' || journal.publicationObserved ||
-    journal.shopifyProductGid !== binding.productId || !isDeepStrictEqual(journal.observedProductGids, [binding.productId]) ||
+  const approvedResult = pilot ? journal.exportStatus === 'held' && claims.start_export?.requestDigest === electricianExportRequestDigest &&
+    start && mockupifyRequestDigest(start) === electricianExportRequestDigest &&
+    claims.start_export.approval.riskAcceptance === electricianExportRiskAcceptance :
+    journal.registrationState !== 'pending_review' && journal.exportStatus === 'validated_for_binding_review' && journal.shopifyProductGid === binding.productId;
+  if (plan.mode !== 'production' || !journal.exportTerminal || !approvedResult || journal.publicationObserved ||
+    !isDeepStrictEqual(journal.observedProductGids, [binding.productId]) ||
     batchId === null || designId === null || exportId === null || !sourceMatches || !claimsMatch || !matchesExport(observation?.detail)) {
     throw new WorkerError('MOCKUPIFY_PROVENANCE_REQUIRED', 'The binding must match a verified, finished Mockupify export and its settled operation claims.');
   }
-  return { provenance: { correlationId, batchId, designId, exportId }, matchesExport };
+  const expectedVariants = pilot ? plan.catalogColors.flatMap(color => color.sizes.map(size => ({
+    options: { Color: color.name, Size: size }, price: color.price,
+  }))) : plan.review.product.variants;
+  return { provenance: { correlationId, batchId, designId, exportId }, matchesExport, expectedVariants, pilot };
 }
 
 function optionPair(options: Record<string, string>) {
@@ -100,11 +112,64 @@ export type SkuReplacementEvidence = {
   shopId: string;
   shopify: Pick<ShopifyReadonlyClient, 'product'>;
   readMasterInput: () => Promise<MasterInputSkuRow[]>;
+  readPublicationProduct?: ShopifyReadonlyClient['productForExport'];
 };
 type EvidenceStore = Pick<Store, 'getProductBinding' | 'inspectMockupifyJournal'>;
 
 export function skuEvidenceDigest(binding: ProductBinding, record: ReturnType<Store['inspectMockupifyJournal']>) {
   return mockupifyDigest(JSON.stringify({ binding, record }));
+}
+
+export async function readUnpublishedSkuProduct(evidence: Pick<SkuReplacementEvidence, 'readPublicationProduct'>, productId: string) {
+  if (!evidence.readPublicationProduct) {
+    throw new WorkerError('SKU_REPLACEMENT_PUBLICATION_REQUIRED', 'Shopify sales-channel publication read access is required.');
+  }
+  const product = await readStableShopifyProduct({ product: evidence.readPublicationProduct }, productId);
+  if (!product || product.id !== productId) throw new WorkerError('SHOPIFY_PRODUCT_CHANGED', 'A stable read of the exact Shopify product is required.');
+  if (product.publishedAt !== null || product.hasSalesChannelPublication !== false) {
+    throw new WorkerError('SKU_REPLACEMENT_PUBLICATION_REQUIRED', 'The Shopify product must have zero live or staged sales-channel publications.');
+  }
+  return product;
+}
+
+export async function verifySkuSource(evidence: Pick<SkuReplacementEvidence, 'readMasterInput'>, assignment: BindingAssignment) {
+  const rows = await evidence.readMasterInput();
+  const finding = findMasterInputSkuRow({ kind: 'live', rows }, assignment, assignment.rowNumber);
+  const physicalRows = rows.filter(row => row.rowNumber === assignment.rowNumber);
+  const targetSku = physicalRows[0]?.productSku;
+  if (finding.status !== 'MATCHED' || physicalRows.length !== 1 || !targetSku || targetSku !== assignment.productSku) {
+    throw new WorkerError('SKU_REPLACEMENT_SOURCE_CHANGED', 'The exact Product SKU and Artwork SKU must still match one live Master Input row.');
+  }
+  return { finding, targetSku };
+}
+
+export async function previewExportSkuReplacement(store: Pick<Store, 'inspectMockupifyJournal'>, target: {
+  productSku: string; productId: string; exportId: number;
+}, evidence: SkuReplacementEvidence, readExport: (id: number) => Promise<ExportDetail>, clock = Date.now) {
+  const correlation = mockupifyCorrelation(masterInput.spreadsheetId, target.productSku);
+  const record = store.inspectMockupifyJournal(correlation.correlationId);
+  const { sourceRow: rowNumber, artworkSku } = record.journal.plan.correlation;
+  const bindingAssignment = { spreadsheetId: masterInput.spreadsheetId, rowNumber, artworkSku, productSku: target.productSku,
+    shopId: evidence.shopId, productId: target.productId };
+  const { provenance, expectedVariants, matchesExport } = verifiedExport(bindingAssignment, record, correlation);
+  if (target.exportId !== provenance.exportId || !matchesExport(await readExport(provenance.exportId))) {
+    throw new WorkerError('MOCKUPIFY_PROVENANCE_REQUIRED', 'The requested live export must match its recorded Shopify product association.');
+  }
+  const source = await verifySkuSource(evidence, bindingAssignment);
+  const product = await readUnpublishedSkuProduct(evidence, target.productId);
+  if (product.status !== 'ACTIVE' || !product.tags.includes(adjustTag)) {
+    throw new WorkerError('SKU_REPLACEMENT_STAGE_CHANGED', 'An Active product with the exact lowercase adjust tag is required.');
+  }
+  const variants = mapVariants(product, expectedVariants, provenance.designId, source.targetSku);
+  if (!isDeepStrictEqual(source, await verifySkuSource(evidence, bindingAssignment)) ||
+      !isDeepStrictEqual(record, store.inspectMockupifyJournal(correlation.correlationId))) {
+    throw new WorkerError('SKU_REPLACEMENT_SOURCE_CHANGED', 'The source or export journal changed during preview.');
+  }
+  const until = protectedUntil(clock());
+  return { mode: 'read_only', executionAuthorized: false, bindingAssignment, provenance, variantCount: variants.length, variants,
+    request: skuBulkUpdateRequest(target.productId, variants),
+    status: until === undefined ? 'ELIGIBLE_FOR_BINDING_REVIEW' : 'DEFERRED_PROTECTED_WINDOW',
+    futureWritesProtectedUntil: until === undefined ? null : new Date(until).toISOString() };
 }
 
 export async function validateMockupifySkuReplacement(
@@ -124,29 +189,23 @@ export async function validateMockupifySkuReplacement(
   const record = store.inspectMockupifyJournal(correlationId);
   const { journal } = record;
   const evidenceDigest = skuEvidenceDigest(binding, record);
-  const { provenance, matchesExport } = verifiedExport(binding, record, correlation);
+  const { provenance, matchesExport, expectedVariants, pilot } = verifiedExport(binding, record, correlation);
   if (readExport && !matchesExport(await readExport(provenance.exportId))) {
     throw new WorkerError('MOCKUPIFY_PROVENANCE_REQUIRED', 'The live Mockupify export differs from the verified finished export.');
   }
-  const checkSource = async () => {
-    const rows = await evidence.readMasterInput();
-    const finding = findMasterInputSkuRow({ kind: 'live', rows }, binding, binding.rowNumber);
-    if (finding.status !== 'MATCHED') {
-      throw new WorkerError('SKU_REPLACEMENT_SOURCE_CHANGED', 'The exact Product SKU and Artwork SKU must still match one live Master Input row.');
-    }
-    return finding;
-  };
+  const checkSource = () => verifySkuSource(evidence, binding);
   const source = await checkSource();
   if (shopifyLast && !isDeepStrictEqual(source, await checkSource())) {
     throw new WorkerError('SKU_REPLACEMENT_SOURCE_CHANGED', 'Relevant Master Input rows changed during verification.');
   }
-  const product = await readStableShopifyProduct(evidence.shopify, binding.productId);
+  const publicationProduct = pilot || evidence.readPublicationProduct ? await readUnpublishedSkuProduct(evidence, binding.productId) : undefined;
+  const product = publicationProduct ? bindingProductSnapshot(publicationProduct) : await readStableShopifyProduct(evidence.shopify, binding.productId);
   if (!product) throw new WorkerError('SHOPIFY_PRODUCT_CHANGED', 'Shopify changed during the complete product reads.');
   if (product.id !== binding.productId) throw new WorkerError('SHOPIFY_PRODUCT_MISMATCH', 'Shopify returned a different product GID.');
   if (product.status !== 'ACTIVE' || !product.tags.includes(adjustTag)) {
     throw new WorkerError('SKU_REPLACEMENT_STAGE_CHANGED', 'An Active product with the exact lowercase adjust tag is required.');
   }
-  const variants = mapVariants(product, journal.plan.review.product.variants, provenance.designId, binding.productSku);
+  const variants = mapVariants(product, expectedVariants, provenance.designId, source.targetSku);
   if (!isDeepStrictEqual(product, binding.shopifySnapshot)) {
     throw new WorkerError('SKU_REPLACEMENT_BINDING_DRIFT', 'The live Shopify product differs from the approved binding snapshot.');
   }
@@ -156,7 +215,12 @@ export async function validateMockupifySkuReplacement(
   if (skuEvidenceDigest(store.getProductBinding(bindingId), store.inspectMockupifyJournal(correlationId)) !== evidenceDigest) {
     throw new WorkerError('SKU_REPLACEMENT_BINDING_DRIFT', 'The binding or export journal changed during the preview.');
   }
-  return { binding, provenance, variants, evidenceDigest, source };
+  return { binding, provenance, variants, evidenceDigest, source: source.finding, publicationProduct };
+}
+
+function bindingProductSnapshot(product: ProductRead): ProductRead {
+  const { descriptionHtml: _description, hasSalesChannelPublication: _publication, variants, ...base } = product;
+  return { ...base, variants: variants.map(({ price: _price, ...variant }) => variant) };
 }
 
 export async function previewMockupifySkuReplacement(

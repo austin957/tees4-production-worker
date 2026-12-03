@@ -516,7 +516,7 @@ test('the SKU CLI defaults to read-only verification and requires explicit live 
   assert.match(run('mockupify-sku-replacement-run', 'fixture-binding', '--execute').stderr, /CLI_USAGE/);
   assert.match(run('mockupify-sku-replacement-run', 'fixture-binding', '--plan-id', 'fixture-plan').stderr, /CLI_USAGE/);
   assert.match(run('mockupify-sku-replacement-run', 'fixture-binding', '--execute',
-    '--plan-id', '0'.repeat(64), '--approval-sequence', '1').stderr, /SKU_EXECUTION_PLAN_CHANGED/);
+    '--plan-id', '0'.repeat(64), '--approval-sequence', '1').stderr, /SKU_EXECUTION_APPROVAL_REQUIRED/);
   const inspect = run('mockupify-sku-replacement-inspect', 'fixture-plan');
   assert.match(inspect.stderr, /SKU_EXECUTION_APPROVAL_REQUIRED/);
 });
