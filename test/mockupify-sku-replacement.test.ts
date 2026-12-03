@@ -35,10 +35,17 @@ const assignment = {
 };
 const sourceRow = { rowNumber: 9, productSku: assignment.productSku, artworkSku: assignment.artworkSku };
 
-function databasePath(t: TestContext) {
-  const path = mkdtempSync(join(tmpdir(), 'tees4-sku-replacement-'));
-  t.after(() => rmSync(path, { recursive: true, force: true }));
-  return join(path, 'worker.sqlite');
+function databaseFixture(t: TestContext) {
+  const directory = mkdtempSync(join(tmpdir(), 'tees4-sku-replacement-'));
+  const path = join(directory, 'worker.sqlite');
+  const cleanup = new DisposableStack();
+  cleanup.defer(() => rmSync(directory, { recursive: true, force: true }));
+  t.after(() => cleanup.dispose());
+  return {
+    path,
+    openStore: (options?: ConstructorParameters<typeof Store>[1]) =>
+      cleanup.adopt(new Store(path, options), store => store.close()),
+  };
 }
 
 async function seed(store: Store, approve = true) {
@@ -85,13 +92,11 @@ function liveEvidence(snapshot: ProductRead) {
 }
 
 test('maps the complete pilot SKU pattern from the approved binding and leaves the SQLite records intact', async t => {
-  const path = databasePath(t);
-  const store = new Store(path);
-  t.after(() => store.close());
+  const { openStore } = databaseFixture(t);
+  const store = openStore();
   const { id, correlationId, snapshot } = await seed(store);
   const before = [store.inspectProductBinding(id), store.inspectMockupifyJournal(correlationId)];
-  const reader = new Store(path, { readOnly: true });
-  t.after(() => reader.close());
+  const reader = openStore({ readOnly: true });
   const preview = await previewMockupifySkuReplacement(reader, id, liveEvidence(snapshot), () => initialTime);
   assert.equal(preview.mode, 'read_only');
   assert.equal(preview.executionAuthorized, false);
@@ -203,7 +208,7 @@ test('fails closed when Shopify, the source row, or the approved binding changes
 });
 
 test('preview CLI rejects execute and requires an existing SQLite database', t => {
-  const path = databasePath(t);
+  const { path } = databaseFixture(t);
   const run = (...args: string[]) => spawnSync(process.execPath, [
     '--disable-warning=ExperimentalWarning', 'dist/src/cli.js', 'mockupify-sku-replacement-preview', 'fixture-binding', ...args,
   ], { encoding: 'utf8', env: { ...process.env, TEES4_DATABASE: path } });
@@ -216,9 +221,9 @@ test('preview CLI rejects execute and requires an existing SQLite database', t =
   assert.equal(existsSync(path), false);
 });
 
-async function executionFixture(t: TestContext, path = ':memory:') {
-  const store = new Store(path);
-  t.after(() => store.close());
+async function executionFixture(t: TestContext, database?: ReturnType<typeof databaseFixture>) {
+  const store = database?.openStore() ?? new Store(':memory:');
+  if (!database) t.after(() => store.close());
   const { id, correlationId, snapshot } = await seed(store);
   const evidence = liveEvidence(snapshot);
   const clock = () => initialTime + 10;
@@ -430,12 +435,11 @@ test('network failures never resend and fresh readback can recover a lost succes
 });
 
 test('a persisted claim holds an interrupted execution even when all variants still have original SKUs', async t => {
-  const path = databasePath(t);
-  const { store, plan, approve, evidence, writer, clock, requests } = await executionFixture(t, path);
+  const database = databaseFixture(t);
+  const { store, plan, approve, evidence, writer, clock, requests } = await executionFixture(t, database);
   const { approvalSequence } = await approve();
   store.shopifySkuJournal.claim(plan, approvalSequence, clock(), () => {});
-  const restarted = new Store(path, { existing: true });
-  t.after(() => restarted.close());
+  const restarted = database.openStore({ existing: true });
   assert.equal((await reconcileSkuReplacement(restarted, plan.id, evidence, clock)).status, 'HELD_DISPATCH_UNCONFIRMED');
   await assert.rejects(simulateSkuReplacement(restarted, plan.id, approvalSequence, evidence, writer, clock),
     { code: 'SKU_EXECUTION_ALREADY_CLAIMED' });
@@ -443,10 +447,9 @@ test('a persisted claim holds an interrupted execution even when all variants st
 });
 
 test('concurrent executors that cleared preflight can dispatch only once across SQLite connections', async t => {
-  const path = databasePath(t);
-  const { store, plan, approve, evidence, writer, clock, requests } = await executionFixture(t, path);
-  const other = new Store(path, { existing: true });
-  t.after(() => other.close());
+  const database = databaseFixture(t);
+  const { store, plan, approve, evidence, writer, clock, requests } = await executionFixture(t, database);
+  const other = database.openStore({ existing: true });
   const { approvalSequence } = await approve();
   const firstRead = Promise.withResolvers<void>();
   const resumeRead = Promise.withResolvers<void>();
@@ -482,8 +485,9 @@ test('concurrent executors that cleared preflight can dispatch only once across 
 });
 
 test('first SKU approval adds an immutable journal and preserves an existing registry and its durability history', async t => {
-  const path = databasePath(t);
-  const { store, plan, approve, id, correlationId } = await executionFixture(t, path);
+  const database = databaseFixture(t);
+  const { path } = database;
+  const { store, plan, approve, id, correlationId } = await executionFixture(t, database);
   const before = [store.inspectProductBinding(id), store.inspectMockupifyJournal(correlationId)];
   assert.ok((await store.verifyMockupifyDurability(dirname(path))).admitted);
   await approve();
@@ -497,7 +501,7 @@ test('first SKU approval adds an immutable journal and preserves an existing reg
 });
 
 test('the SKU CLI defaults to read-only verification and requires explicit live flags', t => {
-  const path = databasePath(t);
+  const { path } = databaseFixture(t);
   const run = (...args: string[]) => spawnSync(process.execPath, [
     '--disable-warning=ExperimentalWarning', 'dist/src/cli.js', ...args,
   ], { encoding: 'utf8', env: { ...process.env, TEES4_DATABASE: path } });
@@ -512,7 +516,7 @@ test('the SKU CLI defaults to read-only verification and requires explicit live 
   assert.match(run('mockupify-sku-replacement-run', 'fixture-binding', '--execute').stderr, /CLI_USAGE/);
   assert.match(run('mockupify-sku-replacement-run', 'fixture-binding', '--plan-id', 'fixture-plan').stderr, /CLI_USAGE/);
   assert.match(run('mockupify-sku-replacement-run', 'fixture-binding', '--execute',
-    '--plan-id', '0'.repeat(64), '--approval-sequence', '1').stderr, /SKU_EXECUTION_PLAN_CHANGED/);
+    '--plan-id', '0'.repeat(64), '--approval-sequence', '1').stderr, /SKU_EXECUTION_APPROVAL_REQUIRED/);
   const inspect = run('mockupify-sku-replacement-inspect', 'fixture-plan');
   assert.match(inspect.stderr, /SKU_EXECUTION_APPROVAL_REQUIRED/);
 });
@@ -538,10 +542,10 @@ const singleAppWriterEnv = {
   TEES4_SHOPIFY_SKU_WRITE_ALLOW_SINGLE_APP: 'true',
 };
 
-async function liveExecutionFixture(t: TestContext, { path, env = skuWriterEnv }: {
-  path?: string; env?: typeof skuWriterEnv;
+async function liveExecutionFixture(t: TestContext, { database, env = skuWriterEnv }: {
+  database?: ReturnType<typeof databaseFixture>; env?: typeof skuWriterEnv;
 } = {}) {
-  const fixture = await executionFixture(t, path);
+  const fixture = await executionFixture(t, database);
   const { id, store, evidence, plan, correlationId, requests, apply } = fixture;
   const { history } = store.inspectMockupifyJournal(correlationId);
   const observation = history.find(event => event && typeof event === 'object' &&
@@ -772,8 +776,8 @@ test('live path holds partial mutation results and requires explicit read-only r
 });
 
 test('live path retains the exclusive claim after a connection interruption and restart', async t => {
-  const path = databasePath(t);
-  const f = await liveExecutionFixture(t, { path });
+  const database = databaseFixture(t);
+  const f = await liveExecutionFixture(t, { database });
   const { approvalSequence } = await f.approveLive();
   f.setResult(request => {
     f.apply(request);
@@ -781,8 +785,7 @@ test('live path retains the exclusive claim after a connection interruption and 
   });
   await assert.rejects(f.run(approvalSequence), { code: 'SKU_EXECUTION_RECONCILIATION_REQUIRED' });
   assert.equal(f.calls.at(-1), 'mutation');
-  const restarted = new Store(path, { existing: true });
-  t.after(() => restarted.close());
+  const restarted = database.openStore({ existing: true });
   assert.equal((await reconcileSkuReplacement(restarted, f.plan.id, f.evidence, f.clock)).status, 'VERIFIED_TARGETS_DISPATCH_UNCONFIRMED');
   await assert.rejects(f.run(approvalSequence), { code: 'SKU_EXECUTION_ALREADY_CLAIMED' });
   assert.equal(f.requests.length, 1);
@@ -813,13 +816,12 @@ test('acknowledged live mutation with interrupted readback requires read-only re
 
 
 test('Phase A recognizes the pilot’s validated original and repeated supplier SKUs using the same journal evidence', async t => {
-  const path = databasePath(t);
-  const store = new Store(path);
-  t.after(() => store.close());
+  const { path, openStore } = databaseFixture(t);
+  const store = openStore();
   const { id, correlationId, snapshot } = await seed(store);
   const before = [store.inspectProductBinding(id), store.inspectMockupifyJournal(correlationId)];
-  const queue = new ProductionQueue(join(dirname(path), 'phase-a.sqlite'));
-  t.after(() => queue.close());
+  using opened = new DisposableStack();
+  const queue = opened.adopt(new ProductionQueue(join(dirname(path), 'phase-a.sqlite')), value => value.close());
   const source = new FakeMockupify().rows;
   const run = async (current: ProductRead) => {
     const scan = await discoverProduction(queue, {

@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { GoogleAuth } from 'google-auth-library';
+import sharp from 'sharp';
 import { readMasterInputSupervisedRows } from '../src/google-sheets.js';
 import { matchesInitialDescription } from '../src/mockupify-description.js';
 import { pilotMockupifyDryRun } from '../src/mockupify-writer-cli.js';
@@ -16,6 +18,20 @@ import { Store } from '../src/store.js';
 import { FakeMockupify, initialTime, input, png, prepare, productGid, readyToExport, review, shop } from './mockupify-writer-fixture.js';
 
 const { initialDescriptionEvidence: _initialHtmlEvidence, ...reviewWithoutHtmlEvidence } = review;
+
+test('an existing Shopify export candidate blocks the supervised request before a durable claim', async t => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const api = new FakeMockupify();
+  const id = await readyToExport(store, api);
+  const approval = api.approve(store, id, 'start_export');
+  api.shopifyCatalog.push({ id: productGid, title: 'Renamed product', handle: 'renamed-product', vendor: '', status: 'ACTIVE',
+    productType: '', tags: [], createdAt: new Date(initialTime).toISOString(), updatedAt: new Date(initialTime).toISOString(),
+    publishedAt: null, options: [], variants: [{ id: 'gid://shopify/ProductVariant/8', sku: '72-Black-M', selectedOptions: [] }] });
+  await assert.rejects(api.writer(store).dispatch(id, 'start_export', approval), { code: 'SHOPIFY_EXPORT_DUPLICATE_CANDIDATES' });
+  assert.equal(store.getMockupifyJournal(id).claims.start_export, undefined);
+  assert.deepEqual(api.posts, ['/api/batches/', '/api/designs/']);
+});
 
 test('pending review preserves supplied evidence and blocks previews, dispatch and durable claims', async t => {
   const store = new Store(':memory:');
@@ -102,6 +118,52 @@ test('finalization fills only missing evidence and keeps owner authorization sep
   await assert.rejects(writer.prepare(input, complete, png, 'finalize'), { code: 'MOCKUPIFY_FINALIZATION_CONFLICT' });
   assert.deepEqual(store.inspectMockupifyJournal(id), claimed);
   assert.deepEqual(api.posts, ['/api/batches/', '/api/designs/', '/api/exports/']);
+});
+
+test('holds a digest-matching oversized upload before HTTP requests and a dispatch claim', async t => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const api = new FakeMockupify();
+  const id = await prepare(store, api);
+  const writer = api.writer(store);
+  await writer.dispatch(id, 'create_batch', api.approve(store, id, 'create_batch'));
+  const journal = store.getMockupifyJournal(id);
+  const oversized = Buffer.alloc(1_500_001);
+  png.copy(oversized);
+  journal.plan.correlation.preparedArtworkSha256 = createHash('sha256').update(oversized).digest('hex');
+  // Emulate a legacy or externally constructed journal that bypassed preparation.
+  const getJournal = t.mock.method(store, 'getMockupifyJournal', () => journal);
+  const approval = api.approve(store, id, 'upload_design');
+  api.requests.length = 0;
+  await assert.rejects(writer.dispatch(id, 'upload_design', approval, oversized), { code: 'MOCKUPIFY_PNG_EVIDENCE_MISMATCH' });
+  assert.deepEqual(api.requests, []);
+  getJournal.mock.restore();
+  assert.equal(store.getMockupifyJournal(id).claims.upload_design, undefined);
+});
+
+test('an indexed candidate cannot bypass the live pilot through registration or an exact upload-operation approval', async t => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const api = new FakeMockupify();
+  const writer = api.writer(store);
+  const candidate = await sharp({ create: { width: 2, height: 2, channels: 4,
+    background: { r: 30, g: 40, b: 50, alpha: 0 } } }).withDensity(300).png({ palette: true }).toBuffer();
+  const sha256 = createHash('sha256').update(candidate).digest('hex');
+  await assert.rejects(writer.prepare({ ...input, png: { ...input.png, preparedSha256: sha256 } }, review, candidate),
+    { code: 'MOCKUPIFY_LOSSY_DISPATCH_UNSUPPORTED' });
+  assert.deepEqual(api.requests, []);
+  const id = await prepare(store, api);
+  await writer.dispatch(id, 'create_batch', api.approve(store, id, 'create_batch'));
+  const journal = store.getMockupifyJournal(id);
+  journal.plan.artwork.preparedSha256 = sha256;
+  journal.plan.correlation.preparedArtworkSha256 = sha256;
+  const lookup = t.mock.method(store, 'getMockupifyJournal', () => journal);
+  const approval = api.approve(store, id, 'upload_design');
+  api.requests.length = 0;
+  await assert.rejects(writer.dispatch(id, 'upload_design', approval, candidate), { code: 'MOCKUPIFY_LOSSY_DISPATCH_UNSUPPORTED' });
+  assert.deepEqual(api.requests, []);
+  lookup.mock.restore();
+  assert.equal(store.getMockupifyJournal(id).claims.upload_design, undefined);
 });
 
 test('batch and exact design can be dispatched separately while incomplete export review blocks every claim path', async t => {
@@ -280,6 +342,7 @@ test('dispatch rejects missing, ambiguous or mismatched Sheet identities before 
   for (const rows of [
     [], [{ ...source, sourceRow: 36 }], [{ ...source, productSku: 'different' }],
     [{ ...source, artworkSku: 'different' }], [{ ...source, garment: 'Adult Shirt' }],
+    [{ ...source, title: 'Revised product title' }], [{ ...source, description: 'Revised product description' }],
     [{ ...source, vendor: null }], [{ ...source, vendor: 'Changed fixture vendor' }],
     [source, { ...source, sourceRow: 36 }], [source, { ...source, productSku: 'different' }],
   ]) {
@@ -304,6 +367,22 @@ test('dispatch rechecks the Sheet after vendor preflight before claiming the ope
   }
   assert.deepEqual(api.posts, []);
   assert.deepEqual(store.getMockupifyJournal(id).claims, {});
+});
+
+test('dispatch rejects product copy changed during its final batch check before claiming upload', async t => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const api = new FakeMockupify();
+  const id = await prepare(store, api);
+  const writer = api.writer(store);
+  await writer.dispatch(id, 'create_batch', api.approve(store, id, 'create_batch'));
+  api.beforeRead = path => {
+    if (path === '/api/designs/') api.rows[0]!.title = 'Revised product title after catalog check';
+  };
+  await assert.rejects(writer.dispatch(id, 'upload_design', api.approve(store, id, 'upload_design'), png),
+    { code: 'MOCKUPIFY_SOURCE_CHANGED' });
+  assert.deepEqual(api.posts, ['/api/batches/']);
+  assert.equal(store.getMockupifyJournal(id).claims.upload_design, undefined);
 });
 
 test('production preparation fails closed when the authoritative Sheet reader is unavailable', async t => {
@@ -1025,4 +1104,23 @@ test('the pilot stays held on missing publication evidence or after the verified
   detail.status = 'exporting';
   detail.products = [];
   assert.equal((await writer.reconcile(id)).exportStatus, 'held');
+});
+
+test('export rejects expired approval and honors the longer verification margin before the protected window', async t => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const api = new FakeMockupify();
+  const id = await readyToExport(store, api);
+  const writer = api.writer(store, 'simulate', 10);
+  const approval = api.approve(store, id, 'start_export');
+  await assert.rejects(writer.dispatch(id, 'start_export', { ...approval, expiresAt: api.now }), { code: 'MOCKUPIFY_APPROVAL_REQUIRED' });
+  const journal = store.getMockupifyJournal(id);
+  api.now = Date.parse('2026-12-02T22:00:00Z'); // 4:00 PM in America/Chicago
+  const plan = { ...journal.plan, review: { ...journal.plan.review, publicationSafety: {
+    evidence: 'Fixture rule', minimumMinutes: 25, startsAt: api.now - 60_000, endsAt: api.now + 90 * 60_000,
+  } } };
+  store.updateMockupifyJournal({ ...journal, plan }, { event: 'fixture_verification_margin' });
+  await assert.rejects(writer.dispatch(id, 'start_export', api.approve(store, id, 'start_export')), { code: 'EXPORT_SAFETY_MARGIN' });
+  assert.equal(store.getMockupifyJournal(id).claims.start_export, undefined);
+  assert.deepEqual(api.posts, ['/api/batches/', '/api/designs/']);
 });

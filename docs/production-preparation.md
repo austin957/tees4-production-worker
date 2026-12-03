@@ -56,7 +56,77 @@ Column A identifies artwork by name. Keep the manifest and referenced assets in 
 }
 ```
 
-Provide one entry per Product SKU and supplier color evidence in the exact order shown in column F. The existing Mockupify preparation adapter validates the approved garment/template set, exact Tultex style and two-digit color codes, and the live template and catalog color IDs. Unresolved styles or colors require independent mapping evidence. Local PNG bytes must match the recorded hashes, and the prepared PNG must meet the existing 1,500,000-byte limit. The worker checks the hashes against both local files. The operator supplies the original reference and the trusted association between the files and the artwork record. The exact supplied designer attribution must appear in the current Master Input description. This checks consistency with the sheet. The owner must independently verify the attribution against the original artwork record and review how it appears on the product.
+Provide one entry per Product SKU and supplier color evidence in the exact order shown in column F. The existing Mockupify preparation adapter validates the approved garment/template set, exact Tultex style and two-digit color codes, and the live template and catalog color IDs. Unresolved styles or colors require independent mapping evidence. Local PNG bytes must match the recorded hashes, and the prepared PNG must meet the [1,500,000-byte Mockupify design-file ceiling](mockupify.md#design-file-size). The worker checks the hashes against both local files. The operator supplies the original reference and the trusted association between the files and the artwork record. The exact supplied designer attribution must appear in the current Master Input description for affiliate artwork. For a reviewed company-owned SKU with `sheetVendor`, use the reviewed artwork config via `--config` or `TEES4_PRODUCTION_ARTWORK_CONFIG`. Phase C checks the canonical credit and the exact Vendor on every current sibling row. The owner must independently verify the attribution against the original artwork record and review how it appears on the product.
+
+### Named colors in column F
+
+For rows containing comma-separated color names, add `namedColors` to the assignment. Leave `supplierColors` empty or omit it. Each mapping needs the exact name, a numeric Mockupify color ID, and an independent catalog evidence reference. For example, the following is the assignment fragment for an Adult Shirt row that requests only `Black`.
+
+```json
+{
+  "namedColors": {
+    "templateId": 10679,
+    "colors": [
+      { "name": "Black", "mockupifyColorId": 20083, "evidence": "Reference to the reviewed Mockupify catalog record" }
+    ]
+  }
+}
+```
+
+Include exactly the requested colors. The worker matches case-sensitive names, strips padding around the comma-separated tokens, and uses column F order in the plan and export preview. It rejects duplicate or ambiguous matches and verifies each ID against the current catalog for the approved garment template. Named packets carry `correlation.namedColors`; numeric packets retain `supplierStyle` and `supplierColorCodes`. The supervised writer still accepts its existing numeric evidence format only.
+
+#### Combine the electrician scratch evidence on Windows
+
+From a built worker checkout, set `$dir` to the existing scratch directory. The following local-only migration reads both files and creates a sibling manifest so relative artwork paths still resolve. The color file may be an array of mapping records or an object with a `colors` array. Each record needs `name` and a numeric `mockupifyColorId` or `id`. If your export uses different keys, inspect it and make an explicit projection to the documented shape in a separate copy before proceeding. The migration uses the original color file’s SHA-256 as the evidence reference when a record supplies no reference.
+
+```powershell
+$dir = (Resolve-Path -LiteralPath 'step-127-electrician-preparation').Path
+@'
+import { createHash } from 'node:crypto';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { readJson } from './dist/src/config.js';
+import { parseNamedColorEvidence } from './dist/src/mockupify-preparation.js';
+import { readPreparationEvidence } from './dist/src/production-preparation-input.js';
+
+const directory = process.argv[2];
+const source = join(directory, 'electrician-preparation-source-connected.json');
+const catalog = join(directory, 'electrician-verified-colors.json');
+const output = join(directory, 'electrician-preparation-named-colors.json');
+const sku = '7392638536-202';
+const manifest = readJson(source, 'source-connected manifest');
+const validated = readPreparationEvidence(source).get(sku);
+const target = manifest.assignments.find(row => row.productSku === sku);
+if (!target || validated?.artworkSku !== '7392638536' || validated.designerAttribution !== 'Tees-4' ||
+    !validated.artwork?.lossyReview || validated.supplierColors.length || target.namedColors !== undefined) {
+  throw new Error('Expected the electrician source-connected assignment with its lossy review and no color evidence.');
+}
+const bytes = readFileSync(catalog);
+const recorded = JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, ''));
+const colors = Array.isArray(recorded) ? recorded : recorded?.colors;
+if (!Array.isArray(colors) || colors.length !== 18 || (recorded.templateId !== undefined && recorded.templateId !== 10679)) {
+  throw new Error('Expected 18 reviewed mapping records for template 10679.');
+}
+const evidence = `electrician-verified-colors.json SHA-256 ${createHash('sha256').update(bytes).digest('hex')}`;
+target.namedColors = parseNamedColorEvidence({ templateId: 10679, colors: colors.map(color => {
+  if (color.mockupifyColorId !== undefined && color.id !== undefined && color.mockupifyColorId !== color.id) {
+    throw new Error('Conflicting ID fields in reviewed color evidence.');
+  }
+  return { name: color.name, mockupifyColorId: color.mockupifyColorId ?? color.id, evidence: color.evidence ?? evidence };
+}) });
+writeFileSync(output, JSON.stringify(manifest, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+console.log(output);
+'@ | node --input-type=module - "$dir"
+if ($LASTEXITCODE -ne 0) { throw 'Named-color manifest migration failed.' }
+$manifest = Join-Path $dir 'electrician-preparation-named-colors.json'
+npm.cmd run --silent worker -- production-preparation-status --evidence "$manifest" --sku 7392638536-202 --limit 1
+```
+
+The offline result only evaluates the scratch snapshot. After authorization for read-only preparation, use `npm.cmd run --silent worker -- production-prepare 7392638536-202 --evidence "$manifest" --config "$env:TEES4_PRODUCTION_ARTWORK_CONFIG"`. Confirm the current row, ordered 18 mappings, pinned artwork and lossy receipt, and `executionAuthorized: false` in the returned packet. Stop at owner review.
+
+### Artwork selection
+
+To select a [lossy palette PNG](production-artwork-automatic.md#review-a-lossy-palette-png), set `artwork.lossyReview` in the local manifest to `local-artwork-lossy-review.json` and set `preparedPath` and `preparedSha256` to its exact staged PNG and hash. Keep `originalPath`, `originalSha256` and `originalRef` tied to the pinned Drive original, using `drive:<fileId>@revision:<revisionId>` for the reference. The lossy receipt separately binds the approved production PNG between that Drive source and the candidate. Phase C revalidates this chain before and after catalog checks. An indexed PNG supplied without this connection is blocked. Include the same report with `production-queue-plan --review` to verify this connection in the planner.
 
 The evidence manifest supplies inputs for review. An artwork hash, attribution string, color mapping, or printed digest grants no owner approval. The execution journal requires a separate, fresh approval for the exact registered operation and request digest.
 
@@ -75,7 +145,7 @@ Phase C reads the existing queue schema version 2 and the existing execution tab
 
 ## Google Drive source verification
 
-The [Phase D artwork workflow](production-artwork.md) verifies reviewed Drive file links and produces a managed draft compatible with this schema. Use it in place. Preparation checks the latest published artwork report, draft integrity, and current queue before using the staged files. The following requirements govern the source verification.
+The [Phase D artwork workflow](production-artwork.md) verifies reviewed Drive file links and produces a managed draft compatible with this schema. Use it in place. Preparation checks the latest published artwork report, draft integrity, and current queue before using the staged files. The [Phase E workflow](production-artwork-automatic.md) can also stage a generated PNG and include its derivation and upload plan in the managed draft. The following requirements govern the source verification.
 
 - Establish an owner-approved link from the exact Artwork SKU and Master Input assignment to an immutable Drive file ID and an approved revision. Resolve duplicate names, shortcuts, and ownership discrepancies before import. A name match alone is candidate evidence.
 - Use an approved Google identity with read-only access limited to the authorized files or shared drives. Verify the file ID, revision or version, owner or shared-drive location, expected file type, and authorized download before accepting bytes.

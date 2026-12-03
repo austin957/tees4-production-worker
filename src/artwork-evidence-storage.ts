@@ -8,6 +8,7 @@ import type { ProductionQueue } from './production-queue.js';
 type Snapshot = ReturnType<ProductionQueue['snapshot']>;
 export const managedArtworkManifest = 'phase-c-evidence.json';
 const scanName = /^scan-\d{13}-\d{6}$/;
+export const inventoryName = /^inventory-\d{13}-\d{6}$/;
 
 export function artworkSnapshotDigest(snapshot: Snapshot) {
   return mockupifyDigest([snapshot.scan, snapshot.coverage, snapshot.items, snapshot.pending]);
@@ -49,10 +50,19 @@ function contains(root: string, path: string) {
   return !name || (name !== '..' && !name.startsWith('..' + sep) && !isAbsolute(name));
 }
 
-export function artworkOutputRoot(path: string, protectedPaths: string[]) {
+export function artworkOutputRoot(path: string, protectedPaths: string[], entryName = scanName) {
   if (path.split(/[\\/]/u).includes('..')) return invalid();
   const root = resolve(path);
-  if (checkArtworkDirectory(root) !== null && readdirSync(root).some(name => !scanName.test(name))) return invalid();
+  if (checkArtworkDirectory(root) !== null && readdirSync(root).some(name => !entryName.test(name))) return invalid();
+  if (entryName === inventoryName) {
+    for (let parent = dirname(root); dirname(parent) !== parent; parent = dirname(parent)) {
+      if (checkArtworkDirectory(parent) !== null && readdirSync(parent).some(name => scanName.test(name) ||
+          ['local-artwork-review.json', 'local-artwork-approval.json', 'local-artwork-optimization.json',
+            'local-artwork-lossy-review.json', 'local-artwork-lossy-approval.json', managedArtworkManifest].includes(name))) {
+        return invalid();
+      }
+    }
+  }
   for (const entry of protectedPaths) {
     for (const location of [resolve(entry), canonical(resolve(entry))]) {
       if (contains(root, location) || contains(location, root)) return invalid();
@@ -61,18 +71,19 @@ export function artworkOutputRoot(path: string, protectedPaths: string[]) {
   return root;
 }
 
-export function latestArtworkScan(root: string) {
+export function latestArtworkScan(root: string, entryName = scanName) {
   if (checkArtworkDirectory(root) === null) return null;
   // Include scan-named symlinks so they cannot hide an attempted successor to an older report.
-  const latest = readdirSync(root).filter(name => scanName.test(name)).sort().at(-1);
+  const latest = readdirSync(root).filter(name => entryName.test(name)).sort().at(-1);
   if (!latest) return null;
   const directory = join(root, latest);
   if (checkArtworkDirectory(directory) === null) return invalid();
   return directory;
 }
 
-export function checkArtworkFile(path: string) {
-  return lstatSync(path, { throwIfNoEntry: false })?.isFile() === true;
+export function checkArtworkFile(path: string, maxBytes = Infinity) {
+  const info = lstatSync(path, { throwIfNoEntry: false });
+  return !!info?.isFile() && info.size <= maxBytes;
 }
 
 export function managedArtworkCurrent(path: string, digest: string, snapshot: string) {

@@ -68,6 +68,7 @@ export class FakeMockupify {
   catalog = structuredClone(catalog);
   shop = { ...shop };
   shopifyReads: string[] = [];
+  shopifyCatalog: import('../src/shopify-readonly.js').ProductRead[] = [];
   posts: string[] = [];
   requests: string[] = [];
   batches: { id: number; name: string; designs_count: number }[] = [{ id: 6100, name: 'Design Input', designs_count: 0 }];
@@ -75,22 +76,29 @@ export class FakeMockupify {
   exports: ReturnType<FakeMockupify['makeExport']>[] = [];
   expectedDesign = review.design;
   designId = 72;
+  nextBatchId = 71;
   shopifyVariants = review.product.variants;
   shopifySkus?: (string | null)[];
   afterPost?: (path: string, data: unknown) => Promise<void>;
   beforeRead?: (path: string) => void;
   responseOverride?: (path: string) => Response | undefined;
   productOverride: {
-    status?: string; publishedAt?: string | null; vendor?: string; tags?: string[];
+    status?: string; publishedAt?: string | null; vendor?: string; tags?: string[]; title?: string;
     hasSalesChannelPublication?: boolean; descriptionHtml?: string;
   } = {};
   includePublicationEvidence = true;
   verifyPublicationAccess: () => Promise<void> = async () => {};
 
-  writer(store: Store, mode: 'simulate' | 'dry_run' | 'production' = 'simulate', exportMarginMinutes = 30) {
+  writer(store: Store, mode: 'simulate' | 'dry_run' | 'production' = 'simulate', exportMarginMinutes = 30,
+    electricianBatchPreflight?: NonNullable<ConstructorParameters<typeof SupervisedMockupifyWriter>[0]['electricianBatchPreflight']>,
+    batchStage?: NonNullable<ConstructorParameters<typeof SupervisedMockupifyWriter>[0]['batchStage']>,
+    electricianUploadPreflight?: NonNullable<ConstructorParameters<typeof SupervisedMockupifyWriter>[0]['electricianUploadPreflight']>) {
     return new SupervisedMockupifyWriter({
       store, env, shopify: {
         verifyShop: async () => ({ ...this.shop, scopes: ['read_products'], apiVersion: '2026-10' }),
+        catalog: async () => this.shopifyCatalog.map(({ id, updatedAt }) => ({ id, updatedAt })),
+        product: async id => this.shopifyCatalog.find(product => product.id === id)!,
+        exportFeaturedMedia: async () => ({ id: 'gid://shopify/MediaImage/8', mediaContentType: 'IMAGE', status: 'READY' }),
         verifyExportPublicationAccess: () => this.verifyPublicationAccess(),
         productForExport: async id => {
           this.shopifyReads.push(id);
@@ -111,6 +119,9 @@ export class FakeMockupify {
       },
       readSource: async () => structuredClone(this.rows), mode, simulationFetch: this.fetch,
       clock: () => this.now, sleep: async ms => { this.now += ms; }, exportMarginMinutes,
+      ...(electricianBatchPreflight ? { electricianBatchPreflight } : {}),
+      ...(batchStage ? { batchStage } : {}),
+      ...(electricianUploadPreflight ? { electricianUploadPreflight } : {}),
     });
   }
 
@@ -170,7 +181,7 @@ export class FakeMockupify {
     if (path === '/api/batches/') {
       assert.equal(new Headers(init.headers).get('content-type'), 'application/json');
       const { name } = JSON.parse(init.body as string) as { name: string };
-      data = { id: 71, name, designs_count: 0 };
+      data = { id: this.nextBatchId, name, designs_count: 0 };
       this.batches.push(data as FakeMockupify['batches'][number]);
     } else if (path === '/api/designs/') {
       assert.ok(init.body instanceof Blob);
@@ -187,10 +198,14 @@ export class FakeMockupify {
       data = { ...fields, id: this.designId, batch: batch.id, batch_name: batch.name, created: new Date(this.now).toISOString() };
       this.designs.push(data as FakeMockupify['designs'][number]);
     } else if (path === '/api/exports/') {
-      assert.equal(this.requests.at(-2), 'GET /api/designs/');
       const body = JSON.parse(init.body as string) as { batch: number; colors: number[] };
-      assert.deepEqual(body, { batch: 71, colors: [11, 12] });
-      data = this.makeExport(this.batches[1]!, this.designs[0]!, body.colors);
+      if (body.batch !== 6139) {
+        assert.equal(this.requests.at(-2), 'GET /api/designs/');
+        assert.deepEqual(body, { batch: 71, colors: [11, 12] });
+      }
+      const detail = this.makeExport(this.batches[1]!, this.designs[0]!, body.colors);
+      if (body.batch === 6139) detail.products[0]!.product = { id: 10679, title: 'Tee' };
+      data = detail;
       this.exports.push(data as FakeMockupify['exports'][number]);
     } else {
       throw new Error('unexpected POST');

@@ -1,5 +1,6 @@
 import { GoogleAuth } from 'google-auth-library';
 import { Readable } from 'node:stream';
+import { setTimeout as wait } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { WorkerError } from './model.js';
 
@@ -101,15 +102,29 @@ function authenticatedRead(): DriveRead {
   return async (url, type) => {
     try {
       const headers = await auth.getRequestHeaders(url);
-      const response = await fetch(url, { headers, method: 'GET', redirect: 'error', signal: AbortSignal.timeout(60_000) });
-      if (!response.ok) {
-        await response.body?.cancel();
-        throw new Error('Drive rejected the request');
+      for (let attempt = 0; ; attempt++) {
+        const response = await fetch(url, { headers, method: 'GET', redirect: 'error', signal: AbortSignal.timeout(60_000) });
+        if (response.ok) {
+          if (type === 'json') return await response.json();
+          if (!response.body) throw new Error('Drive returned no response body');
+          return Readable.from(responseBytes(response.body));
+        }
+        const retryAfter = response.headers.get('retry-after');
+        const errorBody = response.status === 403 ? await response.json().catch(() => null) : null;
+        if (response.status !== 403) await response.body?.cancel();
+        const reasons: unknown = errorBody?.error?.errors;
+        const quota = response.status === 403 && (retryAfter !== null || Array.isArray(reasons) &&
+          reasons.some(error => ['rateLimitExceeded', 'userRateLimitExceeded'].includes(error?.reason)));
+        if (response.status !== 429 && response.status !== 503 && !quota) throw new Error('Drive rejected the request');
+        const requested = retryAfter && (/^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now());
+        const delay = Math.max(requested || 0, 1000 * 2 ** attempt);
+        if (attempt >= 2 || delay > 30_000) {
+          throw new WorkerError('DRIVE_ARTWORK_RATE_LIMIT', 'Drive is throttling artwork reads. Retry the inventory later.');
+        }
+        await wait(delay);
       }
-      if (type === 'json') return await response.json();
-      if (!response.body) throw new Error('Drive returned no response body');
-      return Readable.from(responseBytes(response.body));
-    } catch {
+    } catch (error) {
+      if (error instanceof WorkerError) throw error;
       throw new WorkerError('DRIVE_ARTWORK_ACCESS', 'Drive read access failed. Check ADC, the read-only scope, folder membership, and connectivity.');
     }
   };
@@ -132,9 +147,9 @@ export function googleDriveArtwork(authorized: readonly AuthorizedArtworkFolder[
     }
     return entry;
   }
-  function assertChild(file: DriveArtworkFile, id: string, scope: AuthorizedArtworkFolder) {
+  function assertChild(file: DriveArtworkFile, id: string, scope: AuthorizedArtworkFolder, includeContainers = false) {
     if (file.id !== id || file.driveId !== scope.driveId || file.parents.length !== 1 || file.parents[0] !== scope.id ||
-        file.mimeType === folderMime || file.mimeType === 'application/vnd.google-apps.shortcut') {
+        (!includeContainers && !isDriveArtworkEntry(file))) {
       throw new WorkerError('DRIVE_ARTWORK_UNAUTHORIZED_FILE', 'Drive file no longer belongs to the authorized folder.');
     }
   }
@@ -147,7 +162,7 @@ export function googleDriveArtwork(authorized: readonly AuthorizedArtworkFolder[
   }
 
   return {
-    async list(folderId: string): Promise<DriveArtworkFile[]> {
+    async list(folderId: string, includeContainers = false): Promise<DriveArtworkFile[]> {
       const scope = folder(folderId);
       checked.delete(folderId);
       seen.delete(folderId);
@@ -160,7 +175,8 @@ export function googleDriveArtwork(authorized: readonly AuthorizedArtworkFolder[
       let pageToken: string | undefined;
       for (let page = 0; page < maxPages; page++) {
         const body = record(await read(url('files', {
-          q: `'${scope.id}' in parents and trashed = false and mimeType != '${folderMime}' and mimeType != 'application/vnd.google-apps.shortcut'`,
+          q: `'${scope.id}' in parents and trashed = false` + (includeContainers ? '' :
+            ` and mimeType != '${folderMime}' and mimeType != 'application/vnd.google-apps.shortcut'`),
           fields: `nextPageToken,incompleteSearch,files(${fields})`, pageSize: '1000', includeItemsFromAllDrives: 'true',
           ...(scope.driveId ? { corpora: 'drive', driveId: scope.driveId } : { corpora: 'user' }),
           ...(pageToken ? { pageToken } : {}),
@@ -168,7 +184,7 @@ export function googleDriveArtwork(authorized: readonly AuthorizedArtworkFolder[
         if (body.incompleteSearch !== undefined && body.incompleteSearch !== false || !Array.isArray(body.files)) return invalid();
         for (const raw of body.files) {
           const file = metadata(raw);
-          assertChild(file, file.id, scope);
+          assertChild(file, file.id, scope, includeContainers);
           const previous = all.get(file.id);
           if (previous && !isDeepStrictEqual(previous, file)) {
             throw new WorkerError('DRIVE_ARTWORK_FILE_CONFLICT', 'A repeated Drive file ID returned different metadata during listing.');
@@ -221,4 +237,8 @@ export function googleDriveArtwork(authorized: readonly AuthorizedArtworkFolder[
       return Buffer.concat(parts, length);
     },
   };
+}
+
+export function isDriveArtworkEntry(file: DriveArtworkFile) {
+  return file.mimeType !== folderMime && file.mimeType !== 'application/vnd.google-apps.shortcut';
 }

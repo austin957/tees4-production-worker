@@ -1,4 +1,6 @@
 import { parseArgs } from 'node:util';
+import { writeSync } from 'node:fs';
+import { batchStages, isBatchStageTimeout } from './batch-stages.js';
 import type { ParseArgsConfig } from 'node:util';
 import { simulatedAdapters } from './adapters.js';
 import { object, onlyKeys, parseMode, readJson, settings } from './config.js';
@@ -6,11 +8,18 @@ import { googleSheets, parseSheetPolicy, previewSheetArtwork } from './google-sh
 import { runMockupifyExport } from './export-runner.js';
 import { mockupifyCommands, previewMockupifyPlan, previewMockupifyPreparation, runMockupifyCommand } from './mockupify-cli.js';
 import { mockupifyWriterCommands, runMockupifyWriterCommand } from './mockupify-writer-cli.js';
+import { runElectricianExportReadiness } from './electrician-export-readiness.js';
+import { runElectricianExportPilot } from './electrician-export-pilot-cli.js';
+import { electricianMockupifyPilotPreview } from './electrician-mockupify-pilot.js';
+import { runElectricianBatch, runElectricianUpload } from './electrician-batch-cli.js';
 import { planMockupifyExport, simulatedMockupifyExports } from './mockupify.js';
 import { asWorkerError, WorkerError } from './model.js';
+import { emptyCoverage, scanCatalog } from './production-catalog.js';
+import { observeWorkerProcess, reportWorkerStage } from './process-diagnostics.js';
 import { productionCommands, runProductionCommand } from './production-cli.js';
 import { bindingCommands, runBindingCommand } from './product-binding-cli.js';
 import { readProductionArtwork, simulatedSheets } from './sheets.js';
+import { ShopifyReadonlyClient, shopifyReadConfig } from './shopify-readonly.js';
 import { runShopifyCommand, shopifyCommands } from './shopify-cli.js';
 import { Store } from './store.js';
 import { report, Worker } from './worker.js';
@@ -34,15 +43,37 @@ const help = `Tees-4 Production Worker
   production-discover [--header-row <number>] [--garment-header <name>] [--summary]
   production-status [--summary]
   production-coverage
+  shopify-catalog-check
   production-candidates [--assessment <state>] [--sku <product-sku>] [--duplicates] [--limit <count>]
   production-next
-  production-prepare <product-sku> [--evidence <file>] [--header-row <number>] [--garment-header <name>]
-  production-preparation-status [--evidence <file>] [--limit <count>]
+  production-queue-plan [--details] [--sku <product-sku>] [--artwork-sku <artwork-sku>] [--status <status>]
+    [--blocker <code>] [--limit <count>] [--json] [--config <file>] [--artwork-output <directory>]
+    [--artwork-inventory <inventory.json>] [--evidence <phase-c-file>] [--review <local-report>] [--header-row <number>] [--garment-header <name>]
+  production-prepare <product-sku> [--evidence <file>] [--config <file>] [--header-row <number>] [--garment-header <name>]
+  production-preparation-status [--evidence <file>] [--config <file>] [--sku <product-sku>] [--limit <count>]
   production-artwork-discover [--config <file>] [--evidence <file>] [--output <directory>] [--limit <count>]
   production-artwork-status [--output <directory>] [--limit <count>]
+  production-artwork-source-reconcile --folder-id <id> [--config <file>] [--artwork-sku <sku>]... [--header-row <number>]
+  production-artwork-diagnose --folder-id <id> [--config <file>] [--sample-limit <count>] [--list-files]
+  production-artwork-inventory --output <inventory-directory> [--config <file>] [--artwork-sku <sku>]
+  production-artwork-review --row <number> --product-sku <sku> --artwork-sku <sku> --file-id <id> --source-name <name>
+    --attribution <text> --variation <size> --output <new-directory> [--config <file>] [--header-row <number>] [--garment-header <name>]
+  production-artwork-approve --report <file> --approved-by <owner> --approved-on <YYYY-MM-DD> --worker-commit <sha> --sha256 <sha> [--config <file>]
+  production-artwork-version-propose --report <file> --config <approved-file> --observed-version <number> --output <new-file>
+  production-artwork-approval-status --report <file> [--config <file>]
+  production-artwork-optimize --report <original-review.json> --output <new-directory> [--config <file>]
+  production-artwork-optimization-approve --report <optimization.json> --approved-by <owner> --approved-on <YYYY-MM-DD>
+    --worker-commit <sha> --sha256 <derived-sha> [--config <file>]
+  production-artwork-optimization-status --report <optimization.json> [--config <file>]
+  production-artwork-lossy-stage --report <original-review.json> --candidate <palette.png> --output <new-directory> [--config <file>]
+  production-artwork-lossy-approve --report <lossy-review.json> --approved-by <owner> --approved-on <YYYY-MM-DD>
+    --evidence <reference> --original-sha256 <sha> --sha256 <candidate-sha> [--config <file>]
+  production-artwork-lossy-status --report <lossy-review.json> [--config <file>]
   binding-list
   binding-inspect <binding-id>
   mockupify-sku-replacement-preview <binding-id> [--header-row <number>]
+  mockupify-sku-replacement-preview-export <product-sku> <export-id> <shopify-product-gid> [--header-row <number>]
+  mockupify-sku-replacement-verify-hextom <plan-id> [--header-row <number>]
   mockupify-sku-replacement-dry-run <binding-id> [--header-row <number>]
   mockupify-sku-replacement-run <binding-id> [--execute --plan-id <plan-id> --approval-sequence <number>] [--header-row <number>]
   mockupify-sku-replacement-approve <binding-id> <plan-id> --by <owner> --source <evidence-ref> [--for-live] [--header-row <number>]
@@ -52,7 +83,7 @@ const help = `Tees-4 Production Worker
   binding-review <binding-id> approve --by <owner> --source <evidence-ref> [--header-row <number>]
   binding-review <binding-id> reject --by <operator> --reason <reason>
   binding-review <binding-id> recheck --by <operator> [--header-row <number>]
-  shopify-post-hextom <binding-id>
+  shopify-post-hextom <binding-id> [--read-only]
   shopify-post-hextom-recovery-plan <binding-id> [--header-row <number>]
   shopify-post-hextom-recovery-inspect <operation-id>
   shopify-post-hextom-recovery-approve <operation-id> --plan-digest <digest> --by <owner> --source <ref>
@@ -67,6 +98,13 @@ const help = `Tees-4 Production Worker
   mockupify-exports
   mockupify-export <export-id>
   mockupify-writer-dry-run
+  mockupify-writer-electrician-preview [<accepted-phase-c.json> <approved.png> [--inspect-live]]
+  mockupify-writer-electrician-batch <accepted-phase-c.json> <approved.png> <batch-evidence.json>
+    [--execute --approval <file> --manifest <file> [--config <file>]]
+  mockupify-writer-electrician-export-readiness [--review-evidence <file>] [--inspect-live [--check-shopify-duplicates] [--reference-export <id> | --discover-history <limit> [--history-offset <count>] [--history-linked-sample]]]
+  mockupify-writer-electrician-export-pilot <observation.json> [--execute --approval <file>]
+  mockupify-writer-electrician-upload <accepted-phase-c.json> <approved.png> <fresh-upload-evidence.json>
+    [--manifest <file> [--config <file>]] [--execute --approval <file>]
   mockupify-writer-register <preparation.json> <review.png> <metadata-review.json>
   mockupify-writer-register-pending <preparation.json> <review.png> <pending-review.json>
   mockupify-writer-review-batch <correlation-id> <batch-review.json>
@@ -127,6 +165,14 @@ async function main(): Promise<void> {
     ...mockupifyWriterCommands,
     ...bindingCommands,
     ...productionCommands,
+    'shopify-catalog-check': {},
+    'mockupify-writer-electrician-preview': { 'inspect-live': { type: 'boolean' } },
+    'mockupify-writer-electrician-batch': { execute: { type: 'boolean' }, approval: { type: 'string' },
+      manifest: { type: 'string' }, config: { type: 'string' } },
+    'mockupify-writer-electrician-export-readiness': { 'inspect-live': { type: 'boolean' }, 'check-shopify-duplicates': { type: 'boolean' }, 'review-evidence': { type: 'string' }, 'reference-export': { type: 'string' }, 'discover-history': { type: 'string' }, 'history-offset': { type: 'string' }, 'history-linked-sample': { type: 'boolean' } },
+    'mockupify-writer-electrician-export-pilot': { execute: { type: 'boolean' }, approval: { type: 'string' } },
+    'mockupify-writer-electrician-upload': { execute: { type: 'boolean' }, approval: { type: 'string' },
+      manifest: { type: 'string' }, config: { type: 'string' } },
     submit: { mode: { type: 'string' } },
     'submit-sheet': { mode: { type: 'string' } },
     'preview-google-sheet': {},
@@ -150,6 +196,50 @@ async function main(): Promise<void> {
     throw new WorkerError('CLI_USAGE', error instanceof Error ? error.message : 'Invalid command options.');
   }
   const { positionals, values } = parsed;
+  if (command === 'shopify-catalog-check') {
+    positional(positionals, 0);
+    const config = shopifyReadConfig(process.env);
+    const coverage = emptyCoverage();
+    const products = await scanCatalog(new ShopifyReadonlyClient(config), config.shopId, [], new Set(), coverage,
+      Date.now, product => product.variants.length, batchStages(reportWorkerStage));
+    if (!coverage.complete) throw new WorkerError('SHOPIFY_CATALOG_INCOMPLETE', 'Shopify catalog coverage is incomplete.');
+    console.log(JSON.stringify({ coverage, variants: [...products.values()].reduce((total, product) => total + (product.snapshot ?? 0), 0) }));
+    return;
+  }
+  if (command === 'mockupify-writer-electrician-batch' || command === 'mockupify-writer-electrician-upload') {
+    const upload = command === 'mockupify-writer-electrician-upload';
+    const result = await (upload ? runElectricianUpload : runElectricianBatch)(positionals, values);
+    const output = JSON.stringify(result, null, 2);
+    if ('claims' in result && isBatchStageTimeout(result.claims?.[upload ? 'upload_design' : 'create_batch']?.outcomeCode)) {
+      writeSync(1, `${output}\n`);
+      process.exit(1); // A stuck provider may still hold an event-loop handle after the durable outcome is saved.
+    }
+    if (upload && 'claims' in result && result.claims.upload_design?.state === 'uncertain') process.exitCode = 1;
+    console.log(output);
+    return;
+  }
+  if (command === 'mockupify-writer-electrician-export-readiness') {
+    positional(positionals, 0);
+    console.log(JSON.stringify(await runElectricianExportReadiness({
+      inspectLive: values['inspect-live'] === true, checkShopifyDuplicates: values['check-shopify-duplicates'] === true,
+      evidenceFile: typeof values['review-evidence'] === 'string' ? values['review-evidence'] : undefined,
+      referenceExport: typeof values['reference-export'] === 'string' ? values['reference-export'] : undefined,
+      historyLimit: typeof values['discover-history'] === 'string' ? values['discover-history'] : undefined,
+      historyOffset: typeof values['history-offset'] === 'string' ? values['history-offset'] : undefined,
+      sampleLinkedHistory: values['history-linked-sample'] === true,
+    }), null, 2));
+    return;
+  }
+  if (command === 'mockupify-writer-electrician-export-pilot') {
+    const result = await runElectricianExportPilot(positionals, values);
+    if ('reconciliationRequired' in result && result.reconciliationRequired) process.exitCode = 1;
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+  if (command === 'mockupify-writer-electrician-preview') {
+    console.log(JSON.stringify(await electricianMockupifyPilotPreview(positionals, values['inspect-live'] === true), null, 2));
+    return;
+  }
   if (Object.hasOwn(productionCommands, command)) {
     console.log(JSON.stringify(await runProductionCommand(command, positionals, values), null, 2));
     return;
@@ -207,9 +297,10 @@ async function main(): Promise<void> {
   const recoveryJournalWrites = command === 'shopify-post-hextom-recovery-approve' ||
     (command === 'shopify-post-hextom-recovery-execute' && values.execute === true &&
       process.env.TEES4_SHOPIFY_SKU_RECOVERY_ENABLE === 'true');
+  const hextomAudit = command === 'shopify-post-hextom' && values['read-only'] === true;
   const store = new Store(databasePath, {
-    readOnly: (recovery && !recoveryJournalWrites) || (skuReplacement && !skuJournalWrites),
-    existing: skuReplacement || recovery,
+    readOnly: hextomAudit || (recovery && !recoveryJournalWrites) || (skuReplacement && !skuJournalWrites),
+    existing: skuReplacement || recovery || hextomAudit,
   });
   try {
     if (Object.hasOwn(bindingCommands, command)) {
@@ -317,8 +408,18 @@ async function main(): Promise<void> {
   }
 }
 
+if (['mockupify-writer-electrician-batch', 'mockupify-writer-electrician-upload', 'mockupify-writer-electrician-export-readiness',
+  'mockupify-writer-electrician-export-pilot', 'shopify-catalog-check'].includes(process.argv[2] ?? '')) {
+  observeWorkerProcess();
+}
+
 main().catch(caught => {
   const error = asWorkerError(caught);
-  console.error(JSON.stringify({ at: Date.now(), level: 'error', event: 'command_failed', code: error.code, message: error.message }));
+  const diagnostic = JSON.stringify({ at: Date.now(), level: 'error', event: 'command_failed', code: error.code, message: error.message });
+  if (isBatchStageTimeout(error.code)) {
+    writeSync(2, `${diagnostic}\n`);
+    process.exit(1);
+  }
+  console.error(diagnostic);
   process.exitCode = 1;
 });

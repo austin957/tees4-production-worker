@@ -26,15 +26,80 @@ npm run worker -- production-next
 
 `TEES4_DATABASE` identifies the existing execution database for read-only discovery evidence. All Phase A and B commands require `TEES4_PRODUCTION_QUEUE_DATABASE` to identify a separate queue file. The queue belongs to one Shopify shop and rejects aliases of the execution database and its SQLite sidecars. Only discovery contacts providers. Every command reports `executionAuthorized: false`. Product creation and export are unavailable through these commands. The separately gated supervised pilot commands retain their existing controls.
 
+## Smart Production Queue
+
+`production-queue-plan` assesses the saved queue and current local production registry. By default it prints a JSON summary. Add `--details` for all rows or filter by exact Product SKU, Artwork SKU, planner status, or blocker code. Filters combine with AND. `--limit` caps matching detail rows while the summary still covers the whole queue. `--json` explicitly selects the default JSON output. Save operational results in protected local storage because details include artwork revision and approval evidence.
+
+```powershell
+npm.cmd run --silent worker -- production-queue-plan --json
+npm.cmd run --silent worker -- production-queue-plan --sku 5232723433-202 --config "$artworkConfig" --review "$originalReport"
+npm.cmd run --silent worker -- production-queue-plan --artwork-sku 5232723433 --blocker MOCKUPIFY_ARTWORK_TOO_LARGE
+npm.cmd run --silent worker -- production-queue-plan --status MISSING_ARTWORK --details --limit 25
+```
+
+The planner uses the same queue and worker database paths as discovery and preparation. It can use the exact garment mapping from `--config` or `TEES4_PRODUCTION_ARTWORK_CONFIG`, and the latest saved artwork scan from `--artwork-output` or `TEES4_PRODUCTION_ARTWORK_OUTPUT_DIRECTORY`. It reads Phase C evidence from `--evidence`, then `TEES4_PRODUCTION_PREPARATION_EVIDENCE`, then the current managed artwork manifest. A stale or unavailable scan leaves artwork presence unverified. Missing counts are assignment counts by required Adult, Youth, Toddler, or Infant variation. Product-only observations are included in the full queue total. The `assignments` count identifies queue rows with source or Product SKU evidence.
+
+Pass one `--review` per existing local original or optimization report to include independently reviewed production PNGs. A supplied report with a receipt uses the existing read-only Sheets and Drive approval checks. The result must match the saved assignment and required variation to count as current for this snapshot. Without supplied reviews the planner uses local evidence only. A current artwork scan can establish independently pinned and verified Drive links. A generated preview, matching filename, matching SKU, or Phase C file reference alone supplies no visual approval. The planner distinguishes known missing artwork, existing artwork with outstanding approval, PNGs over the 1,500,000-byte Mockupify ceiling, and approved files that still need an explicit Phase C connection. Separate derivative approvals and digests are preserved. When using a local review to verify a Phase C entry, use its original Drive file ID and pinned revision in the `originalRef` format `drive:<fileId>@revision:<revisionId>`, together with both recorded SHA-256 digests.
+
+The planner reuses discovery’s Shopify, duplicate, and Hextom findings and checks the existing registry for relevant claims. Completed rows remain visible. A result of `READY_FOR_PHASE_C` directs the operator to the existing read-only preflight for fresh live checks and owner review. The planner creates no jobs, artwork, manifests, uploads, bindings, or export claims and makes no queue schema changes.
+
+The versioned JSON includes `summary.byStatus`, `summary.byBlocker`, `summary.missingArtworkByVariation`, scan coverage, and evidence diagnostics. Detailed rows contain `status`, `nextAction`, `blockers`, `ownerApprovals`, and the supporting source, artwork, Shopify, and claim evidence. `matchingAssignments` counts matches before the detail cap. `executionAuthorized` is always false.
+
+Use [read-only bulk artwork inventory](production-artwork.md#read-only-artwork-inventory-for-the-smart-production-queue) to discover Drive candidates and supply their observations with `--artwork-inventory <inventory.json>`. The planner still uses its existing Phase C and visual approval checks.
+
+### Validate the reviewed garment variations on Windows
+
+The [reviewed mapping update](../config/production-artwork-variations.json) adds three Adult garment names and two Youth garment names to the existing `garmentVariations` configuration. Keys match Master Input exactly. `Adult Shirt` retains its `Adult` mapping.
+
+From the repository root in PowerShell, use the existing isolated `TEES4_PRODUCTION_QUEUE_DATABASE`, the existing `TEES4_DATABASE` registry, and the current approved Row 2 `TEES4_PRODUCTION_ARTWORK_CONFIG`. Run this after building the checkout.
+
+```powershell
+$resultJson = node .\scripts\validate-production-artwork-variations.mjs
+if ($LASTEXITCODE -ne 0) { throw "Scratch queue mapping validation failed." }
+$result = ($resultJson -join "`n") | ConvertFrom-Json
+$result | Select-Object scan, verifiedShopifyProducts, updatedConfig
+$result.assignments
+$result.counts | Format-Table status, before, after -AutoSize
+```
+
+The script runs the read-only planner twice against the same scratch queue and writes a create-only configuration copy alongside that queue. It preserves folder settings, attribution, original pins and existing mappings, and requires a review if any existing mapping conflicts. The original configuration and visual approval files stay in place. The output field `updatedConfig` identifies the scratch copy for subsequent planner runs.
+
+For the reported scan 7 baseline with 4,149 verified products and the same local evidence, expect 191 assignments before and after.
+
+| Status | Before | Expected after |
+| --- | ---: | ---: |
+| `GARMENT_MAPPING_REQUIRED` | 130 | 0 |
+| `ARTWORK_DISCOVERY_REQUIRED` | 59 | 189 |
+| `COMPLETED` | 1 | 1 |
+| `MANUAL_REVIEW` | 1 | 1 |
+
+The historical Artwork SKU `9632629052` remains blocked in `MANUAL_REVIEW` with its archived source evidence. Check it explicitly with the copied configuration.
+
+```powershell
+npm.cmd run --silent worker -- production-queue-plan --json --artwork-sku 9632629052 --config $result.updatedConfig
+```
+
+The planner’s existing 24-hour discovery freshness check applies. An expired scan returns its actual baseline statuses and stops validation. Mapping a garment supplies only the required artwork variation. Exact source evidence, visual approvals, Phase C checks and the 1,500,000-byte Mockupify ceiling still apply.
+
 ## Shopify catalog coverage
 
 1. Verify the configured Shopify shop GID and domain with the existing authenticated client. Walk the unfiltered product connection in numeric Product GID order. This includes active, draft, archived, and other returned statuses, regardless of tag or creation source.
-2. Read complete variant pages for each product. Collect title, handle, vendor, tags, status, product type, option definitions, and variant GIDs, SKUs, and option values. Reuse the existing two complete reads for each approved binding as that product's catalog detail. Other products use one detail read. Check known same-shop GIDs missing from the index separately, including existing journal references and prior observations.
-3. Compare each listed product's detail timestamp with the index. Repeat the index and compare the ordered GIDs and timestamps before publishing. Check Master Input and the execution registry again before committing a queue snapshot.
+2. Read complete variant pages for each product. Up to three product details can queue work, and the Shopify client sends one GraphQL request at a time for the scan. Collect title, handle, vendor, tags, status, product type, option definitions, and variant GIDs, SKUs, and option values. Reuse the existing two sequential complete reads for each approved binding as that product's catalog detail. Other products use one detail read. Check known same-shop GIDs missing from the index separately, including existing journal references and prior observations.
+3. Compare each listed product's detail timestamp with the index. Repeat the full index. For a small difference, reread only added and changed GIDs with full variant coverage and check disappeared GIDs directly. A disappeared GID must also be absent on direct lookup. Repeat the full index after each reconciliation round. Publish only when it matches the index used for the latest details and every listed GID has matching verified detail. Check Master Input and the execution registry again before committing a queue snapshot.
 
-The product index and each variant connection use pages of up to 100, with at most 250 pages per connection. The index fails closed at the Shopify 25,000-object boundary even if the API reports a terminal page there. Repeated cursors, unordered or duplicate index IDs, request failures, index changes, and incomplete listed product details block negative assessments. Transport failures preserve the last published queue and report progress from the failed attempt. A product-level gap can publish review findings with incomplete coverage. An interrupted run leaves the last published queue intact. The read client applies its existing request retry and throttling limits.
+The product index and each variant connection use pages of up to 100, with at most 250 pages per connection. The index fails closed at the Shopify 25,000-object boundary even if the API reports a terminal page there. Repeated cursors, unordered or duplicate index IDs, request failures, unresolved drift, and incomplete listed product details block publication. Failed scans report their coverage separately and preserve the last published queue and last-complete timestamp. An interrupted run also leaves the last published queue intact.
 
-Coverage describes the catalog visible to that Shopify installation during the scan. The two index passes detect observed changes but cannot make Shopify reads atomic or detect every concurrent edit with an unchanged timestamp. Very large stores need a separately verified catalog export or another complete ingestion method before producing negative assessments. The exact lowercase `adjust` tag still matters for Hextom classification.
+Shopify reports the requested query cost, available capacity, and restore rate. The client uses these values across index and detail queries to pace each known query shape before dispatch. HTTP 429 and GraphQL throttle responses pause the same queue and honor `Retry-After` within the retry budget. A GraphQL read has up to eight attempts total, at most four transient failures, and a wait budget of 30 seconds for any single wait and 90 seconds across the request. The pacing is local to the Shopify client. Run one discovery at a time against the same Shopify app installation.
+
+Reconciliation allows up to two rounds and 50 changed-product inspections total, including disappearance checks and repeat visits to a changed GID. `production-coverage` shows the first observed difference in `coverage.drift`, with counts and up to ten GIDs per category. `coverage.reconciliation` reports attempted rounds, detail inspections scheduled, and the number verified against the closing index. `inspectedProducts` counts successful initial detail reads. Membership changes describe what the installation saw. For example, establishing that an appeared GID was newly created requires corroborating creation evidence.
+
+## Coexistence with manual production
+
+Manual Mockupify, Shopify, and Hextom work can continue during discovery. The unfiltered catalog includes manually created products, and the worker evaluates their SKU, variant, and metadata signals with the same candidate rules. Unknown provenance stays a review finding. A binding still requires independent evidence. If activity exceeds the reconciliation budget, the latest attempt stays incomplete and older negative findings stay unavailable for export.
+
+Each discovery starts with a fresh full catalog. The SQLite queue retains assignment evidence and coverage, and it does not store a complete product-and-variant baseline. A cross-run baseline would require a separately verified snapshot, reliable continuity for all relevant updates and deletions, and a full rescan on a gap or loss of shop visibility. An `updatedAt` filter or webhook stream alone cannot prove complete negative coverage.
+
+Coverage describes the catalog visible to that Shopify installation during the scan. The closing comparison detects observed changes. Shopify reads remain non-atomic and may miss an edit that leaves the indexed timestamp unchanged. The comparison also provides no reservation against a manual creation after the scan. Keep any later automation read-only until existing dispatch safeguards pass and the assignment can be coordinated with manual production. The exact lowercase `adjust` tag still matters for Hextom classification.
 
 ## Candidate evidence
 

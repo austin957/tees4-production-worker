@@ -2,10 +2,12 @@ import { createHash } from 'node:crypto';
 import { open } from 'node:fs/promises';
 import { basename, dirname, resolve } from 'node:path';
 import { checkArtworkFile, managedArtworkCurrent, managedArtworkManifest } from './artwork-evidence-storage.js';
+import { isIndexedArtworkPng } from './artwork-png.js';
 import { object, onlyKeys, readJson, requiredText } from './config.js';
-import { assertMockupifyPng, readMockupifyPng } from './mockupify-preparation.js';
+import { assertMockupifyPng, parseNamedColorEvidence, readMockupifyPng } from './mockupify-preparation.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
+import type { VerifiedLossyArtwork } from './production-artwork-cli.js';
 
 export interface PreparationEvidence {
   driveArtwork?: { manifestPath: string; manifestDigest: string; snapshot: string; provenance: Record<string, unknown> };
@@ -18,8 +20,10 @@ export interface PreparationEvidence {
     originalRef: string;
     originalSha256: string;
     preparedSha256: string;
+    lossyReview?: string;
   } | null;
   supplierColors: unknown[];
+  namedColors?: ReturnType<typeof parseNamedColorEvidence>;
   expectedShopifyTitle: { value: string; evidence: string } | null;
 }
 
@@ -46,15 +50,20 @@ export function readPreparationEvidence(path: string | undefined): Map<string, P
   for (const value of manifest.assignments) {
     const row = object(value, 'Preparation assignment');
     onlyKeys(row, ['productSku', 'artworkSku', 'sheetArtworkName', 'designerAttribution', 'artwork',
-      'supplierColors', 'expectedShopifyTitle', ...(managed ? ['driveProvenance'] : [])], 'Preparation assignment');
+      'supplierColors', 'namedColors', 'expectedShopifyTitle', ...(managed ? ['driveProvenance'] : [])], 'Preparation assignment');
     const productSku = requiredText(row.productSku, 'Product SKU');
     if (result.has(productSku)) throw new WorkerError('PREPARATION_EVIDENCE_DUPLICATE', 'The manifest repeats a Product SKU.');
     const art = row.artwork == null ? null : object(row.artwork, 'Artwork files');
-    if (art) onlyKeys(art, ['originalPath', 'preparedPath', 'originalRef', 'originalSha256', 'preparedSha256'], 'Artwork files');
+    if (art) onlyKeys(art, ['originalPath', 'preparedPath', 'originalRef', 'originalSha256', 'preparedSha256',
+      ...(!managed ? ['lossyReview'] : [])], 'Artwork files');
     const title = row.expectedShopifyTitle == null ? null : object(row.expectedShopifyTitle, 'Expected Shopify title');
     if (title) onlyKeys(title, ['value', 'evidence'], 'Expected Shopify title');
     if (row.supplierColors !== undefined && !Array.isArray(row.supplierColors)) {
       throw new WorkerError('PREPARATION_COLOR_EVIDENCE', 'Supply supplier colors as an array in source order.');
+    }
+    const namedColors = row.namedColors === undefined ? undefined : parseNamedColorEvidence(row.namedColors);
+    if (namedColors && Array.isArray(row.supplierColors) && row.supplierColors.length) {
+      throw new WorkerError('PREPARATION_COLOR_EVIDENCE', 'Use one color evidence path per assignment.');
     }
     if (managed && (!art || !/^[a-f0-9]{64}$/u.test(String(art.originalSha256)) ||
         !/^[a-f0-9]{64}$/u.test(String(art.preparedSha256)) || art.originalPath !== art.originalSha256 + '.png' ||
@@ -72,8 +81,10 @@ export function readPreparationEvidence(path: string | undefined): Map<string, P
         originalRef: requiredText(art.originalRef, 'Original artwork reference'),
         originalSha256: requiredText(art.originalSha256, 'Original artwork SHA-256'),
         preparedSha256: requiredText(art.preparedSha256, 'Prepared artwork SHA-256'),
+        ...(art.lossyReview !== undefined ? { lossyReview: resolve(dirname(file), requiredText(art.lossyReview, 'Lossy review path')) } : {}),
       },
       supplierColors: (row.supplierColors as unknown[] | undefined) ?? [],
+      ...(namedColors ? { namedColors } : {}),
       expectedShopifyTitle: title && {
         value: requiredText(title.value, 'Expected Shopify title'),
         evidence: requiredText(title.evidence, 'Expected Shopify title evidence'),
@@ -83,9 +94,25 @@ export function readPreparationEvidence(path: string | undefined): Map<string, P
   return result;
 }
 
-export async function verifyPreparationArtwork(artwork: NonNullable<PreparationEvidence['artwork']>) {
+export async function verifyPreparationArtwork(artwork: NonNullable<PreparationEvidence['artwork']>, lossy?: {
+  review: VerifiedLossyArtwork | undefined;
+  productSku: string;
+  artworkSku: string;
+  sourceDigest: string;
+  attribution: string;
+}) {
   const png = readMockupifyPng(artwork.preparedPath);
   assertMockupifyPng(png, artwork.preparedSha256);
+  if (artwork.lossyReview !== undefined || isIndexedArtworkPng(png)) {
+    const review = lossy?.review;
+    if (!lossy || !review || review.reportPath !== artwork.lossyReview || review.pngPath !== artwork.preparedPath ||
+        review.productSku !== lossy.productSku || review.artworkSku !== lossy.artworkSku ||
+        review.attribution.value !== lossy.attribution || review.currentSourceDigest !== lossy.sourceDigest ||
+        review.derived.sha256 !== artwork.preparedSha256 || review.pinnedOriginal.sha256 !== artwork.originalSha256 ||
+        artwork.originalRef !== `drive:${review.pinnedOriginal.fileId}@revision:${review.pinnedOriginal.revisionId}`) {
+      throw new WorkerError('PREPARATION_LOSSY_APPROVAL_REQUIRED', 'Connect the current lossy approval for the exact PNG, assignment and pinned source.');
+    }
+  }
   const hash = createHash('sha256');
   try {
     const file = await open(artwork.originalPath);

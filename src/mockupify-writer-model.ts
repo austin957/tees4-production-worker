@@ -2,6 +2,22 @@ import { createHash } from 'node:crypto';
 import type { MockupifyPreparationRecord, parseMockupifyPreparationInput } from './mockupify-preparation.js';
 import { WorkerError } from './model.js';
 
+export const electricianUploadBatchId = 6139;
+export const electricianExportDesignId = 70279;
+export const electricianBatchName = 'tees4-2bc2130b15f534bdaa8f7bbc78399bb3';
+export const electricianBatchRequestDigest = 'd0ecf3f772f17edaa435decb703cf63577fc0967777ce8db0677517c5cf87c54';
+export const electricianExportRequestDigest = '950fd8852b14ee494f837f82bf6a458c7fd56e996c4dc87178335bbec4a21f16';
+export const electricianExportRiskAcceptance = 'I approve one Electrician test export. Mockupify may publish it immediately and initial Shopify retail prices are unverified.';
+
+export interface ElectricianExportPilot {
+  connectionObservedAt: number;
+  connectionEvidence: string;
+  exclusiveBatchControlEvidence: string;
+  observationWindow: MockupifyReview['publicationSafety'];
+  marginMinutes: number;
+  expectedTags: string[];
+}
+
 export const mockupifyOperations = ['create_batch', 'upload_design', 'start_export'] as const;
 export type MockupifyOperation = typeof mockupifyOperations[number];
 
@@ -99,7 +115,13 @@ export function unresolvedMockupifyReview(review: MockupifyReviewInput, operatio
   return missing;
 }
 
-export function assertMockupifyOperationReview(journal: MockupifyJournal, operation: MockupifyOperation): void {
+export function assertMockupifyOperationReview(journal: MockupifyJournal, operation: MockupifyOperation, pilot?: ElectricianExportPilot): void {
+  assertMockupifyOperationScope(journal.plan, operation, pilot);
+  if (operation === 'start_export' && pilot) {
+    assertElectricianExportIdentity(journal);
+    return;
+  }
+  if (journal.plan.electricianBatch && operation === 'upload_design') assertElectricianUploadJournal(journal);
   const missing = unresolvedMockupifyReview(journal.plan.review, operation);
   if (missing.length) {
     throw new WorkerError('MOCKUPIFY_PENDING_REVIEW', `Supply verified evidence for ${missing.join(', ')} before ${operation}.`);
@@ -109,9 +131,17 @@ export function assertMockupifyOperationReview(journal: MockupifyJournal, operat
   }
 }
 
+export function assertMockupifyOperationScope(plan: SupervisedMockupifyPlan, operation: MockupifyOperation, pilot?: ElectricianExportPilot): void {
+  if (pilot && (!plan.electricianBatch || operation !== 'start_export') || plan.electricianBatch && operation === 'start_export' && !pilot) {
+    throw new WorkerError('MOCKUPIFY_ELECTRICIAN_BATCH_ONLY', 'The electrician journal does not authorize exports.');
+  }
+}
+
 export interface SupervisedMockupifyPlan {
   mode: 'simulate' | 'production';
-  correlation: MockupifyPreparationRecord;
+  correlation: Omit<MockupifyPreparationRecord, 'supplierStyle' | 'supplierColorCodes'> &
+    Partial<Pick<MockupifyPreparationRecord, 'supplierStyle' | 'supplierColorCodes'>>;
+  electricianBatch?: { phaseCPlanDigest: string; connectionObservedAt: number };
   source: SupervisedSourceRow;
   sourceEvidence?: string;
   review: MockupifyReviewInput;
@@ -132,6 +162,7 @@ export interface MockupifyApproval {
   by: string;
   evidence: string;
   expiresAt: number;
+  riskAcceptance?: string;
 }
 
 export interface MockupifyClaim {
@@ -143,6 +174,7 @@ export interface MockupifyClaim {
   designId: number | null;
   state: 'dispatching' | 'uncertain' | 'acknowledged' | 'recovered';
   outcomeCode?: string;
+  electricianExportPilot?: ElectricianExportPilot;
 }
 
 export interface MockupifyJournal {
@@ -158,6 +190,52 @@ export interface MockupifyJournal {
   shopifyProductGid: string | null;
   publicationObserved?: boolean;
   claims: Partial<Record<MockupifyOperation, MockupifyClaim>>;
+}
+
+export function assertElectricianBatchAcknowledged(journal: MockupifyJournal): void {
+  const batch = journal.claims.create_batch;
+  if (!journal.plan.electricianBatch || journal.batchId !== electricianUploadBatchId ||
+      journal.plan.correlation.batchName !== electricianBatchName || batch?.state !== 'acknowledged' ||
+      batch.approval.operation !== 'create_batch' || batch.requestDigest !== electricianBatchRequestDigest ||
+      mockupifyRequestDigest(batch.request) !== electricianBatchRequestDigest) {
+    throw new WorkerError('MOCKUPIFY_ELECTRICIAN_UPLOAD_PREREQUISITE', 'Verify the acknowledged electrician Batch 6139 and its journal.');
+  }
+}
+
+export function assertElectricianUploadJournal(journal: MockupifyJournal): void {
+  assertElectricianBatchAcknowledged(journal);
+  if (journal.designId !== null || journal.exportId !== null || journal.claims.start_export ||
+      journal.shopifyProductGid !== null || journal.observedProductGids.length) {
+    throw new WorkerError('MOCKUPIFY_ELECTRICIAN_UPLOAD_PREREQUISITE', 'Verify the electrician journal has no resulting design or export.');
+  }
+}
+
+export function assertElectricianExportIdentity(journal: MockupifyJournal): void {
+  assertElectricianBatchAcknowledged(journal);
+  const { plan } = journal;
+  const upload = journal.claims.upload_design;
+  const expectedUpload: MockupifyPost = { operation: 'upload_design', path: '/api/designs/',
+    fields: { ...plan.review.design, batch: electricianUploadBatchId, design_id: plan.correlation.designReference },
+    file: { name: 'review.png', type: 'image/png', sha256: plan.correlation.preparedArtworkSha256 } };
+  const request: MockupifyPost = { operation: 'start_export', path: '/api/exports/',
+    json: { batch: electricianUploadBatchId, colors: plan.correlation.mockupifyColorIds } };
+  const colors = plan.catalogColors;
+  if (journal.designId !== electricianExportDesignId || plan.correlation.mockupifyTemplateId !== 10679 ||
+      plan.source.productSku !== '7392638536-202' || plan.source.artworkSku !== '7392638536' || plan.source.sourceRow !== 11 ||
+      upload?.state !== 'acknowledged' || upload.approval.operation !== 'upload_design' ||
+      upload.requestDigest !== mockupifyRequestDigest(expectedUpload) || mockupifyRequestDigest(upload.request) !== upload.requestDigest ||
+      mockupifyRequestDigest(request) !== electricianExportRequestDigest || colors.length !== 18 ||
+      colors.some((color, i) => color.id !== plan.correlation.mockupifyColorIds[i] || !color.sizes.length ||
+        new Set(color.sizes).size !== color.sizes.length || color.sizes.some(size => !size.trim() || size.trim() !== size)) ||
+      colors.reduce((count, color) => count + color.sizes.length, 0) !== 140) {
+    throw new WorkerError('MOCKUPIFY_ELECTRICIAN_EXPORT_PREREQUISITE', 'The export requires the exact acknowledged electrician batch, design, request and 140-variant selection.');
+  }
+}
+
+export function unclaimedMockupifyJournal(plan: SupervisedMockupifyPlan, pending = false): MockupifyJournal {
+  return { plan, ...(pending ? { registrationState: 'pending_review' as const } : {}), revision: 0,
+    batchId: null, designId: null, exportId: null, exportTerminal: false, exportStatus: 'unobserved',
+    observedProductGids: [], shopifyProductGid: null, claims: {} };
 }
 
 export function sha256(value: string | Uint8Array): string {
@@ -180,4 +258,8 @@ function canonicalJson(value: unknown): string {
 
 export function mockupifyDigest(value: unknown): string {
   return sha256(canonicalJson(value));
+}
+
+export function mockupifyRequestDigest(request: MockupifyPost): string {
+  return mockupifyDigest({ method: 'POST', request });
 }

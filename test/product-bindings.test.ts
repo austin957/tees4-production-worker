@@ -7,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { WorkerError } from '../src/model.js';
-import { parseBindingAssignment, proposeProductBinding, reviewProductBinding } from '../src/product-bindings.js';
+import { parseBindingAssignment, proposeProductBinding, reviewProductBinding, sameBindingProductSnapshot } from '../src/product-bindings.js';
 import { masterInput } from '../src/sheets.js';
 import type { ProductRead } from '../src/shopify-readonly.js';
 import type { SheetEvidence } from '../src/shopify-reconciliation.js';
@@ -43,6 +43,30 @@ function evidence(product = snapshot, sheet: SheetEvidence = { kind: 'live', row
 function propose(store: Store) {
   return proposeProductBinding(store, assignment, 'Fixture operator', evidence(), () => 100);
 }
+
+test('ignores only Shopify updatedAt changes when comparing binding snapshots', async t => {
+  const advanced = { ...snapshot, updatedAt: '2026-12-03T07:29:39Z' };
+  assert.equal(sameBindingProductSnapshot(snapshot, advanced), true);
+  for (const changed of [
+    { ...advanced, tags: [] },
+    { ...advanced, publishedAt: '2026-12-03T07:29:39Z' },
+    { ...advanced, title: 'Unexpected title' },
+    { ...advanced, variants: [{ ...snapshot.variants[0]!, sku: 'unexpected' }, snapshot.variants[1]!] },
+    { ...advanced, variants: [snapshot.variants[0]!] },
+  ]) {
+    assert.equal(sameBindingProductSnapshot(snapshot, changed), false);
+  }
+
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const binding = await propose(store);
+  const result = await reviewProductBinding(store, binding.id, approval, evidence(advanced));
+  assert.equal(result.binding.status, 'approved');
+  assert.equal(result.event.event, 'approved');
+  const checked = await reviewProductBinding(store, binding.id, recheck, evidence(advanced));
+  assert.equal(checked.binding.status, 'approved');
+  assert.equal(checked.event.event, 'revalidated');
+});
 
 test('reserves the row, Shopify product and Product SKU across active records', async t => {
   const store = new Store(':memory:');

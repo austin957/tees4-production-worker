@@ -1,19 +1,28 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { Readable } from 'node:stream';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import sharp from 'sharp';
+import { inspectArtworkPng } from '../src/artwork-png.js';
+import { googleDriveArtwork } from '../src/google-drive-artwork.js';
 import { mockupifyCorrelation, readApprovedMockupifyConfig } from '../src/mockupify-preparation.js';
+import type { ReadArtworkSourceHistory } from '../src/production-artwork-cli.js';
 import { mockupifyReadOnly } from '../src/mockupify-readonly.js';
 import { WorkerError } from '../src/model.js';
 import { runProductionCommand } from '../src/production-cli.js';
+import { readLatestArtworkReport, readQueueArtworkReview, runArtworkCommand, runLocalArtworkApproval, runLocalArtworkReview, runLocalLossyArtwork } from '../src/production-artwork-cli.js';
 import { discoverProduction } from '../src/production-discovery.js';
 import { maxDiscoveryAgeMs, prepareProduction, preparationStatus } from '../src/production-preparation.js';
 import { readPreparationEvidence } from '../src/production-preparation-input.js';
+import { readArtworkConfig } from '../src/production-artwork-config.js';
+import { planProductionQueue } from '../src/production-queue-plan.js';
 import { ProductionQueue } from '../src/production-queue.js';
 import { readProductionRegistry } from '../src/production-registry.js';
 import type { ProductionRegistry } from '../src/production-registry.js';
@@ -75,7 +84,8 @@ function fixture(t: TestContext) {
     exportMarginMinutes: 30,
   };
   const discover = () => discoverProduction(queue, evidence, () => state.now);
-  const prepare = (override: Partial<typeof evidence> = {}) => prepareProduction(sku, { ...evidence, ...override }, () => state.now);
+  const prepare = (override: Partial<Parameters<typeof prepareProduction>[1]> = {}) =>
+    prepareProduction(sku, { ...evidence, ...override }, () => state.now);
   const offline = () => {
     const snapshot = queue.snapshot();
     const sources = queue.readSourceObservations(snapshot.items.flatMap(item => item.source ? [item.source.digest] : []));
@@ -103,7 +113,7 @@ test('prepares the exact plan twice using GET-only Mockupify evidence and leaves
   assert.equal(first.plan.expectedShopify.shopId, shop.id);
   assert.equal(first.plan.expectedShopify.title?.value, review.product.title);
   assert.equal(first.plan.source.productSku, sku);
-  assert.deepEqual(first.plan.colors.map(({ code, sizes, mockupifyColorId }) => [code, sizes, mockupifyColorId]),
+  assert.deepEqual(first.plan.colors.map(color => ['code' in color ? color.code : null, color.sizes, color.mockupifyColorId]),
     [['50', ['M'], 11], ['00', ['M'], 12]]);
   assert.equal(first.plan.mappings.template.id, 10779);
   assert.deepEqual(first.plan.mockupify.correlation.mockupifyColorIds, [11, 12]);
@@ -131,6 +141,176 @@ test('reports missing artwork and rejects a changed original file or stale sourc
   writeFileSync(join(root, 'original.png'), Buffer.concat([png, Buffer.from('changed')]));
   await assert.rejects(prepare(), { code: 'PREPARATION_ORIGINAL_ARTWORK_MISMATCH' });
   assert.deepEqual(api.requests, []);
+});
+
+test('prepares the 18 electrician colors in Sheet order with named evidence and an intact lossy approval', async t => {
+  const { api, root, discover, queue, queuePath, workerPath, evidence, state, env } = fixture(t);
+  const pilotSku = '000123-202';
+  const pairs = [
+    ['Black', 20083], ['Coal', 20093], ['Charcoal', 20092], ['Navy', 20132], ['Deep Blue', 20095], ['Indigo', 20124],
+    ['Forest Green', 20097], ['Military Green', 20129], ['Burgundy', 20098], ['Cassis', 20091], ['Brown', 20087], ['Cardinal', 20089],
+    ['Heather Charcoal', 20107], ['Heather Graphite', 20111], ['Heather Indigo Blue', 20109], ['Heather Burgundy', 20103],
+    ['Heather Military Green', 20115], ['Heather Purple', 20119],
+  ] as const;
+  const colorMappings = pairs.map(([name, mockupifyColorId]) => ({ name, mockupifyColorId, evidence: 'Fixture catalog evidence' }));
+  const template = api.catalog.find(entry => entry.id === 10679)!;
+  template.colors = pairs.map(([name, id]) => ({ name, id, price: '6.00', sizes: ['M'] }));
+  const row = api.rows[0]!;
+  Object.assign(row, { productSku: pilotSku, sourceRow: 11, garment: 'Adult Shirt', vendor: 'Tees 4',
+    description: 'Fixture company-owned design', rawColors: pairs.map(([name]) => name).join(', ') });
+  await discover();
+
+  const original = await sharp({ create: { width: 3400, height: 30, channels: 4, background: '#aa228880' } }).png().toBuffer();
+  const originalSha256 = createHash('sha256').update(original).digest('hex');
+  const config = join(root, 'artwork-config.json');
+  const credit = { artworkSku: row.artworkSku!, value: 'Tees-4', sheetVendor: 'Tees 4', evidence: 'Fixture owner review' };
+  writeFileSync(config, JSON.stringify({ schemaVersion: 1,
+    automaticProduction: { sourceFolderId: 'source', destinationFolderId: 'destination', sharedDriveId: 'drive',
+      filenameTemplate: '{ArtworkSKU}-{Variation}.png',
+      namingApproval: { filenameTemplate: '{ArtworkSKU}-{Variation}.png', approvedBy: 'Fixture owner', evidence: 'Fixture naming review' } },
+    garmentVariations: { 'Adult Shirt': 'Adult' }, attributions: [credit],
+    approvedLinks: [{ artworkSku: row.artworkSku, folderId: 'source', fileId: 'original', version: '3', revisionId: 'rev',
+      sha256: originalSha256, approvedBy: 'Fixture owner', evidence: 'Fixture original review' }],
+  }));
+  const file = { id: 'original', name: 'Fixture artwork.png', mimeType: 'image/png', parents: ['source'], driveId: 'drive',
+    version: '3', headRevisionId: 'rev', trashed: false, size: String(original.length), capabilities: { canDownload: true } };
+  const createDrive: typeof googleDriveArtwork = folders => googleDriveArtwork(folders, async (url, type) => {
+    const id = url.pathname.split('/').at(-1)!;
+    if (id === 'files') return { files: [file] };
+    if (id === 'original') return type === 'stream' ? Readable.from([original]) : file;
+    return { id, name: id, mimeType: 'application/vnd.google-apps.folder', driveId: 'drive', trashed: false };
+  });
+  const clock = () => state.now;
+  const owner = { 'approved-by': 'Fixture owner', 'approved-on': '2026-01-02' };
+  const parent = await runLocalArtworkReview({ config, output: join(root, 'review'), row: '11', 'product-sku': pilotSku,
+    'artwork-sku': row.artworkSku, 'file-id': file.id, 'source-name': file.name, attribution: credit.value, variation: 'Adult',
+  }, env, evidence.readSource, clock, createDrive);
+  // Recreate the report format used before the copy-independent artwork digest was recorded.
+  const { artworkDigest: _artworkDigest, originalApprovalDigest: _originalApprovalDigest, ...legacyParent } = parent;
+  writeFileSync(parent.reportPath, JSON.stringify(legacyParent));
+  const parentApproval = await runLocalArtworkApproval(true, { ...owner, config, report: parent.reportPath, sha256: parent.generated.sha256,
+    'worker-commit': 'ab'.repeat(20) }, env, evidence.readSource, clock, createDrive);
+  const candidate = join(root, 'candidate.png');
+  await sharp(parent.pngPath).withDensity(300).png({ palette: true }).toFile(candidate);
+  let history: ReadArtworkSourceHistory | undefined = digest => queue.readSourceObservations([digest]).get(digest);
+  let approvalEnv: NodeJS.ProcessEnv = env;
+  let approvalConfig = config;
+  const lossy = (command: Parameters<typeof runLocalLossyArtwork>[0], options: Record<string, unknown>) =>
+    runLocalLossyArtwork(command, { config: approvalConfig, ...options }, approvalEnv, evidence.readSource, clock, createDrive, history);
+  const staged = await lossy('production-artwork-lossy-stage', { report: parent.reportPath, candidate, output: join(root, 'lossy') });
+  const receipt = await lossy('production-artwork-lossy-approve', { ...owner, report: staged.reportPath,
+    sha256: staged.derived.sha256, 'original-sha256': staged.original.sha256, evidence: 'Fixture exact candidate review' });
+  assert.equal(receipt.status, 'lossy_visual_approval_current');
+  const originalPath = join(root, 'drive-original.png');
+  writeFileSync(originalPath, original);
+  const assignment = { productSku: pilotSku, artworkSku: row.artworkSku, sheetArtworkName: row.sheetArtworkName,
+    designerAttribution: credit.value, supplierColors: [], namedColors: { templateId: 10679, colors: colorMappings.toReversed() },
+    artwork: { originalPath, originalRef: 'drive:original@revision:rev', originalSha256, preparedPath: staged.pngPath,
+      preparedSha256: staged.derived.sha256, lossyReview: staged.reportPath } };
+  const manifest = join(root, 'named-evidence.json');
+  function readInputs(value: unknown) {
+    writeFileSync(manifest, JSON.stringify({ schemaVersion: 1, assignments: [value] }));
+    return readPreparationEvidence(manifest);
+  }
+  const inputs = readInputs(assignment);
+  const run = (selected = inputs) => prepareProduction(pilotSku, { ...evidence, inputs: selected,
+    attributions: [credit], readLossyApproval: report => lossy('production-artwork-lossy-status', { report }) }, clock);
+  const before = [readFileSync(queuePath), readFileSync(workerPath)];
+  const packet = await run();
+  assert.equal(packet.state, 'AWAITING_OWNER_REVIEW');
+  assert.equal(packet.executionAuthorized, false);
+  assert.deepEqual(packet.plan.mappings.template, { id: 10679, title: 'Tee', type: 'Unisex T-Shirt' });
+  assert.deepEqual(packet.plan.colors.map(color => [color.name, color.mockupifyColorId]), pairs);
+  assert.ok(packet.plan.colors.every(color => !('code' in color)));
+  const correlation = packet.plan.mockupify.correlation;
+  assert.ok('namedColors' in correlation && !('supplierColorCodes' in correlation) && !('supplierStyle' in correlation));
+  assert.deepEqual(correlation.namedColors, pairs.map(([name, mockupifyColorId]) => ({ name, mockupifyColorId })));
+  assert.deepEqual(packet.plan.mockupify.requestPreview.export.body.colors, pairs.map(([, id]) => id));
+  assert.equal(packet.plan.artwork.lossyApproval?.approval.sha256, staged.derived.sha256);
+  assert.equal(packet.plan.artwork.designerAttribution, 'Tees-4');
+  const snapshot = queue.snapshot();
+  const readiness = preparationStatus(snapshot, state.registry, inputs, evidence.approved, state.now,
+    queue.readSourceObservations(snapshot.items.flatMap(item => item.source ? [item.source.digest] : [])), 4, pilotSku, [credit]);
+  assert.equal(readiness.preparationCounts.READY_FOR_PREPARATION, 1);
+
+  const { namedColors, ...missing } = assignment;
+  await assert.rejects(run(readInputs(missing)), { code: 'PREPARATION_COLOR_EVIDENCE' });
+  await assert.rejects(run(readInputs({ ...assignment, namedColors: { ...namedColors, colors: colorMappings.slice(1) } })),
+    { code: 'MOCKUPIFY_NAMED_COLORS' });
+  await assert.rejects(run(readInputs({ ...assignment, namedColors: { ...namedColors, templateId: 10779 } })),
+    { code: 'MOCKUPIFY_NAMED_COLOR_TEMPLATE' });
+  await assert.rejects(run(readInputs({ ...assignment, namedColors: { ...namedColors,
+    colors: [{ ...colorMappings[0]!, mockupifyColorId: 9999 }, ...colorMappings.slice(1)] } })), { code: 'MOCKUPIFY_PREPARATION_BLOCKED' });
+  assert.throws(() => readInputs({ ...assignment, namedColors: { ...namedColors, colors: [...colorMappings, colorMappings[0]] } }),
+    { code: 'MOCKUPIFY_NAMED_COLORS' });
+  template.colors.push({ ...template.colors[0]!, id: 9999 });
+  await assert.rejects(run(), { code: 'MOCKUPIFY_PREPARATION_BLOCKED' });
+  template.colors.pop();
+  template.id = 9999;
+  await assert.rejects(run(), { code: 'MOCKUPIFY_PREPARATION_BLOCKED' });
+  template.id = 10679;
+  const receiptBytes = readFileSync(receipt.receiptPath);
+  writeFileSync(receipt.receiptPath, JSON.stringify({ ...receipt.receipt, originalSha256: 'f'.repeat(64) }));
+  await assert.rejects(run(), { code: 'ARTWORK_LOSSY_EVIDENCE' });
+  writeFileSync(receipt.receiptPath, receiptBytes);
+  assert.deepEqual([readFileSync(queuePath), readFileSync(workerPath)], before);
+
+  const approvalFiles = [parent.reportPath, parentApproval.receiptPath, staged.reportPath, receipt.receiptPath];
+  const preserved = approvalFiles.map(path => readFileSync(path));
+  const status = () => lossy('production-artwork-lossy-status', { report: staged.reportPath });
+  row.title = 'Fixture revised electrician title';
+  row.description = 'Fixture revised description';
+  await assert.rejects(run(), { code: 'PREPARATION_SOURCE_CHANGED' });
+  await discover();
+  const readHistory = history;
+  history = undefined;
+  await assert.rejects(status(), { code: 'ARTWORK_VISUAL_APPROVAL_HISTORY_REQUIRED' });
+  history = () => [row];
+  await assert.rejects(status(), { code: 'ARTWORK_VISUAL_APPROVAL_INVALID' });
+  history = readHistory;
+  const current = await status();
+  assert.equal(current.status, 'lossy_visual_approval_current');
+  assert.equal(current.sourceVerification, 'verified_historical_source');
+  assert.equal(current.sourceDigest, parent.sourceDigest);
+  assert.notEqual(current.currentSourceDigest, current.sourceDigest);
+  assert.deepEqual(current.receipt, receipt.receipt);
+  const next = await run();
+  assert.notEqual(next.planDigest, packet.planDigest);
+  assert.notEqual(next.plan.sourceDigest, packet.plan.sourceDigest);
+  assert.equal(next.plan.mockupify.proposedDesign.title, row.title);
+  assert.equal(next.plan.mockupify.proposedDesign.description, row.description);
+  assert.equal(next.plan.mockupify.requestPreview.uploadDesign.fields.title, row.title);
+  assert.equal(next.plan.artwork.lossyApproval?.reviewedSourceDigest, packet.plan.sourceDigest);
+  assert.equal(next.executionAuthorized, false);
+  const reviewRead = await readQueueArtworkReview(staged.reportPath, { config }, env, evidence.readSource, clock, createDrive, history);
+  assert.equal(reviewRead.checked?.currentSourceDigest, next.plan.sourceDigest);
+  const originalConfigBytes = readFileSync(config);
+  const proposedConfig = JSON.parse(originalConfigBytes.toString('utf8'));
+  file.version = proposedConfig.approvedLinks[0].version = '4';
+  approvalConfig = join(root, 'updated-config.json');
+  writeFileSync(approvalConfig, JSON.stringify(proposedConfig));
+  await assert.rejects(status(), { code: 'ARTWORK_VISUAL_APPROVAL_PREVIOUS_CONFIG_REQUIRED' });
+  approvalEnv = { ...env, TEES4_PRODUCTION_ARTWORK_PREVIOUS_CONFIG: approvalConfig };
+  await assert.rejects(status(), { code: 'ARTWORK_VISUAL_APPROVAL_INVALID' });
+  approvalEnv = { ...env, TEES4_PRODUCTION_ARTWORK_PREVIOUS_CONFIG: config };
+  const refreshed = await run();
+  assert.equal(refreshed.driveVersionVerification?.verifiedVersion, '4');
+  assert.equal(refreshed.driveVersionVerification?.reviewedVersion, '3');
+  assert.equal(refreshed.planDigest, next.planDigest);
+  assert.deepEqual(readFileSync(config), originalConfigBytes);
+
+  const savedRow = { ...row };
+  for (const changes of [{ rawColors: 'Black' }, { sheetArtworkName: 'Different artwork' }, { tags: 'new tag' }]) {
+    Object.assign(row, savedRow, changes);
+    await assert.rejects(status(), { code: 'ARTWORK_VISUAL_APPROVAL_INVALID' });
+  }
+  Object.assign(row, savedRow, { vendor: 'Another company' });
+  await assert.rejects(status(), { code: 'CONFLICTING_DESIGNER_ATTRIBUTION' });
+  Object.assign(row, savedRow, { garment: 'Youth Shirt' });
+  await assert.rejects(status(), { code: 'ARTWORK_LOCAL_SOURCE_UNVERIFIED' });
+  Object.assign(row, savedRow);
+  assert.deepEqual(approvalFiles.map(path => readFileSync(path)), preserved);
+  assert.deepEqual(api.posts, []);
 });
 
 test('requires explicit garment and color mappings and verifies their current catalog identity', async t => {
@@ -337,5 +517,240 @@ test('counts newly captured assignments blocked by an incomplete first scan and 
   assert.ok('preparationCounts' in detail);
   assert.equal(detail.details?.length, 50);
   assert.equal(detail.truncated, true);
+  const selected = await runProductionCommand('production-preparation-status', [], { sku: 'FIXTURE-190' }, env, () => state.now);
+  assert.ok('preparationCounts' in selected);
+  assert.equal(selected.total, 1);
+  assert.deepEqual(selected.details, [{ productSku: 'FIXTURE-190', state: 'BLOCKED_BY_SHOPIFY_EVIDENCE', reason: 'PREPARATION_SCAN_INCOMPLETE' }]);
+  const queueBefore = readFileSync(env.TEES4_PRODUCTION_QUEUE_DATABASE);
+  const batchPlan = await runProductionCommand('production-queue-plan', [], { details: true, limit: '25' }, env, () => state.now);
+  assert.ok('schemaVersion' in batchPlan && 'matchingAssignments' in batchPlan);
+  assert.equal(batchPlan.summary.total, 191);
+  assert.deepEqual(batchPlan.summary.byStatus, { SHOPIFY_SCAN_REQUIRED: 191 });
+  assert.equal(batchPlan.results?.length, 25);
+  assert.equal(batchPlan.truncated, true);
+  const exactPlan = await runProductionCommand('production-queue-plan', [], { sku: 'FIXTURE-190',
+    'artwork-sku': row.artworkSku, status: 'SHOPIFY_SCAN_REQUIRED', blocker: 'PREPARATION_SCAN_INCOMPLETE' }, env, () => state.now);
+  assert.ok('schemaVersion' in exactPlan && 'matchingAssignments' in exactPlan);
+  assert.equal(exactPlan.summary.total, 191);
+  assert.equal(exactPlan.matchingAssignments, 1);
+  assert.equal(exactPlan.results?.[0]?.productSku, 'FIXTURE-190');
+  assert.deepEqual(readFileSync(env.TEES4_PRODUCTION_QUEUE_DATABASE), queueBefore);
   assert.deepEqual(readFileSync(workerPath), before);
+});
+
+test('prepares generated Phase E artwork through the managed Phase C handoff without dispatch or database changes', async t => {
+  const { api, root, queue, state, env, queuePath, workerPath, prepare, discover } = fixture(t);
+  await discover();
+  const original = await sharp({ create: { width: 3400, height: 300, channels: 4, background: '#aa228880' } }).png().toBuffer();
+  const sha256 = createHash('sha256').update(original).digest('hex');
+  const config = join(root, 'artwork.json');
+  const output = join(root, 'artwork-reports');
+  writeFileSync(config, JSON.stringify({ schemaVersion: 1,
+    automaticProduction: { sourceFolderId: 'source', destinationFolderId: 'destination', sharedDriveId: 'drive',
+      filenameTemplate: '{ArtworkSKU}-{Variation}.png',
+      namingApproval: { filenameTemplate: '{ArtworkSKU}-{Variation}.png', approvedBy: 'Fixture owner', evidence: 'Fixture naming review' } },
+    garmentVariations: { [input.source.garment!]: 'Adult' },
+    approvedLinks: [{ artworkSku: input.source.artworkSku, folderId: 'source', fileId: 'original', version: '3', revisionId: 'rev',
+      sha256, approvedBy: 'Fixture owner', evidence: 'Fixture original review' }],
+    attributions: [{ artworkSku: input.source.artworkSku, value: review.designerAttribution, evidence: 'Fixture attribution review' }],
+  }));
+  const file = { id: 'original', name: 'Fixture Original.png', mimeType: 'image/png', parents: ['source'], driveId: 'drive',
+    version: '3', headRevisionId: 'rev', trashed: false, size: String(original.length), capabilities: { canDownload: true } };
+  const createDrive: typeof googleDriveArtwork = folders => googleDriveArtwork(folders, async (url, type) => {
+    const id = url.pathname.split('/').at(-1)!;
+    if (id === 'files') return { files: url.searchParams.get('q')?.startsWith("'source'") ? [file] : [] };
+    if (id === 'original') return type === 'stream' ? Readable.from([original]) : file;
+    assert.ok(id === 'source' || id === 'destination');
+    return { id, name: id, mimeType: 'application/vnd.google-apps.folder', driveId: 'drive', trashed: false };
+  });
+  const before = [readFileSync(queuePath), readFileSync(workerPath)];
+  const args = { config, output, evidence: env.TEES4_PRODUCTION_PREPARATION_EVIDENCE };
+  const first = await runArtworkCommand('production-artwork-discover', args, env, queue, () => state.now, createDrive);
+  assert.ok('totals' in first);
+  assert.equal(first.totals.draftManifestAssignments, 1);
+  const plannerEnv = { TEES4_DATABASE: workerPath, TEES4_PRODUCTION_QUEUE_DATABASE: queuePath };
+  const generatedOnly = await runProductionCommand('production-queue-plan', [], {
+    config, 'artwork-output': output, sku,
+  }, plannerEnv, () => state.now);
+  assert.ok('schemaVersion' in generatedOnly && 'matchingAssignments' in generatedOnly);
+  assert.equal(generatedOnly.results?.[0]?.status, 'ARTWORK_APPROVAL_REQUIRED');
+  assert.equal(generatedOnly.results?.[0]?.artwork.phaseC.status, 'connected');
+
+  const inputs = readPreparationEvidence(first.manifestPath!);
+  const art = inputs.get(sku)!.artwork!;
+  const artworkReview = await runLocalArtworkReview({ config, output: join(root, 'local-review'), row: String(api.rows[0]!.sourceRow),
+    'product-sku': sku, 'artwork-sku': input.source.artworkSku, 'file-id': file.id, 'source-name': file.name,
+    attribution: review.designerAttribution, variation: 'Adult' }, env, async () => api.rows, () => state.now, createDrive);
+  const readReview = () => readQueueArtworkReview(artworkReview.reportPath, { config }, env, async () => api.rows, () => state.now, createDrive);
+  const withoutApproval = await readReview();
+  assert.equal(withoutApproval.issue, 'ARTWORK_VISUAL_APPROVAL_REQUIRED');
+  assert.equal(withoutApproval.checked, null);
+  assert.equal(artworkReview.generated.sha256, art.preparedSha256);
+  await runLocalArtworkApproval(true, { report: artworkReview.reportPath, config, 'approved-by': 'Fixture owner',
+    'approved-on': '2026-01-02', 'worker-commit': 'ab'.repeat(20), sha256: artworkReview.generated.sha256 },
+    env, async () => api.rows, () => state.now, createDrive);
+  const checkedReview = await readReview();
+  assert.equal(checkedReview.checked?.original.revisionId, 'rev');
+  const snapshot = queue.snapshot();
+  const planInputs = { snapshot, registry: readProductionRegistry(workerPath, shop.id, true),
+    sources: queue.readSourceObservations(snapshot.items.flatMap(item => item.source ? [item.source.digest] : [])),
+    config: readArtworkConfig(config), artworkScan: await readLatestArtworkReport(output, snapshot, state.now),
+    preparation: inputs, approved: readApprovedMockupifyConfig(), reviews: [checkedReview], diagnostics: [], now: state.now };
+  const ready = await planProductionQueue(planInputs, { details: true });
+  assert.equal(ready.results?.[0]?.status, 'READY_FOR_PHASE_C');
+  assert.equal(ready.results?.[0]?.artwork.reviews[0]?.approval?.sha256, art.preparedSha256);
+  assert.equal(ready.results?.[0]?.artwork.reviews[0]?.original?.sha256, sha256);
+  const disconnected = await planProductionQueue({ ...planInputs, preparation: new Map() }, { details: true });
+  assert.equal(disconnected.results?.[0]?.status, 'PHASE_C_EVIDENCE_REQUIRED');
+  assert.equal(disconnected.results?.[0]?.artwork.approvalStatus, 'current');
+
+  const prepared = await prepare({ inputs });
+  assert.equal(prepared.state, 'AWAITING_OWNER_REVIEW');
+  assert.equal(prepared.executionAuthorized, false);
+  assert.equal(prepared.plan.artwork.originalSha256, sha256);
+  assert.equal(prepared.plan.artwork.preparedSha256, art.preparedSha256);
+  assert.equal(prepared.plan.artwork.designerAttribution, review.designerAttribution);
+  assert.deepEqual(inspectArtworkPng(readFileSync(art.preparedPath), { expectedDpi: 300 }), { width: 3300, height: 291 });
+  assert.deepEqual(readFileSync(art.originalPath), original);
+  assert.equal((prepared.plan.driveProvenance?.production as { name: string }).name, input.source.artworkSku + '-Adult.png');
+  assert.ok(api.requests.every(request => request.startsWith('GET ')));
+  assert.equal(api.posts.length, 0);
+  assert.deepEqual([readFileSync(queuePath), readFileSync(workerPath)], before);
+
+  const candidate = join(root, 'palette.png');
+  await sharp(artworkReview.pngPath).withDensity(300).png({ palette: true }).toFile(candidate);
+  const lossy = (command: Parameters<typeof runLocalLossyArtwork>[0], options: Record<string, unknown>) =>
+    runLocalLossyArtwork(command, { config, ...options }, env, async () => api.rows, () => state.now, createDrive);
+  const staged = await lossy('production-artwork-lossy-stage', {
+    report: artworkReview.reportPath, candidate, output: join(root, 'lossy-review'),
+  });
+  const lossyManifest = join(root, 'lossy-evidence.json');
+  const local = inputs.get(sku)!;
+  writeFileSync(lossyManifest, JSON.stringify({ schemaVersion: 1, assignments: [{ productSku: sku, artworkSku: local.artworkSku,
+    sheetArtworkName: local.sheetArtworkName, designerAttribution: local.designerAttribution, supplierColors: local.supplierColors,
+    artwork: { ...art, preparedPath: staged.pngPath, preparedSha256: staged.derived.sha256, lossyReview: staged.reportPath },
+  }] }));
+  const lossyInputs = readPreparationEvidence(lossyManifest);
+  const readLossyApproval = (report: string) => lossy('production-artwork-lossy-status', { report });
+  await assert.rejects(prepare({ inputs: lossyInputs, readLossyApproval }), { code: 'ARTWORK_LOSSY_EVIDENCE' });
+  await lossy('production-artwork-lossy-approve', { report: staged.reportPath, 'approved-by': 'Fixture owner', 'approved-on': '2026-01-02',
+    evidence: 'Fixture reviewed exact derivative', 'original-sha256': staged.original.sha256, sha256: staged.derived.sha256 });
+  const lossyReview = await readQueueArtworkReview(staged.reportPath, { config }, env, async () => api.rows, () => state.now, createDrive);
+  const lossyReadiness = await planProductionQueue({ ...planInputs, preparation: lossyInputs, reviews: [lossyReview] }, { details: true });
+  assert.equal(lossyReadiness.results?.[0]?.status, 'READY_FOR_PHASE_C');
+  const lossyPlan = await prepare({ inputs: lossyInputs, readLossyApproval });
+  assert.equal(lossyPlan.executionAuthorized, false);
+  assert.equal(lossyPlan.plan.artwork.lossyApproval?.approval.sha256, staged.derived.sha256);
+  assert.equal(lossyPlan.plan.artwork.lossyApproval?.originalSha256, artworkReview.generated.sha256);
+  assert.equal(lossyPlan.plan.artwork.originalSha256, sha256);
+  assert.equal(lossyPlan.plan.artwork.designerAttribution, review.designerAttribution);
+  const receiptPath = join(root, 'lossy-review', 'local-artwork-lossy-approval.json');
+  const savedReceipt = readFileSync(receiptPath);
+  api.beforeRead = path => {
+    if (path === '/api/products/') rmSync(receiptPath);
+  };
+  await assert.rejects(prepare({ inputs: lossyInputs, readLossyApproval }), { code: 'ARTWORK_LOSSY_EVIDENCE' });
+  api.beforeRead = () => {};
+  writeFileSync(receiptPath, savedReceipt);
+  assert.equal(api.posts.length, 0);
+  assert.deepEqual([readFileSync(queuePath), readFileSync(workerPath)], before);
+
+  const rerun = await runArtworkCommand('production-artwork-discover', args, env, queue, () => state.now, createDrive);
+  assert.equal(readFileSync(rerun.manifestPath!, 'utf8'), readFileSync(first.manifestPath!, 'utf8'));
+  assert.throws(() => readPreparationEvidence(first.manifestPath!), { code: 'PREPARATION_DRIVE_EVIDENCE_STALE' });
+  const current = readPreparationEvidence(rerun.manifestPath!);
+  assert.equal((await prepare({ inputs: current })).planDigest, prepared.planDigest);
+  const path = current.get(sku)!.artwork!.preparedPath;
+  const tampered = readFileSync(path);
+  tampered[tampered.length - 1] = tampered[tampered.length - 1]! ^ 1;
+  writeFileSync(path, tampered);
+  await assert.rejects(prepare({ inputs: current }), { code: 'MOCKUPIFY_PNG_EVIDENCE_MISMATCH' });
+});
+
+test('plans exact missing garment variations and prioritizes duplicate, claim, and Hextom evidence', async t => {
+  const { api, root, queue, state, evidence, discover } = fixture(t);
+  const source = api.rows[0]!;
+  const variations = ['Adult', 'Youth', 'Toddler', 'Infant'] as const;
+  api.rows = Array.from({ length: 9 }, (_, index) => ({ ...source, sourceRow: 10 + index, productSku: '000' + index,
+    garment: variations[index % variations.length]! + ' Shirt' }));
+  await discover();
+  const snapshot = queue.snapshot();
+  const productId = 'gid://shopify/Product/29';
+  for (const item of snapshot.items) {
+    if (item.productSku === '0005') item.potentialDuplicate = true;
+    if (item.productSku === '0006') item.shopifyProductId = productId;
+    if (item.productSku === '0007') {
+      item.state = 'HEXTOM_PENDING';
+      item.operatorApprovalRequired = false;
+    }
+    if (item.productSku === '0008') {
+      item.state = 'COMPLETED';
+      item.requiredNextAction = 'Completed fixture';
+    }
+  }
+  const config = { folders: [{ slots: ['original', ...variations] }], garmentVariations: new Map(variations.map(variation =>
+    [variation + ' Shirt', variation])) } as ReturnType<typeof readArtworkConfig>;
+  const report = { schemaVersion: 1 as const, status: 'complete' as const, snapshot: 'fixture', verifiedAt: new Date(state.now).toISOString(),
+    manifestPath: null, skippedAssignments: 1, assignments: snapshot.items.filter(item => Number(item.productSku) < 4).map(item => ({
+      workId: item.id, productSku: item.productSku!, artworkSku: item.artworkSku, variation: variations[Number(item.productSku)]!,
+      state: 'MISSING_PRODUCTION' as const, issues: ['MISSING_PRODUCTION_ARTWORK'], attribution: null,
+      originalCandidates: ['fixture-original'], productionCandidates: [], manifestIncluded: false,
+    })) };
+  const preparedPath = join(root, 'oversized.png');
+  writeFileSync(preparedPath, Buffer.alloc(1_500_001));
+  const configured = evidence.inputs.get(sku)!;
+  const preparation = new Map([['0004', { ...configured, artwork: { ...configured.artwork!, preparedPath } }]]);
+  const registry = { ...state.registry, dispatches: [{ productId, id: 'active-sku-claim', kind: 'initial' as const, settled: false }] };
+  const planInputs = { snapshot, registry, sources: queue.readSourceObservations(snapshot.items.map(item => item.source!.digest)),
+    config, artworkScan: { status: 'complete' as const, report, reportPath: join(root, 'report.json'), manifestPath: join(root, 'phase-c-evidence.json') },
+    preparation, approved: evidence.approved, reviews: [], diagnostics: [], now: state.now };
+  const result = await planProductionQueue(planInputs, { details: true });
+  assert.equal(result.summary.total, 9);
+  assert.deepEqual(result.summary.missingArtworkByVariation, { Adult: 1, Youth: 1, Toddler: 1, Infant: 1 });
+  assert.equal(result.summary.byStatus.MISSING_ARTWORK, 4);
+  const bySku = new Map(result.results?.map(item => [item.productSku, item]));
+  assert.match(bySku.get('0002')!.nextAction, /only the required Toddler PNG/);
+  assert.equal(bySku.get('0004')?.status, 'ARTWORK_OVERSIZED');
+  assert.equal(bySku.get('0004')?.artwork.phaseC.sizeBytes, 1_500_001);
+  assert.equal(bySku.get('0004')?.artwork.approvalStatus, 'not_current');
+  assert.equal(bySku.get('0005')?.status, 'SHOPIFY_DUPLICATE_REVIEW');
+  assert.equal(bySku.get('0006')?.status, 'RECONCILE_PRODUCTION_CLAIM');
+  assert.equal(bySku.get('0007')?.status, 'HEXTOM_PENDING');
+  assert.deepEqual(bySku.get('0007')?.ownerApprovals, []);
+  assert.equal(bySku.get('0008')?.status, 'COMPLETED');
+  const stale = await planProductionQueue({ ...planInputs, artworkScan: { ...planInputs.artworkScan, status: 'stale' } }, {});
+  assert.deepEqual(stale.summary.missingArtworkByVariation, { Adult: 0, Youth: 0, Toddler: 0, Infant: 0 });
+  assert.equal(stale.summary.byStatus.ARTWORK_DISCOVERY_REQUIRED, 4);
+});
+
+test('Phase C keeps canonical company credit, rechecks sibling Vendor drift, and enforces the prepared PNG ceiling', async t => {
+  const { api, root, discover, evidence, state } = fixture(t);
+  const source = api.rows[0]!;
+  source.vendor = 'Tees 4';
+  source.description = 'Fixture marketing copy';
+  const sibling = { ...source, sourceRow: source.sourceRow + 1, productSku: 'fixture-company-sibling' };
+  api.rows.push(sibling);
+  await discover();
+  const art = evidence.inputs.get(sku)!;
+  evidence.inputs.set(sku, { ...art, designerAttribution: 'Tees-4' });
+  const record = { artworkSku: source.artworkSku!, value: 'Tees-4', sheetVendor: 'Tees 4', evidence: 'Fixture owner confirmation' };
+  const run = (attributions = [record]) => prepareProduction(sku, { ...evidence, attributions }, () => state.now);
+  const plan = await run();
+  assert.equal(plan.executionAuthorized, false);
+  assert.equal(plan.plan.artwork.designerAttribution, 'Tees-4');
+  assert.deepEqual(plan.plan.artwork.reviewedAttribution, record);
+  assert.equal(plan.plan.mockupify.proposedDesign.description, 'Fixture marketing copy');
+  await assert.rejects(run([]), { code: 'PREPARATION_ATTRIBUTION_UNVERIFIED' });
+  sibling.vendor = 'Different company';
+  await assert.rejects(run(), { code: 'PREPARATION_ATTRIBUTION_UNVERIFIED' });
+  sibling.vendor = 'Tees 4';
+  api.beforeRead = path => {
+    if (path === '/api/products/') sibling.vendor = null;
+  };
+  await assert.rejects(run(), { code: 'PREPARATION_ATTRIBUTION_UNVERIFIED' });
+  api.beforeRead = () => {};
+  sibling.vendor = 'Tees 4';
+  writeFileSync(join(root, 'prepared.png'), Buffer.alloc(1_500_001));
+  await assert.rejects(run(), { code: 'MOCKUPIFY_PNG_READ' });
+  assert.deepEqual(api.posts, []);
 });

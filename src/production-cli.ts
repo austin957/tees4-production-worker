@@ -1,9 +1,17 @@
 import { lstatSync, realpathSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
+import type { RunBatchStage } from './batch-stages.js';
 import { integer, requiredText, settings } from './config.js';
 import { readMasterInputSupervisedRows } from './google-sheets.js';
-import { WorkerError } from './model.js';
-import { runArtworkCommand } from './production-artwork-cli.js';
+import { asWorkerError, WorkerError } from './model.js';
+import { googleDriveArtwork } from './google-drive-artwork.js';
+import { configuredArtworkOutput, proposeArtworkDriveVersion, readCurrentArtworkInventory, readLatestArtworkReport, readQueueArtworkReview, runArtworkCommand, runArtworkInventory, runLocalArtworkApproval, runLocalArtworkOptimization, runLocalArtworkReview, runLocalLossyArtwork } from './production-artwork-cli.js';
+import { runArtworkSourceReconcile } from './production-artwork-source.js';
+import { runArtworkDiagnostic } from './production-artwork-diagnostic.js';
+import { readArtworkConfig } from './production-artwork-config.js';
+import { planProductionQueue } from './production-queue-plan.js';
+import { mockupifyDigest } from './mockupify-writer-model.js';
+import type { MockupifyJournal } from './mockupify-writer-model.js';
 import { readApprovedMockupifyConfig } from './mockupify-preparation.js';
 import { mockupifyReadOnly } from './mockupify-readonly.js';
 import { discoverProduction, pendingProductionItems } from './production-discovery.js';
@@ -23,11 +31,44 @@ export const productionCommands = {
   'production-candidates': {
     assessment: { type: 'string' }, sku: { type: 'string' }, limit: { type: 'string' }, duplicates: { type: 'boolean' },
   },
+  'production-queue-plan': { sku: { type: 'string' }, 'artwork-sku': { type: 'string' }, status: { type: 'string' },
+    blocker: { type: 'string' }, limit: { type: 'string' }, details: { type: 'boolean' }, json: { type: 'boolean' },
+    evidence: { type: 'string' }, 'artwork-output': { type: 'string' }, 'artwork-inventory': { type: 'string' }, config: { type: 'string' },
+    review: { type: 'string', multiple: true }, 'header-row': { type: 'string' }, 'garment-header': { type: 'string' } },
   'production-next': {},
-  'production-prepare': { 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, evidence: { type: 'string' } },
-  'production-artwork-discover': { config: { type: 'string' }, evidence: { type: 'string' }, output: { type: 'string' }, limit: { type: 'string' } },
+  'production-prepare': { config: { type: 'string' }, 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, evidence: { type: 'string' } },
+  'production-artwork-discover': { 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, config: { type: 'string' }, evidence: { type: 'string' }, output: { type: 'string' }, limit: { type: 'string' } },
+  'production-artwork-source-reconcile': { config: { type: 'string' }, 'folder-id': { type: 'string' },
+    'artwork-sku': { type: 'string', multiple: true }, 'header-row': { type: 'string' } },
+  'production-artwork-diagnose': { config: { type: 'string' }, 'folder-id': { type: 'string' }, 'sample-limit': { type: 'string' }, 'list-files': { type: 'boolean' } },
+  'production-artwork-inventory': { 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, config: { type: 'string' }, output: { type: 'string' }, 'artwork-sku': { type: 'string' } },
   'production-artwork-status': { output: { type: 'string' }, limit: { type: 'string' } },
-  'production-preparation-status': { evidence: { type: 'string' }, limit: { type: 'string' } },
+  'production-artwork-review': { config: { type: 'string' }, output: { type: 'string' }, row: { type: 'string' },
+    'product-sku': { type: 'string' }, 'artwork-sku': { type: 'string' }, 'file-id': { type: 'string' },
+    'source-name': { type: 'string' }, attribution: { type: 'string' }, variation: { type: 'string' },
+    'header-row': { type: 'string' }, 'garment-header': { type: 'string' } },
+  'production-artwork-approve': { report: { type: 'string' }, config: { type: 'string' },
+    'approved-by': { type: 'string' }, 'approved-on': { type: 'string' }, 'worker-commit': { type: 'string' }, sha256: { type: 'string' },
+    'header-row': { type: 'string' }, 'garment-header': { type: 'string' } },
+  'production-artwork-version-propose': { report: { type: 'string' }, config: { type: 'string' },
+    'observed-version': { type: 'string' }, output: { type: 'string' } },
+  'production-artwork-approval-status': { report: { type: 'string' }, config: { type: 'string' },
+    'header-row': { type: 'string' }, 'garment-header': { type: 'string' } },
+  'production-artwork-optimize': { report: { type: 'string' }, config: { type: 'string' }, output: { type: 'string' },
+    'header-row': { type: 'string' }, 'garment-header': { type: 'string' } },
+  'production-artwork-optimization-approve': { report: { type: 'string' }, config: { type: 'string' },
+    'approved-by': { type: 'string' }, 'approved-on': { type: 'string' }, 'worker-commit': { type: 'string' }, sha256: { type: 'string' },
+    'header-row': { type: 'string' }, 'garment-header': { type: 'string' } },
+  'production-artwork-optimization-status': { report: { type: 'string' }, config: { type: 'string' },
+    'header-row': { type: 'string' }, 'garment-header': { type: 'string' } },
+  'production-artwork-lossy-stage': { report: { type: 'string' }, candidate: { type: 'string' }, output: { type: 'string' },
+    config: { type: 'string' }, 'header-row': { type: 'string' }, 'garment-header': { type: 'string' } },
+  'production-artwork-lossy-approve': { report: { type: 'string' }, 'approved-by': { type: 'string' }, 'approved-on': { type: 'string' },
+    evidence: { type: 'string' }, sha256: { type: 'string' }, 'original-sha256': { type: 'string' },
+    config: { type: 'string' }, 'header-row': { type: 'string' }, 'garment-header': { type: 'string' } },
+  'production-artwork-lossy-status': { report: { type: 'string' }, config: { type: 'string' },
+    'header-row': { type: 'string' }, 'garment-header': { type: 'string' } },
+  'production-preparation-status': { config: { type: 'string' }, evidence: { type: 'string' }, limit: { type: 'string' }, sku: { type: 'string' } },
 } as const;
 
 type Snapshot = ReturnType<ProductionQueue['snapshot']>;
@@ -153,6 +194,16 @@ function separateQueuePath(path: string, workerPath: string): string {
   return queuePath;
 }
 
+function readArtworkHistory(env: NodeJS.ProcessEnv, digest: string) {
+  if (env.TEES4_PRODUCTION_QUEUE_DATABASE === undefined) return undefined;
+  const workerPath = resolve(requiredText(env.TEES4_DATABASE ?? '.tees4/worker.sqlite', 'TEES4_DATABASE'));
+  const path = separateQueuePath(resolve(requiredText(env.TEES4_PRODUCTION_QUEUE_DATABASE, 'TEES4_PRODUCTION_QUEUE_DATABASE')), workerPath);
+  if (!fileIdentity(path)) return undefined;
+  const queue = new ProductionQueue(path, true);
+  try { return queue.readSourceObservations([digest]).get(digest); }
+  finally { queue.close(); }
+}
+
 function readConfiguredSource(values: Record<string, unknown>) {
   const header = values['header-row'];
   const headerRow = header === undefined ? 1 : integer(typeof header === 'string' && /^\d+$/.test(header) ? Number(header) : NaN,
@@ -161,11 +212,77 @@ function readConfiguredSource(values: Record<string, unknown>) {
   return () => readMasterInputSupervisedRows(headerRow, garmentHeader);
 }
 
+async function queuePlan(snapshot: Snapshot, queue: ProductionQueue | undefined, workerPath: string,
+  values: Record<string, unknown>, env: NodeJS.ProcessEnv, clock: () => number) {
+  const diagnostics: { input: string; code: string }[] = [];
+  const read = async <T>(label: string, operation: () => T | Promise<T>) => {
+    try { return await operation(); }
+    catch (error) {
+      diagnostics.push({ input: label, code: asWorkerError(error).code });
+      return null;
+    }
+  };
+  const now = clock();
+  const shopId = snapshot.scan?.shopId;
+  const readRegistry = () => typeof shopId === 'string' ?
+    read('production_registry', () => readProductionRegistry(workerPath, shopId, true)) : null;
+  const registry = await readRegistry();
+  const sources = queue?.readSourceObservations([...snapshot.items.flatMap(item => item.source ? [item.source.digest] : []),
+    ...snapshot.pending.map(source => source.digest)]) ?? new Map();
+  const configPath = values.config ?? env.TEES4_PRODUCTION_ARTWORK_CONFIG;
+  const config = configPath === undefined ? null : await read('artwork_config', () =>
+    readArtworkConfig(requiredText(configPath, 'Artwork configuration path')));
+  const output = values['artwork-output'] ?? env.TEES4_PRODUCTION_ARTWORK_OUTPUT_DIRECTORY;
+  const artworkScan = output === undefined ? null : await read('artwork_scan', () =>
+    readLatestArtworkReport(configuredArtworkOutput({ output }, env), snapshot, now));
+  const inventory = values['artwork-inventory'] === undefined ? undefined : await read('artwork_inventory', () =>
+    readCurrentArtworkInventory(requiredText(values['artwork-inventory'], 'Inventory report path'), snapshot, config, now));
+  const evidence = values.evidence ?? env.TEES4_PRODUCTION_PREPARATION_EVIDENCE ??
+    (artworkScan?.status === 'complete' ? artworkScan.manifestPath : undefined);
+  const preparation = await read('phase_c_evidence', () =>
+    readPreparationEvidence(evidence === undefined ? undefined : requiredText(evidence, 'Phase C evidence path')));
+  const reviews = [];
+  for (const path of new Set((values.review ?? []) as string[])) {
+    const review = await read(path, () => readQueueArtworkReview(path, values, env, readConfiguredSource(values), clock,
+      googleDriveArtwork, digest => queue?.readSourceObservations([digest]).get(digest)));
+    if (review) reviews.push(review);
+  }
+  const result = await planProductionQueue({ snapshot, sources, registry, config, artworkScan, artworkInventory: inventory,
+    preparation: preparation ?? new Map(), approved: readApprovedMockupifyConfig(), reviews, diagnostics, now }, values);
+  if ((queue && mockupifyDigest(snapshot) !== mockupifyDigest(queue.snapshot())) ||
+      (registry && mockupifyDigest(registry) !== mockupifyDigest(await readRegistry()))) {
+    throw new WorkerError('PRODUCTION_QUEUE_PLAN_CHANGED', 'The queue or production registry changed during assessment. Run the planner again.');
+  }
+  return result;
+}
+
 export async function runProductionCommand(command: string, positionals: string[], values: Record<string, unknown>,
-  env = process.env, clock = Date.now) {
+  env = process.env, clock = Date.now, electricianJournal?: MockupifyJournal, batchStage?: RunBatchStage) {
   const prepare = command === 'production-prepare';
   if (positionals.length !== (prepare ? 1 : 0)) {
     throw new WorkerError('CLI_USAGE', 'Wrong number of arguments. Run worker help for usage.');
+  }
+  if (command === 'production-artwork-source-reconcile') return runArtworkSourceReconcile(values, env);
+  if (command === 'production-artwork-review') {
+    return runLocalArtworkReview(values, env, readConfiguredSource(values), clock);
+  }
+  if (command === 'production-artwork-version-propose') {
+    return proposeArtworkDriveVersion(values, env, readConfiguredSource(values), clock,
+      googleDriveArtwork, digest => readArtworkHistory(env, digest));
+  }
+  if (command === 'production-artwork-approve' || command === 'production-artwork-approval-status') {
+    return runLocalArtworkApproval(command === 'production-artwork-approve', values, env, readConfiguredSource(values), clock,
+      googleDriveArtwork, digest => readArtworkHistory(env, digest));
+  }
+  if (command === 'production-artwork-optimize' || command === 'production-artwork-optimization-approve' ||
+      command === 'production-artwork-optimization-status') {
+    return runLocalArtworkOptimization(command, values, env, readConfiguredSource(values), clock,
+      googleDriveArtwork, digest => readArtworkHistory(env, digest));
+  }
+  if (command === 'production-artwork-lossy-stage' || command === 'production-artwork-lossy-approve' ||
+      command === 'production-artwork-lossy-status') {
+    return runLocalLossyArtwork(command, values, env, readConfiguredSource(values), clock,
+      googleDriveArtwork, digest => readArtworkHistory(env, digest));
   }
   const discover = command === 'production-discover';
   if (env.TEES4_PRODUCTION_QUEUE_DATABASE === undefined) {
@@ -178,23 +295,42 @@ export async function runProductionCommand(command: string, positionals: string[
   if (!discover) {
     const queue = queueIdentity ? new ProductionQueue(path, true) : undefined;
     try {
+      if (command === 'production-artwork-diagnose') return await runArtworkDiagnostic(values, env, queue);
+      if (command === 'production-artwork-inventory') return await runArtworkInventory(values, env, queue, clock, googleDriveArtwork, readConfiguredSource(values));
       if (command === 'production-artwork-discover' || command === 'production-artwork-status') {
-        return await runArtworkCommand(command, values, env, queue, clock);
+        return await runArtworkCommand(command, values, env, queue, clock, googleDriveArtwork, readConfiguredSource(values));
       }
       const snapshot = queue?.snapshot() ?? { scan: null, items: [], coverage: null, pending: [] };
+      if (command === 'production-queue-plan') return await queuePlan(snapshot, queue, workerPath, values, env, clock);
       if (prepare || command === 'production-preparation-status') {
         const evidencePath = values.evidence === undefined ? env.TEES4_PRODUCTION_PREPARATION_EVIDENCE :
           requiredText(values.evidence, 'Production preparation evidence path');
         const inputs = readPreparationEvidence(evidencePath);
         const approved = readApprovedMockupifyConfig();
+        const artworkConfig = values.config ?? env.TEES4_PRODUCTION_ARTWORK_CONFIG;
+        const attributions = artworkConfig === undefined ? undefined :
+          readArtworkConfig(requiredText(artworkConfig, 'Artwork configuration path')).attributions;
         if (prepare) {
           const productSku = requiredText(positionals[0], 'Product SKU');
           if (!queue) throw new WorkerError('PREPARATION_SCAN_INCOMPLETE', 'Complete production discovery before preparation.');
           const config = shopifyReadConfig(env);
+          const readSource = readConfiguredSource(values);
+          const artworkDrive: typeof googleDriveArtwork = batchStage ? folders => {
+            const drive = googleDriveArtwork(folders);
+            return {
+              list: (...args) => batchStage('ARTWORK_DRIVE_LIST', () => drive.list(...args)),
+              stat: (...args) => batchStage('ARTWORK_DRIVE_STAT', () => drive.stat(...args)),
+              download: (...args) => batchStage('ARTWORK_DRIVE_DOWNLOAD', () => drive.download(...args)),
+            };
+          } : googleDriveArtwork;
           return await prepareProduction(productSku, {
             shopId: config.shopId, shopify: new ShopifyReadonlyClient(config), mockupify: () => mockupifyReadOnly(env),
-            readSource: readConfiguredSource(values), readRegistry: () => readProductionRegistry(workerPath, config.shopId, true),
-            readQueue: () => queue.snapshot(), inputs, approved, exportMarginMinutes: settings(env).exportMarginMinutes,
+            readSource, readRegistry: () => readProductionRegistry(workerPath, config.shopId, true),
+            readLossyApproval: path => runLocalLossyArtwork('production-artwork-lossy-status', { ...values, report: path },
+              env, batchStage ? () => batchStage('ARTWORK_SHEETS', readSource) : readSource, clock, artworkDrive,
+              digest => queue.readSourceObservations([digest]).get(digest)),
+            readQueue: () => queue.snapshot(), inputs, approved, attributions, electricianJournal, batchStage,
+            exportMarginMinutes: settings(env).exportMarginMinutes,
           }, clock);
         }
         const shopId = snapshot.scan?.shopId;
@@ -202,7 +338,8 @@ export async function runProductionCommand(command: string, positionals: string[
           { bindings: [], exports: [], dispatches: [] };
         const sources = queue?.readSourceObservations(snapshot.items.flatMap(item => item.source?.kind === 'live' ?
           [item.source.digest] : [])) ?? new Map();
-        return preparationStatus(snapshot, registry, inputs, approved, clock(), sources, preparationDetailLimit(values.limit));
+        const sku = values.sku === undefined ? undefined : requiredText(values.sku, 'Exact Product SKU');
+        return preparationStatus(snapshot, registry, inputs, approved, clock(), sources, preparationDetailLimit(values.limit), sku, attributions);
       }
       if (command === 'production-coverage') {
         return { mode: 'read_only', executionAuthorized: false, scan: snapshot.scan, coverage: snapshot.coverage,

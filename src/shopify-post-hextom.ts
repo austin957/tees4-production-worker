@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { verifiedBoundVariantIds } from './production-state.js';
 import { WorkerError } from './model.js';
 import { verifyHextom } from './shopify-hextom.js';
 import { assessProductionStage } from './shopify-production-audit.js';
@@ -57,7 +59,7 @@ function alertId(bindingId: string, data: unknown): string {
 
 export async function reportPostHextom(
   store: Pick<Store, 'getProductBinding' | 'recordPostHextomAlerts'>,
-  client: Pick<ShopifyReadonlyClient, 'product'>, shopId: string, bindingId: string, clock = Date.now,
+  client: Pick<ShopifyReadonlyClient, 'product'>, shopId: string, bindingId: string, clock = Date.now, { readOnly = false } = {},
 ) {
   const binding = store.getProductBinding(bindingId);
   if (binding.shopId !== shopId) throw new WorkerError('SHOPIFY_SHOP_MISMATCH', 'The binding is for a different Shopify shop.');
@@ -74,7 +76,8 @@ export async function reportPostHextom(
     verifiedBaseSku: verified ? binding.productSku : null, candidateBaseSku: verified ? null : binding.productSku,
   };
   const current = await readStableShopifyProduct(client, binding.productId);
-  const context = { source, shopId, productId: binding.productId };
+  const context = { source, shopId, productId: binding.productId,
+    ...(readOnly ? { mode: 'read_only' as const, executionAuthorized: false } : {}) };
   if (!current) {
     return { ...context, status: 'NEEDS_RECONCILIATION', issues: ['SHOPIFY_SNAPSHOT_CHANGED'], exceptions: [], alerts: [] };
   }
@@ -82,8 +85,16 @@ export async function reportPostHextom(
     throw new WorkerError('SHOPIFY_PRODUCT_MISMATCH', 'The product returned by Shopify differs from the binding.');
   }
 
+  if (!isDeepStrictEqual(binding, store.getProductBinding(bindingId))) {
+    return { ...context, status: 'NEEDS_RECONCILIATION' as const, issues: ['SHOPIFY_BINDING_CHANGED'], exceptions: [], alerts: [] };
+  }
+
   // A proposed binding supplies a comparison string only. It never supplies verified source evidence.
   const comparison = verifyHextom(current, binding.productSku);
+  if (verified && !verifiedBoundVariantIds(current, binding.shopifySnapshot, comparison, binding.productSku)) {
+    return { ...context, status: 'NEEDS_RECONCILIATION' as const,
+      issues: ['VARIANT_ID_OR_COLOR_SIZE_CHANGED', ...comparison.issues], exceptions: [], alerts: [] };
+  }
   const productionAudit = assessProductionStage(comparison, verified);
   const status = reportStatus(comparison, verified);
   const actionable = status === 'POST_HEXTOM_EXCEPTIONS' || status === 'HEXTOM_EXCEPTIONS_WITH_ADJUST' || status === 'PROCESSING_UNCONFIRMED';
@@ -99,10 +110,18 @@ export async function reportPostHextom(
   });
   const alertIds = exceptions.flatMap(exception => exception.alertId === null ? [] : [exception.alertId]);
   if (actionable && exceptions.length === 0) alertIds.push(alertId(bindingId, ['PRODUCT', [...comparison.issues].sort()]));
-  const alerts = store.recordPostHextomAlerts(binding, alertIds, clock());
+  const alerts = readOnly ? [] : store.recordPostHextomAlerts(binding, alertIds, clock());
+  const partial = comparison.counts.TRANSFORMED > 0 && comparison.counts.TRANSFORMED < comparison.variantCount;
+  const recovery = !verified ? 'VERIFY_SOURCE_BINDING' : status === 'VERIFIED_COMPLETE' ? 'VERIFIED_COMPLETE'
+    : status === 'HEXTOM_PROCESSING_OR_PENDING' ? 'VERIFY_READINESS_AND_REAUDIT'
+    : partial && !comparison.hasAdjustTag ? 'RECONCILE_PARTIAL_RESULT'
+    : status === 'PRE_HEXTOM_PREPARATION' ? 'REVIEW_PREPARATION' : 'REVIEW_EXCEPTIONS';
   return {
     ...context, status, productionAudit, title: current.title, updatedAt: current.updatedAt, hasAdjustTag: comparison.hasAdjustTag,
     optionNames: comparison.optionNames, variantCount: comparison.variantCount, skuCounts: comparison.counts,
+    ...(readOnly ? { recovery: { disposition: recovery, preserveFinalVariantIds: verified ?
+      comparison.variants.filter(variant => variant.status === 'TRANSFORMED').map(variant => variant.id) : [],
+      reviewVariantIds: exceptions.map(exception => exception.variantId) } } : {}),
     issues: verified ? comparison.issues : ['UNVERIFIED_SOURCE_ASSIGNMENT', ...comparison.issues], exceptions, alerts,
   };
 }

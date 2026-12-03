@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -190,4 +191,64 @@ test('suppresses findings on Shopify drift and refuses rejected bindings', async
   store.recordProductBindingReview(binding.id, { event: 'rejected', by: 'Fixture owner', at: 100, reason: 'Wrong garment' });
   await assert.rejects(reportPostHextom(store, { async product() { return assert.fail('Unexpected Shopify read'); } },
     assignment.shopId, binding.id), { code: 'BINDING_REPORT_UNAVAILABLE' });
+});
+
+test('strict read-only reporting tracks partial Hextom completion without creating local alerts', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'tees4-hextom-read-only-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const path = join(directory, 'worker.sqlite');
+  const original = new Store(path);
+  const binding = await propose(original);
+  await reviewProductBinding(original, binding.id, { action: 'approve', by: 'Fixture owner', source: 'fixture-review' }, {
+    shopId: assignment.shopId, shopify: reader(binding.shopifySnapshot),
+    async readMasterInput() { return { kind: 'live', rows: [assignment] }; },
+  });
+  original.close();
+  const before = readFileSync(path);
+  const store = new Store(path, { existing: true, readOnly: true });
+  try {
+    const audit = (snapshot: ProductRead) => reportPostHextom(store, reader(snapshot), assignment.shopId, binding.id,
+      () => 100, { readOnly: true });
+    const pending = await audit(product([expected(0), base], ['adjust']));
+    assert.equal(pending.status, 'HEXTOM_PROCESSING_OR_PENDING');
+    const partial = await audit(product([expected(0), base]));
+    assert.equal(partial.status, 'POST_HEXTOM_EXCEPTIONS');
+    assert.equal(partial.mode, 'read_only');
+    assert.equal(partial.executionAuthorized, false);
+    assert.ok('recovery' in partial);
+    assert.deepEqual(partial.recovery, {
+      disposition: 'RECONCILE_PARTIAL_RESULT',
+      preserveFinalVariantIds: ['gid://shopify/ProductVariant/1'],
+      reviewVariantIds: ['gid://shopify/ProductVariant/2'],
+    });
+    assert.equal(partial.exceptions[0]?.expectedSku, expected(1));
+    assert.deepEqual(partial.alerts, []);
+
+    const tagOnly = await audit(product([base, base]));
+    assert.equal(tagOnly.status, 'PROCESSING_UNCONFIRMED');
+    const reduced = await audit(product([expected(0)]));
+    assert.equal(reduced.status, 'NEEDS_RECONCILIATION');
+    assert.ok(reduced.issues.includes('VARIANT_ID_OR_COLOR_SIZE_CHANGED'));
+    const replaceVariant = product([expected(0), expected(1)]);
+    replaceVariant.variants[0]!.id = 'gid://shopify/ProductVariant/99';
+    assert.equal((await audit(replaceVariant)).status, 'NEEDS_RECONCILIATION');
+    const duplicate = product([expected(0), expected(1)]);
+    duplicate.variants[1]!.id = duplicate.variants[0]!.id;
+    assert.equal((await audit(duplicate)).status, 'NEEDS_RECONCILIATION');
+    const final = await audit(product([expected(0), expected(1)]));
+    assert.equal(final.status, 'VERIFIED_COMPLETE');
+  } finally { store.close(); }
+  assert.deepEqual(readFileSync(path), before);
+});
+
+test('the read-only Hextom CLI cannot initialize an absent worker database', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'tees4-hextom-read-only-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const path = join(directory, 'missing.sqlite');
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/src/cli.js',
+    'shopify-post-hextom', 'fixture-binding-id', '--read-only'],
+  { env: { ...process.env, TEES4_DATABASE: path }, encoding: 'utf8' });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /DATABASE_OPEN/);
+  assert.equal(existsSync(path), false);
 });

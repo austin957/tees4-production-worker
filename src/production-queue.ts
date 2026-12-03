@@ -212,6 +212,9 @@ export class ProductionQueue {
   publish(run: number, items: ProductionItem[], now: number, coverage: CatalogCoverage) {
     this.transaction(() => {
       this.assertCurrent(run);
+      if (!coverage.complete) {
+        throw new WorkerError(coverage.issue ?? 'SHOPIFY_SCAN_INCOMPLETE', 'Shopify catalog coverage is incomplete. Run discovery again.');
+      }
       const save = this.db.prepare(`INSERT INTO production_queue VALUES (?, ?)
         ON CONFLICT(id) DO UPDATE SET body = excluded.body`);
       const remove = this.db.prepare('DELETE FROM production_queue WHERE id = ?');

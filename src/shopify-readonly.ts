@@ -1,14 +1,20 @@
+import { setTimeout as sleepFor } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { requiredText } from './config.js';
 import { WorkerError } from './model.js';
 
 const targetVersion = '2026-10';
 const pageSize = 100;
+const detailBatchSize = 24;
+const detailVariantPageSize = 250;
+const requestTimeoutMs = 15_000;
 const discoveryLimit = 5;
 const maxConnectionPages = 250;
 export const adjustTag = 'adjust';
-const attempts = 4;
+const transientAttemptLimit = 4;
+const graphqlAttemptLimit = 8;
 const maxDelayMs = 30_000;
+const maxGraphqlWaitMs = 90_000;
 const productScope = 'read_products';
 const publicationScope = 'read_publications';
 const productWriteScope = 'write_products';
@@ -98,20 +104,26 @@ const checkPublicationReadQuery = `query Tees4CheckPublicationRead {
   }
 }`;
 
+function productReadFields(exportDetails: boolean, pagination: string) {
+  return `id title ${exportDetails ? 'descriptionHtml ' : ''}handle status vendor productType publishedAt tags createdAt updatedAt
+    ${exportDetails ? salesChannelPublications : ''}
+    options { id name position optionValues { name } }
+    variants(first: $first${pagination}) {
+      nodes { id sku ${exportDetails ? 'price ' : ''}selectedOptions { name value } }
+      pageInfo { hasNextPage endCursor }
+    }`;
+}
+
 function productReadQuery(exportDetails: boolean) {
   const operation = exportDetails ? 'Tees4ReadExportProduct' : 'Tees4ReadProduct';
   return `query ${operation}($id: ID!, $first: Int!, $after: String) {
-  product(id: $id) {
-    id title ${exportDetails ? 'descriptionHtml ' : ''}handle status vendor productType publishedAt tags createdAt updatedAt
-    ${exportDetails ? salesChannelPublications : ''}
-    options { id name position optionValues { name } }
-    variants(first: $first, after: $after) {
-      nodes { id sku ${exportDetails ? 'price ' : ''}selectedOptions { name value } }
-      pageInfo { hasNextPage endCursor }
-    }
-  }
+  product(id: $id) { ${productReadFields(exportDetails, ', after: $after')} }
 }`;
 }
+
+const catalogDetailsQuery = `query Tees4ReadProductDetailsBatch($ids: [ID!]!, $first: Int!) {
+  nodes(ids: $ids) { ... on Product { ${productReadFields(false, '')} } }
+}`;
 
 const provenanceQuery = `query Tees4ReadProvenance($id: ID!) {
   product(id: $id) {
@@ -125,10 +137,15 @@ const provenanceQuery = `query Tees4ReadProvenance($id: ID!) {
   }
 }`;
 
+const exportMediaQuery = `query Tees4ReadExportMedia($id: ID!) {
+  product(id: $id) { id featuredMedia { id mediaContentType status } }
+}`;
+
 const queries = {
   identity: shopQuery, writeIdentity: writeIdentityQuery, products: productsQuery, adjustCandidates: adjustCandidatesQuery,
-  catalog: catalogQuery, product: productReadQuery(false), exportProduct: productReadQuery(true), provenance: provenanceQuery,
+  catalog: catalogQuery, catalogDetails: catalogDetailsQuery, product: productReadQuery(false), exportProduct: productReadQuery(true), provenance: provenanceQuery,
   checkPublicationRead: checkPublicationReadQuery,
+  exportMedia: exportMediaQuery,
 };
 
 export interface CatalogProduct { id: string; updatedAt: string }
@@ -189,54 +206,158 @@ function retryAfter(header: string | null, now: number): number {
   return Number.isFinite(time) ? Math.max(time - now, 0) : 0;
 }
 
-function throttleDelay(body: Record<string, unknown>): number {
-  const extensions = body.extensions as { cost?: {
-    requestedQueryCost?: number; throttleStatus?: { currentlyAvailable?: number; restoreRate?: number };
-  } } | undefined;
-  const cost = extensions?.cost;
-  const limit = cost?.throttleStatus;
-  if (typeof cost?.requestedQueryCost !== 'number' || typeof limit?.currentlyAvailable !== 'number'
-    || typeof limit.restoreRate !== 'number' || limit.restoreRate <= 0) return 0;
-  return Math.max(0, Math.ceil((cost.requestedQueryCost - limit.currentlyAvailable) * 1000 / limit.restoreRate));
+function validCost(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+type ShopifyCost = {
+  requestedQueryCost?: unknown;
+  throttleStatus?: { currentlyAvailable?: unknown; maximumAvailable?: unknown; restoreRate?: unknown };
+};
+
+type ShopifyCapacity = { available: number; maximum: number; restoreRate: number; measuredAt: number };
+
+class ShopifyReadPacer {
+  private readonly costs = new Map<string, number>();
+  private capacity?: ShopifyCapacity;
+  private retryAt = 0;
+
+  observe(key: string, body: unknown, now: number) {
+    const cost = (body as { extensions?: { cost?: ShopifyCost } } | null)?.extensions?.cost;
+    if (validCost(cost?.requestedQueryCost)) this.costs.set(key, cost.requestedQueryCost);
+    const limit = cost?.throttleStatus;
+    if (validCost(limit?.currentlyAvailable) && validCost(limit.restoreRate)) {
+      const maximum = validCost(limit.maximumAvailable) ? limit.maximumAvailable : Infinity;
+      this.capacity = { available: Math.min(limit.currentlyAvailable, maximum), maximum, restoreRate: limit.restoreRate, measuredAt: now };
+    }
+  }
+
+  defer(now: number, delay: number) {
+    this.retryAt = Math.max(this.retryAt, now + delay);
+  }
+
+  delay(key: string, now: number) {
+    const cost = this.costs.get(key);
+    const capacity = this.capacity;
+    const cooldown = Math.max(0, this.retryAt - now);
+    if (cost === undefined || !capacity) return cooldown;
+    if (cost > capacity.maximum) return Infinity;
+    const deficit = cost - this.availableAt(capacity, now);
+    if (deficit <= 0) return cooldown;
+    return Math.max(cooldown, Math.ceil(deficit * 1000 / capacity.restoreRate));
+  }
+
+  debit(key: string, now: number) {
+    const cost = this.costs.get(key);
+    if (cost === undefined || !this.capacity) return;
+    // Retain a conservative estimate if the next response omits cost data.
+    this.capacity.available = Math.max(0, this.availableAt(this.capacity, now) - cost);
+    this.capacity.measuredAt = now;
+  }
+
+  private availableAt(capacity: ShopifyCapacity, now: number) {
+    return Math.min(capacity.maximum, capacity.available + Math.max(0, now - capacity.measuredAt) * capacity.restoreRate / 1000);
+  }
+}
+
+export type ShopifyReadMetrics = { requests: number; retries: number; throttles: number; waitMs: number };
+export type ShopifyReadContext = { signal?: AbortSignal; metrics?: ShopifyReadMetrics };
+
+async function untilAborted<T>(signal: AbortSignal, work: () => Promise<T>): Promise<T> {
+  signal.throwIfAborted();
+  let abort!: () => void;
+  try {
+    const cancellation = new Promise<never>((_, reject) => {
+      abort = () => reject(signal.reason);
+      signal.addEventListener('abort', abort, { once: true });
+    });
+    return await Promise.race([cancellation, work()]);
+  } finally {
+    signal.removeEventListener('abort', abort);
+  }
 }
 
 class ShopifyReadTransport {
   private grant?: { value: string; expiresAt: number };
+  private readonly pacer = new ShopifyReadPacer();
+  private queryTail = Promise.resolve();
 
   constructor(
     private readonly config: ShopifyConnectionConfig & { exportPublicationReads?: true },
     private readonly fetcher: typeof fetch = fetch,
-    private readonly sleep: (milliseconds: number) => Promise<void> = ms => new Promise(resolve => setTimeout(resolve, ms)),
+    private readonly sleep: (milliseconds: number, signal?: AbortSignal) => Promise<void> =
+      (ms, signal) => sleepFor(ms, undefined, { signal }),
     private readonly clock: () => number = Date.now,
   ) {}
 
   private async request(
-    url: string, headers: Record<string, string>, body: string, graphql: boolean,
+    url: string, headers: Record<string, string>, body: string, queryKey?: string, { signal, metrics }: ShopifyReadContext = {},
   ): Promise<Record<string, unknown>> {
-    for (let attempt = 0; attempt < attempts; attempt += 1) {
-      let delay = 250 * 2 ** attempt;
-      let code = 'SHOPIFY_TRANSIENT';
+    const graphql = queryKey !== undefined;
+    const limit = graphql ? graphqlAttemptLimit : transientAttemptLimit;
+    let transientFailures = 0;
+    let waited = 0;
+    let delay = 0;
+    let code = 'SHOPIFY_TRANSIENT';
+    for (let attempt = 0; attempt < limit; attempt += 1) {
+      signal?.throwIfAborted();
+      const throttleWait = graphql ? this.pacer.delay(queryKey, this.clock()) : 0;
+      const wait = Math.max(delay, throttleWait);
+      if (wait > maxDelayMs || (graphql && waited + wait > maxGraphqlWaitMs)) {
+        const waitCode = throttleWait > 0 && throttleWait >= delay ? 'SHOPIFY_THROTTLED' : code;
+        throw new WorkerError(waitCode, 'Shopify read could not complete within the retry budget.');
+      }
+      if (wait > 0) {
+        if (metrics) metrics.waitMs += wait;
+        if (signal) await untilAborted(signal, () => this.sleep(wait, signal));
+        else await this.sleep(wait);
+        waited += wait;
+      }
+      if (graphql) this.pacer.debit(queryKey, this.clock());
+      delay = 250 * 2 ** Math.min(attempt, 5);
+      code = 'SHOPIFY_TRANSIENT';
       let response: Response | undefined;
+      let raw: string | undefined;
+      const deadline = AbortSignal.timeout(requestTimeoutMs);
+      const attemptSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+      if (metrics) {
+        metrics.requests += 1;
+        if (attempt > 0) metrics.retries += 1;
+      }
       try {
-        response = await this.fetcher(url, {
-          method: 'POST', headers, body, redirect: 'error', signal: AbortSignal.timeout(15_000),
+        await untilAborted(attemptSignal, async () => {
+          response = await this.fetcher(url, { method: 'POST', headers, body, redirect: 'error', signal: attemptSignal });
+          if (response.ok || (graphql && response.status === 429)) {
+            // Read under the same deadline as the headers.
+            const body = await response.text();
+            attemptSignal.throwIfAborted();
+            raw = body;
+          } else {
+            void response.body?.cancel().catch(() => undefined);
+          }
         });
       } catch {
+        signal?.throwIfAborted();
+        if (deadline.aborted) code = 'SHOPIFY_REQUEST_TIMEOUT';
         // Fetch errors may contain headers or URLs. Report only stable error codes.
       }
+      signal?.throwIfAborted();
       if (response) {
         if (response.status === 401) throw new WorkerError('SHOPIFY_AUTH', 'Shopify rejected the credentials or token.');
         if (response.status === 403) throw new WorkerError('SHOPIFY_PERMISSION', 'Shopify denied access. Verify the installation and read_products permission.');
         if (response.status === 429 || response.status === 408 || response.status >= 500) {
           code = response.status === 429 ? 'SHOPIFY_THROTTLED' : code;
-          delay = Math.max(delay, retryAfter(response.headers.get('Retry-After'), this.clock()));
+          const headerDelay = retryAfter(response.headers.get('Retry-After'), this.clock());
+          delay = Math.max(delay, headerDelay);
+          if (graphql && response.status === 429) {
+            this.pacer.defer(this.clock(), delay);
+            try { this.pacer.observe(queryKey, JSON.parse(raw ?? ''), this.clock()); } catch { /* optional throttle cost */ }
+          }
         } else {
           if (!response.ok) throw new WorkerError(
             graphql ? 'SHOPIFY_REQUEST' : 'SHOPIFY_AUTH',
             graphql ? 'Shopify rejected the GraphQL request.' : 'Shopify rejected the client credentials grant.',
           );
-          let raw: string | undefined;
-          try { raw = await response.text(); } catch { /* a response body can be interrupted */ }
           if (raw !== undefined) {
             let data: Record<string, unknown>;
             try { data = record(JSON.parse(raw)); } catch { return invalidResponse(); }
@@ -244,6 +365,7 @@ class ShopifyReadTransport {
             if (response.headers.get('X-Shopify-API-Version') !== this.config.version) {
               throw new WorkerError('SHOPIFY_VERSION', 'Shopify did not return the configured API version. Verify version support before continuing.');
             }
+            this.pacer.observe(queryKey, data, this.clock());
             const errors = data.errors === undefined ? [] : array(data.errors).map(error => record(error));
             if (!errors.length) return record(data.data);
             const codes = errors.map(error => (error.extensions as { code?: string } | undefined)?.code);
@@ -253,30 +375,32 @@ class ShopifyReadTransport {
             if (codes.every(value => value === 'THROTTLED' || value === 'INTERNAL_SERVER_ERROR')) {
               if (codes.includes('THROTTLED')) {
                 code = 'SHOPIFY_THROTTLED';
-                delay = Math.max(delay, throttleDelay(data), retryAfter(response.headers.get('Retry-After'), this.clock()));
+                delay = Math.max(delay, retryAfter(response.headers.get('Retry-After'), this.clock()));
+                this.pacer.defer(this.clock(), delay);
               }
             } else {
               throw new WorkerError('SHOPIFY_GRAPHQL', 'Shopify rejected the read-only GraphQL query.');
             }
           }
         }
-        if (!response.bodyUsed) await response.body?.cancel().catch(() => undefined);
       }
-      if (attempt === attempts - 1 || delay > maxDelayMs) {
+      if (code !== 'SHOPIFY_THROTTLED') transientFailures += 1;
+      else if (metrics) metrics.throttles += 1;
+      if (attempt === limit - 1 || transientFailures === transientAttemptLimit) {
         throw new WorkerError(code, 'Shopify read could not complete within the retry budget.');
       }
-      await this.sleep(delay);
     }
     return invalidResponse();
   }
 
-  async token(): Promise<string> {
+  async token(context?: ShopifyReadContext): Promise<string> {
+    context?.signal?.throwIfAborted();
     if (this.grant && this.grant.expiresAt - this.clock() > 60_000) return this.grant.value;
     const grant = await this.request(`https://${this.config.domain}/admin/oauth/access_token`, {
       'Content-Type': 'application/x-www-form-urlencoded',
     }, new URLSearchParams({
       grant_type: 'client_credentials', client_id: this.config.clientId, client_secret: this.config.clientSecret,
-    }).toString(), false);
+    }).toString(), undefined, context);
     const value = string(grant.access_token);
     if (!value || typeof grant.expires_in !== 'number' || !Number.isFinite(grant.expires_in) || grant.expires_in <= 0) {
       return invalidResponse();
@@ -285,10 +409,14 @@ class ShopifyReadTransport {
     return value;
   }
 
-  query(token: string, operation: keyof typeof queries, variables: Record<string, unknown>) {
-    return this.request(`https://${this.config.domain}/admin/api/${this.config.version}/graphql.json`, {
+  query(token: string, operation: keyof typeof queries, variables: Record<string, unknown>, context?: ShopifyReadContext) {
+    context?.signal?.throwIfAborted();
+    // Keep retries in the same lane so queued reads cannot spend the capacity needed by a retry.
+    const result = this.queryTail.then(() => this.request(`https://${this.config.domain}/admin/api/${this.config.version}/graphql.json`, {
       'Content-Type': 'application/json', 'X-Shopify-Access-Token': token,
-    }, JSON.stringify({ query: queries[operation], variables }), true);
+    }, JSON.stringify({ query: queries[operation], variables }), `${operation}:${variables.first ?? ''}:${Array.isArray(variables.ids) ? variables.ids.length : ''}`, context));
+    this.queryTail = result.then(() => undefined, () => undefined);
+    return context?.signal ? untilAborted(context.signal, () => result) : result;
   }
 
   async authorizeSkuWriter(shopId: string, installationId: string, scope: string) {
@@ -309,8 +437,8 @@ class ShopifyReadTransport {
     return { token, expiresAt: this.grant!.expiresAt, id: shopId, scopes };
   }
 
-  async readIdentity(token: string): Promise<ShopIdentity> {
-    const data = await this.query(token, 'identity', {});
+  async readIdentity(token: string, context?: ShopifyReadContext): Promise<ShopIdentity> {
+    const data = await this.query(token, 'identity', {}, context);
     const shop = record(data.shop);
     if (shop.myshopifyDomain !== this.config.domain) {
       throw new WorkerError('SHOPIFY_SHOP_MISMATCH', 'The authenticated Shopify shop does not match the configured identity.');
@@ -355,13 +483,13 @@ export class ShopifyReadonlyClient {
     this.transport = new ShopifyReadTransport(config, fetcher, sleep, clock);
   }
 
-  async verifyShop(): Promise<ShopIdentity> {
-    return this.verifyToken(await this.transport.token());
+  async verifyShop(context?: ShopifyReadContext): Promise<ShopIdentity> {
+    return this.verifyToken(await this.transport.token(context), context);
   }
 
-  private async verifyToken(token: string): Promise<ShopIdentity> {
+  private async verifyToken(token: string, context?: ShopifyReadContext): Promise<ShopIdentity> {
     this.verified = undefined;
-    const identity = await this.transport.readIdentity(token);
+    const identity = await this.transport.readIdentity(token, context);
     if (identity.id !== this.shopId) {
       throw new WorkerError('SHOPIFY_SHOP_MISMATCH', 'The authenticated Shopify shop does not match the configured identity.');
     }
@@ -369,14 +497,14 @@ export class ShopifyReadonlyClient {
     return identity;
   }
 
-  private async verifiedQuery(operation: Exclude<keyof typeof queries, 'identity'>, variables: Record<string, unknown>) {
-    const token = await this.transport.token();
+  private async verifiedQuery(operation: Exclude<keyof typeof queries, 'identity'>, variables: Record<string, unknown>, context?: ShopifyReadContext) {
+    const token = await this.transport.token(context);
     const publicationReads = this.verified?.token === token ? this.verified.publicationReads :
-      (await this.verifyToken(token)).scopes.includes(publicationScope);
+      (await this.verifyToken(token, context)).scopes.includes(publicationScope);
     if ((operation === 'exportProduct' || operation === 'checkPublicationRead') && !publicationReads) {
       throw new WorkerError('SHOPIFY_PERMISSION', exportScopeMessage);
     }
-    return this.transport.query(token, operation, variables);
+    return this.transport.query(token, operation, variables, context);
   }
 
   async recentProducts(): Promise<ProductSummary[]> {
@@ -409,13 +537,13 @@ export class ShopifyReadonlyClient {
     return products;
   }
 
-  async catalog(progress?: (pages: number, products: number) => void): Promise<CatalogProduct[]> {
+  async catalog(progress?: (pages: number, products: number) => void, context?: ShopifyReadContext): Promise<CatalogProduct[]> {
     const products: CatalogProduct[] = [];
     const cursors = new Set<string>();
     let after: string | null = null;
     let previousId = 0n;
     for (let page = 1; page <= maxConnectionPages; page += 1) {
-      const connection = record((await this.verifiedQuery('catalog', { first: pageSize, after })).products);
+      const connection = record((await this.verifiedQuery('catalog', { first: pageSize, after }, context)).products);
       const nodes = array(connection.nodes);
       if (nodes.length > pageSize) return invalidResponse();
       for (const value of nodes) {
@@ -500,12 +628,21 @@ export class ShopifyReadonlyClient {
     return product;
   }
 
-  product(id: string): Promise<ProductRead> {
-    return this.readProduct(id, 'product');
+  product(id: string, context?: ShopifyReadContext): Promise<ProductRead> {
+    return this.readProduct(id, 'product', context);
   }
 
   productForExport(id: string): Promise<ProductRead> {
     return this.readProduct(id, 'exportProduct');
+  }
+
+  async exportFeaturedMedia(id: string) {
+    shopifyGid(id, 'Product');
+    const data = await this.verifiedQuery('exportMedia', { id });
+    const product = this.productRecord(data, id);
+    if (product.featuredMedia === null) return null;
+    const media = record(product.featuredMedia);
+    return { id: string(media.id), mediaContentType: string(media.mediaContentType), status: string(media.status) };
   }
 
   async verifyExportPublicationAccess(): Promise<void> {
@@ -517,14 +654,49 @@ export class ShopifyReadonlyClient {
     hasSalesChannelPublication(record(sample[0]));
   }
 
-  private async readProduct(id: string, operation: 'product' | 'exportProduct'): Promise<ProductRead> {
+  async *catalogDetails(ids: string[], context: ShopifyReadContext): AsyncGenerator<{
+    id: string; snapshot: ProductRead | null; issue?: string;
+  }> {
+    for (let offset = 0; offset < ids.length; offset += detailBatchSize) {
+      const requested = ids.slice(offset, offset + detailBatchSize).map(id => shopifyGid(id, 'Product'));
+      const data = await this.verifiedQuery('catalogDetails', { ids: requested, first: detailVariantPageSize }, context);
+      const nodes = array(data.nodes);
+      if (nodes.length !== requested.length) return invalidResponse();
+      for (const [index, id] of requested.entries()) {
+        context.signal?.throwIfAborted();
+        const node = nodes[index];
+        if (node === null) {
+          yield { id, snapshot: null, issue: 'SHOPIFY_PRODUCT_NOT_FOUND' };
+          continue;
+        }
+        const product = record(node);
+        if (product.id !== id) {
+          throw new WorkerError('SHOPIFY_PRODUCT_MISMATCH', 'Shopify returned mismatched product IDs in a catalog detail batch.');
+        }
+        let snapshot: ProductRead;
+        try {
+          snapshot = await this.readProduct(id, 'product', context, product);
+        } catch (error) {
+          if (!(error instanceof WorkerError) || !['SHOPIFY_PRODUCT_NOT_FOUND', 'SHOPIFY_PRODUCT_CHANGED'].includes(error.code)) throw error;
+          yield { id, snapshot: null, issue: error.code };
+          continue;
+        }
+        yield { id, snapshot };
+      }
+    }
+  }
+
+  private async readProduct(id: string, operation: 'product' | 'exportProduct', context?: ShopifyReadContext,
+    initial?: Record<string, unknown>): Promise<ProductRead> {
     shopifyGid(id, 'Product');
+    const first = initial ? detailVariantPageSize : pageSize;
     let result: ProductRead | undefined;
     let after: string | null = null;
     const cursors = new Set<string>();
     for (let pageNumber = 0; pageNumber < maxConnectionPages; pageNumber += 1) {
-      const data = await this.verifiedQuery(operation, { id, first: pageSize, after });
-      const product = this.productRecord(data, id);
+      context?.signal?.throwIfAborted();
+      const firstPage = pageNumber === 0 ? initial : undefined;
+      const product = firstPage ?? this.productRecord(await this.verifiedQuery(operation, { id, first, after }, context), id);
       const updatedAt = string(product.updatedAt);
       const publication = operation === 'exportProduct' ? hasSalesChannelPublication(product) : undefined;
       if (result && result.hasSalesChannelPublication !== publication) {
@@ -551,7 +723,7 @@ export class ShopifyReadonlyClient {
       };
       const connection = record(product.variants);
       const nodes = array(connection.nodes);
-      if (nodes.length > pageSize) return invalidResponse();
+      if (nodes.length > first) return invalidResponse();
       for (const value of nodes) {
         const variant = record(value);
         result.variants.push({
@@ -581,12 +753,12 @@ export class ShopifyReadonlyClient {
 }
 
 export async function readStableShopifyProduct(
-  client: Pick<ShopifyReadonlyClient, 'product'>, productId: string,
+  client: Pick<ShopifyReadonlyClient, 'product'>, productId: string, context?: ShopifyReadContext,
 ): Promise<ProductRead | null> {
   let initial: ProductRead | undefined;
   try {
-    initial = await client.product(productId);
-    const current = await client.product(productId);
+    initial = await client.product(productId, context);
+    const current = await client.product(productId, context);
     // Shopify timestamps have limited precision. Compare variant data and tags as well.
     return isDeepStrictEqual(initial, current) ? current : null;
   } catch (error) {

@@ -2,7 +2,7 @@
 
 The TypeScript and Node.js worker exercises artwork intake, product processing, manual publication approval, and initial variant SKU assignment with simulated services. All job and simulated effect records are stored in local SQLite.
 
-The production queue supports read-only Shopify catalog discovery, duplicate review, and operator next actions. The [Phase C preparation guide](docs/production-preparation.md) covers assembling a read-only Mockupify review packet for an assignment. The [Phase D artwork guide](docs/production-artwork.md) covers read-only Google Drive discovery and compatible evidence drafts. See the [production discovery guide](docs/production-discovery.md).
+The production queue supports read-only Shopify catalog discovery, duplicate review, and operator next actions. The [Phase C preparation guide](docs/production-preparation.md) covers assembling a read-only Mockupify review packet for an assignment. The [Phase D artwork guide](docs/production-artwork.md) covers read-only Google Drive discovery and compatible evidence drafts. The [Phase E artwork guide](docs/production-artwork-automatic.md) covers automatic PNG sizing, local review and the upload plan. See the [production discovery guide](docs/production-discovery.md).
 
 ## Setup
 
@@ -15,6 +15,20 @@ npm test
 npm run build
 npm run worker -- help
 ```
+
+### Windows test validation
+
+From PowerShell in the checkout, use Node.js 24 and run:
+
+```powershell
+node --version
+npm.cmd ci
+npm.cmd run typecheck
+npm.cmd test
+npm.cmd run build
+```
+
+Use a local NTFS workspace and temporary directory so the filesystem supports the hard-link and junction fixtures. The suite checks directory links, dangling SQLite sidecar links, traversal, and protected database paths without requiring Developer Mode. A dedicated staged-PNG test also checks a native file symlink. On Windows it reports a skip only if the OS denies fixture creation with `EPERM`. To exercise that case as well, enable Windows Developer Mode or run PowerShell with the symbolic-link privilege and rerun `npm.cmd test`. No live service credentials or production databases are needed.
 
 ## Run a dry-run job
 

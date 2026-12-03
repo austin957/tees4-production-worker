@@ -38,6 +38,12 @@ function variantIdentities(product: ProductRead, check: Comparison) {
   return identities.sort(([a], [b]) => a.localeCompare(b));
 }
 
+export function verifiedBoundVariantIds(product: ProductRead, approvedSnapshot: ProductRead, comparison: Comparison, base: string) {
+  const current = variantIdentities(product, comparison);
+  const approved = variantIdentities(approvedSnapshot, verifyHextom(approvedSnapshot, base));
+  return current !== null && approved !== null && isDeepStrictEqual(current, approved) ? current.map(([id]) => id) : null;
+}
+
 export function classifyBoundProduct(evidence: {
   product: ProductRead;
   approvedSnapshot: ProductRead;
@@ -50,12 +56,10 @@ export function classifyBoundProduct(evidence: {
   const { product, approvedSnapshot, base, completion, liveSource, designId, dispatches } = evidence;
   const comparison = verifyHextom(product, base);
   const { counts, issues, variantCount, hasAdjustTag, variants } = comparison;
-  const current = variantIdentities(product, comparison);
-  const approved = variantIdentities(approvedSnapshot, verifyHextom(approvedSnapshot, base));
-  const identitiesVerified = current !== null && approved !== null && isDeepStrictEqual(current, approved);
-  const variantIds = identitiesVerified ? current.map(([id]) => id) : [];
+  const verifiedIds = verifiedBoundVariantIds(product, approvedSnapshot, comparison, base);
+  const variantIds = verifiedIds ?? [];
   const classify = () => {
-    if (!identitiesVerified) {
+    if (!verifiedIds) {
       return finding('MANUAL_REVIEW', 'VARIANT_ID_OR_COLOR_SIZE_CHANGED', ...issues);
     }
     if (dispatches.some(dispatch => !dispatch.settled)) return finding('MANUAL_REVIEW', 'UNRESOLVED_SKU_DISPATCH', ...issues);

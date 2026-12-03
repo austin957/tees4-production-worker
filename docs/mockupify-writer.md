@@ -1,5 +1,7 @@
 # Supervised Mockupify writer
 
+For the electrician assignment, use the separate [read-only pilot authorization preview](mockupify-pilot-electrician.md).
+
 See the [Phase 21 row 9 approval record and preflight](mockupify-pilot-row-9.md) for current pilot evidence.
 
 The existing export queue uses its simulator. The supervised CLI uses the same writer and SQLite journal for the Bold Arrow Emblem pilot. Registration reads the providers and records the plan locally. The pending registration path records the evidence already available and reports what is missing. A dispatch invocation needs an explicit `--execute` flag and the owner approval for one operation.
@@ -174,6 +176,21 @@ npm.cmd run --silent worker -- mockupify-sku-replacement-reconcile '<plan-id>'
 
 Live execution also requires a product-specific Hextom pause through readback and coordination with other Shopify editors. The documented mutation takes no expected-current-SKU condition, so a Shopify read followed by this mutation cannot prevent an external edit between requests. The SQLite claim coordinates workers sharing that database.
 
+## Step 337 export-driven SKU correction
+
+Use the existing production worker database that recorded the finished Mockupify export. The preview checks both the local export journal and a fresh Mockupify GET for the exact product association. It reads live Master Input Column H for the base SKU and matches Column K and the physical row. It checks the complete reviewed Shopify Color and Size matrix, zero current or staged sales-channel publications, and the presence of `adjust`. Every current SKU must still match its specific Mockupify design, color, and size. The preview does not create a binding or authorize a write.
+
+```powershell
+node.exe .\dist\src\observed-worker.js mockupify-sku-replacement-preview-export '7392638536-202' '20212' 'gid://shopify/Product/10484926873891'
+```
+
+The Electrician preview covers 140 variants. It prints the exact binding assignment and a single SKU-only request using `inventoryItem.sku` and `allowPartialUpdates: false`. The approved upload's design ID identifies original SKUs, and the live Master Input Product SKU sets the new value. An unexpectedly published product, missing `adjust` tag, previously transformed variant, or incomplete or conflicting export is held. If the finished provider association is missing from the journal, reconcile the existing export with `mockupify-writer-reconcile` before previewing again. Reconciliation only reads providers.
+
+1. Have the owner independently confirm the Shopify product, the exact source row and both SKUs. Use the preview's `bindingAssignment` as input to the existing `binding-propose` and `binding-review ... approve` workflow, or reuse the matching approved binding. [Product binding workflow](product-bindings.md)
+2. Run `mockupify-sku-replacement-run <binding-id>` without `--execute` to obtain the exact SKU plan ID. The owner separately authorizes that plan using `mockupify-sku-replacement-approve <binding-id> <plan-id> --by <owner> --source <approval-reference> --for-live`. Keep its approval sequence. An older plan without publication evidence needs a new preview and approval.
+3. After approval, run `mockupify-sku-replacement-run <binding-id> --execute --plan-id <plan-id> --approval-sequence <sequence>` with authorized Shopify writer credentials, fresh product-specific Hextom pause evidence and time outside 4:20–9:10 PM America/Chicago. Keep the product unpublished and coordinate exclusive editing through readback. A fully verified base-SKU write reports `AWAITING_HEXTOM`. Failed, interrupted, or partial writes require read-only reconciliation, with the existing claim retained.
+4. After the scheduled Hextom job and cleanup, run `mockupify-sku-replacement-verify-hextom <plan-id>`. The read-only verifier checks the approved export and current sheet row, publication, the same variant IDs and options, and one exact `base-Color-Size` SKU per variant. It reports `VERIFIED_COMPLETE` only after every SKU matches and `adjust` is absent. It does not write to Shopify, Hextom or Master Input.
+
 ## Phase 22C gated live SKU adapter
 
 Point `TEES4_DATABASE` at the existing pilot database and configure standard Shopify read access, Google Application Default Credentials, and `TEES4_MOCKUPIFY_API_KEY`. From the built project, verify the pilot with:
@@ -182,7 +199,7 @@ Point `TEES4_DATABASE` at the existing pilot database and configure standard Sho
 npm run --silent worker -- mockupify-sku-replacement-run 3e66387c-df11-4d88-ba05-cd498def29cb
 ```
 
-The default mode opens SQLite read-only, checks the live Master Input row and stable Shopify product snapshot, and reads Mockupify export `20208` via GET to confirm the recorded provenance. It prints the immutable plan ID and the 14 proposed changes for product `gid://shopify/Product/10467506880803` and base SKU `8419620257-S105`. It uses the existing read-only Shopify credentials.
+With the reference binding above, default mode opens SQLite read-only, checks the live Master Input row and stable unpublished Shopify product snapshot, and reads Mockupify export `20208` via GET to confirm the recorded provenance. It prints the immutable plan ID and the 14 proposed changes for product `gid://shopify/Product/10467506880803` and base SKU `8419620257-S105`. It uses Shopify credentials with product and publication read access.
 
 For an owner-authorized run, the owner separately records a live approval for that exact plan with `mockupify-sku-replacement-approve` and `--for-live`. That approval expires after 15 minutes. The live run requires `--execute`, the exact `--plan-id`, and the corresponding `--approval-sequence`. It blocks dispatch from 4:20 PM inclusive through 9:10 PM exclusive America/Chicago and rechecks the window after committing the SQLite claim.
 

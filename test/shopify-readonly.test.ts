@@ -46,6 +46,7 @@ function response(body: unknown, status = 200, headers: Record<string, string> =
 
 function mocked(responses: (Response | Error)[], waits: number[] = [], readConfig = config) {
   const calls: Request[] = [];
+  let now = 0;
   const fetcher: typeof fetch = async (url, init) => {
     calls.push(new Request(url, init));
     const result = responses.shift();
@@ -53,7 +54,14 @@ function mocked(responses: (Response | Error)[], waits: number[] = [], readConfi
     if (result instanceof Error) throw result;
     return result;
   };
-  return { calls, client: new ShopifyReadonlyClient(readConfig, fetcher, async delay => { waits.push(delay); }) };
+  return { calls, client: new ShopifyReadonlyClient(readConfig, fetcher, async delay => {
+    waits.push(delay);
+    now += delay;
+  }, () => now) };
+}
+
+function calculatedCost(requestedQueryCost: number, currentlyAvailable: number, restoreRate = 20, maximumAvailable = 100) {
+  return { cost: { requestedQueryCost, throttleStatus: { currentlyAvailable, restoreRate, maximumAvailable } } };
 }
 
 test('uses the supported grant and only fixed read queries while retrieving all variant pages', async () => {
@@ -219,6 +227,102 @@ test('honors throttling and retries network interruptions without sending mutati
   await assert.rejects(longWait.client.product(id), { code: 'SHOPIFY_THROTTLED' });
   const offline = mocked(Array.from({ length: 4 }, () => new Error('offline')));
   await assert.rejects(offline.client.verifyShop(), { code: 'SHOPIFY_TRANSIENT' });
+});
+
+test('paces concurrent callers from successful Shopify cost reports without spending retries', async () => {
+  let now = 0;
+  let available = 100;
+  let measuredAt = now;
+  let active = 0;
+  let peak = 0;
+  let throttles = 0;
+  const starts: number[] = [];
+  const fetcher: typeof fetch = async (url, init) => {
+    if (String(url).endsWith('/access_token')) return response(grant);
+    const query = JSON.parse(String(init?.body)).query as string;
+    if (query.includes('Tees4ReadIdentity')) return response({ data: identity });
+    starts.push(now);
+    available = Math.min(100, available + (now - measuredAt) * 20 / 1000);
+    measuredAt = now;
+    active += 1;
+    peak = Math.max(active, peak);
+    await Promise.resolve();
+    active -= 1;
+    if (available < 80) {
+      throttles += 1;
+      return response({ errors: [{ extensions: { code: 'THROTTLED' } }], extensions: calculatedCost(80, available) });
+    }
+    // Shopify refunds the difference between requested and actual query cost.
+    available -= 40;
+    return response({ data: { product: product([variant(1)]) }, extensions: calculatedCost(80, available) });
+  };
+  const client = new ShopifyReadonlyClient(config, fetcher, async delay => { now += delay; }, () => now);
+  await client.verifyShop();
+  await client.product(id);
+  const results = await Promise.all(Array.from({ length: 3 }, () => client.product(id)));
+  assert.deepEqual(results.map(result => result.variants.length), [1, 1, 1]);
+  assert.deepEqual(starts, [0, 1000, 3000, 5000]);
+  assert.equal(peak, 1);
+  assert.equal(throttles, 0);
+});
+
+test('shares HTTP and GraphQL throttle waits and retries the original request before other readers', async () => {
+  const second = 'gid://shopify/Product/3';
+  const waits: number[] = [];
+  const variables: { id: string; after: string | null }[] = [];
+  let firstAttempts = 0;
+  let now = 0;
+  const fetcher: typeof fetch = async (url, init) => {
+    if (String(url).endsWith('/access_token')) return response(grant);
+    const body = JSON.parse(String(init?.body));
+    if (body.query.includes('Tees4ReadIdentity')) return response({ data: identity });
+    variables.push(body.variables);
+    const productId = body.variables.id as string;
+    if (productId === id) {
+      firstAttempts += 1;
+      if (firstAttempts === 1) return response({}, 429, { 'Retry-After': 'Thu, 01 Jan 1970 00:00:02 GMT' });
+      if (firstAttempts <= 5) {
+        return response({ errors: [{ extensions: { code: 'THROTTLED' } }], extensions: calculatedCost(80, 20) });
+      }
+    }
+    return response({ data: { product: { ...product([variant(1)]), id: productId } }, extensions: calculatedCost(80, 80) });
+  };
+  const client = new ShopifyReadonlyClient(config, fetcher, async delay => { waits.push(delay); now += delay; }, () => now);
+  await client.verifyShop();
+  const results = await Promise.all([client.product(id), client.product(second)]);
+  assert.deepEqual(results.map(result => result.id), [id, second]);
+  assert.deepEqual(waits, [2000, 3000, 3000, 3000, 4000]);
+  assert.deepEqual(variables.map(value => value.id), [...Array<string>(6).fill(id), second]);
+  assert.ok(variables.every(value => value.after === null));
+});
+
+test('bounds aggregate backoff and cooldown across queued reads and recovers when capacity returns', async () => {
+  const waits: number[] = [];
+  const { calls, client } = mocked([
+    response(grant), response({ data: identity }),
+    ...Array.from({ length: 4 }, () => response({}, 429, { 'Retry-After': '25' })),
+    response({ data: { product: product([variant(1)]) } }),
+  ], waits);
+  await client.verifyShop();
+  const exhausted = client.product(id);
+  const queued = client.product(id);
+  await assert.rejects(exhausted, { code: 'SHOPIFY_THROTTLED' });
+  assert.equal((await queued).id, id);
+  assert.deepEqual(waits, [25_000, 25_000, 25_000, 25_000]);
+  assert.equal(calls.length, 7);
+});
+
+test('fails within the budget when the reported bucket cannot accumulate the requested cost', async () => {
+  for (const cost of [calculatedCost(110, 100), calculatedCost(80, 20, 0)]) {
+    const waits: number[] = [];
+    const { calls, client } = mocked([
+      response(grant), response({ data: identity }),
+      response({ errors: [{ extensions: { code: 'THROTTLED' } }], extensions: cost }),
+    ], waits);
+    await assert.rejects(client.product(id), { code: 'SHOPIFY_THROTTLED' });
+    assert.deepEqual(waits, []);
+    assert.equal(calls.length, 3);
+  }
 });
 
 async function assignment() {
@@ -633,4 +737,93 @@ test('publication queries require read_publications even with a cached standard 
   await assert.rejects(client.verifyExportPublicationAccess(), { code: 'SHOPIFY_PERMISSION' });
   await assert.rejects(client.productForExport(id), { code: 'SHOPIFY_PERMISSION' });
   assert.equal(calls.length, 3);
+});
+
+test('batches a large catalog, retaining every SKU and continuing large product variant inventories', async () => {
+  const ids = Array.from({ length: 4147 }, (_, n) => `gid://shopify/Product/${n + 1}`);
+  const lastId = ids.at(-1)!;
+  const large = Array.from({ length: 501 }, (_, index) => variant(index + 1, index === 500 ? ' 000007 ' : null));
+  const calls: { ids?: string[]; id?: string; first: number; after?: string }[] = [];
+  const fetcher: typeof fetch = async (url, init) => {
+    if (String(url).endsWith('/access_token')) return response(grant);
+    const { query, variables } = JSON.parse(String(init?.body));
+    if (query.includes('Tees4ReadIdentity')) return response({ data: identity });
+    assert.doesNotMatch(query, /mutation/);
+    calls.push(variables);
+    if (query.includes('Tees4ReadProductDetailsBatch')) {
+      assert.ok(variables.ids.length > 0 && variables.ids.length <= 24);
+      return response({ data: { nodes: variables.ids.map((id: string) => id === lastId
+        ? { ...product(large.slice(0, 250), 'next-250'), id } : { ...product([variant(1)]), id }) } });
+    }
+    assert.equal(variables.id, lastId);
+    const second = variables.after === 'next-250';
+    assert.equal(variables.first, 250);
+    if (!second) assert.equal(variables.after, 'next-500');
+    return response({ data: { product: { ...product(second ? large.slice(250, 500) : large.slice(500),
+      second ? 'next-500' : null), id: lastId } } });
+  };
+  const client = new ShopifyReadonlyClient(config, fetcher);
+  let variantsRead = 0;
+  let index = 0;
+  for await (const { id, snapshot } of client.catalogDetails(ids, {})) {
+    assert.equal(id, ids[index++]);
+    assert.ok(snapshot);
+    variantsRead += snapshot.variants.length;
+    if (id === lastId) assert.deepEqual(snapshot.variants, large);
+  }
+  assert.equal(index, 4147);
+  assert.equal(variantsRead, 4647);
+  assert.equal(calls.length, 175);
+  assert.deepEqual(calls.flatMap(call => call.ids ?? []), ids);
+  assert.deepEqual(calls.slice(-2).map(call => call.after), ['next-250', 'next-500']);
+});
+
+test('retries the same detail batch after throttling and an interrupted body', async () => {
+  const interrupted = new Response(new ReadableStream({ start(stream) { stream.error(new Error('fixture interruption')); } }));
+  const waits: number[] = [];
+  const { client, calls } = mocked([response(grant), response({ data: identity }),
+    response({}, 429, { 'Retry-After': '1' }), interrupted, response({ data: { nodes: [product([variant(1)])] } })], waits);
+  const metrics = { requests: 0, retries: 0, throttles: 0, waitMs: 0 };
+  const iterator = client.catalogDetails([id], { metrics });
+  assert.equal((await iterator.next()).value?.snapshot?.variants.length, 1);
+  assert.deepEqual(waits, [1000, 500]);
+  assert.deepEqual(metrics, { requests: 5, retries: 2, throttles: 1, waitMs: 1500 });
+  const payloads = await Promise.all(calls.slice(2).map(call => call.json()));
+  assert.deepEqual(payloads, [payloads[0], payloads[0], payloads[0]]);
+});
+
+test('rejects shortened or misordered batches and a changed product on a continuation page', async () => {
+  const other = 'gid://shopify/Product/3';
+  for (const [nodes, code] of [
+    [[product([variant(1)])], 'SHOPIFY_RESPONSE'],
+    [[{ ...product([variant(1)]), id: other }, product([variant(1)])], 'SHOPIFY_PRODUCT_MISMATCH'],
+  ] as const) {
+    const { client } = mocked([response(grant), response({ data: identity }), response({ data: { nodes } })]);
+    await assert.rejects(client.catalogDetails([id, other], {}).next(), { code });
+  }
+  const { client } = mocked([response(grant), response({ data: identity }),
+    response({ data: { nodes: [product([variant(1)], 'next')] } }),
+    response({ data: { product: { ...product([variant(2)]), updatedAt: '2026-11-24T13:00:00Z' } } })]);
+  assert.deepEqual((await client.catalogDetails([id], {}).next()).value,
+    { id, snapshot: null, issue: 'SHOPIFY_PRODUCT_CHANGED' });
+});
+
+test('bounds the body deadline on each request and fails after the read retry budget', async t => {
+  t.mock.method(AbortSignal, 'timeout', (ms: number) => {
+    assert.equal(ms, 15_000);
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 10);
+    return controller.signal;
+  });
+  const stalled: AbortSignal[] = [];
+  const client = new ShopifyReadonlyClient(config, async (url, init) => {
+    if (String(url).endsWith('/access_token')) return response(grant);
+    const { query } = JSON.parse(String(init?.body));
+    if (query.includes('Tees4ReadIdentity')) return response({ data: identity });
+    stalled.push(init!.signal!);
+    return new Response(new ReadableStream({}));
+  }, async () => {});
+  await assert.rejects(client.catalogDetails([id], {}).next(), { code: 'SHOPIFY_REQUEST_TIMEOUT' });
+  assert.equal(stalled.length, 4);
+  assert.ok(stalled.every(signal => signal.aborted));
 });
