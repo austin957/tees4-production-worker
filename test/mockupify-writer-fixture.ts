@@ -83,7 +83,7 @@ export class FakeMockupify {
   beforeRead?: (path: string) => void;
   responseOverride?: (path: string) => Response | undefined;
   productOverride: {
-    status?: string; publishedAt?: string | null; vendor?: string; tags?: string[];
+    status?: string; publishedAt?: string | null; vendor?: string; tags?: string[]; title?: string;
     hasSalesChannelPublication?: boolean; descriptionHtml?: string;
   } = {};
   includePublicationEvidence = true;
@@ -98,6 +98,7 @@ export class FakeMockupify {
         verifyShop: async () => ({ ...this.shop, scopes: ['read_products'], apiVersion: '2026-10' }),
         catalog: async () => this.shopifyCatalog.map(({ id, updatedAt }) => ({ id, updatedAt })),
         product: async id => this.shopifyCatalog.find(product => product.id === id)!,
+        exportFeaturedMedia: async () => ({ id: 'gid://shopify/MediaImage/8', mediaContentType: 'IMAGE', status: 'READY' }),
         verifyExportPublicationAccess: () => this.verifyPublicationAccess(),
         productForExport: async id => {
           this.shopifyReads.push(id);
@@ -197,10 +198,14 @@ export class FakeMockupify {
       data = { ...fields, id: this.designId, batch: batch.id, batch_name: batch.name, created: new Date(this.now).toISOString() };
       this.designs.push(data as FakeMockupify['designs'][number]);
     } else if (path === '/api/exports/') {
-      assert.equal(this.requests.at(-2), 'GET /api/designs/');
       const body = JSON.parse(init.body as string) as { batch: number; colors: number[] };
-      assert.deepEqual(body, { batch: 71, colors: [11, 12] });
-      data = this.makeExport(this.batches[1]!, this.designs[0]!, body.colors);
+      if (body.batch !== 6139) {
+        assert.equal(this.requests.at(-2), 'GET /api/designs/');
+        assert.deepEqual(body, { batch: 71, colors: [11, 12] });
+      }
+      const detail = this.makeExport(this.batches[1]!, this.designs[0]!, body.colors);
+      if (body.batch === 6139) detail.products[0]!.product = { id: 10679, title: 'Tee' };
+      data = detail;
       this.exports.push(data as FakeMockupify['exports'][number]);
     } else {
       throw new Error('unexpected POST');

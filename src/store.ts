@@ -273,7 +273,7 @@ export class Store {
       if (current.revision !== journal.revision || current.claims[operation]) {
         throw new WorkerError('MOCKUPIFY_ALREADY_CLAIMED', 'An existing claim or journal change requires inspection before dispatch.');
       }
-      assertMockupifyOperationReview(current, operation);
+      assertMockupifyOperationReview(current, operation, claim.electricianExportPilot);
       this.assertMockupifyBindingClear(current.plan);
       if (current.plan.electricianBatch) {
         const { correlationId, spreadsheetId, sourceRow, productSku } = current.plan.correlation;

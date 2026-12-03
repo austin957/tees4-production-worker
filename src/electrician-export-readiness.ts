@@ -6,7 +6,7 @@ import { compareEarliestRecordedExport, discoverElectricianExportHistory, maxHis
   traceElectricianTemplateExport } from './electrician-export-history.js';
 import { inspectMockupifyShopifyDuplicates, verifyElectricianExportSource } from './mockupify-export-preflight.js';
 import { readMasterInputSupervisedRows } from './google-sheets.js';
-import { assertElectricianBatchPlan, electricianApprovedColors, electricianPilot } from './electrician-mockupify-pilot.js';
+import { assertElectricianBatchPlan, electricianExportSelections, electricianPilot } from './electrician-mockupify-pilot.js';
 import { readApprovedMockupifyConfig, mockupifyCorrelation } from './mockupify-preparation.js';
 import { mockupifyReadOnly } from './mockupify-readonly.js';
 import { assertDesign } from './mockupify-writer.js';
@@ -23,23 +23,6 @@ import { Store } from './store.js';
 const batchId = electricianUploadBatchId;
 const designId = electricianExportDesignId;
 type Reader = ReturnType<typeof mockupifyReadOnly>;
-
-function approvedSelections(journal: MockupifyJournal) {
-  const { plan } = journal;
-  const colors = electricianApprovedColors();
-  const byId = new Map(colors.map(color => [color.id as number, color]));
-  const selections = plan.catalogColors;
-  const sourceOrder = plan.source.rawColors?.split(',').map(color => color.trim());
-  if (!isDeepStrictEqual(sourceOrder, selections.map(color => color.name)) ||
-      !isDeepStrictEqual(plan.correlation.mockupifyColorIds, selections.map(color => color.id)) ||
-      selections.length !== colors.length || new Set(selections.map(color => color.id)).size !== colors.length ||
-      selections.some(color => byId.get(color.id)?.name !== color.name ||
-        !Array.isArray(color.sizes) || !color.sizes.length || new Set(color.sizes).size !== color.sizes.length ||
-        color.sizes.some(size => !size.trim() || size.trim() !== size))) {
-    throw new WorkerError('MOCKUPIFY_ELECTRICIAN_EVIDENCE_MISMATCH', 'The uploaded journal must match the approved 18 colors and recorded size matrix.');
-  }
-  return selections.map(color => ({ ...color, approvedPrice: byId.get(color.id)!.approvedPrice }));
-}
 
 function assertAcknowledgedDesign(journal: MockupifyJournal) {
   const { plan, claims } = journal;
@@ -70,7 +53,7 @@ export function assessElectricianExport(journal: MockupifyJournal, now: number, 
 }, evidence?: unknown) {
   assertAcknowledgedDesign(journal);
   const { plan } = journal;
-  const colors = approvedSelections(journal);
+  const colors = electricianExportSelections(plan);
   const missingReviewFields = unresolvedMockupifyReview(plan.review);
   const blockers = ['ELECTRICIAN_EXPORT_BLOCKED', 'VERIFY_INITIAL_SHOPIFY_METADATA_AND_PRICES',
     'VERIFY_INITIAL_AND_CONTINUED_ZERO_SALES_CHANNEL_PUBLICATIONS', 'VERIFY_HEXTOM_RULES_AND_QUEUED_RUNS'];

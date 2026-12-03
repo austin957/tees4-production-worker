@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { inspectLossyPalettePng } from './artwork-png.js';
 import { object, readJson } from './config.js';
 import { encodeMockupifyDesignMultipart, isMockupifyDesignText, mockupifyDesignTextMaxLength } from './mockupify-design-upload.js';
@@ -47,6 +48,22 @@ const approvedColors = new Map<string, number>([
 const approvedPrice = (name: string) => name === 'Black' ? '19.98' : '19.99';
 export function electricianApprovedColors() {
   return [...approvedColors].map(([name, id]) => ({ name, id, approvedPrice: approvedPrice(name) }));
+}
+
+export function electricianExportSelections(plan: SupervisedMockupifyPlan) {
+  const colors = electricianApprovedColors();
+  const byId = new Map(colors.map(color => [color.id as number, color]));
+  const selections = plan.catalogColors;
+  const sourceOrder = plan.source.rawColors?.split(',').map(color => color.trim());
+  if (!isDeepStrictEqual(sourceOrder, selections.map(color => color.name)) ||
+      !isDeepStrictEqual(plan.correlation.mockupifyColorIds, selections.map(color => color.id)) ||
+      selections.length !== colors.length || new Set(selections.map(color => color.id)).size !== colors.length ||
+      selections.some(color => byId.get(color.id)?.name !== color.name ||
+        !Array.isArray(color.sizes) || !color.sizes.length || new Set(color.sizes).size !== color.sizes.length ||
+        color.sizes.some(size => !size.trim() || size.trim() !== size))) {
+    throw new WorkerError('MOCKUPIFY_ELECTRICIAN_EVIDENCE_MISMATCH', 'The uploaded journal must match the approved 18 colors and recorded size matrix.');
+  }
+  return selections.map(color => ({ ...color, approvedPrice: byId.get(color.id)!.approvedPrice }));
 }
 
 const invalid = (message: string): never => { throw new WorkerError('MOCKUPIFY_ELECTRICIAN_EVIDENCE_MISMATCH', message); };

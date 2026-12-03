@@ -15,15 +15,15 @@ import { WorkerError } from '../src/model.js';
 import { inspectMockupifyShopifyDuplicates, verifyElectricianExportSource } from '../src/mockupify-export-preflight.js';
 import { assessElectricianExport, runElectricianExportReadiness } from '../src/electrician-export-readiness.js';
 import { assertFreshElectricianPhaseC, runElectricianUpload } from '../src/electrician-batch-cli.js';
-import { electricianMockupifyPilotPreview, electricianPilot, inspectElectricianLiveEvidence, inspectElectricianPhaseCPlan, reviewElectricianUploadMetadata } from '../src/electrician-mockupify-pilot.js';
+import { electricianApprovedColors, electricianMockupifyPilotPreview, electricianPilot, inspectElectricianLiveEvidence, inspectElectricianPhaseCPlan, reviewElectricianUploadMetadata } from '../src/electrician-mockupify-pilot.js';
 import { mockupifyCorrelation, readApprovedMockupifyConfig } from '../src/mockupify-preparation.js';
-import { electricianUploadBatchId, mockupifyDigest, mockupifyRequestDigest, sha256, unclaimedMockupifyJournal } from '../src/mockupify-writer-model.js';
+import { electricianExportRequestDigest, electricianExportRiskAcceptance, electricianUploadBatchId, mockupifyDigest, mockupifyRequestDigest, sha256, unclaimedMockupifyJournal } from '../src/mockupify-writer-model.js';
 import { emptyCoverage, observeCatalog } from '../src/production-catalog.js';
 import { previewMockupifyOperation } from '../src/mockupify-writer.js';
 import { masterInput } from '../src/sheets.js';
 import { ShopifyReadonlyClient } from '../src/shopify-readonly.js';
 import { Store } from '../src/store.js';
-import { FakeMockupify, input, png, review } from './mockupify-writer-fixture.js';
+import { FakeMockupify, input, png, productGid, review } from './mockupify-writer-fixture.js';
 
 const preview = await electricianMockupifyPilotPreview([]);
 
@@ -662,4 +662,84 @@ test('electrician export preflight scans the complete shop for composed-title an
   assert.equal(result.candidateCount, 2);
   assert.ok(result.candidates[0]?.reasons.includes('TITLE_MATCH'));
   assert.ok(result.candidates[1]?.reasons.includes('MOCKUPIFY_SKU_OR_DESIGN_PREFIX'));
+});
+
+test('the risk-accepted electrician pilot claims the exact export once and holds all products for owner review', async t => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const api = new FakeMockupify();
+  const { plan, identity } = await electricianWriterFixture(store, api);
+  const selections = electricianApprovedColors();
+  plan.catalogColors = selections.map(({ id, name, approvedPrice: price }, index) => ({
+    id, name, price, sizes: ['XS', 'S', 'M', 'L', 'XL', '2XL', '3XL', '4XL'].slice(0, index < 14 ? 8 : 7),
+  }));
+  plan.correlation.mockupifyColorIds = selections.map(color => color.id);
+  plan.source.rawColors = selections.map(color => color.name).join(', ');
+  plan.sourceEvidence = mockupifyDigest([masterInput, [plan.source]]);
+  plan.review.design.title = electricianPilot.title;
+  plan.review.design.search_tags = '';
+  plan.review.publicationSafety = null;
+  plan.review.product = { title: null, descriptionHtml: null, variants: null, vendor: 'Tees 4', tags: [], status: 'ACTIVE' };
+  api.catalog.find(template => template.id === 10679)!.colors = plan.catalogColors;
+  const registered = store.registerMockupifyPlan(plan, api.now);
+  const acknowledged = (operation: 'create_batch' | 'upload_design', journal: typeof registered) => {
+    const preview = previewMockupifyOperation(journal, operation);
+    return { state: 'acknowledged' as const, request: preview.request, requestDigest: preview.requestDigest, claimedAt: api.now, designId: null,
+      approval: { operation, digest: preview.approvalDigest, by: 'Fixture owner', evidence: 'Fixture prior approval', expiresAt: api.now + 1 } };
+  };
+  const batch = { ...registered, batchId: 6139, claims: { create_batch: acknowledged('create_batch', registered) } };
+  const uploaded = store.updateMockupifyJournal({ ...batch, designId: 70279, claims: {
+    ...batch.claims, upload_design: acknowledged('upload_design', batch),
+  } }, { event: 'fixture_acknowledged' });
+  api.batches.push({ id: 6139, name: identity.batchName, designs_count: 1 });
+  api.designs.push({ ...plan.review.design, id: 70279, batch: 6139, batch_name: identity.batchName,
+    design_id: identity.designReference, created: new Date(api.now).toISOString() });
+  api.designId = 70279;
+  const pilot = { marginMinutes: 30, connectionObservedAt: api.now, connectionEvidence: 'Fixture shop connection',
+    exclusiveBatchControlEvidence: 'Fixture exclusive control', expectedTags: ['Fixture tag'], observationWindow: {
+      startsAt: api.now - 1000, endsAt: api.now + 60 * 60_000, minimumMinutes: 30, evidence: 'Fixture observation',
+    } };
+  const preview = previewMockupifyOperation(uploaded, 'start_export', pilot);
+  assert.equal(preview.requestDigest, electricianExportRequestDigest);
+  const approval = { operation: 'start_export' as const, digest: preview.approvalDigest, by: 'Fixture owner',
+    evidence: 'Fixture one-time approval', expiresAt: api.now + 30 * 60_000, riskAcceptance: electricianExportRiskAcceptance };
+  const writer = api.writer(store);
+  const id = identity.correlationId;
+  await assert.rejects(writer.dispatch(id, 'start_export', approval), { code: 'MOCKUPIFY_ELECTRICIAN_BATCH_ONLY' });
+  await assert.rejects(writer.dispatchElectricianExport(id, pilot, { ...approval, riskAcceptance: '' }), { code: 'MOCKUPIFY_ELECTRICIAN_EXPORT_REVIEW' });
+  await assert.rejects(writer.dispatchElectricianExport(id, { ...pilot, expectedTags: [] }, approval), { code: 'MOCKUPIFY_APPROVAL_REQUIRED' });
+  api.shopifyCatalog.push({ id: productGid, title: electricianPilot.title, handle: 'fixture', vendor: '', status: 'ACTIVE',
+    productType: '', tags: [], createdAt: new Date(api.now).toISOString(), updatedAt: new Date(api.now).toISOString(),
+    publishedAt: null, options: [], variants: [{ id: 'gid://shopify/ProductVariant/8', sku: '70279-Black-M', selectedOptions: [] }] });
+  await assert.rejects(writer.dispatchElectricianExport(id, pilot, approval), { code: 'SHOPIFY_EXPORT_DUPLICATE_CANDIDATES' });
+  assert.equal(store.getMockupifyJournal(id).claims.start_export, undefined);
+  assert.deepEqual(api.posts, []);
+  api.shopifyCatalog.length = 0;
+  const sent = await writer.dispatchElectricianExport(id, pilot, approval);
+  assert.equal(sent.claims.start_export?.state, 'acknowledged');
+  assert.deepEqual(sent.claims.start_export?.electricianExportPilot, pilot);
+  assert.deepEqual(sent.claims.upload_design, uploaded.claims.upload_design);
+  assert.deepEqual(api.posts, ['/api/exports/']);
+  await assert.rejects(writer.dispatchElectricianExport(id, pilot, approval), { code: 'MOCKUPIFY_ALREADY_CLAIMED' });
+  api.finish(plan.correlation.mockupifyColorIds);
+  api.shopifyVariants = plan.catalogColors.flatMap(color => color.sizes.map(size => ({ options: { Color: color.name, Size: size }, price: color.price })));
+  api.productOverride = { title: electricianPilot.title, descriptionHtml: plan.review.design.description, tags: pilot.expectedTags, vendor: electricianPilot.vendor };
+  const result = await writer.reconcile(id);
+  assert.equal(result.exportStatus, 'held');
+  assert.equal(result.shopifyProductGid, null);
+  assert.partialDeepStrictEqual(store.inspectMockupifyJournal(id).history.at(-1), {
+    pilotReviewRequired: true, pilotReadbackMatches: true, verified: [{ artwork: { exactExportDesign: true, renderedArtworkBytesVerified: false } }],
+  });
+  api.shopifyVariants[0]!.price = '20.00';
+  await writer.reconcile(id);
+  assert.partialDeepStrictEqual(store.inspectMockupifyJournal(id).history.at(-1), {
+    pilotReadbackMatches: false, verified: [{ metadataMatches: false }],
+  });
+  api.shopifyVariants[0]!.price = '19.98';
+  api.productOverride.hasSalesChannelPublication = true;
+  assert.equal((await writer.reconcile(id)).publicationObserved, true);
+  assert.partialDeepStrictEqual(store.inspectMockupifyJournal(id).history.at(-1), {
+    pilotReadbackMatches: false, publicationObserved: true, verified: [{ metadataMatches: true }],
+  });
+  assert.deepEqual(api.posts, ['/api/exports/']);
 });

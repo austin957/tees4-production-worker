@@ -97,13 +97,14 @@ function mockupifyOperation(value: unknown): MockupifyOperation {
 
 export function readApproval(path: string): MockupifyApproval {
   const value = object(readJson(path, 'Owner approval'), 'Owner approval');
-  onlyKeys(value, ['operation', 'digest', 'by', 'evidence', 'expiresAt'], 'Owner approval');
+  onlyKeys(value, ['operation', 'digest', 'by', 'evidence', 'expiresAt', 'riskAcceptance'], 'Owner approval');
   return {
     operation: mockupifyOperation(value.operation),
     digest: requiredText(value.digest, 'Operation approval digest'),
     by: requiredText(value.by, 'Approving owner'),
     evidence: requiredText(value.evidence, 'Owner approval evidence'),
     expiresAt: integer(value.expiresAt, 'Owner approval expiresAt', 1, Number.MAX_SAFE_INTEGER),
+    ...(value.riskAcceptance === undefined ? {} : { riskAcceptance: requiredText(value.riskAcceptance, 'Owner risk acceptance') }),
   };
 }
 

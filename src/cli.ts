@@ -9,6 +9,7 @@ import { runMockupifyExport } from './export-runner.js';
 import { mockupifyCommands, previewMockupifyPlan, previewMockupifyPreparation, runMockupifyCommand } from './mockupify-cli.js';
 import { mockupifyWriterCommands, runMockupifyWriterCommand } from './mockupify-writer-cli.js';
 import { runElectricianExportReadiness } from './electrician-export-readiness.js';
+import { runElectricianExportPilot } from './electrician-export-pilot-cli.js';
 import { electricianMockupifyPilotPreview } from './electrician-mockupify-pilot.js';
 import { runElectricianBatch, runElectricianUpload } from './electrician-batch-cli.js';
 import { planMockupifyExport, simulatedMockupifyExports } from './mockupify.js';
@@ -99,6 +100,7 @@ const help = `Tees-4 Production Worker
   mockupify-writer-electrician-batch <accepted-phase-c.json> <approved.png> <batch-evidence.json>
     [--execute --approval <file> --manifest <file> [--config <file>]]
   mockupify-writer-electrician-export-readiness [--review-evidence <file>] [--inspect-live [--check-shopify-duplicates] [--reference-export <id> | --discover-history <limit> [--history-offset <count>] [--history-linked-sample]]]
+  mockupify-writer-electrician-export-pilot <observation.json> [--execute --approval <file>]
   mockupify-writer-electrician-upload <accepted-phase-c.json> <approved.png> <fresh-upload-evidence.json>
     [--manifest <file> [--config <file>]] [--execute --approval <file>]
   mockupify-writer-register <preparation.json> <review.png> <metadata-review.json>
@@ -166,6 +168,7 @@ async function main(): Promise<void> {
     'mockupify-writer-electrician-batch': { execute: { type: 'boolean' }, approval: { type: 'string' },
       manifest: { type: 'string' }, config: { type: 'string' } },
     'mockupify-writer-electrician-export-readiness': { 'inspect-live': { type: 'boolean' }, 'check-shopify-duplicates': { type: 'boolean' }, 'review-evidence': { type: 'string' }, 'reference-export': { type: 'string' }, 'discover-history': { type: 'string' }, 'history-offset': { type: 'string' }, 'history-linked-sample': { type: 'boolean' } },
+    'mockupify-writer-electrician-export-pilot': { execute: { type: 'boolean' }, approval: { type: 'string' } },
     'mockupify-writer-electrician-upload': { execute: { type: 'boolean' }, approval: { type: 'string' },
       manifest: { type: 'string' }, config: { type: 'string' } },
     submit: { mode: { type: 'string' } },
@@ -223,6 +226,12 @@ async function main(): Promise<void> {
       historyOffset: typeof values['history-offset'] === 'string' ? values['history-offset'] : undefined,
       sampleLinkedHistory: values['history-linked-sample'] === true,
     }), null, 2));
+    return;
+  }
+  if (command === 'mockupify-writer-electrician-export-pilot') {
+    const result = await runElectricianExportPilot(positionals, values);
+    if ('reconciliationRequired' in result && result.reconciliationRequired) process.exitCode = 1;
+    console.log(JSON.stringify(result, null, 2));
     return;
   }
   if (command === 'mockupify-writer-electrician-preview') {
@@ -397,7 +406,8 @@ async function main(): Promise<void> {
   }
 }
 
-if (['mockupify-writer-electrician-batch', 'mockupify-writer-electrician-upload', 'mockupify-writer-electrician-export-readiness', 'shopify-catalog-check'].includes(process.argv[2] ?? '')) {
+if (['mockupify-writer-electrician-batch', 'mockupify-writer-electrician-upload', 'mockupify-writer-electrician-export-readiness',
+  'mockupify-writer-electrician-export-pilot', 'shopify-catalog-check'].includes(process.argv[2] ?? '')) {
   observeWorkerProcess();
 }
 

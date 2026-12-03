@@ -137,10 +137,15 @@ const provenanceQuery = `query Tees4ReadProvenance($id: ID!) {
   }
 }`;
 
+const exportMediaQuery = `query Tees4ReadExportMedia($id: ID!) {
+  product(id: $id) { id featuredMedia { id mediaContentType status } }
+}`;
+
 const queries = {
   identity: shopQuery, writeIdentity: writeIdentityQuery, products: productsQuery, adjustCandidates: adjustCandidatesQuery,
   catalog: catalogQuery, catalogDetails: catalogDetailsQuery, product: productReadQuery(false), exportProduct: productReadQuery(true), provenance: provenanceQuery,
   checkPublicationRead: checkPublicationReadQuery,
+  exportMedia: exportMediaQuery,
 };
 
 export interface CatalogProduct { id: string; updatedAt: string }
@@ -629,6 +634,15 @@ export class ShopifyReadonlyClient {
 
   productForExport(id: string): Promise<ProductRead> {
     return this.readProduct(id, 'exportProduct');
+  }
+
+  async exportFeaturedMedia(id: string) {
+    shopifyGid(id, 'Product');
+    const data = await this.verifiedQuery('exportMedia', { id });
+    const product = this.productRecord(data, id);
+    if (product.featuredMedia === null) return null;
+    const media = record(product.featuredMedia);
+    return { id: string(media.id), mediaContentType: string(media.mediaContentType), status: string(media.status) };
   }
 
   async verifyExportPublicationAccess(): Promise<void> {
