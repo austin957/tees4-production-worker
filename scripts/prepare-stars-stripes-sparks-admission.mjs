@@ -111,7 +111,11 @@ async function main(path) {
   // These commands only inspect a receipt and build a fresh read-only plan.
   delete process.env.TEES4_AUTOMATIC_SKU_POLICY_FILE;
   delete process.env.TEES4_AUTOMATIC_SKU_HEXTOM_FILE;
-  const stage = batchStages(event => console.error(JSON.stringify(event)), name => name === 'STARS_PHASE_C' ? 24 * 60_000 : 180_000);
+  const stage = batchStages(event => console.error(JSON.stringify(event)), name => {
+    if (name === 'STARS_PHASE_C') return 24 * 60_000;
+    if (name === 'SHOPIFY_PRODUCT_DETAILS') return 15 * 60_000;
+    return 180_000;
+  });
   const config = localPath('config');
   const approved = await stage('STARS_APPROVED_PNG', () => runProductionCommand(check[0], [], { report: localPath('artworkReport'), config }));
   const png = readMockupifyPng(localPath('png'));
