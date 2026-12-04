@@ -13,7 +13,7 @@
 
 **The new inbox preview is live code, but the preexisting approved-source selection is not automatically repointed.** Only newly approved artwork/source configurations should select the incoming folder ID and shared drive. Changing the folder for already-approved records would invalidate their original file/revision approvals and is prohibited.
 
-**A completed export POST or handoff is not completion.** The opt-in writeback occurs only after verified Shopify variant SKU replacement readback in the automatic SKU path. It does not represent completion of TeeInBlue (retired from this flow) or Flash Transfers (separate publishing flow). The manual SKU execution path is not yet integrated with this writeback.
+**A completed export POST or handoff is not completion.** The opt-in writeback occurs only after verified Shopify variant SKU replacement readback in the automatic SKU path. It does not represent completion of TeeInBlue (retired from this flow) or Flash Transfers (separate publishing flow). The supervised/manual SKU execution path now also checks final Shopify SKU readback and can opt into the same completion writeback; independent Hextom/post-Hextom handling remains distinct from this Shopify checkpoint.
 
 ## Must verify before merging or enabling
 
@@ -21,7 +21,7 @@
 2. Test the read-only inbox preview with the dedicated production service account. Verify drive access on the shared-drive ID and exact file matches. For new assignments, configure the source folder only after reviewed file-ID and SHA pinning.
 3. Confirm the service account has Sheets write permission and the required `https://www.googleapis.com/auth/spreadsheets` OAuth scope. Existing read-only success does not prove this.
 4. Dry-run against the two previously completed products and the four Stars assignments, proving no duplicate exports, no premature `Yes` marks, no reapproval of unchanged artwork, and no writes while the opt-in flag is disabled.
-5. Business rule confirmed by owner: Tees-4 Completed means Shopify product fully verified after SKU replacement; TeeInBlue is excluded and Flash Transfers is separately tracked. Check the manual SKU path and any owner-approved normal variants of completion for missing writeback.
+5. Business rule confirmed by owner: Tees-4 Completed means Shopify product fully verified after SKU replacement; TeeInBlue is excluded and Flash Transfers is separately tracked. Review both automatic and manually supervised Shopify SKU readback paths in regression tests before activation.
 
 Until these are confirmed, keep the feature flag off, PR in draft, and live exports disabled. No production writes or merges are authorized by this PR.
 
