@@ -5,6 +5,7 @@ import { integer, requiredText, settings } from './config.js';
 import { readMasterInputSupervisedRows } from './google-sheets.js';
 import { asWorkerError, WorkerError } from './model.js';
 import { googleDriveArtwork } from './google-drive-artwork.js';
+import { previewIncomingArtwork } from './incoming-artwork.js';
 import { configuredArtworkOutput, proposeArtworkDriveVersion, readCurrentArtworkInventory, readLatestArtworkReport, readQueueArtworkReview, runArtworkCommand, runArtworkInventory, runLocalArtworkApproval, runLocalArtworkOptimization, runLocalArtworkReview, runLocalLossyArtwork } from './production-artwork-cli.js';
 import { runArtworkSourceReconcile } from './production-artwork-source.js';
 import { runArtworkDiagnostic } from './production-artwork-diagnostic.js';
@@ -25,6 +26,7 @@ import { assertExportWindow, ProductionWriteDeferred, protectedUntil } from './p
 import { ShopifyReadonlyClient, shopifyReadConfig } from './shopify-readonly.js';
 
 export const productionCommands = {
+  'production-incoming-artwork-preview': {},
   'production-discover': { 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, summary: { type: 'boolean' } },
   'production-status': { summary: { type: 'boolean' } },
   'production-coverage': {},
@@ -258,6 +260,10 @@ async function queuePlan(snapshot: Snapshot, queue: ProductionQueue | undefined,
 
 export async function runProductionCommand(command: string, positionals: string[], values: Record<string, unknown>,
   env = process.env, clock = Date.now, electricianJournal?: MockupifyJournal, batchStage?: RunBatchStage) {
+  if (command === 'production-incoming-artwork-preview') {
+    if (positionals.length !== 0) throw new WorkerError('CLI_USAGE', 'No positional arguments expected.');
+    return previewIncomingArtwork();
+  }
   const prepare = command === 'production-prepare';
   if (positionals.length !== (prepare ? 1 : 0)) {
     throw new WorkerError('CLI_USAGE', 'Wrong number of arguments. Run worker help for usage.');

@@ -1,5 +1,6 @@
 import { requiredText } from './config.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
+import { authenticatedCompletionValues, completeMasterInputRow, finalShopifyCompletionEvidence } from './master-input-completion.js';
 import { readUnpublishedSkuProduct, skuEvidenceDigest, validateMockupifySkuReplacement, verifiedExport, verifySkuSource } from './mockupify-sku-replacement.js';
 import { mockupifyCorrelation } from './mockupify-preparation.js';
 import type { parseExportDetail } from './mockupify-readonly.js';
@@ -142,7 +143,24 @@ export async function executeSkuReplacement(
   if (plan.bindingId !== options.bindingId || evidence.readPublicationProduct && !plan.hextomShapeDigest) {
     throw new WorkerError('SKU_EXECUTION_PLAN_CHANGED', 'Live execution requires the exact binding and reviewed publication evidence.');
   }
-  return dispatchSkuReplacement(store, options.planId, options.approvalSequence, evidence, writer, clock, undefined, evidence);
+  const outcome = await dispatchSkuReplacement(store, options.planId, options.approvalSequence, evidence, writer, clock, undefined, evidence);
+  // Manual supervised SKU execution is a separate completion path from the
+  // automatic writer. Both must verify the final Shopify variants before I=Yes.
+  if (process.env.TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED === 'true' && plan.postExportHandoff &&
+      (outcome.status === 'AWAITING_HEXTOM' || outcome.status === 'VERIFIED_COMPLETE')) {
+    const product = await readUnpublishedSkuProduct(evidence, plan.productId);
+    const completion = finalShopifyCompletionEvidence({
+      sourceRow: plan.rowNumber, productSku: plan.productSku, artworkSku: plan.artworkSku,
+      verificationReference: mockupifyDigest({ planId: options.planId, productId: plan.productId, skuReadback: outcome }),
+    }, product);
+    try {
+      await completeMasterInputRow(completion, authenticatedCompletionValues());
+    } catch (error) {
+      const issue = error instanceof WorkerError ? error.code : 'MASTER_INPUT_COMPLETION_WRITE_FAILED';
+      return { ...outcome, completion: 'WRITE_FAILED' as const, completionIssue: issue };
+    }
+  }
+  return outcome;
 }
 
 async function dispatchSkuReplacement(
