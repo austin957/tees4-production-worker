@@ -349,7 +349,21 @@ export async function discoverProduction(queue: ProductionQueue, evidence: Evide
     const digest = (value: typeof groups) => mockupifyDigest([...value].sort(([a], [b]) => (a ?? '').localeCompare(b ?? '')));
     if (digest(groups) !== digest(after)) {
       queue.captureSource(run, after, clock());
-      throw new WorkerError('PRODUCTION_SOURCE_CHANGED', 'Master Input changed during discovery. Run discovery again.');
+      const beforeRows = new Map([...groups.values()].flat().map(row => [row.sourceRow, row]));
+      const afterRows = new Map([...after.values()].flat().map(row => [row.sourceRow, row]));
+      const changes = [...new Set([...beforeRows.keys(), ...afterRows.keys()])].sort((a, b) => a - b)
+        .flatMap(rowNumber => {
+          const beforeRow = beforeRows.get(rowNumber);
+          const afterRow = afterRows.get(rowNumber);
+          if (!beforeRow || !afterRow) return [`row ${rowNumber}: ${beforeRow ? 'removed' : 'added'}`];
+          const fields = (Object.keys(beforeRow) as (keyof SupervisedSourceRow)[])
+            .filter(field => beforeRow[field] !== afterRow[field]);
+          return fields.length ? [`row ${rowNumber}: ${fields.join(', ')}`] : [];
+        });
+      const summary = changes.slice(0, 8).join('; ');
+      const extra = changes.length > 8 ? `; plus ${changes.length - 8} more rows` : '';
+      throw new WorkerError('PRODUCTION_SOURCE_CHANGED',
+        `Master Input changed during discovery (${summary || 'group structure changed'}${extra}). Run discovery again.`);
     }
     if (mockupifyDigest(registry) !== mockupifyDigest(evidence.readRegistry())) {
       throw new WorkerError('PRODUCTION_REGISTRY_CHANGED', 'Worker evidence changed during discovery. Run discovery again.');
