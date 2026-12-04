@@ -1,0 +1,22 @@
+name: PR13 Production Worker checks
+on:
+  push:
+    branches:
+      - prelaunch-incoming-artwork-completion
+  pull_request:
+    branches:
+      - stars-supervised-live
+jobs:
+  typecheck-and-test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
