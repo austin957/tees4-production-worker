@@ -1,6 +1,7 @@
 import { GoogleAuth } from 'google-auth-library';
 import { WorkerError } from './model.js';
 import { masterInput } from './sheets.js';
+import type { ProductRead } from './shopify-readonly.js';
 
 /**
  * Only call this after the production orchestrator has independently verified
@@ -82,4 +83,28 @@ export function authenticatedCompletionValues(): CompletionValues {
       });
     },
   };
+}
+
+/**
+ * Convert independently verified, final Shopify product state into completion
+ * evidence. A handoff with still-initial Mockupify SKUs cannot satisfy this.
+ * The caller must already have verified the journal and source provenance.
+ */
+export function finalShopifyCompletionEvidence(
+  input: { sourceRow: number; productSku: string; artworkSku: string; verificationReference: string },
+  product: ProductRead,
+): VerifiedBuildCompletion {
+  const ids = product.variants.map(variant => variant.id);
+  if (product.status !== 'ACTIVE' || product.publishedAt !== null ||
+      product.hasSalesChannelPublication !== false || ids.length === 0 ||
+      ids.some(id => !id) || new Set(ids).size !== ids.length ||
+      product.variants.some(variant => variant.sku !== input.productSku)) {
+    throw new WorkerError('MASTER_INPUT_COMPLETION_SKU_NOT_VERIFIED',
+      'Only a complete, unpublished Shopify product whose every variant has the final Product SKU may be marked complete.');
+  }
+  const completion: VerifiedBuildCompletion = {
+    ...input, shopifyProductGid: product.id, verifiedVariants: ids.length, unpublished: true,
+  };
+  assertBuildCompletion(completion);
+  return completion;
 }
