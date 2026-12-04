@@ -151,3 +151,5 @@ The [Phase D artwork workflow](production-artwork.md) verifies reviewed Drive fi
 - Use an approved Google identity with read-only access limited to the authorized files or shared drives. Verify the file ID, revision or version, owner or shared-drive location, expected file type, and authorized download before accepting bytes.
 - Verify the downloaded original against an independently recorded checksum, verify the prepared PNG against its own checksum and size limit, and check the file version again after transfer. Hold files pending review when access changes or the version, digest, or authorship cannot be confirmed.
 - Record the source file ID, revision, hashes, attribution evidence, and owner verification in the review packet. Keep import provenance separate from product binding and dispatch approval.
+
+For Artwork SKU group review and export partition diagnostics, see [Artwork SKU group planning](production-groups.md).
