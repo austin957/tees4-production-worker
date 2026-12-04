@@ -75,6 +75,7 @@ export class FakeMockupify {
   designs: { id: number; title: string; batch: number; batch_name: string; design_id: string; created: string }[] = [];
   exports: ReturnType<FakeMockupify['makeExport']>[] = [];
   expectedDesign = review.design;
+  exportTemplate = { id: 10779, title: 'Adult Tank Top' };
   designId = 72;
   nextBatchId = 71;
   shopifyVariants = review.product.variants;
@@ -92,7 +93,8 @@ export class FakeMockupify {
   writer(store: Store, mode: 'simulate' | 'dry_run' | 'production' = 'simulate', exportMarginMinutes = 30,
     electricianBatchPreflight?: NonNullable<ConstructorParameters<typeof SupervisedMockupifyWriter>[0]['electricianBatchPreflight']>,
     batchStage?: NonNullable<ConstructorParameters<typeof SupervisedMockupifyWriter>[0]['batchStage']>,
-    electricianUploadPreflight?: NonNullable<ConstructorParameters<typeof SupervisedMockupifyWriter>[0]['electricianUploadPreflight']>) {
+    electricianUploadPreflight?: NonNullable<ConstructorParameters<typeof SupervisedMockupifyWriter>[0]['electricianUploadPreflight']>,
+    starsPreflight?: NonNullable<ConstructorParameters<typeof SupervisedMockupifyWriter>[0]['starsPreflight']>) {
     return new SupervisedMockupifyWriter({
       store, env, shopify: {
         verifyShop: async () => ({ ...this.shop, scopes: ['read_products'], apiVersion: '2026-10' }),
@@ -124,6 +126,7 @@ export class FakeMockupify {
       ...(electricianBatchPreflight ? { electricianBatchPreflight } : {}),
       ...(batchStage ? { batchStage } : {}),
       ...(electricianUploadPreflight ? { electricianUploadPreflight } : {}),
+      ...(starsPreflight ? { starsPreflight } : {}),
     });
   }
 
@@ -137,7 +140,7 @@ export class FakeMockupify {
       id: 301, batch: { ...batch }, created: new Date(this.now).toISOString(),
       status: 'generating_images', images: { total: 2, done: 0 },
       products: [{
-        design: { id: design.id, title: design.title, design_id: design.design_id }, product: { id: 10779, title: 'Adult Tank Top' },
+        design: { id: design.id, title: design.title, design_id: design.design_id }, product: this.exportTemplate,
         colors, status: 'pending', shopify_product_id: null as string | null, shopify_product_gid: null as string | null,
       }],
       errors: [] as { design: number; product: number; at: string; message: string }[],
@@ -201,7 +204,7 @@ export class FakeMockupify {
       this.designs.push(data as FakeMockupify['designs'][number]);
     } else if (path === '/api/exports/') {
       const body = JSON.parse(init.body as string) as { batch: number; colors: number[] };
-      if (body.batch !== 6139) {
+      if (body.batch !== 6139 && this.exportTemplate.id === 10779) {
         assert.equal(this.requests.at(-2), 'GET /api/designs/');
         assert.deepEqual(body, { batch: 71, colors: [11, 12] });
       }

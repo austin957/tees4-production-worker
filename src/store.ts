@@ -320,8 +320,11 @@ export class Store {
         throw new WorkerError('MOCKUPIFY_ALREADY_CLAIMED', 'An existing claim or journal change requires inspection before dispatch.');
       }
       assertMockupifyOperationReview(current, operation, claim.electricianExportPilot);
+      if (!!current.plan.stars !== !!claim.starsObservation) {
+        throw new WorkerError('STARS_PREFLIGHT_REQUIRED', 'A Stars claim requires the exact provider observation.');
+      }
       this.assertMockupifyBindingClear(current.plan);
-      if (current.plan.electricianBatch) {
+      if (current.plan.electricianBatch || current.plan.stars) {
         const { correlationId, spreadsheetId, sourceRow, productSku } = current.plan.correlation;
         const other = this.db.prepare(`SELECT 1 FROM mockupify_writer_journal WHERE correlation_id <> ? AND
           (product_sku = ? OR (json_extract(body, '$.plan.correlation.spreadsheetId') = ? AND
@@ -332,13 +335,22 @@ export class Store {
       }
       const newExport = operation === 'start_export';
       if (newExport) {
+        if (current.plan.stars && this.db.prepare(`
+          SELECT 1 FROM mockupify_writer_journal
+          WHERE correlation_id <> ? AND json_type(body, '$.plan.stars') IS NOT NULL
+            AND json_type(body, '$.claims.start_export') IS NOT NULL AND
+            (json_extract(body, '$.exportStatus') IS NOT 'validated_for_binding_review' OR json_extract(body, '$.publicationObserved') = 1)
+        `).get(current.plan.correlation.correlationId)) {
+          throw new WorkerError('STARS_PRIOR_EXPORT_REVIEW_REQUIRED', 'Verify the preceding Stars export before starting another one.');
+        }
         const active = this.db.prepare(`
           SELECT export_id FROM mockupify_writer_journal
           WHERE json_type(body, '$.claims.start_export') IS NOT NULL
             AND json_extract(body, '$.exportTerminal') = 0
         `).all();
         const seen = new Set(active.map(row => row.export_id));
-        if (active.length + new Set(remoteActive.filter(id => !seen.has(id))).size >= 2) {
+        if (current.plan.stars && (remoteActive.length || active.length) ||
+            active.length + new Set(remoteActive.filter(id => !seen.has(id))).size >= 2) {
           throw new WorkerError('MOCKUPIFY_EXPORT_CAPACITY', 'Mockupify has no verified free export slot.');
         }
       }

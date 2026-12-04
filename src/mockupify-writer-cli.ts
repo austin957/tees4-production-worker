@@ -1,5 +1,5 @@
 import { object, integer, onlyKeys, readJson, requiredText } from './config.js';
-import { readMasterInputSkuRows } from './google-sheets.js';
+import { readMasterInputSkuRows, readMasterInputSupervisedRows } from './google-sheets.js';
 import { mockupifyReadOnly } from './mockupify-readonly.js';
 import { assertMockupifyPng, mockupifyCorrelation, readApprovedMockupifyConfig, readMockupifyPng } from './mockupify-preparation.js';
 import {
@@ -298,11 +298,11 @@ export async function runMockupifyWriterCommand(
         const config = shopifyExportReadConfig(env);
         const shopify = new ShopifyReadonlyClient(config);
         const writer = new SupervisedMockupifyWriter({
-          store, env, shopify,
+          store, env, shopify, readSource: readMasterInputSupervisedRows,
         });
         const journal = await writer.reconcile(id, argument ? recoveryEvidence(argument) : undefined);
         const policy = env.TEES4_AUTOMATIC_SKU_POLICY_FILE;
-        if (!policy || argument) return journal;
+        if (!policy || argument || journal.plan.stars) return journal;
         const automaticSku = await processAutomaticSku(store, journal, {
           shopId: config.shopId, shopify, readMasterInput: () => readMasterInputSkuRows(1),
           readPublicationProduct: productId => shopify.productForExport(productId),

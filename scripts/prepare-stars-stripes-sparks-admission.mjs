@@ -52,15 +52,16 @@ function renderedText(node) {
   return ['br', 'div', 'p', 'li'].includes(node.tagName) ? ' ' + text + ' ' : text;
 }
 
-export function verifyExportEvidence(plan, review, provider, now, margin) {
+export function verifyExportEvidence(plan, review, provider, now, margin, member = assignment) {
   const pod = object(provider, 'Independent Mockupify output evidence');
   onlyKeys(pod, ['reference', 'shopId', 'templateId', 'colorIds', 'livePublications', 'stagedPublications',
     'remainsUnpublishedUntilReview', 'product'], 'Independent Mockupify output evidence');
   const colorIds = plan.colors.map(color => color.mockupifyColorId);
-  if (!nonempty(pod.reference) || pod.shopId !== review.shop.id || pod.templateId !== assignment.templateId ||
+  if (!nonempty(pod.reference) || pod.shopId !== review.shop.id || pod.templateId !== member.templateId ||
       !isDeepStrictEqual(pod.colorIds, colorIds) || pod.livePublications !== 0 || pod.stagedPublications !== 0 ||
       pod.remainsUnpublishedUntilReview !== true) fail('STARS_PUBLICATION_EVIDENCE_REQUIRED');
   const { source, expectedShopify, artwork } = plan;
+  if (!nonempty(source.description)) fail('STARS_SOURCE_DESCRIPTION_REQUIRED');
   const { product, design, publicationSafety } = review;
   const expectedTitle = expectedShopify.title?.value;
   const credit = 'Designed by ' + review.designerAttribution;
@@ -80,7 +81,7 @@ export function verifyExportEvidence(plan, review, provider, now, margin) {
   }
   const pairs = plan.colors.flatMap(color => color.sizes.map(Size => mockupifyDigest({ Color: color.name, Size }))).sort();
   const retail = variants => {
-    if (!Array.isArray(variants) || variants.length !== assignment.variantCount) fail('STARS_RETAIL_MATRIX_MISMATCH');
+    if (!Array.isArray(variants) || variants.length !== (member.variantCount ?? pairs.length)) fail('STARS_RETAIL_MATRIX_MISMATCH');
     const keys = variants.map(variant => mockupifyDigest(variant.options)).sort();
     if (!isDeepStrictEqual(pairs, keys) || new Set(keys).size !== keys.length) fail('STARS_RETAIL_MATRIX_MISMATCH');
     return variants.map(variant => mockupifyDigest({ options: variant.options, price: normalizedPrice(variant.price) })).sort();
@@ -91,6 +92,7 @@ export function verifyExportEvidence(plan, review, provider, now, margin) {
   if (!isDeepStrictEqual(metadata(actual), metadata(product)) || !isDeepStrictEqual(retail(actual.variants), retail(product.variants))) {
     fail('STARS_INITIAL_SHOPIFY_OUTPUT_MISMATCH');
   }
+  if (now === undefined) return { reference: pod.reference };
   const hold = publicationSafety?.hextomHold;
   const exportMargin = exportVerificationMargin(margin, publicationSafety?.minimumMinutes);
   assertExportWindow(now, exportMargin);

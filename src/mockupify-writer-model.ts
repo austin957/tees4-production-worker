@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { MockupifyPreparationRecord, parseMockupifyPreparationInput } from './mockupify-preparation.js';
+import type { MockupifyPreparationRecord, parsePhaseCMockupifyInput } from './mockupify-preparation.js';
 import { WorkerError } from './model.js';
 
 export const electricianUploadBatchId = 6139;
@@ -138,17 +138,25 @@ export function assertMockupifyOperationScope(plan: SupervisedMockupifyPlan, ope
   }
 }
 
+export interface StarsProviderObservation {
+  correlationId: string; shopId: string; shopDomain: string; batchId: number | null; designId: number | null;
+  observedAt: number; connectionEvidence: string; exclusiveBatchControlEvidence: string;
+  hextom?: { verifiedAt: number; holdUntil: number; evidence: string; verifiedBy: string;
+    paused: true; noPendingWork: true; noInFlightWork: true };
+}
+
 export interface SupervisedMockupifyPlan {
   mode: 'simulate' | 'production';
   correlation: Omit<MockupifyPreparationRecord, 'supplierStyle' | 'supplierColorCodes'> &
     Partial<Pick<MockupifyPreparationRecord, 'supplierStyle' | 'supplierColorCodes'>>;
+  stars?: { phaseCPlanDigest: string; artworkApprovalDigest: string; exportEvidenceDigest: string; variation: string };
   electricianBatch?: { phaseCPlanDigest: string; connectionObservedAt: number };
   source: SupervisedSourceRow;
   sourceEvidence?: string;
   review: MockupifyReviewInput;
-  colors: ReturnType<typeof parseMockupifyPreparationInput>['colors'];
+  colors: ReturnType<typeof parsePhaseCMockupifyInput>['colors'];
   catalogColors: { id: number; name: string; price: string; sizes: string[] }[];
-  artwork: ReturnType<typeof parseMockupifyPreparationInput>['png'];
+  artwork: ReturnType<typeof parsePhaseCMockupifyInput>['png'];
 }
 
 export type MockupifyPost =
@@ -176,6 +184,7 @@ export interface MockupifyClaim {
   state: 'dispatching' | 'uncertain' | 'acknowledged' | 'recovered';
   outcomeCode?: string;
   electricianExportPilot?: ElectricianExportPilot;
+  starsObservation?: StarsProviderObservation;
 }
 
 export interface PostExportSkuHandoff {

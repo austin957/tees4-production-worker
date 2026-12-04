@@ -194,7 +194,7 @@ function separateQueuePath(path: string, workerPath: string): string {
   return queuePath;
 }
 
-function readArtworkHistory(env: NodeJS.ProcessEnv, digest: string) {
+export function readArtworkHistory(env: NodeJS.ProcessEnv, digest: string) {
   if (env.TEES4_PRODUCTION_QUEUE_DATABASE === undefined) return undefined;
   const workerPath = resolve(requiredText(env.TEES4_DATABASE ?? '.tees4/worker.sqlite', 'TEES4_DATABASE'));
   const path = separateQueuePath(resolve(requiredText(env.TEES4_PRODUCTION_QUEUE_DATABASE, 'TEES4_PRODUCTION_QUEUE_DATABASE')), workerPath);

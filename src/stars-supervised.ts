@@ -1,0 +1,117 @@
+import { isDeepStrictEqual } from 'node:util';
+import { integer, object, onlyKeys, requiredText } from './config.js';
+import { mockupifyCorrelation, readApprovedMockupifyConfig } from './mockupify-preparation.js';
+import { mockupifyDigest, unresolvedMockupifyReview } from './mockupify-writer-model.js';
+import type { MockupifyJournal, MockupifyOperation, MockupifyReview, StarsProviderObservation, SupervisedMockupifyPlan } from './mockupify-writer-model.js';
+import { WorkerError } from './model.js';
+import { assertExportWindow, hasExportVerificationTime } from './production-schedule.js';
+import { masterInput } from './sheets.js';
+import { maxSkuBulkVariants } from './shopify-sku-write-adapter.js';
+
+export const starsArtworkSku = '9412568726';
+export const starsOriginalSha256 = 'f2e5c54c9af76be54aa5e63617bd6435c8297218551881a1c7f619dd54dcf2a7';
+export const starsAssignments = [
+  { productSku: '9412568726-202', row: 15, garment: 'Adult Shirt', templateId: 10679, variantCount: 156, colorCount: 20,
+    pngSha256: 'c26788ae32ba768bafd766f13471ad45e0c87d2f4af824e518fe715a539f979b' },
+  { productSku: '9412568726-320', row: 16, garment: 'Adult Sweatshirt', templateId: 10681 },
+  { productSku: '9412568726-213', row: 17, garment: "Women's Shirt", templateId: 10684 },
+  { productSku: '9412568726-202LS', row: 18, garment: 'Adult LongSleeve Shirt', templateId: 10683 },
+] as const;
+export const starsMinimumMargin = 60;
+const freshnessMs = 30 * 60_000;
+const sha = (value: unknown) => typeof value === 'string' && /^[\da-f]{64}$/u.test(value);
+
+export function starsAssignment(sku: string) {
+  const found = starsAssignments.find(member => member.productSku === sku);
+  if (!found) throw new WorkerError('STARS_ASSIGNMENT_SCOPE', 'Use one of the four exact supervised Stars Product SKUs.');
+  return found;
+}
+
+export function assertStarsPlan(plan: SupervisedMockupifyPlan) {
+  const { source, correlation, review, stars, artwork, colors, catalogColors } = plan;
+  const member = starsAssignment(correlation.productSku);
+  const identity = mockupifyCorrelation(masterInput.spreadsheetId, member.productSku);
+  const mappings = readApprovedMockupifyConfig();
+  const mapping = mappings.config.mappings.find(entry => entry.garment === member.garment);
+  if (!stars || plan.electricianBatch || ![stars.phaseCPlanDigest, stars.artworkApprovalDigest, stars.exportEvidenceDigest].every(sha) ||
+      !isDeepStrictEqual(Object.keys(stars).sort(), ['artworkApprovalDigest', 'exportEvidenceDigest', 'phaseCPlanDigest', 'variation']) ||
+      !['Adult', 'Youth', 'Toddler', 'Infant'].includes(stars.variation) ||
+      correlation.spreadsheetId !== masterInput.spreadsheetId || correlation.correlationId !== identity.correlationId ||
+      correlation.batchName !== identity.batchName || correlation.designReference !== identity.designReference ||
+      correlation.artworkSku !== starsArtworkSku || source.artworkSku !== starsArtworkSku || source.productSku !== member.productSku ||
+      correlation.sourceRow !== member.row || source.sourceRow !== member.row || source.garment !== member.garment ||
+      source.completion !== null || mapping?.templateId !== member.templateId || correlation.mockupifyTemplateId !== member.templateId ||
+      correlation.mappingFingerprint !== mappings.approval.fingerprint || plan.sourceEvidence !== mockupifyDigest([masterInput, [source]]) ||
+      artwork.originalSha256 !== starsOriginalSha256 || !/^drive:[\w-]+@revision:[\w-]+$/u.test(artwork.originalRef) ||
+      !sha(artwork.preparedSha256) || artwork.preparedSha256 !== correlation.preparedArtworkSha256 ||
+      !colors.length || colors.length !== catalogColors.length || colors.some((color, index) =>
+        color.mockupifyColorId !== catalogColors[index]!.id || color.name !== catalogColors[index]!.name) ||
+      !isDeepStrictEqual(catalogColors.map(color => color.id), correlation.mockupifyColorIds) ||
+      unresolvedMockupifyReview(review).length || !review.product.tags.includes('adjust') ||
+      (review.product.variants?.length ?? Infinity) > maxSkuBulkVariants ||
+      ('pngSha256' in member && (member.pngSha256 !== artwork.preparedSha256 || member.colorCount !== colors.length ||
+        member.variantCount !== review.product.variants?.length || stars.variation !== 'Adult'))) {
+    throw new WorkerError('STARS_ADMISSION_SCOPE', 'The exact verified source, artwork, catalog and initial Shopify review must match this assignment.');
+  }
+  const actual = review.product.variants!.map(variant => mockupifyDigest(variant.options)).sort();
+  const expected = catalogColors.flatMap(color => color.sizes.map(size => mockupifyDigest({ Color: color.name, Size: size }))).sort();
+  if (!isDeepStrictEqual(actual, expected) || new Set(actual).size !== actual.length) {
+    throw new WorkerError('STARS_VARIANT_REVIEW', 'The retail review must cover exactly the live template Color and Size matrix.');
+  }
+}
+
+export function parseStarsObservation(value: unknown): StarsProviderObservation {
+  const row = object(value, 'Current provider observation');
+  onlyKeys(row, ['correlationId', 'shopId', 'shopDomain', 'batchId', 'designId', 'observedAt', 'connectionEvidence',
+    'exclusiveBatchControlEvidence', 'hextom'], 'Current provider observation');
+  const when = (value: unknown, name: string) => integer(value, name, 1, Number.MAX_SAFE_INTEGER);
+  let hextom: StarsProviderObservation['hextom'];
+  if (row.hextom !== undefined) {
+    const hold = object(row.hextom, 'Current Hextom hold');
+    onlyKeys(hold, ['verifiedAt', 'holdUntil', 'evidence', 'verifiedBy', 'paused', 'noPendingWork', 'noInFlightWork'], 'Current Hextom hold');
+    if (hold.paused !== true || hold.noPendingWork !== true || hold.noInFlightWork !== true) {
+      throw new WorkerError('STARS_HEXTOM_HOLD_UNVERIFIED', 'Review the live Hextom pause, pending queue and in-flight work for this shop.');
+    }
+    hextom = { verifiedAt: when(hold.verifiedAt, 'Hextom observation time'), holdUntil: when(hold.holdUntil, 'Hextom hold expiry'),
+      evidence: requiredText(hold.evidence, 'Independent Hextom observation reference'),
+      verifiedBy: requiredText(hold.verifiedBy, 'Hextom reviewer'), paused: true, noPendingWork: true, noInFlightWork: true };
+  }
+  return {
+    correlationId: requiredText(row.correlationId, 'Observed correlation ID'), shopId: requiredText(row.shopId, 'Observed shop GID'),
+    shopDomain: requiredText(row.shopDomain, 'Observed shop domain'),
+    batchId: row.batchId === null ? null : when(row.batchId, 'Observed batch ID'),
+    designId: row.designId === null ? null : when(row.designId, 'Observed design ID'),
+    observedAt: when(row.observedAt, 'Mockupify observation time'), connectionEvidence: requiredText(row.connectionEvidence, 'Observed Mockupify Shopify connection'),
+    exclusiveBatchControlEvidence: requiredText(row.exclusiveBatchControlEvidence, 'Observed exclusive batch control'),
+    ...(hextom ? { hextom } : {}),
+  };
+}
+
+export function starsSafety(observation: StarsProviderObservation): MockupifyReview['publicationSafety'] | undefined {
+  const hold = observation.hextom;
+  if (!hold) return undefined;
+  return { evidence: hold.evidence, startsAt: hold.verifiedAt, endsAt: hold.holdUntil, minimumMinutes: starsMinimumMargin,
+    hextomHold: { source: hold.evidence, verifiedAt: hold.verifiedAt, noPendingWork: true, noInFlightWork: true } };
+}
+
+export function assertStarsObservation(journal: MockupifyJournal, operation: MockupifyOperation,
+  observation: StarsProviderObservation, now: number, margin?: number) {
+  const { plan, batchId, designId } = journal;
+  const validTime = (time: number) => Number.isSafeInteger(time) && time <= now && now - time <= freshnessMs;
+  if (observation.correlationId !== plan.correlation.correlationId || observation.shopId !== plan.review.shop.id ||
+      observation.shopDomain !== plan.review.shop.domain || observation.batchId !== batchId || observation.designId !== designId ||
+      !validTime(observation.observedAt) || !observation.connectionEvidence?.trim() || !observation.exclusiveBatchControlEvidence?.trim()) {
+    throw new WorkerError('STARS_PROVIDER_OBSERVATION_REQUIRED', 'Refresh the exact Mockupify connection and exclusive batch observation.');
+  }
+  if (operation !== 'start_export') return;
+  if (margin === undefined || margin < starsMinimumMargin) {
+    throw new WorkerError('STARS_EXPORT_MARGIN_REQUIRED', 'Configure an export safety margin of at least 60 minutes.');
+  }
+  const effective = Math.max(margin, plan.review.publicationSafety?.minimumMinutes ?? starsMinimumMargin);
+  assertExportWindow(now, effective);
+  const hold = observation.hextom;
+  if (!hold || !validTime(hold.verifiedAt) || hold.paused !== true || hold.noPendingWork !== true || hold.noInFlightWork !== true ||
+      !hold.evidence?.trim() || !hold.verifiedBy?.trim() || !hasExportVerificationTime(now, hold.verifiedAt, hold.holdUntil, effective)) {
+    throw new WorkerError('STARS_HEXTOM_HOLD_UNVERIFIED', 'Supply a fresh provider-side Hextom pause and verified empty queues through the verification margin.');
+  }
+}

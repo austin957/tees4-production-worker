@@ -6,6 +6,7 @@ import { mockupifyDigest } from './mockupify-writer-model.js';
 import type { SupervisedMockupifyPlan, SupervisedSourceRow } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
 import { emptyCoverage, scanCatalog } from './production-catalog.js';
+import type { ProductRead } from './shopify-readonly.js';
 import type { CatalogReader } from './production-catalog.js';
 import { indexProductionSources } from './production-matching.js';
 import { masterInput } from './sheets.js';
@@ -20,8 +21,8 @@ export async function verifyElectricianExportSource(plan: SupervisedMockupifyPla
   }
 }
 
-export async function inspectMockupifyShopifyDuplicates(plan: SupervisedMockupifyPlan, designId: number, shopify: CatalogReader,
-  clock: () => number, stage: RunBatchStage) {
+export async function inspectMockupifyShopifyDuplicates(plan: SupervisedMockupifyPlan, designId: number | null, shopify: CatalogReader,
+  clock: () => number, stage: RunBatchStage, siblings?: ReadonlyMap<string, ProductRead>) {
   const { productSku, artworkSku, mockupifyTemplateId } = plan.correlation;
   const template = readApprovedMockupifyConfig().config.mappings.find(mapping => mapping.templateId === mockupifyTemplateId);
   if (!template) throw new WorkerError('MOCKUPIFY_CATALOG_CHANGED', 'The approved export template is unavailable.');
@@ -30,11 +31,17 @@ export async function inspectMockupifyShopifyDuplicates(plan: SupervisedMockupif
     plan.source, { ...plan.source, title: composedTitle },
     ...(plan.review.product.title ? [{ ...plan.source, title: plan.review.product.title }] : []),
   ] }]]), new Set([productSku]));
-  const identifiers = [productSku, artworkSku, String(designId)];
+  const identifiers = [productSku, ...(designId !== null ? [String(designId)] : [])];
   const coverage = emptyCoverage();
   const products = await scanCatalog(shopify, plan.review.shop.id, [], new Set(), coverage, clock, product => {
     const reasons = new Set(match(product, false).get(productSku)?.reasons);
-    if (product.variants.some(variant => identifiers.some(id => variant.sku === id || variant.sku?.startsWith(id + '-')))) {
+    const directMatch = product.variants.some(variant => identifiers.some(id => variant.sku === id || variant.sku?.startsWith(id + '-')));
+    const sibling = siblings?.get(product.id);
+    if (!directMatch && sibling && product.updatedAt === sibling.updatedAt && product.title === sibling.title &&
+        product.vendor === sibling.vendor && isDeepStrictEqual(product.tags, sibling.tags) &&
+        isDeepStrictEqual(product.variants.map(({ price: _price, ...variant }) => variant),
+          sibling.variants.map(({ price: _price, ...variant }) => variant))) return [];
+    if (directMatch || product.variants.some(variant => variant.sku === artworkSku || variant.sku?.startsWith(artworkSku + '-'))) {
       reasons.add('MOCKUPIFY_SKU_OR_DESIGN_PREFIX');
     }
     return [...reasons].sort();
