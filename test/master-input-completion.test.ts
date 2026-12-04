@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { completeMasterInputRow, assertBuildCompletion } from '../src/master-input-completion.js';
+import { completeMasterInputRow, assertBuildCompletion, finalShopifyCompletionEvidence } from '../src/master-input-completion.js';
 import { incomingArtworkFolder } from '../src/incoming-artwork.js';
 
 const proof = {
@@ -70,4 +70,29 @@ test('requires exact post-write readback', async () => {
     async put() { writes++; },
   }), { code: 'MASTER_INPUT_COMPLETION_WRITE_UNVERIFIED' });
   assert.equal(writes, 1);
+});
+
+test('final Shopify completion rejects pre-SKU handoff and any incomplete variant', () => {
+  const product = {
+    id: proof.shopifyProductGid, status: 'ACTIVE', publishedAt: null,
+    hasSalesChannelPublication: false,
+    variants: [
+      { id: 'gid://shopify/ProductVariant/1', sku: proof.productSku },
+      { id: 'gid://shopify/ProductVariant/2', sku: 'mockupify-initial-sku' },
+    ],
+  } as Parameters<typeof finalShopifyCompletionEvidence>[1];
+  const source = {
+    sourceRow: proof.sourceRow, productSku: proof.productSku, artworkSku: proof.artworkSku,
+    verificationReference: proof.verificationReference,
+  };
+  assert.throws(() => finalShopifyCompletionEvidence(source, product), {
+    code: 'MASTER_INPUT_COMPLETION_SKU_NOT_VERIFIED',
+  });
+  assert.throws(() => finalShopifyCompletionEvidence(source, {
+    ...product, variants: product.variants.map(variant => ({ ...variant, sku: proof.productSku })),
+    hasSalesChannelPublication: true,
+  }), { code: 'MASTER_INPUT_COMPLETION_SKU_NOT_VERIFIED' });
+  assert.equal(finalShopifyCompletionEvidence(source, {
+    ...product, variants: product.variants.map(variant => ({ ...variant, sku: proof.productSku })),
+  }).verifiedVariants, 2);
 });
