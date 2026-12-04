@@ -6,7 +6,6 @@ import { inspectMockupifyShopifyDuplicates, verifyElectricianExportSource } from
 import { assertElectricianBatchPlan, assertElectricianPilotReviewOnly, electricianExportSelections, electricianPilot } from './electrician-mockupify-pilot.js';
 import { WorkerError } from './model.js';
 import { readMasterInputSupervisedRows } from './google-sheets.js';
-import { authenticatedCompletionValues, completeMasterInputRow } from './master-input-completion.js';
 import { matchesInitialDescription } from './mockupify-description.js';
 import { assertStarsObservation, assertStarsPlan, starsAssignments, starsSafety } from './stars-supervised.js';
 import { postExportSkuHandoff, verifiedExport } from './mockupify-sku-replacement.js';
@@ -940,26 +939,6 @@ export class SupervisedMockupifyWriter {
       return this.options.store.updateMockupifyJournal({ ...result, shopifyProductGid: null, exportStatus: 'held' },
         { ...event, skuHandoffStatus: 'HELD_FOR_REVIEW', skuHandoffIssue: error instanceof WorkerError ? error.code : 'SKU_HANDOFF_READ_FAILED' });
     }
-    const recorded = this.options.store.recordPostExportSkuHandoff(result, handoff, event);
-    // Only after durable post-export Shopify reconciliation; never on Mockupify
-    // POST acknowledgement. Disabled until the pre-launch integration is approved.
-    if (this.mode === 'production' && this.options.env.TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED === 'true' &&
-        recorded.exportStatus === 'validated_for_binding_review' && recorded.skuHandoff &&
-        recorded.shopifyProductGid === gid && verified[0]?.snapshot &&
-        recorded.plan.source.productSku && recorded.plan.source.artworkSku) {
-      await completeMasterInputRow({
-        sourceRow: recorded.plan.source.sourceRow,
-        productSku: recorded.plan.source.productSku,
-        artworkSku: recorded.plan.source.artworkSku,
-        shopifyProductGid: gid,
-        verificationReference: mockupifyDigest({
-          exportId, shopifyProductGid: gid, skuHandoff: recorded.skuHandoff,
-          reviewedShopifyProduct: verified[0].snapshot,
-        }),
-        verifiedVariants: verified[0].snapshot.variants.length,
-        unpublished: true,
-      }, authenticatedCompletionValues());
-    }
-    return recorded;
+    return this.options.store.recordPostExportSkuHandoff(result, handoff, event);
   }
 }
