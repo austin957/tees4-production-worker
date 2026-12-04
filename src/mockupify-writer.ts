@@ -86,7 +86,7 @@ function assertFinalizationWindow(plan: SupervisedMockupifyPlan, now: number) {
   }
 }
 
-function assertReview(source: SupervisedSourceRow, review: MockupifyReviewInput, pending = false) {
+export function assertMockupifyMetadataReview(source: SupervisedSourceRow, review: MockupifyReviewInput, pending = false) {
   const { design, product, shop } = review;
   if (!nonblank(source.vendor) || design.vendor !== source.vendor || product.vendor !== source.vendor) {
     stop('MOCKUPIFY_VENDOR_MISMATCH', 'The design vendor and expected Shopify vendor must exactly match the nonblank Master Input Column D vendor.');
@@ -184,7 +184,7 @@ export function assertDesign(design: DesignEvidence, plan: SupervisedMockupifyPl
   }
 }
 
-function checkProduct(product: ProductRead | null, gid: string, plan: SupervisedMockupifyPlan, designId: number, createdAt: string,
+export function matchesMockupifyInitialProduct(product: ProductRead | null, gid: string, plan: Pick<SupervisedMockupifyPlan, 'review'>, designId: number, createdAt: string,
   descriptionMatches: boolean, requireUnpublished = true): boolean {
   if (!product || product.id !== gid || product.status !== 'ACTIVE' || product.status !== plan.review.product.status ||
     requireUnpublished && (product.publishedAt !== null || product.hasSalesChannelPublication !== false)) return false;
@@ -314,7 +314,7 @@ export class SupervisedMockupifyWriter {
       const missing = unresolvedMockupifyReview(reviewed);
       if (missing.length) stop('MOCKUPIFY_FINALIZATION_EVIDENCE', `Supply the remaining evidence for ${missing.join(', ')}.`);
     }
-    assertReview(source, reviewed, registration === 'pending_review');
+    assertMockupifyMetadataReview(source, reviewed, registration === 'pending_review');
     if (registration === 'pending_review' && reviewed.product.descriptionHtml !== null &&
       !nonblank(reviewed.initialDescriptionEvidence)) {
       stop('MOCKUPIFY_FINALIZATION_EVIDENCE', 'Record the evidence reference for the exact initial Shopify HTML.');
@@ -356,7 +356,7 @@ export class SupervisedMockupifyWriter {
     }
     if (!nonblank(evidence)) stop('MOCKUPIFY_PENDING_REVIEW', 'Supply verified exclusive batch control evidence.');
     const review = { ...plan.review, exclusiveBatchControlEvidence: evidence };
-    assertReview(plan.source, review, true);
+    assertMockupifyMetadataReview(plan.source, review, true);
     this.options.validatePlan?.({ ...plan, review });
     await this.verifyPlanSource(plan);
     await this.verifyCatalog(plan);
@@ -386,7 +386,7 @@ export class SupervisedMockupifyWriter {
       publicationSafety: structuredClone(evidence.publicationSafety),
     };
     const next = { ...plan, review };
-    assertReview(plan.source, review);
+    assertMockupifyMetadataReview(plan.source, review);
     const missing = unresolvedMockupifyReview(review);
     if (missing.length) stop('MOCKUPIFY_FINALIZATION_EVIDENCE', `Supply the remaining evidence for ${missing.join(', ')}.`);
     this.options.validatePlan?.(next);
@@ -517,7 +517,7 @@ export class SupervisedMockupifyWriter {
     if (pilot) electricianExportSelections(plan);
     await stage('DURABILITY_INITIAL', checkDurability);
     if (plan.mode !== this.mode) stop('MOCKUPIFY_MODE_MISMATCH', 'The journal and dispatch mode must match.');
-    assertReview(plan.source, plan.review, operation !== 'start_export' || !!pilot);
+    assertMockupifyMetadataReview(plan.source, plan.review, operation !== 'start_export' || !!pilot);
     this.options.validatePlan?.(plan);
     const checkWindow = () => {
       if (operation !== 'start_export') return;
@@ -821,7 +821,7 @@ export class SupervisedMockupifyWriter {
               options: { Color: color.name, Size: size }, price: color.approvedPrice }))) } } } : journal.plan;
           verified.push({ gid, initialDescriptionMatches, snapshot: shopify,
             ...(artwork ? { artwork } : {}), metadataMatches: linked &&
-              checkProduct(shopify, gid, expectedPlan, entry.design.id, detail.created, initialDescriptionMatches, !pilot) });
+              matchesMockupifyInitialProduct(shopify, gid, expectedPlan, entry.design.id, detail.created, initialDescriptionMatches, !pilot) });
         } catch (error) {
           publicationObserved ||= error instanceof WorkerError && error.code === 'SHOPIFY_PUBLICATION_CHANGED';
           verified.push({ gid, metadataMatches: false, snapshot: null,

@@ -9,6 +9,7 @@ import { configuredArtworkOutput, proposeArtworkDriveVersion, readCurrentArtwork
 import { runArtworkSourceReconcile } from './production-artwork-source.js';
 import { runArtworkDiagnostic } from './production-artwork-diagnostic.js';
 import { readArtworkConfig } from './production-artwork-config.js';
+import { groupPlanCommand } from './production-group-cli.js';
 import { planProductionQueue } from './production-queue-plan.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
 import type { MockupifyJournal } from './mockupify-writer-model.js';
@@ -35,6 +36,9 @@ export const productionCommands = {
     blocker: { type: 'string' }, limit: { type: 'string' }, details: { type: 'boolean' }, json: { type: 'boolean' },
     evidence: { type: 'string' }, 'artwork-output': { type: 'string' }, 'artwork-inventory': { type: 'string' }, config: { type: 'string' },
     review: { type: 'string', multiple: true }, 'header-row': { type: 'string' }, 'garment-header': { type: 'string' } },
+  'production-group-plan': { 'artwork-sku': { type: 'string' }, details: { type: 'boolean' },
+    'member-reviews': { type: 'string' }, config: { type: 'string' }, evidence: { type: 'string' },
+    'header-row': { type: 'string' }, 'garment-header': { type: 'string' } },
   'production-next': {},
   'production-prepare': { config: { type: 'string' }, 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, evidence: { type: 'string' } },
   'production-artwork-discover': { 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, config: { type: 'string' }, evidence: { type: 'string' }, output: { type: 'string' }, limit: { type: 'string' } },
@@ -256,6 +260,37 @@ async function queuePlan(snapshot: Snapshot, queue: ProductionQueue | undefined,
   return result;
 }
 
+async function prepareAssignment(productSku: string, queue: ProductionQueue | undefined, workerPath: string,
+  values: Record<string, unknown>, env: NodeJS.ProcessEnv, clock: () => number,
+  electricianJournal?: MockupifyJournal, batchStage?: RunBatchStage) {
+  const evidencePath = values.evidence ?? env.TEES4_PRODUCTION_PREPARATION_EVIDENCE;
+  const inputs = readPreparationEvidence(evidencePath === undefined ? undefined : requiredText(evidencePath, 'Production preparation evidence path'));
+  const approved = readApprovedMockupifyConfig();
+  const artworkConfig = values.config ?? env.TEES4_PRODUCTION_ARTWORK_CONFIG;
+  const attributions = artworkConfig === undefined ? undefined :
+    readArtworkConfig(requiredText(artworkConfig, 'Artwork configuration path')).attributions;
+  if (!queue) throw new WorkerError('PREPARATION_SCAN_INCOMPLETE', 'Complete production discovery before preparation.');
+  const config = shopifyReadConfig(env);
+  const readSource = readConfiguredSource(values);
+  const artworkDrive: typeof googleDriveArtwork = batchStage ? folders => {
+    const drive = googleDriveArtwork(folders);
+    return {
+      list: (...args) => batchStage('ARTWORK_DRIVE_LIST', () => drive.list(...args)),
+      stat: (...args) => batchStage('ARTWORK_DRIVE_STAT', () => drive.stat(...args)),
+      download: (...args) => batchStage('ARTWORK_DRIVE_DOWNLOAD', () => drive.download(...args)),
+    };
+  } : googleDriveArtwork;
+  return await prepareProduction(productSku, {
+    shopId: config.shopId, shopify: new ShopifyReadonlyClient(config), mockupify: () => mockupifyReadOnly(env),
+    readSource, readRegistry: () => readProductionRegistry(workerPath, config.shopId, true),
+    readLossyApproval: path => runLocalLossyArtwork('production-artwork-lossy-status', { ...values, report: path },
+      env, batchStage ? () => batchStage('ARTWORK_SHEETS', readSource) : readSource, clock, artworkDrive,
+      digest => queue.readSourceObservations([digest]).get(digest)),
+    readQueue: () => queue.snapshot(), inputs, approved, attributions, electricianJournal, batchStage,
+    exportMarginMinutes: settings(env).exportMarginMinutes,
+  }, clock);
+}
+
 export async function runProductionCommand(command: string, positionals: string[], values: Record<string, unknown>,
   env = process.env, clock = Date.now, electricianJournal?: MockupifyJournal, batchStage?: RunBatchStage) {
   const prepare = command === 'production-prepare';
@@ -301,8 +336,11 @@ export async function runProductionCommand(command: string, positionals: string[
         return await runArtworkCommand(command, values, env, queue, clock, googleDriveArtwork, readConfiguredSource(values));
       }
       const snapshot = queue?.snapshot() ?? { scan: null, items: [], coverage: null, pending: [] };
+      if (command === 'production-group-plan') return await groupPlanCommand(queue, workerPath, values, env, readConfiguredSource(values), clock,
+        sku => prepareAssignment(sku, queue, workerPath, values, env, clock, undefined, batchStage));
       if (command === 'production-queue-plan') return await queuePlan(snapshot, queue, workerPath, values, env, clock);
-      if (prepare || command === 'production-preparation-status') {
+      if (prepare) return await prepareAssignment(requiredText(positionals[0], 'Product SKU'), queue, workerPath, values, env, clock, electricianJournal, batchStage);
+      if (command === 'production-preparation-status') {
         const evidencePath = values.evidence === undefined ? env.TEES4_PRODUCTION_PREPARATION_EVIDENCE :
           requiredText(values.evidence, 'Production preparation evidence path');
         const inputs = readPreparationEvidence(evidencePath);
@@ -310,29 +348,6 @@ export async function runProductionCommand(command: string, positionals: string[
         const artworkConfig = values.config ?? env.TEES4_PRODUCTION_ARTWORK_CONFIG;
         const attributions = artworkConfig === undefined ? undefined :
           readArtworkConfig(requiredText(artworkConfig, 'Artwork configuration path')).attributions;
-        if (prepare) {
-          const productSku = requiredText(positionals[0], 'Product SKU');
-          if (!queue) throw new WorkerError('PREPARATION_SCAN_INCOMPLETE', 'Complete production discovery before preparation.');
-          const config = shopifyReadConfig(env);
-          const readSource = readConfiguredSource(values);
-          const artworkDrive: typeof googleDriveArtwork = batchStage ? folders => {
-            const drive = googleDriveArtwork(folders);
-            return {
-              list: (...args) => batchStage('ARTWORK_DRIVE_LIST', () => drive.list(...args)),
-              stat: (...args) => batchStage('ARTWORK_DRIVE_STAT', () => drive.stat(...args)),
-              download: (...args) => batchStage('ARTWORK_DRIVE_DOWNLOAD', () => drive.download(...args)),
-            };
-          } : googleDriveArtwork;
-          return await prepareProduction(productSku, {
-            shopId: config.shopId, shopify: new ShopifyReadonlyClient(config), mockupify: () => mockupifyReadOnly(env),
-            readSource, readRegistry: () => readProductionRegistry(workerPath, config.shopId, true),
-            readLossyApproval: path => runLocalLossyArtwork('production-artwork-lossy-status', { ...values, report: path },
-              env, batchStage ? () => batchStage('ARTWORK_SHEETS', readSource) : readSource, clock, artworkDrive,
-              digest => queue.readSourceObservations([digest]).get(digest)),
-            readQueue: () => queue.snapshot(), inputs, approved, attributions, electricianJournal, batchStage,
-            exportMarginMinutes: settings(env).exportMarginMinutes,
-          }, clock);
-        }
         const shopId = snapshot.scan?.shopId;
         const registry = typeof shopId === 'string' ? readProductionRegistry(workerPath, shopId, true) :
           { bindings: [], exports: [], dispatches: [] };
