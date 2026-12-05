@@ -79,6 +79,14 @@ export class ShopifySkuJournal {
     }
   }
 
+  dispatchForProduct(shopId: string, productId: string) {
+    if (!this.hasProductDispatch(shopId, productId)) return undefined;
+    const row = this.db.prepare(`SELECT id, plan_id, approval_sequence, claimed_at FROM shopify_sku_dispatches
+      WHERE shop_id = ? AND product_id = ? AND cancelled_before_send = 0`).get(shopId, productId);
+    return row && { id: row.id as string, planId: row.plan_id as string, approvalSequence: Number(row.approval_sequence),
+      claimedAt: Number(row.claimed_at) };
+  }
+
   hasProductDispatch(shopId: string, productId: string): boolean {
     if (!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'shopify_sku_dispatches'").get()) return false;
     return !!this.db.prepare(`

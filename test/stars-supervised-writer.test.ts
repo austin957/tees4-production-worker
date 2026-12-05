@@ -204,7 +204,7 @@ test('Row 15 plan binds the exact named selection, approved PNG, shop, title, ve
   reject(candidate => { candidate.artwork.preparedSha256 = sha256(png); });
   reject(candidate => { candidate.review.shop.id = shop.id; });
   reject(candidate => { candidate.review.product.title = 'Alternate title'; });
-  reject(candidate => { candidate.review.product.variants![0]!.price = '19.99'; });
+  reject(candidate => { candidate.review.product.variants![0]!.price = 'invalid'; });
   reject(candidate => { delete candidate.stars!.namedColorEvidenceDigest; });
 });
 
@@ -293,8 +293,8 @@ test('Row 15 admission preview shows the approved scope and expected output with
   assert.equal(preview.colors.length, 20);
   assert.equal(preview.expectedShopify.title, starsRow15.title);
   assert.equal(preview.expectedShopify.variants.length, 156);
-  assert.equal(preview.expectedShopify.variants[0].price, '19.98');
-  assert.equal(preview.expectedShopify.variants.at(-1).price, '19.99');
+  assert.equal(preview.expectedShopify.retailPrices, null);
+  assert.equal(preview.expectedShopify.priceEvidenceRequired, true);
   assert.equal(preview.expectedShopify.stagedPublications, 0);
   assert.equal(preview.approvalDigest, undefined);
 });
@@ -342,15 +342,76 @@ test('Row 15 reconciles an ambiguous one-product export by exact GID and holds p
   await assert.rejects(writer().dispatch(correlationId, 'start_export', owner), { code: 'MOCKUPIFY_ALREADY_CLAIMED' });
 
   api.finish(plan.correlation.mockupifyColorIds);
-  api.shopifyVariants = plan.review.product.variants!;
+  api.shopifyVariants = plan.review.product.variants!.map(variant => ({ ...variant, price: '24.50' }));
   api.productOverride = { title: plan.review.product.title!, vendor: plan.review.product.vendor };
   const settled = await writer().reconcile(correlationId);
   assert.equal(settled.shopifyProductGid, productGid);
   assert.equal(settled.exportStatus, 'validated_for_binding_review');
+  assert.equal(settled.skuHandoff?.priceReview, 'owner');
   api.productOverride.hasSalesChannelPublication = true;
   const held = await writer().reconcile(correlationId);
   assert.equal(held.publicationObserved, true);
   assert.equal(held.exportStatus, 'held');
   assert.equal(held.shopifyProductGid, null);
   assert.deepEqual(api.posts, ['/api/batches/', '/api/exports/']);
+});
+
+test('Row 15 attestation distinguishes unknown retail prices from independently attested values', async () => {
+  const { parseProviderAttestation } = await import(new URL('../../scripts/stars-supervised-writer.mjs', import.meta.url).href);
+  const { plan } = row15Fixture();
+  const input = {
+    verifiedBy: 'Fixture operator', verifiedAt: initialTime, ownerRetailReview: true,
+    review: structuredClone(plan.review),
+    output: { reference: 'Fixture checked account settings', shopId: starsRow15.shopId, templateId: starsRow15.templateId,
+      colorIds: plan.correlation.mockupifyColorIds, livePublications: 0, stagedPublications: 0, remainsUnpublishedUntilReview: true },
+  };
+  input.review.product.variants![0]!.price = null;
+  const attested = parseProviderAttestation(input, initialTime, true);
+  assert.equal(attested.review.product.variants[0].price, null);
+  assert.equal(attested.ownerRetailReview, true);
+  assert.throws(() => parseProviderAttestation(input, initialTime), { code: 'PROVIDER_PRICE_POLICY_INVALID' });
+  assert.throws(() => parseProviderAttestation({ ...input, verifiedAt: initialTime + 1 }, initialTime, true));
+  plan.review.product.variants![0]!.price = null;
+  assert.throws(() => assertStarsPlan(plan), { code: 'STARS_ADMISSION_SCOPE' });
+  plan.stars!.ownerRetailReview = true;
+  assertStarsPlan(plan);
+});
+
+test('approved non-Stars row advances one isolated batch through the existing writer and retains exact variant identity', async t => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const { api, plan } = fixture();
+  const productSku = 'Fixture-Adult-Shirt';
+  const artworkSku = 'Fixture-Shared-Art';
+  const identity = mockupifyCorrelation(masterInput.spreadsheetId, productSku);
+  Object.assign(plan.source, { sourceRow: 31, productSku, artworkSku });
+  Object.assign(plan.correlation, { ...identity, sourceRow: 31, productSku, artworkSku });
+  plan.sourceEvidence = mockupifyDigest([masterInput, [plan.source]]);
+  plan.review.product.title = plan.source.title;
+  const { phaseCPlanDigest, artworkApprovalDigest, exportEvidenceDigest, variation } = plan.stars!;
+  delete plan.stars;
+  plan.productionRow = { phaseCPlanDigest, artworkApprovalDigest, exportEvidenceDigest, variation, preparationEvidenceDigest: '6'.repeat(64) };
+  const id = identity.correlationId;
+  store.registerMockupifyPlan(plan);
+  for (const operation of ['create_batch', 'upload_design', 'start_export'] as const) {
+    const journal = store.getMockupifyJournal(id);
+    const observation: StarsProviderObservation = {
+      correlationId: id, shopId: shop.id, shopDomain: shop.domain, batchId: journal.batchId, designId: journal.designId,
+      observedAt: api.now, connectionEvidence: 'Fixture connected account', exclusiveBatchControlEvidence: 'Fixture isolation',
+      publication: { verifiedAt: api.now, evidence: 'Fixture channel defaults', livePublications: 0, stagedPublications: 0 },
+      hextom: { verifiedAt: api.now, holdUntil: api.now + 180 * 60_000, evidence: 'Fixture hold', verifiedBy: 'Fixture reviewer',
+        paused: true, noPendingWork: true, noInFlightWork: true },
+    };
+    const writer = api.writer(store, 'simulate', 60, undefined, withoutBatchStages, undefined, { observation, verifyArtwork: async () => {} });
+    const candidate = await writer.reviewStarsOperation(id, operation, operation === 'upload_design' ? png : undefined);
+    await writer.dispatch(id, operation, { operation, digest: candidate.approvalDigest, by: 'Fixture owner',
+      evidence: 'Fixture approval', expiresAt: api.now + 60_000 }, operation === 'upload_design' ? png : undefined);
+  }
+  api.finish(plan.correlation.mockupifyColorIds);
+  api.productOverride.title = plan.review.product.title!;
+  const result = await api.writer(store).reconcile(id);
+  assert.equal(result.skuHandoff?.assignment.productSku, productSku);
+  assert.equal(result.skuHandoff?.assignment.artworkSku, artworkSku);
+  assert.equal(result.shopifyProductGid, productGid);
+  assert.deepEqual(api.posts, ['/api/batches/', '/api/designs/', '/api/exports/']);
 });

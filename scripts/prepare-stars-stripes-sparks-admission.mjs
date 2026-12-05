@@ -52,7 +52,7 @@ function renderedText(node) {
   return ['br', 'div', 'p', 'li'].includes(node.tagName) ? ' ' + text + ' ' : text;
 }
 
-export function verifyExportEvidence(plan, review, provider, now, margin, member = assignment) {
+export function verifyExportEvidence(plan, review, provider, now, margin, member = assignment, ownerRetailReview = false) {
   const pod = object(provider, 'Independent Mockupify output evidence');
   onlyKeys(pod, ['reference', 'shopId', 'templateId', 'colorIds', 'livePublications', 'stagedPublications',
     'remainsUnpublishedUntilReview', 'product'], 'Independent Mockupify output evidence');
@@ -84,7 +84,7 @@ export function verifyExportEvidence(plan, review, provider, now, margin, member
     if (!Array.isArray(variants) || variants.length !== (member.variantCount ?? pairs.length)) fail('STARS_RETAIL_MATRIX_MISMATCH');
     const keys = variants.map(variant => mockupifyDigest(variant.options)).sort();
     if (!isDeepStrictEqual(pairs, keys) || new Set(keys).size !== keys.length) fail('STARS_RETAIL_MATRIX_MISMATCH');
-    return variants.map(variant => mockupifyDigest({ options: variant.options, price: normalizedPrice(variant.price) })).sort();
+    return variants.map(variant => mockupifyDigest({ options: variant.options, price: ownerRetailReview && variant.price === null ? null : normalizedPrice(variant.price) })).sort();
   };
   const actual = object(pod.product, 'Initial Shopify product evidence');
   const metadata = value => ({ title: value.title, descriptionHtml: value.descriptionHtml, vendor: value.vendor,

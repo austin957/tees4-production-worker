@@ -1,5 +1,7 @@
 # Stars, Stripes & Sparks supervised exports
 
+For the current provider-read and one-time attestation commands, see the [Windows production pipeline runbook](production-pipeline.md#stars-row-15-first).
+
 The Stars writer allows the four exact Master Input assignments below. It uses a separate Product SKU correlation, isolated Mockupify batch, uploaded design, export claim, and Shopify reconciliation for each product. Group batching and automatic Shopify SKU processing are outside this workflow.
 
 | Physical row | Product SKU | Garment | Approved template |
@@ -54,7 +56,7 @@ node.exe .\scripts\stars-supervised-writer.mjs $Sku preview $Packet
 if ($LASTEXITCODE -ne 0) { throw 'Row 15 preview blocked' }
 ```
 
-Review `AWAITING_OWNER_REVIEW` and `executionAuthorized: false`. Confirm the single-product isolated batch, template `10679`, all 20 named colors with IDs and sizes from the approved manifest and current catalog, 156 Color/Size prices, the artwork digests, and complete Shopify scan coverage. Expected Shopify output is “Stars, Stripes & Sparks” from Column B, vendor “Tees 4”, Active, Black at $19.98 and all other colors at $19.99, and zero live or staged channel publications. The preview reports the expected output and a fresh Phase C review digest. An operator must still obtain independent evidence of the installed export behavior. Stop at this step for a review-only session.
+Review `AWAITING_OWNER_REVIEW` and `executionAuthorized: false`. Confirm the single-product isolated batch, template `10679`, all 20 named colors with IDs and sizes from the approved manifest and current catalog, 156 Color/Size pairs, the artwork digests, and complete Shopify scan coverage. Expected Shopify output is “Stars, Stripes & Sparks” from Column B, vendor “Tees 4”, Active, and zero live or staged channel publications. Verify initial retail prices independently or record them for owner review after export. The preview reports the expected output and a fresh Phase C review digest. An operator must still obtain independent evidence of the installed export behavior. Stop at this step for a review-only session.
 
 ## Review and register the Row 15 plan
 

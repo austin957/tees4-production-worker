@@ -78,7 +78,7 @@ export function pilotMockupifyDryRun() {
   };
 }
 
-function recoveryEvidence(path: string): MockupifyRecoveryEvidence {
+export function recoveryEvidence(path: string): MockupifyRecoveryEvidence {
   const value = object(readJson(path, 'Recovery attestation'), 'Recovery attestation');
   onlyKeys(value, ['operation', 'remoteId', 'requestDigest', 'by', 'evidence', 'dispatcherStoppedEvidence', 'artworkSha256'], 'Recovery attestation');
   if (value.operation !== 'create_batch' && value.operation !== 'upload_design') {
@@ -302,7 +302,7 @@ export async function runMockupifyWriterCommand(
         });
         const journal = await writer.reconcile(id, argument ? recoveryEvidence(argument) : undefined);
         const policy = env.TEES4_AUTOMATIC_SKU_POLICY_FILE;
-        if (!policy || argument || journal.plan.stars) return journal;
+        if (!policy || argument || journal.plan.stars || journal.plan.productionRow) return journal;
         const automaticSku = await processAutomaticSku(store, journal, {
           shopId: config.shopId, shopify, readMasterInput: () => readMasterInputSkuRows(1),
           readPublicationProduct: productId => shopify.productForExport(productId),

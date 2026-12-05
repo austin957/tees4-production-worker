@@ -6,6 +6,7 @@ on:
   pull_request:
     branches:
       - stars-supervised-live
+      - issue-14-stars-row-15
 jobs:
   typecheck-and-test:
     runs-on: ubuntu-latest

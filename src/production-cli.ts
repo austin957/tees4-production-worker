@@ -183,7 +183,7 @@ function sqliteFiles(path: string): string[] {
   return [path, `${path}-wal`, `${path}-shm`, `${path}-journal`];
 }
 
-function separateQueuePath(path: string, workerPath: string): string {
+export function separateQueuePath(path: string, workerPath: string): string {
   const queuePath = join(canonicalFile(dirname(path)), basename(path));
   const registryFiles = new Set([...sqliteFiles(workerPath), ...sqliteFiles(canonicalFile(workerPath))].map(canonicalFile));
   const registryIdentities = new Set([...registryFiles].map(fileIdentity).filter(Boolean));
@@ -259,7 +259,8 @@ async function queuePlan(snapshot: Snapshot, queue: ProductionQueue | undefined,
 }
 
 export async function runProductionCommand(command: string, positionals: string[], values: Record<string, unknown>,
-  env = process.env, clock = Date.now, electricianJournal?: MockupifyJournal, batchStage?: RunBatchStage) {
+  env = process.env, clock = Date.now, electricianJournal?: MockupifyJournal, batchStage?: RunBatchStage,
+  supervisedSiblings?: Parameters<typeof prepareProduction>[1]['supervisedSiblings']) {
   if (command === 'production-incoming-artwork-preview') {
     if (positionals.length !== 0) throw new WorkerError('CLI_USAGE', 'No positional arguments expected.');
     return previewIncomingArtwork();
@@ -335,7 +336,7 @@ export async function runProductionCommand(command: string, positionals: string[
             readLossyApproval: path => runLocalLossyArtwork('production-artwork-lossy-status', { ...values, report: path },
               env, batchStage ? () => batchStage('ARTWORK_SHEETS', readSource) : readSource, clock, artworkDrive,
               digest => queue.readSourceObservations([digest]).get(digest)),
-            readQueue: () => queue.snapshot(), inputs, approved, attributions, electricianJournal, batchStage,
+            readQueue: () => queue.snapshot(), inputs, approved, attributions, electricianJournal, batchStage, supervisedSiblings,
             exportMarginMinutes: settings(env).exportMarginMinutes,
           }, clock);
         }

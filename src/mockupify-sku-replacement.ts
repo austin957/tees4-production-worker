@@ -7,6 +7,7 @@ import type { MockupifyClaim, MockupifyJournal, PostExportSkuHandoff } from './m
 import { WorkerError } from './model.js';
 import { sameBindingProductSnapshot } from './product-bindings.js';
 import type { BindingAssignment, ProductBinding } from './product-bindings.js';
+import { starsRow15 } from './stars-supervised.js';
 import { protectedUntil } from './production-schedule.js';
 import { masterInput } from './sheets.js';
 import { adjustTag, readStableShopifyProduct, shopifyGid } from './shopify-readonly.js';
@@ -119,13 +120,16 @@ export function postExportSkuHandoff(journal: MockupifyJournal, product: Product
   const { correlation, review } = journal.plan;
   const { spreadsheetId, sourceRow: rowNumber, productSku, artworkSku } = correlation;
   const assignment = { spreadsheetId, rowNumber, productSku, artworkSku, shopId: review.shop.id, productId: shopifyGid(product.id, 'Product') };
-  return { exportId, assignment, productSnapshotDigest: handoffSnapshotDigest(product),
+  const priceReview = journal.plan.stars && productSku === starsRow15.productSku ? 'owner' as const : undefined;
+  return { exportId, assignment, ...(priceReview ? { priceReview } : {}), productSnapshotDigest: handoffSnapshotDigest(product, priceReview),
     variants: mapVariants(product, review.product.variants, journal.designId!, productSku)
     .sort((a, b) => a.variantId.localeCompare(b.variantId)) };
 }
 
-export function handoffSnapshotDigest({ updatedAt: _timestamp, ...product }: ProductRead) {
-  return mockupifyDigest({ ...product, variants: [...product.variants].sort((a, b) => (a.id ?? '').localeCompare(b.id ?? '')) });
+export function handoffSnapshotDigest({ updatedAt: _timestamp, ...product }: ProductRead,
+  priceReview?: PostExportSkuHandoff['priceReview']) {
+  const variants = [...product.variants].sort((a, b) => (a.id ?? '').localeCompare(b.id ?? ''));
+  return mockupifyDigest({ ...product, variants: priceReview === 'owner' ? variants.map(({ price: _price, ...variant }) => variant) : variants });
 }
 
 export function sameHandoffVariants(before: PostExportSkuHandoff['variants'], after: PostExportSkuHandoff['variants']) {
@@ -232,7 +236,7 @@ export async function validateMockupifySkuReplacement(
   }
   const variants = mapVariants(product, expectedVariants, provenance.designId, source.targetSku);
   if (journal.skuHandoff && (!publicationProduct || journal.skuHandoff.exportId !== provenance.exportId ||
-      handoffSnapshotDigest(publicationProduct) !== journal.skuHandoff.productSnapshotDigest ||
+      handoffSnapshotDigest(publicationProduct, journal.skuHandoff.priceReview) !== journal.skuHandoff.productSnapshotDigest ||
       !sameHandoffVariants(journal.skuHandoff.variants, variants))) {
     throw new WorkerError('SKU_HANDOFF_CHANGED', 'The product or variants changed after the verified export.');
   }

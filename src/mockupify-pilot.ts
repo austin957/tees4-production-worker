@@ -67,7 +67,7 @@ export function parseMockupifyExportReview(value: unknown): MockupifyExportRevie
   };
 }
 
-export function parseMockupifyReview(value: unknown, pending = false): MockupifyReviewInput {
+export function parseMockupifyReview(value: unknown, pending = false, ownerRetailReview = false): MockupifyReviewInput {
   const review = section(value, [
     'artworkRegistryName', 'artworkNameResolution', 'designerAttribution', 'design', 'shop', 'product',
     'exclusiveBatchControlEvidence', 'publicationSafety', 'initialDescriptionEvidence',
@@ -113,7 +113,7 @@ export function parseMockupifyReview(value: unknown, pending = false): Mockupify
         return {
           options: Object.fromEntries(Object.entries(options).map(([name, selection]) =>
             [name, exactText(selection, 'Expected Shopify option value')])),
-          price: exactText(variant.price, 'Expected Shopify variant price'),
+          price: ownerRetailReview && variant.price === null ? null : exactText(variant.price, 'Expected Shopify variant price'),
         };
       }),
       status: product.status,

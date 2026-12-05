@@ -47,6 +47,7 @@ export function assertStarsPlan(plan: SupervisedMockupifyPlan) {
   const row15 = member === starsRow15;
   const evidenceKeys = ['artworkApprovalDigest', 'exportEvidenceDigest', 'phaseCPlanDigest', 'variation'];
   if (row15) evidenceKeys.push('namedColorEvidenceDigest');
+  if (row15 && stars?.ownerRetailReview === true) evidenceKeys.push('ownerRetailReview');
   if (!stars || plan.electricianBatch || ![stars.phaseCPlanDigest, stars.artworkApprovalDigest, stars.exportEvidenceDigest].every(sha) ||
       !isDeepStrictEqual(Object.keys(stars).sort(), evidenceKeys.sort()) ||
       !['Adult', 'Youth', 'Toddler', 'Infant'].includes(stars.variation) ||
@@ -76,13 +77,48 @@ export function assertStarsPlan(plan: SupervisedMockupifyPlan) {
           !Number.isSafeInteger(color.mockupifyColorId) || color.mockupifyColorId < 1) ||
         new Set(correlation.mockupifyColorIds).size !== starsRow15.colorCount ||
         review.product.variants.some(({ options, price }) =>
-          !(options.Color === 'Black' ? /^0*19\.98$/u : /^0*19\.99$/u).test(price))))) {
+          !options.Color || !(price === null ? stars.ownerRetailReview === true : /^\d+(?:\.\d{1,2})?$/u.test(price)))))) {
     throw new WorkerError('STARS_ADMISSION_SCOPE', 'The exact verified source, artwork, catalog and initial Shopify review must match this assignment.');
   }
   const actual = review.product.variants!.map(variant => mockupifyDigest(variant.options)).sort();
   const expected = catalogColors.flatMap(color => color.sizes.map(size => mockupifyDigest({ Color: color.name, Size: size }))).sort();
   if (!isDeepStrictEqual(actual, expected) || new Set(actual).size !== actual.length) {
     throw new WorkerError('STARS_VARIANT_REVIEW', 'The retail review must cover exactly the live template Color and Size matrix.');
+  }
+}
+
+export function assertProductionRowPlan(plan: SupervisedMockupifyPlan) {
+  const row = plan.productionRow;
+  const { correlation, source, review, artwork, colors, catalogColors } = plan;
+  const mapping = readApprovedMockupifyConfig();
+  const identity = mockupifyCorrelation(masterInput.spreadsheetId, correlation.productSku);
+  const variants = review.product.variants;
+  const pairs = catalogColors.flatMap(color => color.sizes.map(Size => mockupifyDigest({ Color: color.name, Size }))).sort();
+  if (!row || plan.stars || plan.electricianBatch || starsAssignments.some(item => item.productSku === correlation.productSku) ||
+      ![row.phaseCPlanDigest, row.artworkApprovalDigest, row.exportEvidenceDigest, row.preparationEvidenceDigest].every(sha) ||
+      !['Adult', 'Youth', 'Toddler', 'Infant'].includes(row.variation) ||
+      correlation.spreadsheetId !== masterInput.spreadsheetId || Object.entries(identity).some(([key, value]) =>
+        correlation[key as keyof typeof identity] !== value) ||
+      !Number.isSafeInteger(source.sourceRow) || source.sourceRow < 2 || source.sourceRow !== correlation.sourceRow ||
+      !source.artworkSku?.trim() || source.artworkSku !== correlation.artworkSku ||
+      !source.productSku?.trim() || source.productSku !== correlation.productSku || source.completion !== null ||
+      !source.title?.trim() || source.title !== review.product.title || source.title !== review.design.title ||
+      source.vendor !== review.product.vendor || source.vendor !== review.design.vendor ||
+      plan.sourceEvidence !== mockupifyDigest([masterInput, [source]]) ||
+      correlation.mappingFingerprint !== mapping.approval.fingerprint ||
+      !mapping.config.mappings.some(entry => entry.garment === source.garment && entry.templateId === correlation.mockupifyTemplateId) ||
+      !/^drive:[\w-]+@revision:[\w-]+$/u.test(artwork.originalRef) || !sha(artwork.originalSha256) ||
+      !sha(artwork.preparedSha256) || artwork.preparedSha256 !== correlation.preparedArtworkSha256 ||
+      !colors.length || colors.length !== catalogColors.length || colors.some((color, index) =>
+        color.mockupifyColorId !== catalogColors[index]!.id || color.name !== catalogColors[index]!.name || !color.evidence.trim()) ||
+      !isDeepStrictEqual(catalogColors.map(color => color.id), correlation.mockupifyColorIds) ||
+      new Set(correlation.mockupifyColorIds).size !== colors.length ||
+      (correlation.namedColors !== undefined && !isDeepStrictEqual(correlation.namedColors,
+        colors.map(({ name, mockupifyColorId }) => ({ name, mockupifyColorId })))) ||
+      unresolvedMockupifyReview(review).length > 0 || review.product.status !== 'ACTIVE' || !review.product.tags.includes('adjust') ||
+      !variants || variants.some(variant => variant.price === null) || variants.length > maxSkuBulkVariants || new Set(pairs).size !== pairs.length ||
+      !isDeepStrictEqual(pairs, variants.map(variant => mockupifyDigest(variant.options)).sort())) {
+    throw new WorkerError('PRODUCTION_ROW_SCOPE', 'Confirm the exact approved source, artwork, catalog and Shopify output for this physical row.');
   }
 }
 
@@ -147,7 +183,7 @@ export function assertStarsObservation(journal: MockupifyJournal, operation: Moc
   const effective = Math.max(margin, plan.review.publicationSafety?.minimumMinutes ?? starsMinimumMargin);
   assertExportWindow(now, effective);
   const policy = observation.publication;
-  if (plan.correlation.productSku === starsRow15.productSku &&
+  if ((plan.productionRow || plan.correlation.productSku === starsRow15.productSku) &&
       (!policy || !validTime(policy.verifiedAt) || !policy.evidence?.trim() || policy.livePublications !== 0 || policy.stagedPublications !== 0)) {
     throw new WorkerError('STARS_PUBLICATION_EVIDENCE_REQUIRED', 'Refresh the independent publication policy evidence for this export route.');
   }

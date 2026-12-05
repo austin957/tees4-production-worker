@@ -5,6 +5,8 @@ import { verifyArtworkAttribution } from './artwork-attribution.js';
 import type { ArtworkAttribution } from './production-artwork-config.js';
 import { artworkSnapshotDigest } from './artwork-evidence-storage.js';
 import { integer, requiredText } from './config.js';
+import { matchesVerifiedSiblingSnapshot } from './mockupify-export-preflight.js';
+import type { ProductRead } from './shopify-readonly.js';
 import { mockupifyCorrelation, parsePhaseCMockupifyInput, preparePhaseCMockupifyExport } from './mockupify-preparation.js';
 import type { readApprovedMockupifyConfig } from './mockupify-preparation.js';
 import type { mockupifyReadOnly } from './mockupify-readonly.js';
@@ -182,6 +184,7 @@ type Evidence = {
   attributions?: readonly ArtworkAttribution[] | undefined;
   electricianJournal?: MockupifyJournal | undefined;
   batchStage?: RunBatchStage | undefined;
+  supervisedSiblings?: ReadonlyMap<string, ProductRead> | undefined;
   exportMarginMinutes: number | undefined;
 };
 
@@ -261,7 +264,11 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
   const match = indexProductionSources(new Map([[productSku, { rows: sourceRows }]]), new Set([productSku]));
   // An existing product can be relevant even if it is already reserved in another workflow.
   const products = await scanCatalog(evidence.shopify, evidence.shopId, [], new Set(), coverage, clock,
-    product => match(product, false).has(productSku), stage);
+    product => {
+      if (product.variants.some(variant => variant.sku === productSku || variant.sku?.startsWith(productSku + '-'))) return true;
+      const sibling = evidence.supervisedSiblings?.get(product.id);
+      return !(sibling && matchesVerifiedSiblingSnapshot(product, sibling)) && match(product, false).has(productSku);
+    }, stage);
   if (!coverage.complete) return blocked('PREPARATION_SCAN_INCOMPLETE', 'The fresh Shopify catalog check did not cover all visible products.');
   if ([...products.values()].some(product => product.snapshot === true)) {
     return blocked('PREPARATION_SHOPIFY_DUPLICATE', 'The fresh Shopify catalog contains a possible match. Resolve it through independent evidence.');
@@ -283,7 +290,12 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
     matchingBatches[0]!.name === batchName && matchingBatches[0]!.designsCount === 0;
   if (!validBatch ||
       designs.some(design => (existingBatchId !== null && design.batchId === existingBatchId) ||
-        design.designReference === designReference || design.batchName === batchName || design.title === row.title) ||
+        design.designReference === designReference || design.batchName === batchName || design.title === row.title &&
+        !registry.exports.some(({ journal }) => journal.skuHandoff?.assignment.artworkSku === row.artworkSku &&
+          journal.plan.correlation.productSku !== productSku && journal.shopifyProductGid &&
+          evidence.supervisedSiblings?.has(journal.shopifyProductGid) && journal.designId === design.id &&
+          journal.batchId === design.batchId && journal.plan.correlation.designReference === design.designReference &&
+          journal.plan.correlation.batchName === design.batchName)) ||
       exports.some(entry => (existingBatchId !== null && entry.batch?.id === existingBatchId) ||
         entry.batch?.name === batchName || entry.status === 'generating_images' || entry.status === 'exporting')) {
     return blocked('PREPARATION_MOCKUPIFY_RECONCILIATION_REQUIRED', 'Reconcile matching Mockupify records and any active exports before preparing.');
