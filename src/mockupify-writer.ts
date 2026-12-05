@@ -697,6 +697,8 @@ export class SupervisedMockupifyWriter {
     const { stage, preview, starsObservation, checkWindow, checkElectricianPlan, checkDurability,
       bytes, remoteActive, electricianUpload, reviewedApproval } =
       await this.prepareOperation(journal, operation, approval, png, pilot);
+    checkWindow();
+    checkElectricianPlan();
     assertApproval(reviewedApproval, operation, preview.approvalDigest, this.clock());
     const claim: MockupifyClaim = {
       request: preview.request, requestDigest: preview.requestDigest, approval: reviewedApproval,
