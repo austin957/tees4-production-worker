@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
 import type { SQLOutputValue } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
+import { pipelineSchema } from './production-pipeline.js';
 import { WorkerError } from './model.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
 import type { MockupifyClaim } from './mockupify-writer-model.js';
@@ -80,7 +81,8 @@ function checkSchema(db: DatabaseSync, evidence?: boolean) {
   const actual = schema(db);
   const skuSchema = actual.some(row => String(row.name).startsWith('shopify_sku_')) ? shopifySkuSchema : '';
   const recoverySchema = actual.some(row => String(row.name).startsWith('shopify_recovery_')) ? shopifyRecoverySchema : '';
-  reference.exec(workerSchema + skuSchema + recoverySchema + (evidence === false ? '' : evidenceSchema));
+  const pipeline = actual.some(row => String(row.name).startsWith('production_pipeline_')) ? pipelineSchema : '';
+  reference.exec(workerSchema + skuSchema + recoverySchema + pipeline + (evidence === false ? '' : evidenceSchema));
   const expected = schema(reference);
   const comparable = actual.some(row => row.name === 'mockupify_durability') || evidence !== undefined
     ? expected : expected.filter(row => row.name !== 'mockupify_durability');

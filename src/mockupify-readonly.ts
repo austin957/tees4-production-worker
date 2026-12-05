@@ -228,7 +228,8 @@ export function mockupifyReadOnly(
       try {
         response = await fetcher(url, {
           method: 'GET',
-          headers: { Authorization: `Bearer ${key}`, Accept: 'application/json' },
+          headers: { Authorization: `Bearer ${key}`, Accept: 'application/json',
+            ...(path === '/api/products/' ? { 'Cache-Control': 'no-cache', Pragma: 'no-cache' } : {}) },
           redirect: 'error',
           signal: AbortSignal.timeout(15_000),
         });

@@ -79,7 +79,7 @@ export type MockupifyReviewInput = Omit<MockupifyReview, 'product' | 'publicatio
   product: Omit<MockupifyReview['product'], 'title' | 'descriptionHtml' | 'variants'> & {
     title: string | null;
     descriptionHtml: string | null;
-    variants: MockupifyReview['product']['variants'] | null;
+    variants: { options: Record<string, string>; price: string | null }[] | null;
   };
   exclusiveBatchControlEvidence: string | null;
   publicationSafety: MockupifyReview['publicationSafety'] | null;
@@ -123,7 +123,8 @@ export function assertMockupifyOperationReview(journal: MockupifyJournal, operat
     return;
   }
   if (journal.plan.electricianBatch && operation === 'upload_design') assertElectricianUploadJournal(journal);
-  const missing = unresolvedMockupifyReview(journal.plan.review, operation);
+  const missing = unresolvedMockupifyReview(journal.plan.review, operation)
+    .filter(key => key !== 'publicationSafety' || !usesRow15DispatchHold(journal.plan));
   if (missing.length) {
     throw new WorkerError('MOCKUPIFY_PENDING_REVIEW', `Supply verified evidence for ${missing.join(', ')} before ${operation}.`);
   }
@@ -151,7 +152,9 @@ export interface SupervisedMockupifyPlan {
   correlation: Omit<MockupifyPreparationRecord, 'supplierStyle' | 'supplierColorCodes'> &
     Partial<Pick<MockupifyPreparationRecord, 'supplierStyle' | 'supplierColorCodes'>> &
     { namedColors?: { name: string; mockupifyColorId: number }[] };
-  stars?: { phaseCPlanDigest: string; artworkApprovalDigest: string; exportEvidenceDigest: string; variation: string; namedColorEvidenceDigest?: string };
+  stars?: { phaseCPlanDigest: string; artworkApprovalDigest: string; exportEvidenceDigest: string; variation: string; namedColorEvidenceDigest?: string; ownerRetailReview?: true };
+  productionRow?: { phaseCPlanDigest: string; artworkApprovalDigest: string; exportEvidenceDigest: string;
+    preparationEvidenceDigest: string; variation: string };
   electricianBatch?: { phaseCPlanDigest: string; connectionObservedAt: number };
   source: SupervisedSourceRow;
   sourceEvidence?: string;
@@ -159,6 +162,14 @@ export interface SupervisedMockupifyPlan {
   colors: ReturnType<typeof parsePhaseCMockupifyInput>['colors'];
   catalogColors: { id: number; name: string; price: string; sizes: string[] }[];
   artwork: ReturnType<typeof parsePhaseCMockupifyInput>['png'];
+}
+
+export function usesRow15DispatchHold(plan: SupervisedMockupifyPlan) {
+  return !!plan.stars && plan.correlation.productSku === '9412568726-202' && plan.review.publicationSafety === null;
+}
+
+export function supervisedBatch(plan: SupervisedMockupifyPlan) {
+  return plan.stars ?? plan.productionRow;
 }
 
 export type MockupifyPost =
@@ -192,6 +203,7 @@ export interface MockupifyClaim {
 export interface PostExportSkuHandoff {
   exportId: number;
   productSnapshotDigest: string;
+  priceReview?: 'owner';
   assignment: { spreadsheetId: string; rowNumber: number; productSku: string; artworkSku: string; shopId: string; productId: string };
   variants: { variantId: string; color: string; size: string; currentSku: string; targetSku: string }[];
 }

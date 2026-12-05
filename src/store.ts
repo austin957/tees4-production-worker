@@ -7,11 +7,12 @@ import { integer, object, onlyKeys } from './config.js';
 import { databaseIdentity, durabilityStatus, sqliteBackupTo, verifyDurability } from './mockupify-durability.js';
 import type { GarmentCompletionTarget, SheetsCompletionAdapter } from './garment-completion.js';
 import type { MockupifyPreparationRecord } from './mockupify-preparation.js';
-import { assertMockupifyOperationReview, mockupifyDigest, unclaimedMockupifyJournal, unresolvedMockupifyReview } from './mockupify-writer-model.js';
+import { assertMockupifyOperationReview, supervisedBatch, mockupifyDigest, unclaimedMockupifyJournal, unresolvedMockupifyReview } from './mockupify-writer-model.js';
 import type { MockupifyClaim, MockupifyJournal, PostExportSkuHandoff, SupervisedMockupifyPlan } from './mockupify-writer-model.js';
 import { parseExportEvidence } from './mockupify.js';
 import type { ExportJob, ExportPlan } from './mockupify.js';
 import { completionAction, isProduction, WorkerError } from './model.js';
+import { ProductionPipeline } from './production-pipeline.js';
 import { assertExportWindow, assertSkuWindow, ProductionWriteDeferred } from './production-schedule.js';
 import type { BindingAssignment, BindingEvent, BindingReviewEvent, ProductBinding } from './product-bindings.js';
 import type { ProductRead } from './shopify-readonly.js';
@@ -43,6 +44,7 @@ export class Store {
   private readonly db: DatabaseSync;
   readonly readOnly: boolean;
   readonly shopifyRecoveryJournal: ShopifyRecoveryJournal;
+  readonly productionPipeline: ProductionPipeline;
   readonly shopifySkuJournal: ShopifySkuJournal;
   private readonly path: string;
   private readonly openedIdentity: string | null;
@@ -65,6 +67,7 @@ export class Store {
         db.exec('PRAGMA synchronous = FULL');
         if (!existing) db.exec(workerSchema);
       }
+      this.productionPipeline = new ProductionPipeline(db, run => this.transaction(run));
       this.shopifySkuJournal = new ShopifySkuJournal(db, run => this.transaction(run));
       this.shopifyRecoveryJournal = new ShopifyRecoveryJournal(db, run => this.transaction(run));
     } catch (error) {
@@ -135,6 +138,12 @@ export class Store {
     return JSON.parse(row.body as string) as MockupifyJournal;
   }
 
+  mockupifyArtworkJournals(artworkSku: string): MockupifyJournal[] {
+    return this.db.prepare(`SELECT body FROM mockupify_writer_journal
+      WHERE json_extract(body, '$.plan.correlation.artworkSku') = ? ORDER BY correlation_id`)
+      .all(artworkSku).map(row => JSON.parse(row.body as string) as MockupifyJournal);
+  }
+
   mockupifyJournalsForExport(id: number): MockupifyJournal[] {
     return this.db.prepare('SELECT body FROM mockupify_writer_journal WHERE export_id = ? ORDER BY correlation_id')
       .all(id).map(row => JSON.parse(row.body as string) as MockupifyJournal);
@@ -152,7 +161,7 @@ export class Store {
     return this.transaction(() => {
       const { correlationId, productSku } = plan.correlation;
       this.assertMockupifyBindingClear(plan);
-      if (plan.stars) this.assertSupervisedMockupifyAssignmentClear(plan);
+      if (supervisedBatch(plan)) this.assertSupervisedMockupifyAssignmentClear(plan);
       const journal = unclaimedMockupifyJournal(plan, pendingAt !== undefined);
       const result = this.db.prepare(`
         INSERT INTO mockupify_writer_journal (correlation_id, product_sku, body) VALUES (?, ?, ?)
@@ -332,16 +341,16 @@ export class Store {
       throw new WorkerError('MOCKUPIFY_ALREADY_CLAIMED', 'An existing claim or journal change requires inspection before dispatch.');
     }
     assertMockupifyOperationReview(current, operation, pilot);
-    if (!!current.plan.stars !== hasStarsObservation) {
+    if (!!supervisedBatch(current.plan) !== hasStarsObservation) {
       throw new WorkerError('STARS_PREFLIGHT_REQUIRED', 'A Stars claim requires the exact provider observation.');
     }
     this.assertMockupifyBindingClear(current.plan);
-    if (current.plan.electricianBatch || current.plan.stars) this.assertSupervisedMockupifyAssignmentClear(current.plan);
+    if (current.plan.electricianBatch || supervisedBatch(current.plan)) this.assertSupervisedMockupifyAssignmentClear(current.plan);
     const newExport = operation === 'start_export';
     if (newExport) {
-      if (current.plan.stars && this.db.prepare(`
+      if (supervisedBatch(current.plan) && this.db.prepare(`
         SELECT 1 FROM mockupify_writer_journal
-        WHERE correlation_id <> ? AND json_type(body, '$.plan.stars') IS NOT NULL
+        WHERE correlation_id <> ? AND (json_type(body, '$.plan.stars') IS NOT NULL OR json_type(body, '$.plan.productionRow') IS NOT NULL)
           AND json_type(body, '$.claims.start_export') IS NOT NULL AND
           (json_extract(body, '$.exportStatus') IS NOT 'validated_for_binding_review' OR json_extract(body, '$.publicationObserved') = 1)
       `).get(current.plan.correlation.correlationId)) {
@@ -353,7 +362,7 @@ export class Store {
           AND json_extract(body, '$.exportTerminal') = 0
       `).all();
       const seen = new Set(active.map(row => row.export_id));
-      if (current.plan.stars && (remoteActive.length || active.length) ||
+      if (supervisedBatch(current.plan) && (remoteActive.length || active.length) ||
           active.length + new Set(remoteActive.filter(id => !seen.has(id))).size >= 2) {
         throw new WorkerError('MOCKUPIFY_EXPORT_CAPACITY', 'Mockupify has no verified free export slot.');
       }

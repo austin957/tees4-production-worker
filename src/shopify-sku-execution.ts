@@ -146,7 +146,9 @@ export async function executeSkuReplacement(
   const outcome = await dispatchSkuReplacement(store, options.planId, options.approvalSequence, evidence, writer, clock, undefined, evidence);
   // Manual supervised SKU execution is a separate completion path from the
   // automatic writer. Both must verify the final Shopify variants before I=Yes.
-  if (process.env.TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED === 'true' && plan.postExportHandoff &&
+  if ((process.env.TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED === 'true' &&
+      !store.inspectMockupifyJournal(plan.provenance.correlationId).journal.plan.stars &&
+      !store.inspectMockupifyJournal(plan.provenance.correlationId).journal.plan.productionRow) && plan.postExportHandoff &&
       (outcome.status === 'AWAITING_HEXTOM' || outcome.status === 'VERIFIED_COMPLETE')) {
     const product = await readUnpublishedSkuProduct(evidence, plan.productId);
     const completion = finalShopifyCompletionEvidence({

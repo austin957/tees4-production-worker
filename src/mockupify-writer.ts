@@ -7,7 +7,7 @@ import { assertElectricianBatchPlan, assertElectricianPilotReviewOnly, electrici
 import { WorkerError } from './model.js';
 import { readMasterInputSupervisedRows } from './google-sheets.js';
 import { matchesInitialDescription } from './mockupify-description.js';
-import { assertStarsObservation, assertStarsPlan, starsAssignments, starsRow15, starsSafety } from './stars-supervised.js';
+import { assertProductionRowPlan, assertStarsObservation, assertStarsPlan, hasStarsRoyalSmall, starsRow15, starsSafety } from './stars-supervised.js';
 import { postExportSkuHandoff, verifiedExport } from './mockupify-sku-replacement.js';
 import { encodeMockupifyDesignMultipart, isMockupifyDesignText } from './mockupify-design-upload.js';
 import { mockupifyPilot } from './mockupify-pilot.js';
@@ -18,12 +18,13 @@ import {
 import { assertMockupifyPng, mockupifyCorrelation, parseMockupifyPreparationInput, prepareMockupifyExport, readApprovedMockupifyConfig } from './mockupify-preparation.js';
 import {
   assertMockupifyOperationReview, assertMockupifyOperationScope, electricianExportRiskAcceptance, hasUploadedDescriptionReview, mockupifyDigest, mockupifyInitialSku,
-  mockupifyRequestDigest, unclaimedMockupifyJournal, unresolvedMockupifyReview,
+  mockupifyRequestDigest, supervisedBatch, unclaimedMockupifyJournal, usesRow15DispatchHold, unresolvedMockupifyReview,
 } from './mockupify-writer-model.js';
 import type {
   ElectricianExportPilot, MockupifyApproval, MockupifyClaim, MockupifyExportReviewInput, MockupifyJournal, MockupifyOperation, MockupifyPost,
   MockupifyReviewInput, StarsProviderObservation, SupervisedMockupifyPlan, SupervisedSourceRow,
 } from './mockupify-writer-model.js';
+import { pipelineSkuStage } from './production-pipeline-verification.js';
 import { assertExportWindow, exportVerificationMargin, hasExportVerificationTime } from './production-schedule.js';
 import type { CatalogReader } from './production-catalog.js';
 import { readStableShopifyProduct, shopifyGid } from './shopify-readonly.js';
@@ -87,7 +88,7 @@ function assertFinalizationWindow(plan: SupervisedMockupifyPlan, now: number) {
   }
 }
 
-function assertReview(source: SupervisedSourceRow, review: MockupifyReviewInput, pending = false) {
+function assertReview(source: SupervisedSourceRow, review: MockupifyReviewInput, pending = false, ownerRetailReview = false, dispatchHold = false) {
   const { design, product, shop } = review;
   if (!nonblank(source.vendor) || design.vendor !== source.vendor || product.vendor !== source.vendor) {
     stop('MOCKUPIFY_VENDOR_MISMATCH', 'The design vendor and expected Shopify vendor must exactly match the nonblank Master Input Column D vendor.');
@@ -97,7 +98,7 @@ function assertReview(source: SupervisedSourceRow, review: MockupifyReviewInput,
     (!(pending && review.exclusiveBatchControlEvidence === null) && !nonblank(review.exclusiveBatchControlEvidence))) {
     stop('MOCKUPIFY_REVIEW_REQUIRED', 'Record the reviewed artwork name, attribution, discrepancy resolution and exclusive batch control.');
   }
-  if (!(pending && review.publicationSafety === null) && !publicationSafety({ review })) {
+  if (!((pending || dispatchHold) && review.publicationSafety === null) && !publicationSafety({ review })) {
     stop('MOCKUPIFY_PUBLICATION_SAFETY_REQUIRED', 'Record verified Hextom publication rule evidence and a window covering the entire pilot.');
   }
   const designKeys = ['description', 'extra_price', 'extra_title', 'search_tags', 'title', 'vendor'];
@@ -110,7 +111,7 @@ function assertReview(source: SupervisedSourceRow, review: MockupifyReviewInput,
     typeof product.descriptionHtml === 'string' && product.descriptionHtml.includes(review.designerAttribution);
   const variants = product.variants;
   const validVariants = pending && variants === null || Array.isArray(variants) && variants.length > 0 &&
-    variants.every(variant => /^\d+(?:\.\d{1,2})?$/.test(variant.price) &&
+    variants.every(variant => (variant.price === null ? ownerRetailReview : /^\d+(?:\.\d{1,2})?$/.test(variant.price)) &&
       Object.keys(variant.options).length > 0 && Object.entries(variant.options).every(([name, value]) => nonblank(name) && nonblank(value))) &&
     new Set(variants.map(variant => mockupifyDigest(variant.options))).size === variants.length;
   if (!validDesign || (!(pending && product.title === null) && !nonblank(product.title)) || !validDescription ||
@@ -132,7 +133,7 @@ export function previewMockupifyOperation(journal: MockupifyJournal, operation: 
     approvalDigest: claim.approval.digest, expectedSideEffects };
   assertMockupifyOperationReview(journal, operation, pilot);
   const { plan, batchId, designId } = journal;
-  if (plan.stars && !starsObservation) {
+  if (supervisedBatch(plan) && !starsObservation) {
     stop('STARS_PROVIDER_OBSERVATION_REQUIRED', 'Use the dedicated Stars preview with fresh provider observations.');
   }
   const { correlation } = plan;
@@ -159,7 +160,7 @@ export function previewMockupifyOperation(journal: MockupifyJournal, operation: 
   const approvalDigest = mockupifyDigest({ plan, requestDigest, batchId, designId, expectedSideEffects,
     ...(pilot ? { pilot, revision: journal.revision } : {}),
     ...(starsObservation ? { starsObservation, revision: journal.revision } : {}),
-    ...(starsObservation && operation === 'start_export' && plan.correlation.productSku === starsRow15.productSku
+    ...(starsObservation && operation === 'start_export' && (plan.productionRow || plan.correlation.productSku === starsRow15.productSku)
       ? { exportMarginMinutes: starsExportMarginMinutes } : {}) });
   return { request, requestDigest, expectedSideEffects, approvalDigest };
 }
@@ -195,7 +196,7 @@ function checkProduct(product: ProductRead | null, gid: string, plan: Supervised
   descriptionMatches: boolean, requireUnpublished = true): boolean {
   if (!product || product.id !== gid || product.status !== 'ACTIVE' || product.status !== plan.review.product.status ||
     requireUnpublished && (product.publishedAt !== null || product.hasSalesChannelPublication !== false)) return false;
-  if (plan.stars && (product.options.length !== 2 || !product.options.some(option => option.name === 'Color' && option.position === 1) ||
+  if (supervisedBatch(plan) && (product.options.length !== 2 || !product.options.some(option => option.name === 'Color' && option.position === 1) ||
       !product.options.some(option => option.name === 'Size' && option.position === 2))) return false;
   const expected = plan.review.product;
   if (expected.variants === null) return false;
@@ -208,10 +209,12 @@ function checkProduct(product: ProductRead | null, gid: string, plan: Supervised
     const { Color, Size } = options;
     if (!nonblank(Color) || !nonblank(Size) || variant.sku !== mockupifyInitialSku(designId, Color, Size) || skus.has(variant.sku)) return null;
     skus.add(variant.sku);
-    return mockupifyDigest({ options, price: decimal(variant.price) });
+    return mockupifyDigest(plan.stars && plan.correlation.productSku === starsRow15.productSku
+      ? options : { options, price: decimal(variant.price) });
   }).sort();
   const expectedVariants = expected.variants.map(variant =>
-    mockupifyDigest({ options: variant.options, price: decimal(variant.price) })).sort();
+    mockupifyDigest(plan.stars && plan.correlation.productSku === starsRow15.productSku
+      ? variant.options : { options: variant.options, price: variant.price === null ? null : decimal(variant.price) })).sort();
   return product.title === expected.title && descriptionMatches &&
     product.vendor === expected.vendor && isDeepStrictEqual([...product.tags].sort(), [...expected.tags].sort()) &&
     new Set(product.variants.map(variant => variant.id)).size === product.variants.length &&
@@ -250,6 +253,8 @@ export class SupervisedMockupifyWriter {
     electricianBatchPreflight?: (plan: SupervisedMockupifyPlan) => Promise<void>;
     electricianUploadPreflight?: { observedAt: number; verify: (journal: MockupifyJournal) => Promise<void> };
     batchStage?: RunBatchStage;
+    guardDispatch?: (() => void) | undefined;
+    authorizeProductionRow?: () => void;
     starsPreflight?: { observation: StarsProviderObservation; verifyArtwork: (plan: SupervisedMockupifyPlan) => Promise<void> };
   }) {
     this.mode = options.mode ?? 'dry_run';
@@ -423,6 +428,10 @@ export class SupervisedMockupifyWriter {
     const catalog = await stage('FINAL_TEMPLATES', this.reads.listProducts);
     const mapping = approved.config.mappings.find(entry => entry.garment === plan.source.garment);
     const template = catalog.filter(entry => entry.id === mapping?.templateId);
+    if (plan.stars && plan.correlation.productSku === starsRow15.productSku && template.length === 1 &&
+        !hasStarsRoyalSmall(template[0]!.colors)) {
+      stop('STARS_ROYAL_SMALL_API_DISCREPANCY', 'The Mockupify API omitted Royal Small. Run the Row 15 attestation preparation to diagnose the catalog.');
+    }
     if (!mapping || mapping.templateId !== plan.correlation.mockupifyTemplateId ||
       approved.approval.fingerprint !== plan.correlation.mappingFingerprint ||
       template.length !== 1 || template[0]!.library !== false || template[0]!.title !== mapping.templateTitle ||
@@ -436,22 +445,29 @@ export class SupervisedMockupifyWriter {
     await stage('FINAL_SHOP_IDENTITY', () => this.verifyShop(plan));
   }
 
-  private async verifiedStarsSiblings(plan: SupervisedMockupifyPlan) {
+  async verifiedArtworkSiblings(artworkSku: string, productSku: string, shop: { id: string; domain: string }) {
     const verified = new Map<string, ProductRead>();
-    for (const sibling of starsAssignments) {
-      if (sibling.productSku === plan.correlation.productSku) continue;
-      const identity = mockupifyCorrelation(masterInput.spreadsheetId, sibling.productSku);
+    for (const journal of this.options.store.mockupifyArtworkJournals(artworkSku)) {
+      const sku = journal.plan.correlation.productSku;
+      if (sku === productSku || !supervisedBatch(journal.plan) ||
+          journal.plan.review.shop.id !== shop.id || journal.plan.review.shop.domain !== shop.domain) continue;
       try {
+        const identity = mockupifyCorrelation(masterInput.spreadsheetId, sku);
         const history = this.options.store.inspectMockupifyJournal(identity.correlationId);
-        const { journal } = history;
         const assignment = journal.skuHandoff?.assignment;
-        if (!assignment || !journal.plan.stars || journal.plan.review.shop.id !== plan.review.shop.id ||
-            journal.plan.review.product.title === plan.review.product.title) continue;
+        if (!assignment || assignment.artworkSku !== artworkSku) continue;
         const provenance = verifiedExport(assignment, history, identity);
         const detail = await this.reads.getExport(provenance.provenance.exportId);
         if (!provenance.matchesExport(detail)) continue;
         const product = await readStableShopifyProduct({ product: id => this.options.shopify.productForExport(id) }, assignment.productId);
-        if (product && checkProduct(product, assignment.productId, journal.plan, provenance.provenance.designId, detail.created,
+        if (!product) continue;
+        const skuStage = pipelineSkuStage(product, journal.skuHandoff!);
+        const initialSkus = new Map(journal.skuHandoff!.variants.map(variant => [variant.variantId, variant.currentSku]));
+        const initialShape = skuStage === 'held' ? product : { ...product,
+          tags: skuStage === 'hextom' ? [...product.tags, 'adjust'] : product.tags,
+          variants: product.variants.map(variant => ({ ...variant, sku: initialSkus.get(variant.id ?? '') ?? null })),
+        };
+        if (checkProduct(initialShape, assignment.productId, journal.plan, provenance.provenance.designId, detail.created,
           product.descriptionHtml === journal.plan.review.product.descriptionHtml)) verified.set(product.id, product);
       } catch (error) {
         if (!(error instanceof WorkerError)) throw error;
@@ -478,26 +494,17 @@ export class SupervisedMockupifyWriter {
 
   private isAcknowledgedStarsSiblingDesign(plan: SupervisedMockupifyPlan,
     design: Awaited<ReturnType<Reader['listDesigns']>>[number]) {
-    for (const sibling of starsAssignments) {
-      if (sibling.productSku === plan.correlation.productSku) continue;
-      const identity = mockupifyCorrelation(masterInput.spreadsheetId, sibling.productSku);
-      if (identity.designReference !== design.designReference || identity.batchName !== design.batchName) continue;
-      try {
-        const journal = this.options.store.getMockupifyJournal(identity.correlationId);
-        return !!journal.plan.stars && journal.batchId === design.batchId && journal.designId === design.id &&
-          journal.plan.review.design.title === design.title &&
-          (journal.claims.upload_design?.state === 'acknowledged' || journal.claims.upload_design?.state === 'recovered');
-      } catch (error) {
-        if (!(error instanceof WorkerError) || error.code !== 'MOCKUPIFY_JOURNAL_NOT_FOUND') throw error;
-      }
-    }
-    return false;
+    return this.options.store.mockupifyArtworkJournals(plan.correlation.artworkSku).some(journal =>
+      !!supervisedBatch(journal.plan) && journal.plan.correlation.productSku !== plan.correlation.productSku &&
+      journal.plan.correlation.designReference === design.designReference && journal.plan.correlation.batchName === design.batchName &&
+      journal.batchId === design.batchId && journal.designId === design.id && journal.plan.review.design.title === design.title &&
+      (journal.claims.upload_design?.state === 'acknowledged' || journal.claims.upload_design?.state === 'recovered'));
   }
 
   private async confirmNewBatch(plan: SupervisedMockupifyPlan, stage = withoutBatchStages): Promise<void> {
     if ((await stage('FINAL_BATCH_COLLISION', this.reads.listBatches)).some(batch => batch.name === plan.correlation.batchName) ||
       (await stage('FINAL_DESIGN_COLLISION', () => this.reads.listDesigns())).some(design => design.designReference === plan.correlation.designReference ||
-        !!plan.stars && design.title === plan.review.design.title && !this.isAcknowledgedStarsSiblingDesign(plan, design))) {
+        !!supervisedBatch(plan) && design.title === plan.review.design.title && !this.isAcknowledgedStarsSiblingDesign(plan, design))) {
       stop('MOCKUPIFY_RECONCILIATION_REQUIRED', 'The correlation is already visible in Mockupify.');
     }
   }
@@ -533,7 +540,7 @@ export class SupervisedMockupifyWriter {
       stop('STARS_READ_ONLY_JOURNAL_REQUIRED', 'Use a read-only journal for a Stars operation preview.');
     }
     const journal = this.options.store.getMockupifyJournal(id);
-    if (!journal.plan.stars) stop('STARS_PREFLIGHT_REQUIRED', 'Use an admitted Stars journal.');
+    if (!supervisedBatch(journal.plan)) stop('STARS_PREFLIGHT_REQUIRED', 'Use an admitted Stars journal.');
     const { preview, remoteActive, checkWindow } = await this.prepareOperation(journal, operation, undefined, png, undefined, true);
     this.options.store.checkMockupifyOperationClaim(journal, operation, remoteActive, true);
     checkWindow();
@@ -543,17 +550,24 @@ export class SupervisedMockupifyWriter {
   private async prepareOperation(journal: MockupifyJournal, operation: MockupifyOperation,
     approval?: MockupifyApproval, png?: Uint8Array, pilot?: ElectricianExportPilot, previewOnly = false) {
     const { plan } = journal;
-    const stage = plan.stars ? this.options.batchStage ?? batchStages() : plan.electricianBatch ? this.options.batchStage ?? withoutBatchStages :
+    const stage = supervisedBatch(plan) ? this.options.batchStage ?? batchStages() : plan.electricianBatch ? this.options.batchStage ?? withoutBatchStages :
       operation === 'start_export' && this.mode === 'production' ? batchStages() : withoutBatchStages;
     assertMockupifyOperationScope(plan, operation, pilot);
     const electricianUpload = !!plan.electricianBatch && operation === 'upload_design';
-    const starsPreflight = plan.stars && this.options.starsPreflight;
+    const starsPreflight = supervisedBatch(plan) && this.options.starsPreflight;
     const starsObservation = starsPreflight ? structuredClone(starsPreflight.observation) : undefined;
-    if (plan.stars && !starsObservation) stop('STARS_PREFLIGHT_REQUIRED', 'Use the dedicated Stars writer.');
+    if (supervisedBatch(plan) && !starsObservation) stop('STARS_PREFLIGHT_REQUIRED', 'Use the dedicated Stars writer.');
     const checkStars = () => {
       if (starsObservation) assertStarsObservation(journal, operation, starsObservation, this.clock(), this.options.exportMarginMinutes);
     };
     if (plan.stars) assertStarsPlan(plan);
+    if (plan.productionRow) {
+      assertProductionRowPlan(plan);
+      if (!previewOnly && this.mode === 'production') {
+        if (!this.options.authorizeProductionRow) stop('PRODUCTION_ROLLOUT_DISABLED', 'Use the reviewed production rollout command.');
+        this.options.authorizeProductionRow();
+      }
+    }
     checkStars();
     const checkElectricianPlan = () => {
       if (plan.electricianBatch) {
@@ -566,7 +580,7 @@ export class SupervisedMockupifyWriter {
         stop('MOCKUPIFY_ELECTRICIAN_PREFLIGHT_REQUIRED', 'Use the dedicated electrician workflow with a fresh execution preflight.');
       }
       checkElectricianPlan();
-    } else if (this.mode === 'production' && !plan.stars) {
+    } else if (this.mode === 'production' && !supervisedBatch(plan)) {
       assertElectricianPilotReviewOnly(journal.plan.source.productSku);
       assertElectricianPilotReviewOnly(journal.plan.correlation.productSku);
     }
@@ -591,7 +605,7 @@ export class SupervisedMockupifyWriter {
     if (pilot) electricianExportSelections(plan);
     await stage('DURABILITY_INITIAL', checkDurability);
     if (plan.mode !== this.mode) stop('MOCKUPIFY_MODE_MISMATCH', 'The journal and dispatch mode must match.');
-    assertReview(plan.source, plan.review, operation !== 'start_export' || !!pilot);
+    assertReview(plan.source, plan.review, operation !== 'start_export' || !!pilot, plan.stars?.ownerRetailReview === true, usesRow15DispatchHold(plan));
     this.options.validatePlan?.(plan);
     const checkWindow = () => {
       if (starsObservation) return checkStars();
@@ -629,7 +643,7 @@ export class SupervisedMockupifyWriter {
     await stage('WRITER_SOURCE_INITIAL', () => this.verifyPlanSource(plan));
     if (starsObservation && operation !== 'start_export') {
       await this.options.shopify.verifyExportPublicationAccess();
-      const siblings = await this.verifiedStarsSiblings(plan);
+      const siblings = await this.verifiedArtworkSiblings(plan.correlation.artworkSku, plan.correlation.productSku, plan.review.shop);
       const duplicates = await inspectMockupifyShopifyDuplicates(plan, null, this.options.shopify, this.clock, stage, siblings);
       if (!duplicates.coverage.complete || duplicates.candidateCount) {
         stop('SHOPIFY_EXPORT_DUPLICATE_CANDIDATES', 'Complete Shopify coverage without duplicate candidates is required.');
@@ -669,7 +683,7 @@ export class SupervisedMockupifyWriter {
     }
     if (operation === 'start_export') {
       const duplicates = await inspectMockupifyShopifyDuplicates(plan, journal.designId!, this.options.shopify, this.clock, stage,
-        starsObservation ? await this.verifiedStarsSiblings(plan) : undefined);
+        starsObservation ? await this.verifiedArtworkSiblings(plan.correlation.artworkSku, plan.correlation.productSku, plan.review.shop) : undefined);
       if (!duplicates.coverage.complete) stop('SHOPIFY_CATALOG_INCOMPLETE', 'Complete Shopify coverage is required immediately before claiming an export.');
       if (duplicates.candidateCount) stop('SHOPIFY_EXPORT_DUPLICATE_CANDIDATES', 'Reconcile existing Shopify candidates before claiming an export.');
       // The catalog scan can take minutes. Refresh the remote inventory and source before claiming.
@@ -683,7 +697,7 @@ export class SupervisedMockupifyWriter {
       await stage('WRITER_SOURCE_AFTER_DUPLICATE_SCAN', () => pilot ?
         verifyElectricianExportSource(plan, this.options.readSource ?? readMasterInputSupervisedRows) : this.verifyPlanSource(plan));
     }
-    if (starsPreflight && plan.correlation.productSku === starsRow15.productSku) {
+    if (starsPreflight && (plan.productionRow || plan.correlation.productSku === starsRow15.productSku)) {
       await stage('ARTWORK_FINAL', () => starsPreflight.verifyArtwork(plan));
     }
     return { stage, preview, starsObservation, checkWindow, checkElectricianPlan, checkDurability,
@@ -707,6 +721,8 @@ export class SupervisedMockupifyWriter {
       ...(starsObservation ? { starsObservation } : {}),
     };
     const checkClaim = () => {
+      this.options.guardDispatch?.();
+      if (plan.productionRow && this.mode === 'production') this.options.authorizeProductionRow!();
       checkWindow();
       checkElectricianPlan();
       assertApproval(reviewedApproval, operation, preview.approvalDigest, this.clock());
@@ -720,6 +736,8 @@ export class SupervisedMockupifyWriter {
     let exportAcknowledgment: ExportEvidence | undefined;
     try {
       await stage('DURABILITY_FINAL', checkDurability);
+      this.options.guardDispatch?.();
+      if (plan.productionRow && this.mode === 'production') this.options.authorizeProductionRow!();
       checkWindow();
       checkElectricianPlan();
       assertApproval(reviewedApproval, operation, preview.approvalDigest, this.clock());
@@ -861,10 +879,10 @@ export class SupervisedMockupifyWriter {
       return journal;
     }
     const pilot = claim.electricianExportPilot;
-    const safety = journal.plan.stars && claim.starsObservation ? starsSafety(claim.starsObservation) : undefined;
+    const safety = supervisedBatch(journal.plan) && claim.starsObservation ? starsSafety(claim.starsObservation) : undefined;
     const windowContains = (time: number) => pilot ?
       time >= pilot.observationWindow.startsAt && time < pilot.observationWindow.endsAt :
-      journal.plan.stars ? !!safety && time >= safety.startsAt && time < safety.endsAt : withinPublicationWindow(journal.plan, time);
+      supervisedBatch(journal.plan) ? !!safety && time >= safety.startsAt && time < safety.endsAt : withinPublicationWindow(journal.plan, time);
     let exportId = journal.exportId;
     if (exportId === null) {
       const candidates = (await this.reads.listExports()).filter(entry => entry.batch?.id === journal.batchId);

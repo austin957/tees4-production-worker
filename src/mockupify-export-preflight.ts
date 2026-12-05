@@ -21,6 +21,13 @@ export async function verifyElectricianExportSource(plan: SupervisedMockupifyPla
   }
 }
 
+export function matchesVerifiedSiblingSnapshot(product: ProductRead, sibling: ProductRead) {
+  return product.updatedAt === sibling.updatedAt && product.title === sibling.title && product.vendor === sibling.vendor &&
+    isDeepStrictEqual(product.tags, sibling.tags) &&
+    isDeepStrictEqual(product.variants.map(({ price: _price, ...variant }) => variant),
+      sibling.variants.map(({ price: _price, ...variant }) => variant));
+}
+
 export async function inspectMockupifyShopifyDuplicates(plan: SupervisedMockupifyPlan, designId: number | null, shopify: CatalogReader,
   clock: () => number, stage: RunBatchStage, siblings?: ReadonlyMap<string, ProductRead>) {
   const { productSku, artworkSku, mockupifyTemplateId } = plan.correlation;
@@ -37,10 +44,7 @@ export async function inspectMockupifyShopifyDuplicates(plan: SupervisedMockupif
     const reasons = new Set(match(product, false).get(productSku)?.reasons);
     const directMatch = product.variants.some(variant => identifiers.some(id => variant.sku === id || variant.sku?.startsWith(id + '-')));
     const sibling = siblings?.get(product.id);
-    if (!directMatch && sibling && product.updatedAt === sibling.updatedAt && product.title === sibling.title &&
-        product.vendor === sibling.vendor && isDeepStrictEqual(product.tags, sibling.tags) &&
-        isDeepStrictEqual(product.variants.map(({ price: _price, ...variant }) => variant),
-          sibling.variants.map(({ price: _price, ...variant }) => variant))) return [];
+    if (!directMatch && sibling && matchesVerifiedSiblingSnapshot(product, sibling)) return [];
     if (directMatch || product.variants.some(variant => variant.sku === artworkSku || variant.sku?.startsWith(artworkSku + '-'))) {
       reasons.add('MOCKUPIFY_SKU_OR_DESIGN_PREFIX');
     }

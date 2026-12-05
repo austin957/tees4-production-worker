@@ -11,6 +11,7 @@ import { WorkerError } from './model.js';
 import { assertSkuWindow } from './production-schedule.js';
 import { shopifyGid } from './shopify-readonly.js';
 import { verifyRecoveryHextomPause } from './shopify-sku-hextom.js';
+import { starsSafety } from './stars-supervised.js';
 import { mutationTimeoutMs, skuBulkUpdateRequest, skuUpdateAcknowledged, skuWriteScope } from './shopify-sku-write-adapter.js';
 import type { SkuWriter } from './shopify-sku-write-adapter.js';
 import type { Store } from './store.js';
@@ -19,6 +20,7 @@ type AutomaticEvidence = SkuReplacementEvidence & {
   readExport: (id: number) => Promise<ReturnType<typeof parseExportDetail>>;
   readPolicy: () => unknown;
   readShopHold: () => unknown;
+  guard?: () => void;
 };
 
 function readAuthority(store: Store, evidence: AutomaticEvidence, now: number) {
@@ -56,9 +58,10 @@ function readAuthority(store: Store, evidence: AutomaticEvidence, now: number) {
     pilotProductId: plan.productId, digest: mockupifyDigest(value) };
 }
 
-function currentHold(evidence: AutomaticEvidence, journal: MockupifyJournal, clock: () => number, minimumRemaining = mutationTimeoutMs) {
+function currentHold(evidence: Pick<AutomaticEvidence, 'readShopHold'>, journal: MockupifyJournal, clock: () => number, minimumRemaining = mutationTimeoutMs) {
   const { assignment } = journal.skuHandoff!;
-  const safety = journal.plan.review.publicationSafety;
+  const observation = journal.claims.start_export?.starsObservation;
+  const safety = observation ? starsSafety(observation) : journal.plan.review.publicationSafety;
   const exportStarted = journal.claims.start_export!.claimedAt;
   const now = clock();
   const { heldSince, ...value } = object(evidence.readShopHold(), 'Automatic Hextom shop hold');
@@ -110,13 +113,14 @@ export async function processAutomaticSku(store: Store, initial: MockupifyJourna
     }
     const source = await verifySkuSource(evidence, assignment);
     const product = await readUnpublishedSkuProduct(evidence, assignment.productId);
-    if (handoffSnapshotDigest(product) !== handoff.productSnapshotDigest ||
+    if (handoffSnapshotDigest(product, handoff.priceReview) !== handoff.productSnapshotDigest ||
         !isDeepStrictEqual(source, await verifySkuSource(evidence, assignment)) ||
         variants.some(variant => variant.targetSku !== source.targetSku)) {
       throw new WorkerError('SKU_HANDOFF_CHANGED', 'The exported product or current Master Input assignment differs from the verified handoff.');
     }
     const request = skuBulkUpdateRequest(assignment.productId, variants);
     const guard = () => {
+      evidence.guard?.();
       assertSkuWindow(clock());
       if (authority.digest !== readAuthority(store, evidence, clock()).digest || holdDigest !== currentHold(evidence, initial, clock)) {
         throw new WorkerError('AUTOMATIC_SKU_AUTHORIZATION_CHANGED', 'The owner authorization or Hextom hold changed during preflight.');
@@ -139,7 +143,7 @@ export async function processAutomaticSku(store: Store, initial: MockupifyJourna
     const originalShape = { ...readback, variants: readback.variants.map(variant => ({
       ...variant, sku: original.get(variant.id ?? '') ?? variant.sku,
     })) };
-    if (verifiedCount !== variants.length || handoffSnapshotDigest(originalShape) !== handoff.productSnapshotDigest ||
+    if (verifiedCount !== variants.length || handoffSnapshotDigest(originalShape, handoff.priceReview) !== handoff.productSnapshotDigest ||
         !isDeepStrictEqual(source, await verifySkuSource(evidence, assignment)) ||
         holdDigest !== currentHold(evidence, initial, clock, 0)) {
       throw new WorkerError('AUTOMATIC_SKU_READBACK_HELD', 'The independently read product, SKUs, or Hextom hold changed.');
@@ -147,7 +151,7 @@ export async function processAutomaticSku(store: Store, initial: MockupifyJourna
     store.updateMockupifyJournal(current, { event: 'automatic_sku_readback', at: clock(), status: 'AWAITING_HEXTOM', verifiedCount });
     // The export handoff is not completion. Only the final independently read
     // Shopify SKUs qualify; owner opt-in is required for any Sheets mutation.
-    if (process.env.TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED === 'true') {
+    if (!initial.plan.stars && !initial.plan.productionRow && process.env.TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED === 'true') {
       const completion = finalShopifyCompletionEvidence({
         sourceRow: assignment.rowNumber, productSku: assignment.productSku, artworkSku: assignment.artworkSku,
         verificationReference: mockupifyDigest({
@@ -175,4 +179,46 @@ export async function processAutomaticSku(store: Store, initial: MockupifyJourna
     }
     return { status, issue };
   }
+}
+
+// A lost response is reconciled by exact readback under the independently verified hold.
+export async function reconcileAutomaticSku(store: Store, initial: MockupifyJournal,
+  evidence: Omit<AutomaticEvidence, 'readPolicy'>, clock = Date.now) {
+  const id = initial.plan.correlation.correlationId;
+  const handoff = initial.skuHandoff;
+  const claim = initial.automaticSkuClaim;
+  if (!handoff || !claim || evidence.shopId !== handoff.assignment.shopId ||
+      initial.publicationObserved || !store.hasVerifiedMockupifyDurability()) {
+    throw new WorkerError('AUTOMATIC_SKU_RECONCILIATION_REQUIRED', 'Use the authoritative journal and exact unpublished handoff.');
+  }
+  const { assignment, variants } = handoff;
+  const record = store.inspectMockupifyJournal(id);
+  if (record.journal.revision !== initial.revision) {
+    throw new WorkerError('AUTOMATIC_SKU_RECONCILIATION_REQUIRED', 'Refresh the exact journal before reconciliation.');
+  }
+  const proof = verifiedExport(assignment, record, mockupifyCorrelation(assignment.spreadsheetId, assignment.productSku));
+  const request = skuBulkUpdateRequest(assignment.productId, variants);
+  if (claim.requestDigest !== mockupifyDigest(request) || !proof.matchesExport(await evidence.readExport(handoff.exportId))) {
+    throw new WorkerError('MOCKUPIFY_PROVENANCE_REQUIRED', 'The durable request and live export must still match the handoff.');
+  }
+  store.assertPostExportSkuAssignment(id, handoff);
+  currentHold(evidence, initial, clock, 0);
+  const source = await verifySkuSource(evidence, assignment);
+  const product = await readUnpublishedSkuProduct(evidence, assignment.productId);
+  const original = new Map(variants.map(variant => [variant.variantId, variant.currentSku]));
+  const count = product.variants.filter(variant => variant.id && original.has(variant.id) && variant.sku === source.targetSku).length;
+  const originalShape = { ...product, variants: product.variants.map(variant => ({
+    ...variant, sku: original.get(variant.id ?? '') ?? variant.sku,
+  })) };
+  if (count !== variants.length || handoffSnapshotDigest(originalShape, handoff.priceReview) !== handoff.productSnapshotDigest ||
+      !isDeepStrictEqual(source, await verifySkuSource(evidence, assignment))) {
+    return { status: 'RECONCILIATION_REQUIRED', verifiedCount: count };
+  }
+  currentHold(evidence, initial, clock, 0);
+  store.assertPostExportSkuAssignment(id, handoff);
+  if (!record.history.some(event => event && typeof event === 'object' && 'event' in event && event.event === 'automatic_sku_readback')) {
+    store.updateMockupifyJournal(initial, { event: 'automatic_sku_readback', at: clock(), status: 'AWAITING_HEXTOM', verifiedCount: count,
+      reconciledWithoutResend: true });
+  }
+  return { status: 'AWAITING_HEXTOM', verifiedCount: count };
 }
