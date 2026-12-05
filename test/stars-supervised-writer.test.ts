@@ -165,7 +165,8 @@ test('Stars exports remain serial until the preceding sibling finishes independe
 function row15Fixture() {
   const { api, plan, correlationId, prepare } = fixture(starsRow15.productSku);
   const colors = starsRow15ColorNames.map((name, index) => ({
-    id: 10_000 + index, name, sizes: Array.from({ length: index < 16 ? 8 : 7 }, (_, size) => `Fixture ${size + 1}`),
+    id: name === 'Royal' ? 20139 : 10_000 + index, name,
+    sizes: Array.from({ length: index < 16 ? 8 : 7 }, (_, size) => name === 'Royal' && size === 0 ? 'Small' : `Fixture ${size + 1}`),
     price: '4.25',
   }));
   Object.assign(plan.source, { rawColors: starsRow15ColorNames.join(', '), title: starsRow15.title,
@@ -200,6 +201,7 @@ test('Row 15 plan binds the exact named selection, approved PNG, shop, title, ve
     assert.throws(() => assertStarsPlan(candidate), { code: 'STARS_ADMISSION_SCOPE' });
   };
   reject(candidate => { candidate.colors = [...candidate.colors, { name: 'White', mockupifyColorId: 20000, evidence: 'Extra color' }]; });
+  reject(candidate => { candidate.catalogColors.find(color => color.name === 'Royal')!.sizes[0] = 'Unverified Small'; });
   reject(candidate => { candidate.correlation.namedColors![0]!.mockupifyColorId = 5; });
   reject(candidate => { candidate.artwork.preparedSha256 = sha256(png); });
   reject(candidate => { candidate.review.shop.id = shop.id; });
@@ -303,6 +305,7 @@ test('Row 15 reconciles an ambiguous one-product export by exact GID and holds p
   const store = new Store(':memory:');
   t.after(() => store.close());
   const { api, plan, correlationId } = row15Fixture();
+  plan.review.publicationSafety = null;
   const journal = store.registerMockupifyPlan(plan);
   const observation: StarsProviderObservation = {
     correlationId, shopId: starsRow15.shopId, shopDomain: starsRow15.shopDomain, batchId: null, designId: null,
@@ -331,6 +334,10 @@ test('Row 15 reconciles an ambiguous one-product export by exact GID and holds p
       state: 'acknowledged', claimedAt: api.now, designId: null, starsObservation: { ...observation },
     } } }, { event: 'fixture_acknowledged_upload' });
   observation.designId = api.designId;
+  const hold = observation.hextom!;
+  delete observation.hextom;
+  await assert.rejects(writer().reviewStarsOperation(correlationId, 'start_export'), { code: 'STARS_HEXTOM_HOLD_UNVERIFIED' });
+  observation.hextom = hold;
   const preview = await writer().reviewStarsOperation(correlationId, 'start_export');
   assert.deepEqual(preview.request, { operation: 'start_export', path: '/api/exports/',
     json: { batch: batch.batchId, colors: plan.correlation.mockupifyColorIds } });
@@ -414,4 +421,40 @@ test('approved non-Stars row advances one isolated batch through the existing wr
   assert.equal(result.skuHandoff?.assignment.artworkSku, artworkSku);
   assert.equal(result.shopifyProductGid, productGid);
   assert.deepEqual(api.posts, ['/api/batches/', '/api/designs/', '/api/exports/']);
+});
+
+test('attestation preparation diagnoses Royal Small without inventing a variant or a current hold', async () => {
+  const { checkedRow15Catalog, createRow15Attestation } = await import(
+    new URL('../../scripts/prepare-stars-row15-attestation.mjs', import.meta.url).href);
+  const { api, plan } = row15Fixture();
+  const sample = { catalog: api.catalog, observedAt: initialTime, responses: [] };
+  const mappings = plan.colors.map(color => ({ name: color.name, mockupifyColorId: color.mockupifyColorId }));
+  const missing = structuredClone(sample);
+  const royal = missing.catalog.find(template => template.id === starsRow15.templateId)!.colors.find(color => color.id === 20139)!;
+  royal.sizes = royal.sizes.filter(size => size !== 'Small');
+  assert.throws(() => checkedRow15Catalog([missing, missing], mappings), (error: unknown) => {
+    const blocked = error as { code: string; details: { samples: { variantCount: number; royalSmall: boolean }[] } };
+    assert.equal(blocked.code, 'STARS_ROYAL_SMALL_API_DISCREPANCY');
+    assert.equal(blocked.details.samples[0]!.variantCount, 155);
+    assert.equal(blocked.details.samples[0]!.royalSmall, false);
+    return true;
+  });
+  assert.throws(() => checkedRow15Catalog([sample, missing], mappings), { code: 'STARS_ROYAL_SMALL_API_INCONSISTENT' });
+  const changed = structuredClone(sample);
+  changed.catalog.find(template => template.id === starsRow15.templateId)!.colors[0]!.sizes[0] = 'Provider drift';
+  assert.throws(() => checkedRow15Catalog([sample, changed], mappings), { code: 'STARS_CATALOG_API_INCONSISTENT' });
+  const checked = checkedRow15Catalog([sample, sample], mappings);
+  assert.equal(checked.diagnostic.samples[0].variantCount, 156);
+
+  const source = { ...plan.source, description: 'Fixture copy' };
+  const manifest = { designerAttribution: 'Fixture Artist', expectedShopifyTitle: { value: starsRow15.title, evidence: 'Fixture Column B' } };
+  const result = createRow15Attestation({ row: source, manifest, shop: plan.review.shop, checked, verifiedAt: initialTime,
+    metadata: { verifiedBy: 'Fixture owner', reference: 'Fixture installed template review', exclusiveBatchControlEvidence: 'Fixture control',
+      descriptionHtml: '<p>Fixture copy</p><p>Designed by Fixture Artist</p>', tags: ['adjust'] } });
+  assert.equal(result.review.product.variants.length, 156);
+  assert.ok(result.review.product.variants.every(({ price }: { price: unknown }) => price === null));
+  assert.equal(result.review.publicationSafety, null);
+  assert.equal(result.preparation.hextom.freshHoldRecorded, false);
+  assert.deepEqual(result.review.product.variants.find(({ options }: { options: Record<string, string> }) =>
+    options.Color === 'Royal' && options.Size === 'Small'), { options: { Color: 'Royal', Size: 'Small' }, price: null });
 });

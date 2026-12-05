@@ -18,7 +18,7 @@ import { productionWidths } from '../dist/src/production-artwork-resize.js';
 import { readArtworkHistory, runProductionCommand } from '../dist/src/production-cli.js';
 import { ShopifyReadonlyClient, shopifyExportReadConfig } from '../dist/src/shopify-readonly.js';
 import { masterInput } from '../dist/src/sheets.js';
-import { assertProductionRowPlan, assertStarsPlan, parseStarsObservation, starsArtworkSku, starsAssignments, starsOriginalSha256, starsRow15, starsRow15ColorNames } from '../dist/src/stars-supervised.js';
+import { assertProductionRowPlan, assertStarsPlan, hasStarsRoyalSmall, parseStarsObservation, starsArtworkSku, starsAssignments, starsOriginalSha256, starsRow15, starsRow15ColorNames } from '../dist/src/stars-supervised.js';
 import { Store } from '../dist/src/store.js';
 import { verifyExportEvidence } from './prepare-stars-stripes-sparks-admission.mjs';
 
@@ -26,7 +26,7 @@ const fail = code => { throw Object.assign(new Error(code), { code }); };
 const stage = batchStages(event => console.error(JSON.stringify(event)), name =>
   name === 'STARS_PHASE_C' ? 24 * 60_000 : name === 'SHOPIFY_PRODUCT_DETAILS' ? 15 * 60_000 : name === 'POST' ? 15_000 : 180_000);
 
-function packetPaths(path) {
+export function packetPaths(path) {
   const packet = object(readJson(path, 'Stars supervised input'), 'Stars supervised input');
   onlyKeys(packet, ['png', 'artworkKind', 'artworkReport', 'manifest', 'config', 'metadataReview', 'exportEvidence', 'providerAttestation'], 'Stars supervised input');
   const local = key => resolve(dirname(resolve(path)), requiredText(packet[key], key));
@@ -70,7 +70,7 @@ function assertCurrentArtwork(plan, { report, digest }) {
   }
 }
 
-function row15Manifest(local) {
+export function row15Manifest(local) {
   const entry = readPreparationEvidence(local('manifest')).get(starsRow15.productSku);
   if (!entry?.artwork || entry.namedColors?.templateId !== starsRow15.templateId ||
       entry.artwork.lossyReview !== local('artworkReport') || entry.artwork.preparedSha256 !== starsRow15.pngSha256 ||
@@ -108,6 +108,7 @@ async function checkAdmission(member, local, shopify, existingStore) {
   if (member === starsRow15) {
     const { source, colors, mappings, artwork, expectedShopify } = phaseC;
     const byName = new Map(manifest.namedColors.colors.map(color => [color.name, color]));
+    if (!hasStarsRoyalSmall(colors.map(color => ({ ...color, id: color.mockupifyColorId })))) fail('STARS_ROYAL_SMALL_API_DISCREPANCY');
     if (mockupifyDigest(manifest) !== mockupifyDigest(row15Manifest(local)) ||
         source.sourceRow !== member.row || source.productSku !== member.productSku || source.artworkSku !== starsArtworkSku ||
         source.garment !== member.garment || source.title !== member.title || source.vendor !== member.vendor ||
@@ -147,18 +148,19 @@ export function previewAdmission({ fresh }, member) {
 
 export function parseProviderAttestation(value, now, row15 = false) {
   const input = object(value, 'Independent provider attestation');
-  onlyKeys(input, ['verifiedBy', 'verifiedAt', 'review', 'output', 'ownerRetailReview'], 'Independent provider attestation');
+  onlyKeys(input, ['verifiedBy', 'verifiedAt', 'review', 'output', 'ownerRetailReview', 'preparation'], 'Independent provider attestation');
   const verifiedBy = requiredText(input.verifiedBy, 'Operator who checked the installed account');
   const verifiedAt = integer(input.verifiedAt, 'When the provider was checked (Unix milliseconds)', 1, now);
   if (input.ownerRetailReview !== undefined && (!row15 || input.ownerRetailReview !== true)) fail('PROVIDER_PRICE_POLICY_INVALID');
   const ownerRetailReview = input.ownerRetailReview === true;
-  const review = parseMockupifyReview(input.review, false, ownerRetailReview);
+  const deferredHold = row15 && input.review?.publicationSafety === null;
+  const review = parseMockupifyReview(input.review, deferredHold, ownerRetailReview);
   const output = object(input.output, 'Observed initial output');
   onlyKeys(output, ['reference', 'shopId', 'templateId', 'colorIds', 'livePublications', 'stagedPublications',
     'remainsUnpublishedUntilReview'], 'Observed initial output');
   // The review in this record is itself the operator's attested initial output.
   const provider = { ...output, product: review.product };
-  return { review, provider, ownerRetailReview, digest: mockupifyDigest({ verifiedBy, verifiedAt, review, provider, ownerRetailReview }) };
+  return { review, provider, ownerRetailReview, digest: mockupifyDigest({ verifiedBy, verifiedAt, review, provider, ownerRetailReview, preparation: input.preparation }) };
 }
 
 function readProviderEvidence(local, member) {

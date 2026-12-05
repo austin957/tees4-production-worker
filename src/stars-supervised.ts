@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { integer, object, onlyKeys, requiredText } from './config.js';
 import { mockupifyCorrelation, readApprovedMockupifyConfig } from './mockupify-preparation.js';
-import { mockupifyDigest, unresolvedMockupifyReview } from './mockupify-writer-model.js';
+import { mockupifyDigest, unresolvedMockupifyReview, usesRow15DispatchHold } from './mockupify-writer-model.js';
 import type { MockupifyJournal, MockupifyOperation, MockupifyReview, StarsProviderObservation, SupervisedMockupifyPlan } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
 import { assertExportWindow, hasExportVerificationTime } from './production-schedule.js';
@@ -28,6 +28,12 @@ export const starsAssignments = [
   { productSku: '9412568726-213', row: 17, garment: "Women's Shirt", templateId: 10684 },
   { productSku: '9412568726-202LS', row: 18, garment: 'Adult LongSleeve Shirt', templateId: 10683 },
 ] as const;
+export const starsRoyalSmall = { name: 'Royal', id: 20139, size: 'Small' } as const;
+export function hasStarsRoyalSmall(colors: readonly { name: string; id: number; sizes: string[] }[]) {
+  return colors.some(color => color.name === starsRoyalSmall.name && color.id === starsRoyalSmall.id &&
+    color.sizes.includes(starsRoyalSmall.size));
+}
+
 export const starsMinimumMargin = 60;
 const freshnessMs = 30 * 60_000;
 const sha = (value: unknown) => typeof value === 'string' && /^[\da-f]{64}$/u.test(value);
@@ -62,9 +68,10 @@ export function assertStarsPlan(plan: SupervisedMockupifyPlan) {
       !colors.length || colors.length !== catalogColors.length || colors.some((color, index) =>
         color.mockupifyColorId !== catalogColors[index]!.id || color.name !== catalogColors[index]!.name) ||
       !isDeepStrictEqual(catalogColors.map(color => color.id), correlation.mockupifyColorIds) ||
-      unresolvedMockupifyReview(review).length || !review.product.tags.includes('adjust') ||
+      unresolvedMockupifyReview(review).some(key => key !== 'publicationSafety' || !usesRow15DispatchHold(plan)) ||
+      !review.product.tags.includes('adjust') ||
       (review.product.variants?.length ?? Infinity) > maxSkuBulkVariants ||
-      (row15 && (starsRow15.pngSha256 !== artwork.preparedSha256 || starsRow15.variantCount !== review.product.variants?.length ||
+      (row15 && (!hasStarsRoyalSmall(catalogColors) || starsRow15.pngSha256 !== artwork.preparedSha256 || starsRow15.variantCount !== review.product.variants?.length ||
         stars.variation !== 'Adult' || !sha(stars.namedColorEvidenceDigest) ||
         source.title !== starsRow15.title || source.vendor !== starsRow15.vendor || source.sheetArtworkName !== starsRow15.sheetArtworkName ||
         review.design.title !== starsRow15.title || review.design.vendor !== starsRow15.vendor ||

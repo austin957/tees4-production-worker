@@ -29,6 +29,8 @@ If you will use the pipeline commands, initialize the local ledger once with `no
 
 ## Stars Row 15 first
 
+For the existing Windows packet, follow the [one-command attestation and first-export checklist](stars-row15-first-export.md).
+
 Use the existing Phase C packet and current approved artwork. The new provider read does not scan the Shopify catalog or modify either provider.
 
 ```powershell

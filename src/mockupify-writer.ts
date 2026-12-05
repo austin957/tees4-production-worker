@@ -7,7 +7,7 @@ import { assertElectricianBatchPlan, assertElectricianPilotReviewOnly, electrici
 import { WorkerError } from './model.js';
 import { readMasterInputSupervisedRows } from './google-sheets.js';
 import { matchesInitialDescription } from './mockupify-description.js';
-import { assertProductionRowPlan, assertStarsObservation, assertStarsPlan, starsRow15, starsSafety } from './stars-supervised.js';
+import { assertProductionRowPlan, assertStarsObservation, assertStarsPlan, hasStarsRoyalSmall, starsRow15, starsSafety } from './stars-supervised.js';
 import { postExportSkuHandoff, verifiedExport } from './mockupify-sku-replacement.js';
 import { encodeMockupifyDesignMultipart, isMockupifyDesignText } from './mockupify-design-upload.js';
 import { mockupifyPilot } from './mockupify-pilot.js';
@@ -18,7 +18,7 @@ import {
 import { assertMockupifyPng, mockupifyCorrelation, parseMockupifyPreparationInput, prepareMockupifyExport, readApprovedMockupifyConfig } from './mockupify-preparation.js';
 import {
   assertMockupifyOperationReview, assertMockupifyOperationScope, electricianExportRiskAcceptance, hasUploadedDescriptionReview, mockupifyDigest, mockupifyInitialSku,
-  mockupifyRequestDigest, supervisedBatch, unclaimedMockupifyJournal, unresolvedMockupifyReview,
+  mockupifyRequestDigest, supervisedBatch, unclaimedMockupifyJournal, usesRow15DispatchHold, unresolvedMockupifyReview,
 } from './mockupify-writer-model.js';
 import type {
   ElectricianExportPilot, MockupifyApproval, MockupifyClaim, MockupifyExportReviewInput, MockupifyJournal, MockupifyOperation, MockupifyPost,
@@ -88,7 +88,7 @@ function assertFinalizationWindow(plan: SupervisedMockupifyPlan, now: number) {
   }
 }
 
-function assertReview(source: SupervisedSourceRow, review: MockupifyReviewInput, pending = false, ownerRetailReview = false) {
+function assertReview(source: SupervisedSourceRow, review: MockupifyReviewInput, pending = false, ownerRetailReview = false, dispatchHold = false) {
   const { design, product, shop } = review;
   if (!nonblank(source.vendor) || design.vendor !== source.vendor || product.vendor !== source.vendor) {
     stop('MOCKUPIFY_VENDOR_MISMATCH', 'The design vendor and expected Shopify vendor must exactly match the nonblank Master Input Column D vendor.');
@@ -98,7 +98,7 @@ function assertReview(source: SupervisedSourceRow, review: MockupifyReviewInput,
     (!(pending && review.exclusiveBatchControlEvidence === null) && !nonblank(review.exclusiveBatchControlEvidence))) {
     stop('MOCKUPIFY_REVIEW_REQUIRED', 'Record the reviewed artwork name, attribution, discrepancy resolution and exclusive batch control.');
   }
-  if (!(pending && review.publicationSafety === null) && !publicationSafety({ review })) {
+  if (!((pending || dispatchHold) && review.publicationSafety === null) && !publicationSafety({ review })) {
     stop('MOCKUPIFY_PUBLICATION_SAFETY_REQUIRED', 'Record verified Hextom publication rule evidence and a window covering the entire pilot.');
   }
   const designKeys = ['description', 'extra_price', 'extra_title', 'search_tags', 'title', 'vendor'];
@@ -428,6 +428,10 @@ export class SupervisedMockupifyWriter {
     const catalog = await stage('FINAL_TEMPLATES', this.reads.listProducts);
     const mapping = approved.config.mappings.find(entry => entry.garment === plan.source.garment);
     const template = catalog.filter(entry => entry.id === mapping?.templateId);
+    if (plan.stars && plan.correlation.productSku === starsRow15.productSku && template.length === 1 &&
+        !hasStarsRoyalSmall(template[0]!.colors)) {
+      stop('STARS_ROYAL_SMALL_API_DISCREPANCY', 'The Mockupify API omitted Royal Small. Run the Row 15 attestation preparation to diagnose the catalog.');
+    }
     if (!mapping || mapping.templateId !== plan.correlation.mockupifyTemplateId ||
       approved.approval.fingerprint !== plan.correlation.mappingFingerprint ||
       template.length !== 1 || template[0]!.library !== false || template[0]!.title !== mapping.templateTitle ||
@@ -601,7 +605,7 @@ export class SupervisedMockupifyWriter {
     if (pilot) electricianExportSelections(plan);
     await stage('DURABILITY_INITIAL', checkDurability);
     if (plan.mode !== this.mode) stop('MOCKUPIFY_MODE_MISMATCH', 'The journal and dispatch mode must match.');
-    assertReview(plan.source, plan.review, operation !== 'start_export' || !!pilot, plan.stars?.ownerRetailReview === true);
+    assertReview(plan.source, plan.review, operation !== 'start_export' || !!pilot, plan.stars?.ownerRetailReview === true, usesRow15DispatchHold(plan));
     this.options.validatePlan?.(plan);
     const checkWindow = () => {
       if (starsObservation) return checkStars();

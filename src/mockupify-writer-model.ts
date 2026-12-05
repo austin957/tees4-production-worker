@@ -123,7 +123,8 @@ export function assertMockupifyOperationReview(journal: MockupifyJournal, operat
     return;
   }
   if (journal.plan.electricianBatch && operation === 'upload_design') assertElectricianUploadJournal(journal);
-  const missing = unresolvedMockupifyReview(journal.plan.review, operation);
+  const missing = unresolvedMockupifyReview(journal.plan.review, operation)
+    .filter(key => key !== 'publicationSafety' || !usesRow15DispatchHold(journal.plan));
   if (missing.length) {
     throw new WorkerError('MOCKUPIFY_PENDING_REVIEW', `Supply verified evidence for ${missing.join(', ')} before ${operation}.`);
   }
@@ -161,6 +162,10 @@ export interface SupervisedMockupifyPlan {
   colors: ReturnType<typeof parsePhaseCMockupifyInput>['colors'];
   catalogColors: { id: number; name: string; price: string; sizes: string[] }[];
   artwork: ReturnType<typeof parsePhaseCMockupifyInput>['png'];
+}
+
+export function usesRow15DispatchHold(plan: SupervisedMockupifyPlan) {
+  return !!plan.stars && plan.correlation.productSku === '9412568726-202' && plan.review.publicationSafety === null;
 }
 
 export function supervisedBatch(plan: SupervisedMockupifyPlan) {
