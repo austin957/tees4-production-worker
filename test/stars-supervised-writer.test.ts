@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { withoutBatchStages } from '../src/batch-stages.js';
 import { inspectMockupifyShopifyDuplicates } from '../src/mockupify-export-preflight.js';
 import { mockupifyCorrelation, readApprovedMockupifyConfig } from '../src/mockupify-preparation.js';
@@ -9,7 +12,7 @@ import type { MockupifyOperation, StarsProviderObservation, SupervisedMockupifyP
 import { WorkerError } from '../src/model.js';
 import { masterInput } from '../src/sheets.js';
 import type { ProductRead } from '../src/shopify-readonly.js';
-import { assertStarsObservation, assertStarsPlan, parseStarsObservation, starsAssignment, starsOriginalSha256 } from '../src/stars-supervised.js';
+import { assertStarsObservation, assertStarsPlan, parseStarsObservation, starsAssignment, starsOriginalSha256, starsRow15, starsRow15ColorNames } from '../src/stars-supervised.js';
 import { Store } from '../src/store.js';
 import { FakeMockupify, initialTime, png, productGid, review, shop } from './mockupify-writer-fixture.js';
 
@@ -157,4 +160,197 @@ test('Stars exports remain serial until the preceding sibling finishes independe
     { code: 'STARS_PRIOR_EXPORT_REVIEW_REQUIRED' });
   assert.equal(store.getMockupifyJournal(second.correlationId).claims.start_export, undefined);
   assert.equal(second.api.posts.includes('/api/exports/'), false);
+});
+
+function row15Fixture() {
+  const { api, plan, correlationId, prepare } = fixture(starsRow15.productSku);
+  const colors = starsRow15ColorNames.map((name, index) => ({
+    id: 10_000 + index, name, sizes: Array.from({ length: index < 16 ? 8 : 7 }, (_, size) => `Fixture ${size + 1}`),
+    price: '4.25',
+  }));
+  Object.assign(plan.source, { rawColors: starsRow15ColorNames.join(', '), title: starsRow15.title,
+    sheetArtworkName: starsRow15.sheetArtworkName, vendor: starsRow15.vendor });
+  Object.assign(plan.review.design, { title: starsRow15.title, vendor: starsRow15.vendor });
+  Object.assign(plan.review.shop, { id: starsRow15.shopId, domain: starsRow15.shopDomain });
+  plan.review.artworkNameResolution = 'Fixture review links the source name';
+  api.shop = { id: starsRow15.shopId, domain: starsRow15.shopDomain };
+  api.catalog.find(template => template.id === starsRow15.templateId)!.colors = colors;
+  plan.catalogColors = colors;
+  plan.colors = colors.map(({ name, id }) => ({ name, mockupifyColorId: id, evidence: 'Fixture reviewed color mapping' }));
+  plan.sourceEvidence = mockupifyDigest([masterInput, [plan.source]]);
+  plan.artwork.preparedSha256 = starsRow15.pngSha256;
+  plan.correlation.preparedArtworkSha256 = starsRow15.pngSha256;
+  plan.correlation.namedColors = colors.map(({ name, id: mockupifyColorId }) => ({ name, mockupifyColorId }));
+  plan.correlation.mockupifyColorIds = colors.map(color => color.id);
+  plan.stars!.namedColorEvidenceDigest = '5'.repeat(64);
+  Object.assign(plan.review.product, { title: starsRow15.title, vendor: starsRow15.vendor,
+    variants: colors.flatMap(({ name, sizes }) => sizes.map(Size => ({
+      options: { Color: name, Size }, price: name === 'Black' ? '19.98' : '19.99',
+    }))) });
+  api.expectedDesign = plan.review.design;
+  return { api, plan, correlationId, prepare };
+}
+
+test('Row 15 plan binds the exact named selection, approved PNG, shop, title, vendor and retail price', () => {
+  const { plan } = row15Fixture();
+  assertStarsPlan(plan);
+  const reject = (edit: (candidate: SupervisedMockupifyPlan) => void) => {
+    const candidate = structuredClone(plan);
+    edit(candidate);
+    assert.throws(() => assertStarsPlan(candidate), { code: 'STARS_ADMISSION_SCOPE' });
+  };
+  reject(candidate => { candidate.colors = [...candidate.colors, { name: 'White', mockupifyColorId: 20000, evidence: 'Extra color' }]; });
+  reject(candidate => { candidate.correlation.namedColors![0]!.mockupifyColorId = 5; });
+  reject(candidate => { candidate.artwork.preparedSha256 = sha256(png); });
+  reject(candidate => { candidate.review.shop.id = shop.id; });
+  reject(candidate => { candidate.review.product.title = 'Alternate title'; });
+  reject(candidate => { candidate.review.product.variants![0]!.price = '19.99'; });
+  reject(candidate => { delete candidate.stars!.namedColorEvidenceDigest; });
+});
+
+test('Row 15 read-only journal preview checks providers and returns the dispatch digest', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'stars-row15-test-'));
+  const path = join(directory, 'journal.sqlite');
+  const writable = new Store(path);
+  const { api, plan, correlationId } = row15Fixture();
+  const journal = writable.registerMockupifyPlan(plan);
+  const readonly = new Store(path, { existing: true, readOnly: true });
+  t.after(() => { readonly.close(); writable.close(); rmSync(directory, { recursive: true }); });
+  const observation: StarsProviderObservation = {
+    correlationId, shopId: starsRow15.shopId, shopDomain: starsRow15.shopDomain, batchId: null, designId: null,
+    observedAt: api.now, connectionEvidence: 'Fixture connected account', exclusiveBatchControlEvidence: 'Fixture isolation',
+  };
+  const writer = (store: Store) => api.writer(store, 'simulate', 60, undefined, withoutBatchStages, undefined,
+    { observation, verifyArtwork: async () => {} });
+  const preview = await writer(readonly).reviewStarsOperation(correlationId, 'create_batch');
+  assert.deepEqual(preview.request, { operation: 'create_batch', path: '/api/batches/', json: { name: plan.correlation.batchName } });
+  assert.equal(preview.approvalDigest, previewMockupifyOperation(journal, 'create_batch', undefined, observation).approvalDigest);
+  assert.deepEqual(writable.getMockupifyJournal(correlationId), journal);
+  assert.equal(writable.inspectMockupifyJournal(correlationId).history.length, 0);
+  assert.equal(api.posts.length, 0);
+
+  api.shop.id = shop.id;
+  await assert.rejects(writer(readonly).reviewStarsOperation(correlationId, 'create_batch'), { code: 'SHOPIFY_SHOP_MISMATCH' });
+  api.shop.id = starsRow15.shopId;
+  api.batches.push({ id: 45, name: plan.correlation.batchName, designs_count: 0 });
+  await assert.rejects(writer(readonly).reviewStarsOperation(correlationId, 'create_batch'), { code: 'MOCKUPIFY_RECONCILIATION_REQUIRED' });
+  api.batches.pop();
+
+  const approval = { operation: 'create_batch' as const, digest: preview.approvalDigest, by: 'Fixture owner',
+    evidence: 'Fixture operation approval', expiresAt: api.now + 60_000 };
+  await assert.rejects(writer(readonly).dispatch(correlationId, 'create_batch', approval), { code: 'MOCKUPIFY_DRY_RUN' });
+  observation.observedAt -= 1;
+  await assert.rejects(writer(writable).dispatch(correlationId, 'create_batch', approval), { code: 'MOCKUPIFY_APPROVAL_REQUIRED' });
+  approval.digest = (await writer(readonly).reviewStarsOperation(correlationId, 'create_batch')).approvalDigest;
+  const batch = await writer(writable).dispatch(correlationId, 'create_batch', approval);
+  observation.batchId = batch.batchId;
+  const uploadDigest = previewMockupifyOperation(batch, 'upload_design', undefined, observation).approvalDigest;
+  await assert.rejects(writer(writable).dispatch(correlationId, 'upload_design',
+    { ...approval, operation: 'upload_design', digest: uploadDigest }, png), { code: 'MOCKUPIFY_PNG_EVIDENCE_MISMATCH' });
+  assert.deepEqual(api.posts, ['/api/batches/']);
+});
+
+test('Row 15 start_export requires a fresh independent zero-publication observation as well as a Hextom hold', t => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const { plan, correlationId } = row15Fixture();
+  const journal = store.registerMockupifyPlan(plan);
+  const observation: StarsProviderObservation = {
+    correlationId, shopId: starsRow15.shopId, shopDomain: starsRow15.shopDomain, batchId: null, designId: null,
+    observedAt: initialTime, connectionEvidence: 'Fixture connected account', exclusiveBatchControlEvidence: 'Fixture isolation',
+    hextom: { verifiedAt: initialTime, holdUntil: initialTime + 120 * 60_000, evidence: 'Fixture pause and queue evidence',
+      verifiedBy: 'Fixture operator', paused: true, noPendingWork: true, noInFlightWork: true },
+  };
+  const verify = () => assertStarsObservation(journal, 'start_export', observation, initialTime, 60);
+  assert.throws(verify, { code: 'STARS_PUBLICATION_EVIDENCE_REQUIRED' });
+  observation.publication = { verifiedAt: initialTime - 31 * 60_000, evidence: 'Fixture publication policy',
+    livePublications: 0, stagedPublications: 0 };
+  assert.throws(verify, { code: 'STARS_PUBLICATION_EVIDENCE_REQUIRED' });
+  assert.throws(() => parseStarsObservation({ ...observation, publication: { ...observation.publication, stagedPublications: 1 } }),
+    { code: 'STARS_PUBLICATION_EVIDENCE_REQUIRED' });
+  observation.publication.verifiedAt = initialTime;
+  verify();
+});
+
+test('Row 15 admission preview shows the approved scope and expected output with no execution approval', async () => {
+  const { previewAdmission } = await import(new URL('../../scripts/stars-supervised-writer.mjs', import.meta.url).href);
+  const { plan } = row15Fixture();
+  const preview = previewAdmission({ fresh: {
+    planDigest: plan.stars!.phaseCPlanDigest, coverage: { complete: true }, writeDeferral: null,
+    plan: {
+      mockupify: { correlation: plan.correlation }, colors: plan.colors.map((color, index) =>
+        ({ ...color, sizes: plan.catalogColors[index]!.sizes })),
+      source: plan.source, artwork: { designerAttribution: plan.review.designerAttribution },
+      expectedShopify: { variants: plan.review.product.variants },
+    },
+  } }, starsRow15);
+  assert.equal(preview.state, 'AWAITING_OWNER_REVIEW');
+  assert.equal(preview.executionAuthorized, false);
+  assert.equal(preview.templateId, 10679);
+  assert.equal(preview.batch.expectedProductCount, 1);
+  assert.equal(preview.batch.id, null);
+  assert.equal(preview.artwork.preparedSha256, starsRow15.pngSha256);
+  assert.equal(preview.colors.length, 20);
+  assert.equal(preview.expectedShopify.title, starsRow15.title);
+  assert.equal(preview.expectedShopify.variants.length, 156);
+  assert.equal(preview.expectedShopify.variants[0].price, '19.98');
+  assert.equal(preview.expectedShopify.variants.at(-1).price, '19.99');
+  assert.equal(preview.expectedShopify.stagedPublications, 0);
+  assert.equal(preview.approvalDigest, undefined);
+});
+
+test('Row 15 reconciles an ambiguous one-product export by exact GID and holds published Shopify output', async t => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const { api, plan, correlationId } = row15Fixture();
+  const journal = store.registerMockupifyPlan(plan);
+  const observation: StarsProviderObservation = {
+    correlationId, shopId: starsRow15.shopId, shopDomain: starsRow15.shopDomain, batchId: null, designId: null,
+    observedAt: api.now, connectionEvidence: 'Fixture connected account', exclusiveBatchControlEvidence: 'Fixture isolation',
+    publication: { verifiedAt: api.now, evidence: 'Fixture channel defaults', livePublications: 0, stagedPublications: 0 },
+    hextom: { verifiedAt: api.now, holdUntil: api.now + 180 * 60_000, evidence: 'Fixture pause and queue evidence',
+      verifiedBy: 'Fixture operator', paused: true, noPendingWork: true, noInFlightWork: true },
+  };
+  const writer = (margin = 60) => api.writer(store, 'simulate', margin, undefined, withoutBatchStages, undefined,
+    { observation, verifyArtwork: async () => {} });
+  const approval = (operation: MockupifyOperation, digest: string) => ({
+    operation, digest, by: 'Fixture owner', evidence: 'Fixture approval', expiresAt: api.now + 10_000,
+  });
+  const batchPreview = previewMockupifyOperation(journal, 'create_batch', undefined, observation);
+  const batch = await writer().dispatch(correlationId, 'create_batch', approval('create_batch', batchPreview.approvalDigest));
+  observation.batchId = batch.batchId;
+  const upload = previewMockupifyOperation(batch, 'upload_design', undefined, observation);
+
+  // Seed an acknowledged upload in the fixture. The private approved artwork is kept off the test runner.
+  api.batches[1]!.designs_count = 1;
+  api.designs.push({ ...plan.review.design, id: api.designId, batch: batch.batchId!,
+    batch_name: plan.correlation.batchName, design_id: plan.correlation.designReference, created: new Date(api.now).toISOString() });
+  store.updateMockupifyJournal({ ...batch, designId: api.designId,
+    claims: { ...batch.claims, upload_design: {
+      request: upload.request, requestDigest: upload.requestDigest, approval: approval('upload_design', upload.approvalDigest),
+      state: 'acknowledged', claimedAt: api.now, designId: null, starsObservation: { ...observation },
+    } } }, { event: 'fixture_acknowledged_upload' });
+  observation.designId = api.designId;
+  const preview = await writer().reviewStarsOperation(correlationId, 'start_export');
+  assert.deepEqual(preview.request, { operation: 'start_export', path: '/api/exports/',
+    json: { batch: batch.batchId, colors: plan.correlation.mockupifyColorIds } });
+  const owner = approval('start_export', preview.approvalDigest);
+  await assert.rejects(writer(65).dispatch(correlationId, 'start_export', owner), { code: 'MOCKUPIFY_APPROVAL_REQUIRED' });
+  api.afterPost = async path => { if (path === '/api/exports/') throw new Error('Fixture lost acknowledgement'); };
+  const uncertain = await writer().dispatch(correlationId, 'start_export', owner);
+  assert.equal(uncertain.claims.start_export?.state, 'uncertain');
+  await assert.rejects(writer().dispatch(correlationId, 'start_export', owner), { code: 'MOCKUPIFY_ALREADY_CLAIMED' });
+
+  api.finish(plan.correlation.mockupifyColorIds);
+  api.shopifyVariants = plan.review.product.variants!;
+  api.productOverride = { title: plan.review.product.title!, vendor: plan.review.product.vendor };
+  const settled = await writer().reconcile(correlationId);
+  assert.equal(settled.shopifyProductGid, productGid);
+  assert.equal(settled.exportStatus, 'validated_for_binding_review');
+  api.productOverride.hasSalesChannelPublication = true;
+  const held = await writer().reconcile(correlationId);
+  assert.equal(held.publicationObserved, true);
+  assert.equal(held.exportStatus, 'held');
+  assert.equal(held.shopifyProductGid, null);
+  assert.deepEqual(api.posts, ['/api/batches/', '/api/exports/']);
 });

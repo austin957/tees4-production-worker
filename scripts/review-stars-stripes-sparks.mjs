@@ -6,16 +6,13 @@ import { mockupifyReadOnly } from '../dist/src/mockupify-readonly.js';
 import { mockupifyDigest, mockupifyRequestDigest } from '../dist/src/mockupify-writer-model.js';
 import { masterInput } from '../dist/src/sheets.js';
 
+import { starsArtworkSku, starsRow15, starsRow15ColorNames as names } from '../dist/src/stars-supervised.js';
+
 export const assignment = {
-  row: 15, productSku: '9412568726-202', artworkSku: '9412568726', title: 'Stars, Stripes & Sparks',
-  sheetArtworkName: 'elctrician tool flag', garment: 'Adult Shirt', vendor: 'Tees 4', templateId: 10679,
-  variantCount: 156,
+  row: starsRow15.row, productSku: starsRow15.productSku, artworkSku: starsArtworkSku,
+  title: starsRow15.title, sheetArtworkName: starsRow15.sheetArtworkName,
+  garment: starsRow15.garment, vendor: starsRow15.vendor, templateId: starsRow15.templateId, variantCount: starsRow15.variantCount,
 };
-const names = [
-  'Black', 'Coal', 'Charcoal', 'Heather Charcoal', 'Heather Graphite', 'Navy', 'Deep Blue', 'Indigo',
-  'Heather Indigo Blue', 'Royal', 'Heather Royal', 'Burgundy', 'Heather Burgundy', 'Cardinal',
-  'Forest Green', 'Military Green', 'Purple', 'Cassis', 'Brown', 'Teal',
-];
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 
 export function verifySource(rows) {

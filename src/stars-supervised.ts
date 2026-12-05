@@ -10,9 +10,20 @@ import { maxSkuBulkVariants } from './shopify-sku-write-adapter.js';
 
 export const starsArtworkSku = '9412568726';
 export const starsOriginalSha256 = 'f2e5c54c9af76be54aa5e63617bd6435c8297218551881a1c7f619dd54dcf2a7';
+export const starsRow15 = { productSku: '9412568726-202', row: 15, garment: 'Adult Shirt', templateId: 10679, variantCount: 156, colorCount: 20,
+    pngSha256: '6c776ac128cea6cf2042084ef82c0f01b60cb81dba58c5f42d7f51039bd293aa',
+    productionPngSha256: '9a2fc3a64800175ab8130fe1de919e579c509764ffa9e69b63d4e3c12e45a9a9',
+    pngBytes: 749_561, width: 3300, height: 4781, dpi: 300,
+    title: 'Stars, Stripes & Sparks', vendor: 'Tees 4', sheetArtworkName: 'elctrician tool flag',
+    shopId: 'gid://shopify/Shop/76973965603', shopDomain: '64c645.myshopify.com',
+} as const;
+export const starsRow15ColorNames = [
+  'Black', 'Coal', 'Charcoal', 'Heather Charcoal', 'Heather Graphite', 'Navy', 'Deep Blue', 'Indigo',
+  'Heather Indigo Blue', 'Royal', 'Heather Royal', 'Burgundy', 'Heather Burgundy', 'Cardinal',
+  'Forest Green', 'Military Green', 'Purple', 'Cassis', 'Brown', 'Teal',
+] as const;
 export const starsAssignments = [
-  { productSku: '9412568726-202', row: 15, garment: 'Adult Shirt', templateId: 10679, variantCount: 156, colorCount: 20,
-    pngSha256: 'c26788ae32ba768bafd766f13471ad45e0c87d2f4af824e518fe715a539f979b' },
+  starsRow15,
   { productSku: '9412568726-320', row: 16, garment: 'Adult Sweatshirt', templateId: 10681 },
   { productSku: '9412568726-213', row: 17, garment: "Women's Shirt", templateId: 10684 },
   { productSku: '9412568726-202LS', row: 18, garment: 'Adult LongSleeve Shirt', templateId: 10683 },
@@ -33,8 +44,11 @@ export function assertStarsPlan(plan: SupervisedMockupifyPlan) {
   const identity = mockupifyCorrelation(masterInput.spreadsheetId, member.productSku);
   const mappings = readApprovedMockupifyConfig();
   const mapping = mappings.config.mappings.find(entry => entry.garment === member.garment);
+  const row15 = member === starsRow15;
+  const evidenceKeys = ['artworkApprovalDigest', 'exportEvidenceDigest', 'phaseCPlanDigest', 'variation'];
+  if (row15) evidenceKeys.push('namedColorEvidenceDigest');
   if (!stars || plan.electricianBatch || ![stars.phaseCPlanDigest, stars.artworkApprovalDigest, stars.exportEvidenceDigest].every(sha) ||
-      !isDeepStrictEqual(Object.keys(stars).sort(), ['artworkApprovalDigest', 'exportEvidenceDigest', 'phaseCPlanDigest', 'variation']) ||
+      !isDeepStrictEqual(Object.keys(stars).sort(), evidenceKeys.sort()) ||
       !['Adult', 'Youth', 'Toddler', 'Infant'].includes(stars.variation) ||
       correlation.spreadsheetId !== masterInput.spreadsheetId || correlation.correlationId !== identity.correlationId ||
       correlation.batchName !== identity.batchName || correlation.designReference !== identity.designReference ||
@@ -49,8 +63,20 @@ export function assertStarsPlan(plan: SupervisedMockupifyPlan) {
       !isDeepStrictEqual(catalogColors.map(color => color.id), correlation.mockupifyColorIds) ||
       unresolvedMockupifyReview(review).length || !review.product.tags.includes('adjust') ||
       (review.product.variants?.length ?? Infinity) > maxSkuBulkVariants ||
-      ('pngSha256' in member && (member.pngSha256 !== artwork.preparedSha256 || member.colorCount !== colors.length ||
-        member.variantCount !== review.product.variants?.length || stars.variation !== 'Adult'))) {
+      (row15 && (starsRow15.pngSha256 !== artwork.preparedSha256 || starsRow15.variantCount !== review.product.variants?.length ||
+        stars.variation !== 'Adult' || !sha(stars.namedColorEvidenceDigest) ||
+        source.title !== starsRow15.title || source.vendor !== starsRow15.vendor || source.sheetArtworkName !== starsRow15.sheetArtworkName ||
+        review.design.title !== starsRow15.title || review.design.vendor !== starsRow15.vendor ||
+        review.product.title !== starsRow15.title || review.product.vendor !== starsRow15.vendor || review.product.status !== 'ACTIVE' ||
+        review.shop.id !== starsRow15.shopId || review.shop.domain !== starsRow15.shopDomain ||
+        !isDeepStrictEqual(source.rawColors?.split(',').map(name => name.trim()), starsRow15ColorNames) ||
+        !isDeepStrictEqual(colors.map(color => color.name), starsRow15ColorNames) ||
+        !isDeepStrictEqual(correlation.namedColors, colors.map(({ name, mockupifyColorId }) => ({ name, mockupifyColorId }))) ||
+        colors.some(color => 'code' in color || !color.evidence?.trim() ||
+          !Number.isSafeInteger(color.mockupifyColorId) || color.mockupifyColorId < 1) ||
+        new Set(correlation.mockupifyColorIds).size !== starsRow15.colorCount ||
+        review.product.variants.some(({ options, price }) =>
+          !(options.Color === 'Black' ? /^0*19\.98$/u : /^0*19\.99$/u).test(price))))) {
     throw new WorkerError('STARS_ADMISSION_SCOPE', 'The exact verified source, artwork, catalog and initial Shopify review must match this assignment.');
   }
   const actual = review.product.variants!.map(variant => mockupifyDigest(variant.options)).sort();
@@ -63,8 +89,18 @@ export function assertStarsPlan(plan: SupervisedMockupifyPlan) {
 export function parseStarsObservation(value: unknown): StarsProviderObservation {
   const row = object(value, 'Current provider observation');
   onlyKeys(row, ['correlationId', 'shopId', 'shopDomain', 'batchId', 'designId', 'observedAt', 'connectionEvidence',
-    'exclusiveBatchControlEvidence', 'hextom'], 'Current provider observation');
+    'exclusiveBatchControlEvidence', 'publication', 'hextom'], 'Current provider observation');
   const when = (value: unknown, name: string) => integer(value, name, 1, Number.MAX_SAFE_INTEGER);
+  let publication: StarsProviderObservation['publication'];
+  if (row.publication !== undefined) {
+    const policy = object(row.publication, 'Current Mockupify publication policy');
+    onlyKeys(policy, ['verifiedAt', 'evidence', 'livePublications', 'stagedPublications'], 'Current Mockupify publication policy');
+    if (policy.livePublications !== 0 || policy.stagedPublications !== 0) {
+      throw new WorkerError('STARS_PUBLICATION_EVIDENCE_REQUIRED', 'Verify zero live and staged channel publications for this export route.');
+    }
+    publication = { verifiedAt: when(policy.verifiedAt, 'Publication observation time'),
+      evidence: requiredText(policy.evidence, 'Independent publication policy observation'), livePublications: 0, stagedPublications: 0 };
+  }
   let hextom: StarsProviderObservation['hextom'];
   if (row.hextom !== undefined) {
     const hold = object(row.hextom, 'Current Hextom hold');
@@ -84,6 +120,7 @@ export function parseStarsObservation(value: unknown): StarsProviderObservation 
     observedAt: when(row.observedAt, 'Mockupify observation time'), connectionEvidence: requiredText(row.connectionEvidence, 'Observed Mockupify Shopify connection'),
     exclusiveBatchControlEvidence: requiredText(row.exclusiveBatchControlEvidence, 'Observed exclusive batch control'),
     ...(hextom ? { hextom } : {}),
+    ...(publication ? { publication } : {}),
   };
 }
 
@@ -109,6 +146,11 @@ export function assertStarsObservation(journal: MockupifyJournal, operation: Moc
   }
   const effective = Math.max(margin, plan.review.publicationSafety?.minimumMinutes ?? starsMinimumMargin);
   assertExportWindow(now, effective);
+  const policy = observation.publication;
+  if (plan.correlation.productSku === starsRow15.productSku &&
+      (!policy || !validTime(policy.verifiedAt) || !policy.evidence?.trim() || policy.livePublications !== 0 || policy.stagedPublications !== 0)) {
+    throw new WorkerError('STARS_PUBLICATION_EVIDENCE_REQUIRED', 'Refresh the independent publication policy evidence for this export route.');
+  }
   const hold = observation.hextom;
   if (!hold || !validTime(hold.verifiedAt) || hold.paused !== true || hold.noPendingWork !== true || hold.noInFlightWork !== true ||
       !hold.evidence?.trim() || !hold.verifiedBy?.trim() || !hasExportVerificationTime(now, hold.verifiedAt, hold.holdUntil, effective)) {

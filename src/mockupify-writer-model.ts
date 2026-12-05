@@ -141,6 +141,7 @@ export function assertMockupifyOperationScope(plan: SupervisedMockupifyPlan, ope
 export interface StarsProviderObservation {
   correlationId: string; shopId: string; shopDomain: string; batchId: number | null; designId: number | null;
   observedAt: number; connectionEvidence: string; exclusiveBatchControlEvidence: string;
+  publication?: { verifiedAt: number; evidence: string; livePublications: 0; stagedPublications: 0 };
   hextom?: { verifiedAt: number; holdUntil: number; evidence: string; verifiedBy: string;
     paused: true; noPendingWork: true; noInFlightWork: true };
 }
@@ -148,8 +149,9 @@ export interface StarsProviderObservation {
 export interface SupervisedMockupifyPlan {
   mode: 'simulate' | 'production';
   correlation: Omit<MockupifyPreparationRecord, 'supplierStyle' | 'supplierColorCodes'> &
-    Partial<Pick<MockupifyPreparationRecord, 'supplierStyle' | 'supplierColorCodes'>>;
-  stars?: { phaseCPlanDigest: string; artworkApprovalDigest: string; exportEvidenceDigest: string; variation: string };
+    Partial<Pick<MockupifyPreparationRecord, 'supplierStyle' | 'supplierColorCodes'>> &
+    { namedColors?: { name: string; mockupifyColorId: number }[] };
+  stars?: { phaseCPlanDigest: string; artworkApprovalDigest: string; exportEvidenceDigest: string; variation: string; namedColorEvidenceDigest?: string };
   electricianBatch?: { phaseCPlanDigest: string; connectionObservedAt: number };
   source: SupervisedSourceRow;
   sourceEvidence?: string;
