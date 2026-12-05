@@ -144,7 +144,7 @@ async function advance(store, lock, entry, ticket, context, execute) {
     if (policyDigest !== undefined && policyDigest !== digest) fail('PIPELINE_ROLLOUT_CHANGED');
     policyDigest = digest;
   };
-  let journal = journalFor(store, row.productSku);
+  const journal = journalFor(store, row.productSku);
   if (!journal) {
     if (context.discovery || !context.eligible.has(row.productSku)) return save({}, context.discovery ?? 'PIPELINE_ROW_INELIGIBLE');
     const source = context.source.get(row.productSku);
@@ -176,7 +176,13 @@ async function advance(store, lock, entry, ticket, context, execute) {
     if (result.journal) return save(journalStages(result.journal), result.reconciliationRequired ? 'PIPELINE_RECONCILE_REQUIRED' : null);
     return { ...save(stages), operation: result };
   }
-  if (!journal.skuHandoff || journal.exportStatus !== 'validated_for_binding_review') return save(stages, 'PIPELINE_RECONCILE_REQUIRED');
+  if (!journal.skuHandoff || journal.exportStatus !== 'validated_for_binding_review') {
+    const writer = new SupervisedMockupifyWriter({ store, env: process.env, shopify: context.shopify,
+      readSource: readMasterInputSupervisedRows });
+    const observed = await writer.reconcile(id);
+    return save(journalStages(observed), observed.skuHandoff ? null :
+      observed.exportStatus === 'pending' ? 'PIPELINE_EXPORT_PENDING' : 'PIPELINE_RECONCILE_REQUIRED');
+  }
   const evidence = evidenceFor(context.shopify, context.mockupify, context.shopId);
   const verification = await verifyPipelineCompletion(store, id, evidence);
   if (!verification.baseVerified) {
