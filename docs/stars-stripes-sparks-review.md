@@ -1,5 +1,7 @@
 # Stars, Stripes & Sparks supervised admission review
 
+For issue #14, use the [current Row 15 preview and operator runbook](stars-supervised-export.md) with the already-approved Phase C manifest and current lossy receipt. The older receipt recording and bootstrap sections below document the earlier December 3 artwork transfer.
+
 This review is scoped to Master Input physical row 15, Product SKU `9412568726-202`, Artwork SKU `9412568726`, Adult Shirt template `10679`, and 156 variants. Run from the built Windows checkout prepared by the supervised setup script. Keep automatic SKU processing disabled.
 
 ```powershell
@@ -38,7 +40,7 @@ node.exe .\scripts\prepare-stars-stripes-sparks-admission.mjs .\stars-admission-
 
 The command writes only its report through the shell. A successful packet binds row 15, both SKUs, the exact source revision and file hashes, current Phase C digest, the export review, and the reviewed upload fields. It leaves all operation approval digests unset. Review the packet and bind that exact scope before any future dispatch. The writer's production allowlist remains in force.
 
-## Record the already-approved optimized file on Windows
+## Reproduce the earlier December 3 receipt on Windows
 
 Use the checkout that contains `scripts/record-stars-stripes-sparks-artwork.mjs` and build it once with `npm.cmd run build`. Copy [the receipt input template](../examples/stars-receipt-input.json) into a new Row 15 evidence directory as `stars-receipt-input.json`. Set the paths to the transferred PNG and reviewed artwork config. Keep the Row 2 and Electrician records in their original locations.
 

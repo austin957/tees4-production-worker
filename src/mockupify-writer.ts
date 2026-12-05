@@ -7,7 +7,7 @@ import { assertElectricianBatchPlan, assertElectricianPilotReviewOnly, electrici
 import { WorkerError } from './model.js';
 import { readMasterInputSupervisedRows } from './google-sheets.js';
 import { matchesInitialDescription } from './mockupify-description.js';
-import { assertStarsObservation, assertStarsPlan, starsAssignments, starsSafety } from './stars-supervised.js';
+import { assertStarsObservation, assertStarsPlan, starsAssignments, starsRow15, starsSafety } from './stars-supervised.js';
 import { postExportSkuHandoff, verifiedExport } from './mockupify-sku-replacement.js';
 import { encodeMockupifyDesignMultipart, isMockupifyDesignText } from './mockupify-design-upload.js';
 import { mockupifyPilot } from './mockupify-pilot.js';
@@ -124,7 +124,7 @@ function assertReview(source: SupervisedSourceRow, review: MockupifyReviewInput,
   }
 }
 
-export function previewMockupifyOperation(journal: MockupifyJournal, operation: MockupifyOperation, pilot?: ElectricianExportPilot, starsObservation?: StarsProviderObservation) {
+export function previewMockupifyOperation(journal: MockupifyJournal, operation: MockupifyOperation, pilot?: ElectricianExportPilot, starsObservation?: StarsProviderObservation, starsExportMarginMinutes?: number) {
   assertMockupifyOperationScope(journal.plan, operation, pilot);
   const expectedSideEffects = pilot ? electricianExportRiskAcceptance : expectedEffects[operation];
   const claim = journal.claims[operation];
@@ -158,7 +158,9 @@ export function previewMockupifyOperation(journal: MockupifyJournal, operation: 
   const requestDigest = mockupifyRequestDigest(request);
   const approvalDigest = mockupifyDigest({ plan, requestDigest, batchId, designId, expectedSideEffects,
     ...(pilot ? { pilot, revision: journal.revision } : {}),
-    ...(starsObservation ? { starsObservation, revision: journal.revision } : {}) });
+    ...(starsObservation ? { starsObservation, revision: journal.revision } : {}),
+    ...(starsObservation && operation === 'start_export' && plan.correlation.productSku === starsRow15.productSku
+      ? { exportMarginMinutes: starsExportMarginMinutes } : {}) });
   return { request, requestDigest, expectedSideEffects, approvalDigest };
 }
 
@@ -262,10 +264,10 @@ export class SupervisedMockupifyWriter {
     // The GET client validates the credential before the writer can be used.
     this.credential = env.TEES4_MOCKUPIFY_API_KEY ?? '';
     this.reads = mockupifyReadOnly(env, async (input, init) => {
-      options.store.reserveMockupifyRead(this.clock());
+      if (!options.store.readOnly) options.store.reserveMockupifyRead(this.clock());
       const url = new URL(String(input));
       const response = await this.transport(new URL(url.pathname + url.search, this.origin), init);
-      if (response.status === 429) this.recordRateLimit(response);
+      if (response.status === 429 && !options.store.readOnly) this.recordRateLimit(response);
       return response;
     }, options.sleep);
   }
@@ -526,8 +528,20 @@ export class SupervisedMockupifyWriter {
     return this.dispatchOperation(this.options.store.getMockupifyJournal(id), 'start_export', approval, undefined, false, structuredClone(pilot));
   }
 
-  private async dispatchOperation(journal: MockupifyJournal, operation: MockupifyOperation,
-    approval?: MockupifyApproval, png?: Uint8Array, register = false, pilot?: ElectricianExportPilot): Promise<MockupifyJournal> {
+  async reviewStarsOperation(id: string, operation: MockupifyOperation, png?: Uint8Array) {
+    if (this.mode === 'dry_run' || this.mode === 'production' && !this.options.store.readOnly) {
+      stop('STARS_READ_ONLY_JOURNAL_REQUIRED', 'Use a read-only journal for a Stars operation preview.');
+    }
+    const journal = this.options.store.getMockupifyJournal(id);
+    if (!journal.plan.stars) stop('STARS_PREFLIGHT_REQUIRED', 'Use an admitted Stars journal.');
+    const { preview, remoteActive, checkWindow } = await this.prepareOperation(journal, operation, undefined, png, undefined, true);
+    this.options.store.checkMockupifyOperationClaim(journal, operation, remoteActive, true);
+    checkWindow();
+    return preview;
+  }
+
+  private async prepareOperation(journal: MockupifyJournal, operation: MockupifyOperation,
+    approval?: MockupifyApproval, png?: Uint8Array, pilot?: ElectricianExportPilot, previewOnly = false) {
     const { plan } = journal;
     const stage = plan.stars ? this.options.batchStage ?? batchStages() : plan.electricianBatch ? this.options.batchStage ?? withoutBatchStages :
       operation === 'start_export' && this.mode === 'production' ? batchStages() : withoutBatchStages;
@@ -557,10 +571,10 @@ export class SupervisedMockupifyWriter {
       assertElectricianPilotReviewOnly(journal.plan.correlation.productSku);
     }
     if (journal.claims[operation]) stop('MOCKUPIFY_ALREADY_CLAIMED', 'This operation already has a durable claim. Reconcile it using reads.');
-    const preview = previewMockupifyOperation(journal, operation, pilot, starsObservation);
+    const preview = previewMockupifyOperation(journal, operation, pilot, starsObservation, this.options.exportMarginMinutes);
     const reviewedApproval = structuredClone(approval);
-    assertApproval(reviewedApproval, operation, preview.approvalDigest, this.clock());
-    if (pilot && (reviewedApproval.riskAcceptance !== electricianExportRiskAcceptance ||
+    if (!previewOnly) assertApproval(reviewedApproval, operation, preview.approvalDigest, this.clock());
+    if (pilot && (reviewedApproval?.riskAcceptance !== electricianExportRiskAcceptance ||
         !this.options.shopify.exportFeaturedMedia ||
         !nonblank(pilot.connectionEvidence) || !nonblank(pilot.exclusiveBatchControlEvidence) ||
         pilot.marginMinutes !== this.options.exportMarginMinutes || !publicationSafety({ review: { ...plan.review, publicationSafety: pilot.observationWindow } }) ||
@@ -625,6 +639,10 @@ export class SupervisedMockupifyWriter {
     let remoteActive: number[] = [];
     if (operation === 'create_batch') {
       await this.confirmNewBatch(plan, stage);
+      if (starsObservation && (await stage('FINAL_EXPORT_COLLISION', this.reads.listExports)).some(entry =>
+        entry.batch?.name === plan.correlation.batchName || entry.status === 'generating_images' || entry.status === 'exporting')) {
+        stop('MOCKUPIFY_RECONCILIATION_REQUIRED', 'Reconcile the existing or active export before creating the isolated batch.');
+      }
     } else if (operation === 'start_export') {
       await this.options.shopify.verifyExportPublicationAccess();
       const exports = await this.reads.listExports();
@@ -665,6 +683,21 @@ export class SupervisedMockupifyWriter {
       await stage('WRITER_SOURCE_AFTER_DUPLICATE_SCAN', () => pilot ?
         verifyElectricianExportSource(plan, this.options.readSource ?? readMasterInputSupervisedRows) : this.verifyPlanSource(plan));
     }
+    if (starsPreflight && plan.correlation.productSku === starsRow15.productSku) {
+      await stage('ARTWORK_FINAL', () => starsPreflight.verifyArtwork(plan));
+    }
+    return { stage, preview, starsObservation, checkWindow, checkElectricianPlan, checkDurability,
+      bytes, remoteActive, electricianUpload, reviewedApproval };
+  }
+
+  private async dispatchOperation(journal: MockupifyJournal, operation: MockupifyOperation,
+    approval?: MockupifyApproval, png?: Uint8Array, register = false, pilot?: ElectricianExportPilot): Promise<MockupifyJournal> {
+    if (this.options.store.readOnly) stop('MOCKUPIFY_DRY_RUN', 'A read-only journal cannot dispatch.');
+    const { plan } = journal;
+    const { stage, preview, starsObservation, checkWindow, checkElectricianPlan, checkDurability,
+      bytes, remoteActive, electricianUpload, reviewedApproval } =
+      await this.prepareOperation(journal, operation, approval, png, pilot);
+    assertApproval(reviewedApproval, operation, preview.approvalDigest, this.clock());
     const claim: MockupifyClaim = {
       request: preview.request, requestDigest: preview.requestDigest, approval: reviewedApproval,
       state: 'dispatching', claimedAt: this.clock(), designId: journal.designId,
@@ -695,7 +728,7 @@ export class SupervisedMockupifyWriter {
     try {
       const raw: unknown = await stage('POST', async signal => {
         const post = this.makePost(claim.request, bytes);
-        if ((plan.electricianBatch && this.options.batchStage) || operation === 'start_export' && this.mode === 'production') post.signal = signal;
+        if (starsObservation || (plan.electricianBatch && this.options.batchStage) || operation === 'start_export' && this.mode === 'production') post.signal = signal;
         const response = await this.transport(new URL(claim.request.path, this.origin), post);
         if (response.status === 429) this.recordRateLimit(response);
         if (response.status !== (operation === 'start_export' ? 202 : 201)) {
