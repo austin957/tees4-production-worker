@@ -250,7 +250,7 @@ function productReadbackIssues(product: ProductRead | null, gid: string, plan: S
   const actualOptions = new Set<string>();
   for (const variant of product.variants) {
     if (!variant.id || seenIds.has(variant.id)) issues.push('VARIANT_ID');
-    seenIds.add(variant.id);
+    if (variant.id) seenIds.add(variant.id);
     const options = Object.fromEntries(variant.selectedOptions.map(option => [option.name, option.value]));
     if (!options.Color || !options.Size || variant.sku !== mockupifyInitialSku(designId, options.Color, options.Size)) {
       issues.push('VARIANT_INITIAL_SKU');
