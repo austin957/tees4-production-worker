@@ -233,12 +233,18 @@ async function advance(store, lock, entry, ticket, context, execute) {
 async function main() {
   const { positionals: [command, sku, ...extra], values } = parseArgs({ allowPositionals: true, options: {
     execute: { type: 'boolean' }, tickets: { type: 'string' }, limit: { type: 'string' },
+    'min-row': { type: 'string' }, 'exclude-sku': { type: 'string', multiple: true },
     proof: { type: 'string' }, 'stopped-evidence': { type: 'string' },
   } });
   const commands = new Set(['queue-preview', 'run-eligible', 'pause', 'resume', 'status', 'reconcile', 'fail-report', 'prices']);
   if (!commands.has(command) || extra.length || (['reconcile', 'prices'].includes(command) && !sku) ||
       (values.execute || values.tickets) && command !== 'run-eligible' || values.proof && command !== 'reconcile' ||
-      values['stopped-evidence'] && command !== 'resume') fail('PIPELINE_USAGE');
+      values['stopped-evidence'] && command !== 'resume' ||
+      (values['min-row'] !== undefined || values['exclude-sku'] !== undefined) && !['queue-preview', 'run-eligible'].includes(command)) fail('PIPELINE_USAGE');
+  const minRow = values['min-row'] === undefined ? 1 : integer(Number(values['min-row']), 'First allowed physical sheet row', 2, 1000000);
+  const excludedSkus = new Set(values['exclude-sku'] ?? []);
+  if ([...excludedSkus].some(value => typeof value !== 'string' || !value.trim())) fail('PIPELINE_USAGE');
+  const allowed = entry => entry.row.row >= minRow && !excludedSkus.has(entry.row.productSku);
   const path = requiredText(process.env.TEES4_DATABASE, 'Absolute authoritative SQLite path');
   if (!isAbsolute(path)) fail('PIPELINE_AUTHORITATIVE_DATABASE_REQUIRED');
   const readOnly = ['queue-preview', 'status', 'fail-report', 'prices'].includes(command);
@@ -257,7 +263,7 @@ async function main() {
       const issue = discoveryIssue(scan, Date.now());
       const skipped = scan.items.filter(item => !eligiblePipelineRow(item) && (sku === undefined || item.productSku === sku));
       return { executionAuthorized: false, scan: scan.scan, issue, rows: candidates(scan, store, issue).filter(entry =>
-        sku === undefined || sku === entry.row.productSku), skipped: skipped.length,
+        (sku === undefined || sku === entry.row.productSku) && allowed(entry)), skipped: skipped.length,
         ...(sku ? { skippedDetails: skipped.map(({ productSku, state, issues, exportAssessment }) =>
           ({ productSku, state, issues, exportAssessment })) } : {}) };
     }
@@ -313,7 +319,7 @@ async function main() {
       const limit = values.limit === undefined ? 10 : integer(Number(values.limit), 'Bounded row limit', 1, 25);
       const work = tickets(values.tickets);
       const selected = candidates(scan, store, context.discovery).filter(entry =>
-        (sku === undefined || sku === entry.row.productSku) && !entry.stages.completed).slice(0, limit);
+        (sku === undefined || sku === entry.row.productSku) && allowed(entry) && !entry.stages.completed).slice(0, limit);
       const results = await runPipelineRows(ledger, lock, selected,
         entry => advance(store, lock, entry, work.get(entry.row.productSku), context, values.execute === true));
       return { mode: values.execute ? 'supervised' : 'read_only_providers', ...(values.execute ? {} : { executionAuthorized: false }), results };
