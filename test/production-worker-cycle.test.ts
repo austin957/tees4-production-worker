@@ -60,3 +60,26 @@ test('requested live mode is explicit and never implicit from environment', () =
   assert.equal(output.status, 0, output.stderr);
   assert.equal(output.stdout.includes('--execute'), false);
 });
+
+test('opt-in artwork inventory runs after discovery before queue review', () => {
+  const output = cycle(['--dry-run'], {
+    TEES4_PIPELINE_ARTWORK_INVENTORY_ENABLED: 'true',
+    TEES4_PRODUCTION_ARTWORK_CONFIG: resolve('test-artwork-config.json'),
+    TEES4_PRODUCTION_ARTWORK_OUTPUT: resolve('test-inventory-directory'),
+    TEES4_CYCLE_ARTWORK_SKU: '5232723433',
+  });
+  assert.equal(output.status, 0, output.stderr);
+  const steps = output.stdout.trim().split('\n').map(line => JSON.parse(line).argv);
+  assert.equal(steps.length, 3);
+  assert.equal(steps[0][0], 'production-discover');
+  assert.equal(steps[1][0], 'production-artwork-inventory');
+  assert.equal(steps[1].includes('5232723433'), true);
+  assert.equal(steps[2][0], 'run-eligible');
+  assert.equal(steps[2].includes('--execute'), false);
+});
+
+test('artwork inventory cannot run without configured absolute paths', () => {
+  const output = cycle(['--dry-run'], { TEES4_PIPELINE_ARTWORK_INVENTORY_ENABLED: 'true' });
+  assert.notEqual(output.status, 0);
+  assert.match(output.stderr, /CYCLE_ARTWORK_CONFIGURATION_REQUIRED/);
+});
