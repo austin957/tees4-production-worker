@@ -17,6 +17,12 @@ const workerScript = resolve(root, 'dist/src/cli.js');
 const pipelineScript = resolve(root, 'scripts/production-pipeline.mjs');
 const limitValue = process.env.TEES4_CYCLE_ROW_LIMIT ?? '5';
 const limit = Number(limitValue);
+// Rows 2-6 were used for testing; Row 15 is the previously exported pilot.
+// Keep these selections out of unattended cycles, regardless of provider state.
+const minRowValue = process.env.TEES4_CYCLE_FIRST_PRODUCTION_ROW ?? '7';
+const minRow = Number(minRowValue);
+if (!Number.isSafeInteger(minRow) || minRow < 7) throw new Error('CYCLE_FIRST_PRODUCTION_ROW_INVALID');
+const excludedSku = '9412568726-202';
 if (!Number.isSafeInteger(limit) || limit < 1 || limit > 25) {
   throw new Error('CYCLE_ROW_LIMIT_INVALID');
 }
@@ -49,7 +55,7 @@ const steps = [
   [workerScript, 'production-discover', '--summary'],
   ...(inventoryEnabled ? [[workerScript, 'production-artwork-inventory', '--config', artworkConfig, '--output', artworkOutput,
     ...(artworkSku ? ['--artwork-sku', artworkSku] : [])]] : []),
-  [pipelineScript, 'run-eligible', '--limit', String(limit),
+  [pipelineScript, 'run-eligible', '--limit', String(limit), '--min-row', String(minRow), '--exclude-sku', excludedSku,
     ...(tickets ? ['--tickets', tickets] : []), ...(requestedLive ? ['--execute'] : [])],
 ];
 
