@@ -29,6 +29,7 @@ test('default cycle only discovers and previews without executing writes', () =>
   assert.equal(lines[0].argv[0], 'production-discover');
   assert.equal(lines[1].argv[0], 'run-eligible');
   assert.equal(lines[1].argv.includes('--execute'), false);
+  assert.deepEqual(lines[1].argv.slice(-4), ['--min-row', '7', '--exclude-sku', '9412568726-202']);
 });
 
 test('live cycle requires explicit activation and reviewed absolute tickets', () => {
@@ -82,4 +83,13 @@ test('artwork inventory cannot run without configured absolute paths', () => {
   const output = cycle(['--dry-run'], { TEES4_PIPELINE_ARTWORK_INVENTORY_ENABLED: 'true' });
   assert.notEqual(output.status, 0);
   assert.match(output.stderr, /CYCLE_ARTWORK_CONFIGURATION_REQUIRED/);
+});
+
+test('scheduler cannot accidentally include the first five test data rows', () => {
+  const rejected = cycle(['--dry-run'], { TEES4_CYCLE_FIRST_PRODUCTION_ROW: '2' });
+  assert.notEqual(rejected.status, 0);
+  assert.match(rejected.stderr, /CYCLE_FIRST_PRODUCTION_ROW_INVALID/);
+  const accepted = cycle(['--dry-run'], { TEES4_CYCLE_FIRST_PRODUCTION_ROW: '12' });
+  assert.equal(accepted.status, 0, accepted.stderr);
+  assert.match(accepted.stdout, /"12"/);
 });
