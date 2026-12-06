@@ -1,0 +1,62 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { resolve } from 'node:path';
+import { test } from 'node:test';
+
+const script = resolve('scripts/production-worker-cycle.mjs');
+
+function cycle(args: string[], env: Record<string, string> = {}) {
+  return spawnSync(process.execPath, [script, ...args], {
+    cwd: resolve('.'),
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      TEES4_PIPELINE_UNATTENDED_ENABLED: '',
+      TEES4_PIPELINE_TICKETS_FILE: '',
+      TEES4_PIPELINE_ROLLOUT_FILE: '',
+      TEES4_MOCKUPIFY_EXPORT_MARGIN_MINUTES: '',
+      ...env,
+    },
+    timeout: 5_000,
+  });
+}
+
+test('default cycle only discovers and previews without executing writes', () => {
+  const output = cycle(['--dry-run']);
+  assert.equal(output.status, 0, output.stderr);
+  const lines = output.stdout.trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(lines.length, 2);
+  assert.equal(lines[0].argv[0], 'production-discover');
+  assert.equal(lines[1].argv[0], 'run-eligible');
+  assert.equal(lines[1].argv.includes('--execute'), false);
+});
+
+test('live cycle requires explicit activation and reviewed absolute tickets', () => {
+  const denied = cycle(['--dry-run', '--execute']);
+  assert.notEqual(denied.status, 0);
+  assert.match(denied.stderr, /CYCLE_EXECUTION_POLICY_REQUIRED/);
+  const deniedRelative = cycle(['--dry-run', '--execute'], {
+    TEES4_PIPELINE_UNATTENDED_ENABLED: 'true', TEES4_PIPELINE_TICKETS_FILE: './tickets.json',
+  });
+  assert.notEqual(deniedRelative.status, 0);
+});
+
+test('live cycle still requires rollout and protected-window configuration', () => {
+  const denied = cycle(['--dry-run', '--execute'], {
+    TEES4_PIPELINE_UNATTENDED_ENABLED: 'true',
+    TEES4_PIPELINE_TICKETS_FILE: resolve('not-a-live-ticket-file.json'),
+  });
+  assert.notEqual(denied.status, 0);
+  assert.match(denied.stderr, /CYCLE_ROLLOUT_OR_WINDOW_CONFIG_REQUIRED/);
+});
+
+test('requested live mode is explicit and never implicit from environment', () => {
+  const output = cycle(['--dry-run'], {
+    TEES4_PIPELINE_UNATTENDED_ENABLED: 'true',
+    TEES4_PIPELINE_TICKETS_FILE: resolve('not-a-live-ticket-file.json'),
+    TEES4_PIPELINE_ROLLOUT_FILE: resolve('not-a-live-policy.json'),
+    TEES4_MOCKUPIFY_EXPORT_MARGIN_MINUTES: '60',
+  });
+  assert.equal(output.status, 0, output.stderr);
+  assert.equal(output.stdout.includes('--execute'), false);
+});
