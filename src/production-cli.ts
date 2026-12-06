@@ -1,8 +1,11 @@
-import { lstatSync, realpathSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { ArtworkUploadJournal } from './artwork-upload-journal.js';
+import { googleDriveArtworkWriter } from './google-drive-artwork-upload.js';
+import { runAutomaticArtwork } from './production-artwork-automatic.js';
+import { lstatSync, mkdirSync, realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import type { RunBatchStage } from './batch-stages.js';
 import { integer, requiredText, settings } from './config.js';
-import { readMasterInputSupervisedRows } from './google-sheets.js';
+import { readMasterInputArtworkRows, readMasterInputSupervisedRows } from './google-sheets.js';
 import { asWorkerError, WorkerError } from './model.js';
 import { googleDriveArtwork } from './google-drive-artwork.js';
 import { previewIncomingArtwork } from './incoming-artwork.js';
@@ -39,6 +42,8 @@ export const productionCommands = {
     review: { type: 'string', multiple: true }, 'header-row': { type: 'string' }, 'garment-header': { type: 'string' } },
   'production-next': {},
   'production-prepare': { config: { type: 'string' }, 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, evidence: { type: 'string' } },
+  'production-artwork-run': { 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, config: { type: 'string' },
+    'artwork-sku': { type: 'string' }, upload: { type: 'boolean' } },
   'production-artwork-discover': { 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, config: { type: 'string' }, evidence: { type: 'string' }, output: { type: 'string' }, limit: { type: 'string' } },
   'production-artwork-source-reconcile': { config: { type: 'string' }, 'folder-id': { type: 'string' },
     'artwork-sku': { type: 'string', multiple: true }, 'header-row': { type: 'string' } },
@@ -206,12 +211,67 @@ export function readArtworkHistory(env: NodeJS.ProcessEnv, digest: string) {
   finally { queue.close(); }
 }
 
-function readConfiguredSource(values: Record<string, unknown>) {
+function configuredSourceHeaders(values: Record<string, unknown>) {
   const header = values['header-row'];
   const headerRow = header === undefined ? 1 : integer(typeof header === 'string' && /^\d+$/.test(header) ? Number(header) : NaN,
     'Header row', 1, 1_000_000);
   const garmentHeader = requiredText(values['garment-header'] ?? 'Product', 'Garment header');
-  return () => readMasterInputSupervisedRows(headerRow, garmentHeader);
+  return [headerRow, garmentHeader] as const;
+}
+
+function readConfiguredSource(values: Record<string, unknown>) {
+  return () => readMasterInputSupervisedRows(...configuredSourceHeaders(values));
+}
+
+async function runArtworkOnly(values: Record<string, unknown>, env: NodeJS.ProcessEnv, clock: () => number,
+  queuePath: string, workerPath: string) {
+  const config = readArtworkConfig(requiredText(values.config ?? env.TEES4_PRODUCTION_ARTWORK_CONFIG, 'Artwork configuration path'));
+  const scope = config.automaticProduction;
+  const upload = values.upload === true;
+  if (!scope || scope.filenameTemplate !== '{ArtworkSKU}-{Variation}.png') {
+    throw new WorkerError('ARTWORK_AUTOMATIC_CONFIGURATION', 'Use the authorized Tees-4 original and finished artwork folders and approved filenames.');
+  }
+  if (upload && (env.TEES4_ARTWORK_DRIVE_UPLOAD_ENABLED !== 'true' || !scope.namingApproval)) {
+    throw new WorkerError('ARTWORK_UPLOAD_DISABLED', 'Live Drive creates require the artwork-only activation flag and naming approval.');
+  }
+  let writer;
+  if (upload) {
+    const credential = env.TEES4_ARTWORK_DRIVE_WRITER_CREDENTIALS;
+    if (!credential || !isAbsolute(credential) || !lstatSync(credential, { throwIfNoEntry: false })?.isFile() ||
+        (env.GOOGLE_APPLICATION_CREDENTIALS && realpathSync(credential) === canonicalFile(resolve(env.GOOGLE_APPLICATION_CREDENTIALS)))) {
+      throw new WorkerError('ARTWORK_UPLOAD_CREDENTIAL_REQUIRED', 'Use a separate absolute credential file for the destination-only Drive writer.');
+    }
+    writer = googleDriveArtworkWriter(scope.sourceFolderId, scope.destination, credential);
+  }
+  const shopifyConfig = shopifyReadConfig(env);
+  const selected = values['artwork-sku'] === undefined ? undefined : requiredText(values['artwork-sku'], 'Exact Artwork SKU');
+  const journalPath = resolve(env.TEES4_ARTWORK_UPLOAD_JOURNAL ?? '.tees4/artwork-uploads.sqlite');
+  const separateJournalPath = separateQueuePath(separateQueuePath(journalPath, workerPath), queuePath);
+  mkdirSync(dirname(separateJournalPath), { recursive: true, mode: 0o700 });
+  const queue = new ProductionQueue(queuePath);
+  try {
+    const journal = new ArtworkUploadJournal(separateJournalPath);
+    try {
+      const readRegistry = () => readProductionRegistry(workerPath, shopifyConfig.shopId);
+      const snapshot = await discoverProduction(queue, {
+        shopId: shopifyConfig.shopId, shopify: new ShopifyReadonlyClient(shopifyConfig),
+        readSource: readConfiguredSource(values), readRegistry,
+      }, clock);
+      if (snapshot.scan?.status !== 'complete') {
+        const report = { status: 'BLOCKED', issue: snapshot.scan?.lastError ?? 'ARTWORK_SHOPIFY_SCAN_INCOMPLETE' };
+        journal.recordRun(clock(), report);
+        return report;
+      }
+      return await runAutomaticArtwork({ config, readRows: () => readMasterInputArtworkRows(...configuredSourceHeaders(values)),
+        readiness: () => ({ snapshot: queue.snapshot(), registry: readRegistry() }),
+        drive: googleDriveArtwork([{ id: scope.sourceFolderId, driveId: scope.destination.driveId }, scope.destination]),
+        journal, clock, writer, selected });
+    } finally {
+      journal.close();
+    }
+  } finally {
+    queue.close();
+  }
 }
 
 async function queuePlan(snapshot: Snapshot, queue: ProductionQueue | undefined, workerPath: string,
@@ -298,6 +358,7 @@ export async function runProductionCommand(command: string, positionals: string[
   const configuredPath = resolve(requiredText(env.TEES4_PRODUCTION_QUEUE_DATABASE, 'TEES4_PRODUCTION_QUEUE_DATABASE'));
   const workerPath = resolve(requiredText(env.TEES4_DATABASE ?? '.tees4/worker.sqlite', 'TEES4_DATABASE'));
   const path = separateQueuePath(configuredPath, workerPath);
+  if (command === 'production-artwork-run') return runArtworkOnly(values, env, clock, path, workerPath);
   const queueIdentity = fileIdentity(path);
   if (!discover) {
     const queue = queueIdentity ? new ProductionQueue(path, true) : undefined;

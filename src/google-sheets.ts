@@ -175,20 +175,30 @@ export async function readMasterInputMockupifyRows(
 export async function readMasterInputSupervisedRows(
   headerRow = 1, garmentHeader = 'Product', readValues = authenticatedReader(),
 ): Promise<SupervisedSourceRow[]> {
+  return (await readMasterInputArtworkRows(headerRow, garmentHeader, readValues, false))
+    .map(({ notes: _notes, ...row }) => row);
+}
+
+export type MasterInputArtworkRow = SupervisedSourceRow & { notes: string | null };
+
+export async function readMasterInputArtworkRows(
+  headerRow = 1, garmentHeader = 'Product', readValues = authenticatedReader(), includeNotes = true,
+): Promise<MasterInputArtworkRow[]> {
   const headers: [string, string | readonly string[]][] = Object.entries({
     ...mappedHeaders,
     A: ['Artwork Name(From Google Drive)', mappedHeaders.A],
     E: garmentHeader,
     I: 'Tees-4 Completed',
   });
-  const rows = await readSheetRows(masterInput, 'A', 'K', headerRow, headers, readValues);
+  if (includeNotes) headers.push(['P', 'Notes']);
+  const rows = await readSheetRows(masterInput, 'A', includeNotes ? 'P' : 'K', headerRow, headers, readValues);
   return rows.map(({ rowNumber, cells }) => {
     if (!Array.isArray(cells)) throw new WorkerError('INVALID_SHEET_ROW', 'Sheets returned a data row with invalid cells.');
     return {
       sourceRow: rowNumber, sheetArtworkName: displayedText(cells[0]), title: displayedText(cells[1]),
       description: displayedText(cells[2]), vendor: displayedText(cells[3]), garment: displayedText(cells[4]),
       rawColors: displayedText(cells[5]), tags: displayedText(cells[6]), productSku: displayedText(cells[7]),
-      completion: displayedText(cells[8]), artworkSku: displayedText(cells[10]),
+      completion: displayedText(cells[8]), artworkSku: displayedText(cells[10]), notes: includeNotes ? displayedText(cells[15]) : null,
     };
   });
 }

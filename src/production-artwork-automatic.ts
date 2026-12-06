@@ -1,0 +1,241 @@
+import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { artworkName } from './artwork-classification.js';
+import { conflictingDriveCredit, verifyArtworkAttribution } from './artwork-attribution.js';
+import type { ArtworkUploadClaim, ArtworkUploadJournal } from './artwork-upload-journal.js';
+import type { MasterInputArtworkRow } from './google-sheets.js';
+import type { DriveArtworkFile, googleDriveArtwork } from './google-drive-artwork.js';
+import { maxArtworkBytes } from './google-drive-artwork.js';
+import { destinationArtworkUpload, driveArtworkNameKey } from './google-drive-artwork-upload.js';
+import type { ArtworkCreateWriter } from './google-drive-artwork-upload.js';
+import { mockupifyDigest } from './mockupify-writer-model.js';
+import { WorkerError } from './model.js';
+import { checkArtworkLink, verifyLocalArtworkSource } from './production-artwork.js';
+import type { ArtworkConfig, ArtworkVariation } from './production-artwork-config.js';
+import { parseArtworkSourceNotes } from './production-artwork-source.js';
+import { resizeProductionArtwork } from './production-artwork-resize.js';
+import { discoveryIssue, hasNearbyShopifyEvidence, hasRecordedMockupifyOperation, nearbyEvidence } from './production-preparation.js';
+import type { ProductionQueue } from './production-queue.js';
+import type { ProductionRegistry } from './production-registry.js';
+import { masterInput } from './sheets.js';
+
+type Drive = ReturnType<typeof googleDriveArtwork>;
+type Snapshot = ReturnType<ProductionQueue['snapshot']>;
+type UploadPlan = ReturnType<ReturnType<typeof destinationArtworkUpload>['plan']>;
+type Assignment = { row: MasterInputArtworkRow; productSku: string; variation: ArtworkVariation };
+type Group = { artworkSku: string; variation: ArtworkVariation; assignments: Assignment[] };
+type Readiness = { snapshot: Snapshot; registry: ProductionRegistry };
+type Blocker = { rowNumber: number; productSku: string | null; artworkSku: string | null; issue: string };
+type Reconciliation = { status: 'REUSED' | 'UPLOADED'; driveFileId: string } | { status: 'READY' | 'RETRY_WAIT'; retryAt?: number };
+const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+const stop = (code: string, message: string): never => { throw new WorkerError(code, message); };
+
+function supervisedRow({ notes: _notes, ...row }: MasterInputArtworkRow) {
+  return row;
+}
+
+function assignmentPlan(rows: MasterInputArtworkRow[], { snapshot, registry }: Readiness, config: ArtworkConfig,
+  now: number, selected?: string) {
+  const scanIssue = discoveryIssue(snapshot, now);
+  const itemsBySku = new Map(snapshot.items.filter(item => item.productSku !== null).map(item => [item.productSku, item]));
+  const counts = new Map<string | null, number>();
+  for (const row of rows) counts.set(row.productSku, (counts.get(row.productSku) ?? 0) + 1);
+  const groups = new Map<string, Group>();
+  const blockers: Blocker[] = [];
+  for (const row of rows) {
+    const { productSku, artworkSku, sourceRow, completion } = row;
+    if (selected && artworkSku !== selected || !productSku && !artworkSku && !row.sheetArtworkName) continue;
+    const block = (issue: string) => blockers.push({ rowNumber: sourceRow, productSku, artworkSku, issue });
+    if (sourceRow < 12) { block('PROTECTED_SHEET_ROW'); continue; }
+    if (productSku === '9412568726-202' || completion !== null) { block('PROTECTED_COMPLETED_PRODUCT'); continue; }
+    if (!productSku || productSku.trim() !== productSku || counts.get(productSku) !== 1 || !artworkSku) {
+      block('ARTWORK_ASSIGNMENT_IDENTITY'); continue;
+    }
+    if (scanIssue) { block(scanIssue); continue; }
+    const item = itemsBySku.get(productSku);
+    if (!item || item.artworkSku !== artworkSku || item.source?.kind !== 'live' ||
+        !isDeepStrictEqual(item.source.rowNumbers, [sourceRow]) ||
+        item.source.digest !== mockupifyDigest([masterInput, [supervisedRow(row)]])) {
+      block('ARTWORK_ASSIGNMENT_SCAN_MISMATCH'); continue;
+    }
+    const evidence = nearbyEvidence(item, registry);
+    if (item.state !== 'AWAITING_EXPORT' || item.exportAssessment !== 'NO_MATCH_IN_COMPLETE_SCAN' ||
+        hasNearbyShopifyEvidence(item, evidence) || hasRecordedMockupifyOperation(evidence.journals) || evidence.dispatches.length) {
+      block('ARTWORK_EXISTING_PRODUCT_OR_DISPATCH'); continue;
+    }
+    const variation = config.garmentVariations.get(row.garment ?? '');
+    if (!variation) { block('ARTWORK_GARMENT_MAPPING_REQUIRED'); continue; }
+    const key = JSON.stringify([artworkSku, variation]);
+    const group = groups.get(key) ?? { artworkSku, variation, assignments: [] };
+    group.assignments.push({ row, productSku, variation });
+    groups.set(key, group);
+  }
+  return { groups, blockers };
+}
+
+function assertSheetReference(siblings: MasterInputArtworkRow[], file: DriveArtworkFile) {
+  for (const row of siblings) {
+    const references = parseArtworkSourceNotes(row.notes);
+    const explicit = references.ids.length > 0 || references.filenames.length > 0;
+    if (references.invalidReference || references.ids.some(id => id !== file.id) ||
+        references.filenames.some(name => name !== file.name) ||
+        !explicit && (!row.sheetArtworkName || artworkName(row.sheetArtworkName) !== artworkName(file.name))) {
+      stop('ARTWORK_SHEET_REFERENCE_CONFLICT', 'The original must agree with the exact sheet reference or the normalized artwork filename.');
+    }
+  }
+}
+
+async function verifyDestination(drive: Drive, plan: UploadPlan, claim: ArtworkUploadClaim | undefined) {
+  if (claim && claim.operationId !== plan.operationId) {
+    stop('ARTWORK_UPLOAD_CLAIM_CONFLICT', 'A different approved source or output already claimed this finished filename.');
+  }
+  const files = await drive.list(plan.destination.id, true);
+  const expectedId = claim?.verifiedId ?? claim?.reservedId;
+  const matches = files.filter(file => driveArtworkNameKey(file.name) === driveArtworkNameKey(plan.name) || file.id === expectedId);
+  if (!matches.length) {
+    if (claim?.verifiedId) stop('ARTWORK_VERIFIED_FILE_MISSING', 'The previously verified output is missing from the destination.');
+    return null;
+  }
+  const file = matches[0]!;
+  if (matches.length !== 1 || file.name !== plan.name || file.mimeType !== 'image/png' || expectedId && file.id !== expectedId ||
+      file.artworkSkus.some(sku => sku !== plan.artworkSku) || file.artworkRoles.some(role => role !== 'production') ||
+      file.artworkVariations.some(variation => variation !== plan.variation)) {
+    stop('ARTWORK_DESTINATION_CONFLICT', 'The finished folder has a conflicting file, name, or prior create ID.');
+  }
+  const before = await drive.stat(plan.destination.id, file.id);
+  if (!isDeepStrictEqual(before, file)) stop('ARTWORK_DESTINATION_CHANGED', 'The destination file changed during verification.');
+  const bytes = await drive.download(plan.destination.id, before);
+  const after = await drive.stat(plan.destination.id, file.id);
+  if (!isDeepStrictEqual(before, after) || sha256(bytes) !== plan.outputSha256) {
+    stop('ARTWORK_DESTINATION_CHECKSUM', 'The destination file did not match the generated PNG checksum.');
+  }
+  return file.id;
+}
+
+async function deliver(options: { plan: UploadPlan; drive: Drive; bytes: Buffer; journal: ArtworkUploadJournal;
+  writer?: ArtworkCreateWriter | undefined; clock: () => number; assertCurrent: () => Promise<void> }): Promise<Reconciliation> {
+  const { plan, drive, bytes, journal, writer, clock, assertCurrent } = options;
+  const key = JSON.stringify([plan.destination.driveId, plan.destination.id, driveArtworkNameKey(plan.name)]);
+  let claim = journal.read(key);
+  const existing = await verifyDestination(drive, plan, claim);
+  if (existing) {
+    if (writer) journal.verify(key, plan.operationId, existing);
+    return { status: claim?.reservedId ? 'UPLOADED' : 'REUSED', driveFileId: existing };
+  }
+  if (!writer) return { status: 'READY' };
+  if (claim && claim.retryAt > clock()) return { status: 'RETRY_WAIT', retryAt: claim.retryAt };
+
+  if (!claim) claim = journal.reserve(key, plan.operationId, await writer.reserveId());
+  await assertCurrent();
+  const reconciled = await verifyDestination(drive, plan, claim);
+  if (reconciled) {
+    journal.verify(key, plan.operationId, reconciled);
+    return { status: claim.reservedId ? 'UPLOADED' : 'REUSED', driveFileId: reconciled };
+  }
+  if (!claim.reservedId || !journal.beginAttempt(key, claim, clock())) return { status: 'RETRY_WAIT' };
+
+  let writeIssue: WorkerError | null = null;
+  try {
+    await writer.create(claim.reservedId, plan, bytes);
+  } catch (error) {
+    if (!(error instanceof WorkerError)) throw error;
+    writeIssue = error;
+  }
+  const created = await verifyDestination(drive, plan, claim);
+  if (!created) {
+    if (writeIssue) throw writeIssue;
+    return stop('ARTWORK_UPLOAD_READBACK_PENDING', 'Drive has not returned the reserved file in a complete destination listing.');
+  }
+  journal.verify(key, plan.operationId, created);
+  return { status: 'UPLOADED', driveFileId: created };
+}
+
+export async function runAutomaticArtwork(options: {
+  config: ArtworkConfig; readRows: () => Promise<MasterInputArtworkRow[]>; readiness: () => Readiness; drive: Drive;
+  journal: ArtworkUploadJournal; clock: () => number; writer?: ArtworkCreateWriter | undefined; selected?: string | undefined;
+}) {
+  const { config, readRows, readiness, drive, journal, clock, writer, selected } = options;
+  const policy = config.automaticProduction;
+  if (!policy || policy.filenameTemplate !== '{ArtworkSKU}-{Variation}.png') {
+    return stop('ARTWORK_AUTOMATIC_CONFIGURATION', 'Configure the approved original and finished folders and the standard production filename.');
+  }
+  const startedAt = clock();
+  const report = { mode: writer ? 'drive_create_only' : 'dry_run', selectedArtworkSku: selected ?? null, startedAt, blockers: [] as Blocker[], results: [] as unknown[] };
+  try {
+    const rows = await readRows();
+    const { groups, blockers } = assignmentPlan(rows, readiness(), config, clock(), selected);
+    report.blockers = blockers;
+    // One complete original inventory per cycle. Each approved source is independently rechecked around its download.
+    let inventory: Promise<DriveArtworkFile[]> | undefined;
+    const list = () => inventory ??= drive.list(policy.sourceFolderId);
+    const sourceReader = { ...drive, list: (folderId: string) => folderId === policy.sourceFolderId ? list() : drive.list(folderId) };
+    for (const [key, group] of groups) {
+      const { artworkSku, variation, assignments } = group;
+      const targets = assignments.map(({ row, productSku }) => ({ rowNumber: row.sourceRow, productSku }));
+      const result = { artworkSku, variation, assignments: targets };
+      try {
+        const pins = config.approvedLinks.filter(pin => pin.artworkSku === artworkSku && pin.slot === 'original');
+        const pin = pins[0];
+        if (pins.length !== 1 || !pin?.revisionId || !pin.version || pin.folderId !== policy.sourceFolderId) {
+          throw new WorkerError('ARTWORK_SOURCE_APPROVAL_REQUIRED', 'Approve the exact original file, Drive version and revision, and SHA-256.');
+        }
+        const file = (await list()).find(candidate => candidate.id === pin.fileId);
+        if (!file) throw new WorkerError('ARTWORK_ORIGINAL_NOT_FOUND', 'The approved original is absent from the authorized folder.');
+        const siblings = rows.filter(row => row.artworkSku === artworkSku);
+        assertSheetReference(siblings, file);
+        const credit = config.attributions.find(item => item.artworkSku === artworkSku);
+        if (!credit) throw new WorkerError('ARTWORK_ATTRIBUTION_APPROVAL_REQUIRED', 'Record reviewed designer attribution for the Artwork SKU.');
+        const first = targets[0]!;
+        const verified = await verifyLocalArtworkSource({ ...first, artworkSku, variation,
+          fileId: file.id, sourceName: file.name, attribution: credit.value }, config, sourceReader,
+        async () => rows.map(supervisedRow), clock);
+        const attribution = verifyArtworkAttribution({ artworkSku, records: config.attributions,
+          rows: assignments.map(({ row }) => row), companyRows: rows, exactDescription: true, driveCredits: file.attributions });
+        if (attribution.status !== 'verified') {
+          throw new WorkerError('ARTWORK_ATTRIBUTION_MISMATCH', 'Designer attribution does not match all pending assignments.');
+        }
+        const { bytes, ...png } = await resizeProductionArtwork(verified.originalBytes, variation, !!verified.upscaleApproval);
+        const evidence = { ...result, name: verified.name, source: verified.original, attribution: credit.value,
+          attributionEvidence: credit.evidence, namingApproval: policy.namingApproval,
+          upscaleApproval: png.upscaled ? verified.upscaleApproval : null, output: { ...png, sizeBytes: bytes.length } };
+        if (bytes.length > maxArtworkBytes || !policy.namingApproval) {
+          report.results.push({ ...evidence, status: 'BLOCKED',
+            issue: !policy.namingApproval ? 'ARTWORK_NAMING_APPROVAL_REQUIRED' : 'ARTWORK_UPLOAD_SIZE_LIMIT' });
+          continue;
+        }
+        const plan = destinationArtworkUpload(policy.sourceFolderId, policy.destination).plan(verified.name, {
+          artworkSku, variation, sourceSha256: pin.sha256, fileId: file.id, version: pin.version, revisionId: pin.revisionId,
+          outputSha256: png.sha256,
+        });
+        const assertCurrent = async () => {
+          const current = await readRows();
+          const currentGroup = assignmentPlan(current, readiness(), config, clock(), selected).groups.get(key);
+          if (!isDeepStrictEqual(currentGroup, group) || !isDeepStrictEqual(current.filter(row => row.artworkSku === artworkSku), siblings)) {
+            stop('ARTWORK_ASSIGNMENTS_CHANGED', 'Master Input assignments or existing-product evidence changed before upload.');
+          }
+          const latest = await drive.stat(policy.sourceFolderId, file.id);
+          if (!isDeepStrictEqual(latest, file) || checkArtworkLink({ file: latest, artworkSku, sha256: null }, pin) ||
+              conflictingDriveCredit(credit.value, latest.attributions)) {
+            stop('ARTWORK_REVISION_CHANGED', 'The approved source changed before upload.');
+          }
+        };
+        try {
+          const delivery = await deliver({ plan, drive, bytes, journal, writer, clock, assertCurrent });
+          report.results.push({ ...evidence, operationId: plan.operationId, ...delivery });
+        } catch (error) {
+          if (!(error instanceof WorkerError)) throw error;
+          report.results.push({ ...evidence, operationId: plan.operationId, status: 'BLOCKED', issue: error.code });
+        }
+      } catch (error) {
+        if (!(error instanceof WorkerError)) throw error;
+        report.results.push({ ...result, status: 'BLOCKED', issue: error.code });
+      }
+    }
+    return report;
+  } catch (error) {
+    report.results.push({ status: 'BLOCKED', issue: error instanceof WorkerError ? error.code : 'ARTWORK_AUTOMATIC_FAILED' });
+    throw error;
+  } finally {
+    journal.recordRun(clock(), report);
+  }
+}

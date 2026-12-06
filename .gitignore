@@ -185,3 +185,6 @@ application_default_credentials.json
 artwork-config.json
 phase-c-evidence.json
 scan-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]/
+
+# Local automatic artwork run records and source approvals
+artwork-automatic-config.json

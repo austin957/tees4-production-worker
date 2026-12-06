@@ -1,5 +1,7 @@
 # Phase E automatic artwork production
 
+For the separate scheduled artwork-only command and Drive activation, see [Run production artwork automatically](production-artwork-worker.md).
+
 Phase E extends `production-artwork-discover` with local PNG sizing and a create-only Drive upload plan. The command still uses the Phase D read-only Drive client and can still prepare independently reviewed existing production artwork. No new credential, service, write command, or database migration is needed.
 
 ## Configuration

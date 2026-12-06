@@ -29,7 +29,7 @@ test('default cycle only discovers and previews without executing writes', () =>
   assert.equal(lines[0].argv[0], 'production-discover');
   assert.equal(lines[1].argv[0], 'run-eligible');
   assert.equal(lines[1].argv.includes('--execute'), false);
-  assert.deepEqual(lines[1].argv.slice(-4), ['--min-row', '7', '--exclude-sku', '9412568726-202']);
+  assert.deepEqual(lines[1].argv.slice(-4), ['--min-row', '12', '--exclude-sku', '9412568726-202']);
 });
 
 test('live cycle requires explicit activation and reviewed absolute tickets', () => {

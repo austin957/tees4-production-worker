@@ -41,6 +41,7 @@ const help = `Tees-4 Production Worker
   approve <job-id> <stage-id> --by <approver>
   effects
   production-incoming-artwork-preview  # read-only exact Drive-file matching for new sources
+  production-artwork-run [--config <file>] [--artwork-sku <sku>] [--upload]
   production-discover [--header-row <number>] [--garment-header <name>] [--summary]
   production-status [--summary]
   production-coverage

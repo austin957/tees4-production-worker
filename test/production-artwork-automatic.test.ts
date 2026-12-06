@@ -1,0 +1,275 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import sharp from 'sharp';
+import { ArtworkUploadJournal } from '../src/artwork-upload-journal.js';
+import type { DriveArtworkFile } from '../src/google-drive-artwork.js';
+import { destinationArtworkUpload, googleDriveArtworkWriter } from '../src/google-drive-artwork-upload.js';
+import type { ArtworkCreateWriter } from '../src/google-drive-artwork-upload.js';
+import type { MasterInputArtworkRow } from '../src/google-sheets.js';
+import { mockupifyDigest } from '../src/mockupify-writer-model.js';
+import { WorkerError } from '../src/model.js';
+import { emptyCoverage } from '../src/production-catalog.js';
+import { runAutomaticArtwork } from '../src/production-artwork-automatic.js';
+import { parseArtworkConfig } from '../src/production-artwork-config.js';
+import type { ProductionItem } from '../src/production-discovery.js';
+import { masterInput } from '../src/sheets.js';
+
+const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+const sourceBytes = await sharp({ create: { width: 3300, height: 120, channels: 4, background: '#bc6542aa' } }).png().toBuffer();
+const folder = { id: 'finished-folder', driveId: 'shared-drive' };
+const time = Date.UTC(2026, 11, 6, 19);
+const filenameTemplate = '{ArtworkSKU}-{Variation}.png';
+const productionName = 'fixture-Art-Adult.png';
+
+function sheetRow(sourceRow: number, productSku: string, overrides: Partial<MasterInputArtworkRow> = {}): MasterInputArtworkRow {
+  return { sourceRow, productSku, artworkSku: 'fixture-Art', sheetArtworkName: 'Original Artwork', title: 'Fixture Design',
+    description: 'Fixture Designer.', vendor: 'Fixture Vendor', garment: 'Adult Shirt', rawColors: 'Black', tags: null,
+    completion: null, notes: null, ...overrides };
+}
+function queueItem({ notes: _notes, ...row }: MasterInputArtworkRow): ProductionItem {
+  return {
+    id: String(row.sourceRow), productSku: row.productSku, artworkSku: row.artworkSku,
+    source: { kind: 'live', digest: mockupifyDigest([masterInput, [row]]), reference: 'fixture', rowNumbers: [row.sourceRow], columnI: null },
+    state: 'AWAITING_EXPORT', issues: [], exportAssessment: 'NO_MATCH_IN_COMPLETE_SCAN', bindingId: null, shopifyProductId: null,
+    shopifyVariantIds: [], variants: [], observations: [], dispatches: [], mockupifyCorrelationId: null,
+    productEvidenceDigest: null, lastVerifiedAt: time, lastError: null, requiredNextAction: '', operatorApprovalRequired: false,
+  };
+}
+function driveFile(id: string, name: string, parent: string, bytes: Buffer): DriveArtworkFile {
+  return {
+    id, name, parents: [parent], mimeType: 'image/png', driveId: folder.driveId, version: '4', revisionId: 'fixture-revision',
+    size: bytes.length, modifiedTime: null, owners: [], canDownload: true, artworkSkus: [], artworkRoles: [],
+    artworkVariations: [], attributions: [], reportedDimensions: null,
+  };
+}
+
+async function fixture(run: (value: ReturnType<typeof setup>) => Promise<void>) {
+  const directory = mkdtempSync(join(tmpdir(), 'tees4-automatic-artwork-'));
+  const data = setup(join(directory, 'artwork.sqlite'));
+  try { await run(data); }
+  finally { data.close(); rmSync(directory, { recursive: true, force: true }); }
+}
+
+function setup(path: string) {
+  let journal = new ArtworkUploadJournal(path);
+  let now = time;
+  let reserved = 0;
+  let downloads = 0;
+  const sends: string[] = [];
+  const rows = [sheetRow(12, 'sku-12'), sheetRow(13, 'sku-13')];
+  const snapshot = { scan: { status: 'complete', finishedAt: time },
+    coverage: { ...emptyCoverage(), complete: true }, items: rows.map(queueItem), pending: [] };
+  const config = parseArtworkConfig({
+    schemaVersion: 1, garmentVariations: { 'Adult Shirt': 'Adult', 'Youth Shirt': 'Youth' },
+    approvedLinks: [{ artworkSku: 'fixture-Art', folderId: 'originals', fileId: 'fixture-original-id',
+      version: '4', revisionId: 'fixture-revision', sha256: digest(sourceBytes), approvedBy: 'Fixture Owner', evidence: 'Fixture pin' }],
+    attributions: [{ artworkSku: 'fixture-Art', value: 'Fixture Designer', evidence: 'Fixture credit' }],
+    automaticProduction: { sourceFolderId: 'originals', destinationFolderId: folder.id, sharedDriveId: folder.driveId,
+      filenameTemplate, namingApproval: { filenameTemplate, approvedBy: 'Fixture Owner', evidence: 'Fixture naming' } },
+  });
+  const files = new Map<string, { file: DriveArtworkFile; bytes: Buffer }>([[ 'fixture-original-id', {
+    file: driveFile('fixture-original-id', 'Original Artwork.png', 'originals', sourceBytes), bytes: sourceBytes,
+  }]]);
+  const drive = {
+    async list(id: string) { return [...files.values()].map(value => value.file).filter(file => file.parents[0] === id); },
+    async stat(_id: string, fileId: string) { return files.get(fileId)!.file; },
+    async download(id: string, file: DriveArtworkFile) {
+      if (id === 'originals') downloads += 1;
+      return Buffer.from(files.get(file.id)!.bytes);
+    },
+  };
+  const writer: ArtworkCreateWriter = {
+    async reserveId() { return 'generated-' + ++reserved; },
+    async create(id, plan, bytes) {
+      sends.push(id);
+      files.set(id, { file: driveFile(id, plan.name, folder.id, bytes), bytes });
+    },
+  };
+  const registry = { bindings: [], exports: [], dispatches: [] };
+  return {
+    rows, snapshot, config, files, writer, sends, downloads: () => downloads,
+    run: (live = false, readRows = async () => rows) => runAutomaticArtwork({ config, readRows, drive, journal,
+      readiness: () => ({ snapshot, registry }), writer: live ? writer : undefined, clock: () => now }),
+    advance() { now += 180_001; },
+    reopen() { journal.close(); journal = new ArtworkUploadJournal(path); },
+    close() { journal.close(); },
+  };
+}
+
+test('uses exact approved original and one Adult output for all pending assignments', async () => fixture(async f => {
+  f.rows[0]!.notes = 'Drive file ID: fixture-original-id · Original filename: Original Artwork.png';
+  const result = await f.run();
+  assert.deepEqual(result.blockers, []);
+  assert.equal(result.results.length, 1);
+  assert.deepEqual(result.results.map(value => {
+    const output = value as { status: string; name: string; output: { width: number; dpi: number }; assignments: unknown[] };
+    return [output.status, output.name, output.output.width, output.output.dpi, output.assignments.length];
+  }), [['READY', productionName, 3300, 300, 2]]);
+  assert.equal(f.downloads(), 1);
+  assert.deepEqual(f.sends, []);
+}));
+
+test('rejects conflicting sheet references, competing originals, and revision/checksum drift', async () => fixture(async f => {
+  const original = f.files.get('fixture-original-id')!;
+  f.rows[1]!.notes = 'Drive file ID: competing-file-id';
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ issue: 'ARTWORK_SHEET_REFERENCE_CONFLICT' }]);
+  f.rows[1]!.notes = null;
+  f.files.set('competing-file-id', { ...original, file: { ...original.file, id: 'competing-file-id' } });
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ issue: 'ARTWORK_LOCAL_ORIGINAL_UNVERIFIED' }]);
+  f.files.delete('competing-file-id');
+  original.file.version = '5';
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ issue: 'ARTWORK_APPROVED_REVISION_MISMATCH' }]);
+  original.file.version = '4';
+  original.bytes = Buffer.from(sourceBytes);
+  // Modify a PNG without making it malformed, by replacing the pin's expected digest.
+  f.config.approvedLinks[0]!.sha256 = '0'.repeat(64);
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ issue: 'ARTWORK_APPROVED_CHECKSUM_MISMATCH' }]);
+  assert.deepEqual(f.sends, []);
+}));
+
+test('blocks unknown artwork, changed attribution, and unapproved enlargement', async () => fixture(async f => {
+  f.config.approvedLinks[0]!.artworkSku = 'other';
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ issue: 'ARTWORK_SOURCE_APPROVAL_REQUIRED' }]);
+  f.config.approvedLinks[0]!.artworkSku = 'fixture-Art';
+  f.rows[1]!.description = 'A different designer.';
+  f.snapshot.items[1] = queueItem(f.rows[1]!);
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ issue: 'ARTWORK_ATTRIBUTION_MISMATCH' }]);
+  f.rows[1]!.description = 'Fixture Designer.';
+  f.snapshot.items[1] = queueItem(f.rows[1]!);
+  const smaller = await sharp(sourceBytes).resize({ width: 1800 }).png().toBuffer();
+  f.files.get('fixture-original-id')!.bytes = smaller;
+  f.config.approvedLinks[0]!.sha256 = digest(smaller);
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ issue: 'ARTWORK_UPSCALE_APPROVAL_REQUIRED' }]);
+  assert.deepEqual(f.sends, []);
+}));
+
+test('protects rows 2–11, the pilot SKU after a row move, and completed products before sizing', async () => fixture(async f => {
+  const protectedRows = [
+    ...Array.from({ length: 10 }, (_, offset) => sheetRow(offset + 2, 'test-' + offset, { garment: 'Youth Shirt' })),
+    sheetRow(19, '9412568726-202', { garment: 'Youth Shirt' }),
+    sheetRow(20, 'sheet-complete', { completion: 'Yes', garment: 'Youth Shirt' }),
+    sheetRow(21, 'shopify-complete', { garment: 'Youth Shirt' }),
+  ];
+  f.rows.push(...protectedRows);
+  f.snapshot.items.push(...protectedRows.map(queueItem));
+  f.snapshot.items.at(-1)!.shopifyProductId = 'gid://shopify/Product/123';
+  const result = await f.run(true);
+  assert.equal(result.blockers.filter(blocker => blocker.issue === 'PROTECTED_SHEET_ROW').length, 10);
+  assert.deepEqual(result.blockers.slice(-3).map(blocker => blocker.issue),
+    ['PROTECTED_COMPLETED_PRODUCT', 'PROTECTED_COMPLETED_PRODUCT', 'ARTWORK_EXISTING_PRODUCT_OR_DISPATCH']);
+  assert.partialDeepStrictEqual(result.results, [{ variation: 'Adult', status: 'UPLOADED' }]);
+  assert.deepEqual(f.sends, ['generated-1']);
+}));
+
+test('blocks conflicting file identities, duplicate names and changed bytes', async () => fixture(async f => {
+  await f.run(true);
+  const existing = f.files.get('generated-1')!;
+  f.files.delete('generated-1');
+  const replacement = { ...existing, file: { ...existing.file, id: 'already-there' } };
+  f.files.set('already-there', replacement);
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ issue: 'ARTWORK_DESTINATION_CONFLICT' }]);
+  f.files.delete('already-there');
+  f.files.set('generated-1', existing);
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ status: 'UPLOADED', driveFileId: 'generated-1' }]);
+  f.files.set('dupe', { ...existing, file: { ...existing.file, id: 'dupe', name: productionName.toUpperCase() } });
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ issue: 'ARTWORK_DESTINATION_CONFLICT' }]);
+  f.files.delete('dupe');
+  existing.bytes = Buffer.alloc(existing.bytes.length);
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ issue: 'ARTWORK_DESTINATION_CHECKSUM' }]);
+  assert.deepEqual(f.sends, ['generated-1']);
+}));
+
+test('adopts a manually created byte-identical output without sending a create', async () => fixture(async f => {
+  const bytes = await (await import('../src/production-artwork-resize.js')).resizeProductionArtwork(sourceBytes, 'Adult', false);
+  f.files.set('manual', { file: driveFile('manual', productionName, folder.id, bytes.bytes), bytes: bytes.bytes });
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ status: 'REUSED', driveFileId: 'manual' }]);
+  assert.deepEqual(f.sends, []);
+}));
+
+test('retries a failed upload with the same persisted ID and backs off between attempts', async () => fixture(async f => {
+  const create = f.writer.create;
+  f.writer.create = async id => {
+    f.sends.push(id);
+    throw new WorkerError('ARTWORK_UPLOAD_RETRYABLE', 'Fixture quota failure');
+  };
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ issue: 'ARTWORK_UPLOAD_RETRYABLE' }]);
+  f.reopen();
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ status: 'RETRY_WAIT' }]);
+  f.advance();
+  f.writer.create = create;
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ status: 'UPLOADED', driveFileId: 'generated-1' }]);
+  assert.deepEqual(f.sends, ['generated-1', 'generated-1']);
+}));
+
+test('recovers an interrupted run after remote create without another write', async () => fixture(async f => {
+  const create = f.writer.create;
+  f.writer.create = async (...args) => {
+    await create(...args);
+    throw new Error('Fixture interruption before readback');
+  };
+  await assert.rejects(() => f.run(true), /Fixture interruption/);
+  f.reopen();
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ status: 'UPLOADED', driveFileId: 'generated-1' }]);
+  assert.deepEqual(f.sends, ['generated-1']);
+}));
+
+test('rereads the sheet and stops a create when assignments change', async () => fixture(async f => {
+  let reads = 0;
+  const result = await f.run(true, async () => ++reads === 1 ? f.rows : f.rows.map(row => ({ ...row, completion: 'Yes' })));
+  assert.partialDeepStrictEqual(result.results, [{ issue: 'ARTWORK_ASSIGNMENTS_CHANGED' }]);
+  assert.deepEqual(f.sends, []);
+}));
+
+test('Drive adapter sends only a generated-ID multipart create and treats conflicts as uncertain', async () => {
+  const calls: { url: URL; init: RequestInit }[] = [];
+  const writer = googleDriveArtworkWriter('originals', folder, 'unused', async (url, init) => {
+    calls.push({ url, init });
+    return calls.length === 1 ? Response.json({ ids: ['reserved-id'] }) : new Response(null, { status: 409 });
+  });
+  const id = await writer.reserveId();
+  const plan = destinationArtworkUpload('originals', folder).plan(productionName, {
+    artworkSku: 'fixture-Art', variation: 'Adult', sourceSha256: digest(sourceBytes), fileId: 'fixture-original-id',
+    version: '4', revisionId: 'fixture-revision', outputSha256: digest(sourceBytes),
+  });
+  await assert.rejects(() => writer.create(id, plan, sourceBytes), { code: 'ARTWORK_UPLOAD_ID_CONFLICT' });
+  assert.equal(calls[0]?.url.pathname, '/drive/v3/files/generateIds');
+  assert.equal(calls[1]?.init.method, 'POST');
+  assert.equal(calls[1]?.url.searchParams.get('supportsAllDrives'), 'true');
+  assert.match(String(calls[1]?.init.body), /"parents":\["finished-folder"\].*"id":"reserved-id"/);
+});
+
+test('large uploads send data to a create session and reject a location on another origin', async () => {
+  const bytes = Buffer.alloc(5_000_001);
+  const plan = destinationArtworkUpload('originals', folder).plan(productionName, {
+    artworkSku: 'fixture-Art', variation: 'Adult', sourceSha256: digest(sourceBytes), fileId: 'fixture-original-id',
+    version: '4', revisionId: 'fixture-revision', outputSha256: digest(bytes),
+  });
+  let location = 'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=fixture';
+  const methods: string[] = [];
+  const writer = googleDriveArtworkWriter('originals', folder, 'unused', async (url, init) => {
+    methods.push(init.method!);
+    if (init.method === 'POST') {
+      assert.equal(url.searchParams.get('supportsAllDrives'), 'true');
+      assert.equal(url.searchParams.get('uploadType'), 'resumable');
+      assert.equal(JSON.parse(init.body as string).id, 'reserved-id');
+      return new Response(null, { headers: { location } });
+    }
+    assert.equal(url.searchParams.get('upload_id'), 'fixture');
+    assert.deepEqual(Buffer.from(init.body as Uint8Array), bytes);
+    return Response.json({ id: 'reserved-id' });
+  });
+  await writer.create('reserved-id', plan, bytes);
+  location = 'https://example.invalid/upload/drive/v3/files?upload_id=fixture';
+  await assert.rejects(() => writer.create('reserved-id', plan, bytes), { code: 'ARTWORK_UPLOAD_REQUEST_UNCERTAIN' });
+  assert.deepEqual(methods, ['POST', 'PUT', 'POST']);
+});
+
+test('concurrent cycles sharing a journal dispatch at most one create for the same destination', async () => fixture(async f => {
+  await Promise.all([f.run(true), f.run(true)]);
+  assert.deepEqual(f.sends, ['generated-1']);
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ status: 'UPLOADED', driveFileId: 'generated-1' }]);
+}));
