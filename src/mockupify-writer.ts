@@ -228,6 +228,44 @@ function checkProduct(product: ProductRead | null, gid: string, plan: Supervised
     isDeepStrictEqual(variants, expectedVariants) && Date.parse(product.createdAt) >= Date.parse(createdAt) - 1000;
 }
 
+function productReadbackIssues(product: ProductRead | null, gid: string, plan: SupervisedMockupifyPlan,
+  designId: number, createdAt: string, descriptionMatches: boolean, requireUnpublished: boolean): string[] {
+  const issues: string[] = [];
+  if (!product) return ['SHOPIFY_PRODUCT_READ_MISSING'];
+  const expected = plan.review.product;
+  if (product.id !== gid) issues.push('PRODUCT_GID');
+  if (product.status !== expected.status || product.status !== 'ACTIVE') issues.push('PRODUCT_STATUS');
+  if (requireUnpublished && (product.publishedAt !== null || product.hasSalesChannelPublication !== false)) {
+    issues.push('PUBLICATION_NOT_VERIFIED_EMPTY');
+  }
+  if (!matchesAcceptedMockupifyTitle(product.title, expected.title, plan.source.garment)) issues.push('TITLE');
+  if (!descriptionMatches) issues.push('DESCRIPTION');
+  if (product.vendor !== expected.vendor) issues.push('VENDOR');
+  if (!matchesAcceptedMockupifyTags(product.tags, expected.tags, plan.source.garment)) issues.push('TAGS');
+  if (supervisedBatch(plan) && (product.options.length !== 2 ||
+      !product.options.some(option => option.name === 'Color' && option.position === 1) ||
+      !product.options.some(option => option.name === 'Size' && option.position === 2))) issues.push('OPTION_LAYOUT');
+  if (!expected.variants || product.variants.length !== expected.variants.length) issues.push('VARIANT_COUNT');
+  const seenIds = new Set<string>();
+  const actualOptions = new Set<string>();
+  for (const variant of product.variants) {
+    if (!variant.id || seenIds.has(variant.id)) issues.push('VARIANT_ID');
+    seenIds.add(variant.id);
+    const options = Object.fromEntries(variant.selectedOptions.map(option => [option.name, option.value]));
+    if (!options.Color || !options.Size || variant.sku !== mockupifyInitialSku(designId, options.Color, options.Size)) {
+      issues.push('VARIANT_INITIAL_SKU');
+    }
+    const signature = mockupifyDigest(options);
+    if (actualOptions.has(signature)) issues.push('DUPLICATE_OPTIONS');
+    actualOptions.add(signature);
+  }
+  if (expected.variants && !isDeepStrictEqual([...actualOptions].sort(),
+      expected.variants.map(variant => mockupifyDigest(variant.options)).sort())) issues.push('OPTION_MATRIX');
+  if (!Number.isFinite(Date.parse(product.createdAt)) ||
+      Date.parse(product.createdAt) < Date.parse(createdAt) - 1000) issues.push('CREATION_TIMESTAMP');
+  return [...new Set(issues)];
+}
+
 function relatedProduct(entry: ExportEvidence['products'][number], journal: MockupifyJournal) {
   const { correlation } = journal.plan;
   return entry.design.id === journal.designId && entry.design.designReference === correlation.designReference &&
@@ -928,7 +966,7 @@ export class SupervisedMockupifyWriter {
       return !pilot && terminal ? this.options.store.updateMockupifyJournal(observed, { event: 'sku_handoff_held',
         at: this.clock(), skuHandoffIssue: 'SKU_HANDOFF_EXPORT_PRODUCT_GID_MISSING' }) : observed;
     }
-    const verified: { gid: string; metadataMatches: boolean; initialDescriptionMatches?: boolean;
+    const verified: { gid: string; metadataMatches: boolean; metadataIssues?: string[]; initialDescriptionMatches?: boolean;
       snapshot: ProductRead | null; issue?: string; artwork?: { acknowledgedUploadSha256: string; exactExportDesign: boolean;
         featuredMedia: Awaited<ReturnType<ShopifyReadonlyClient['exportFeaturedMedia']>>; renderedArtworkBytesVerified: false } }[] = [];
     let shop;
@@ -956,6 +994,8 @@ export class SupervisedMockupifyWriter {
             tags: pilot.expectedTags, variants: electricianExportSelections(journal.plan).flatMap(color => color.sizes.map(size => ({
               options: { Color: color.name, Size: size }, price: color.approvedPrice }))) } } } : journal.plan;
           verified.push({ gid, initialDescriptionMatches, snapshot: shopify,
+            metadataIssues: linked ? productReadbackIssues(shopify, gid, expectedPlan, entry.design.id, detail.created,
+              initialDescriptionMatches, !pilot) : ['EXPORT_PRODUCT_LINKAGE'],
             ...(artwork ? { artwork } : {}), metadataMatches: linked &&
               checkProduct(shopify, gid, expectedPlan, entry.design.id, detail.created, initialDescriptionMatches, !pilot) });
         } catch (error) {
