@@ -7,6 +7,7 @@ import { assertElectricianBatchPlan, assertElectricianPilotReviewOnly, electrici
 import { WorkerError } from './model.js';
 import { readMasterInputSupervisedRows } from './google-sheets.js';
 import { matchesInitialDescription } from './mockupify-description.js';
+import { matchesAcceptedMockupifyTags, matchesAcceptedMockupifyTitle } from './mockupify-output-presentation.js';
 import { assertProductionRowPlan, assertStarsObservation, assertStarsPlan, hasStarsRoyalSmall, starsRow15, starsSafety } from './stars-supervised.js';
 import { postExportSkuHandoff, verifiedExport } from './mockupify-sku-replacement.js';
 import { encodeMockupifyDesignMultipart, isMockupifyDesignText } from './mockupify-design-upload.js';
@@ -192,6 +193,12 @@ export function assertDesign(design: DesignEvidence, plan: SupervisedMockupifyPl
   }
 }
 
+function planHasApprovedDescription(plan: SupervisedMockupifyPlan): boolean {
+  return !!supervisedBatch(plan) &&
+    typeof plan.review.product.descriptionHtml === 'string' &&
+    matchesInitialDescription(plan.review.product.descriptionHtml, plan.review.design.description);
+}
+
 function checkProduct(product: ProductRead | null, gid: string, plan: SupervisedMockupifyPlan, designId: number, createdAt: string,
   descriptionMatches: boolean, requireUnpublished = true): boolean {
   if (!product || product.id !== gid || product.status !== 'ACTIVE' || product.status !== plan.review.product.status ||
@@ -215,8 +222,8 @@ function checkProduct(product: ProductRead | null, gid: string, plan: Supervised
   const expectedVariants = expected.variants.map(variant =>
     mockupifyDigest(plan.stars && plan.correlation.productSku === starsRow15.productSku
       ? variant.options : { options: variant.options, price: variant.price === null ? null : decimal(variant.price) })).sort();
-  return product.title === expected.title && descriptionMatches &&
-    product.vendor === expected.vendor && isDeepStrictEqual([...product.tags].sort(), [...expected.tags].sort()) &&
+  return matchesAcceptedMockupifyTitle(product.title, expected.title, plan.source.garment) && descriptionMatches &&
+    product.vendor === expected.vendor && matchesAcceptedMockupifyTags(product.tags, expected.tags, plan.source.garment) &&
     new Set(product.variants.map(variant => variant.id)).size === product.variants.length &&
     isDeepStrictEqual(variants, expectedVariants) && Date.parse(product.createdAt) >= Date.parse(createdAt) - 1000;
 }
@@ -939,7 +946,8 @@ export class SupervisedMockupifyWriter {
           const html = shopify?.descriptionHtml;
           const initialDescriptionMatches = typeof html === 'string' && (pilot ? matchesInitialDescription(html, review.design.description) : review.expectedInitialDescription ?
             hasUploadedDescriptionReview(review) && matchesInitialDescription(html, review.expectedInitialDescription.text) :
-            html === review.product.descriptionHtml);
+            (html === review.product.descriptionHtml ||
+              (planHasApprovedDescription(journal.plan) && matchesInitialDescription(html, review.design.description))));
           const linked = authoritative && entry?.shopifyProductGid === gid;
           const artwork = pilot && linked && shopify ? { acknowledgedUploadSha256: journal.plan.artwork.preparedSha256,
             exactExportDesign: true, featuredMedia: await this.options.shopify.exportFeaturedMedia?.(gid).catch(() => null) ?? null,
