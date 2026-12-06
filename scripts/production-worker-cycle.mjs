@@ -26,6 +26,16 @@ if (process.argv.slice(2).some(arg => !allowedArgs.has(arg))) throw new Error('C
 const dryRun = process.argv.includes('--dry-run');
 const active = process.env.TEES4_PIPELINE_UNATTENDED_ENABLED === 'true';
 const tickets = process.env.TEES4_PIPELINE_TICKETS_FILE;
+const inventoryEnabled = process.env.TEES4_PIPELINE_ARTWORK_INVENTORY_ENABLED === 'true';
+const artworkConfig = process.env.TEES4_PRODUCTION_ARTWORK_CONFIG;
+const artworkOutput = process.env.TEES4_PRODUCTION_ARTWORK_OUTPUT;
+const artworkSku = process.env.TEES4_CYCLE_ARTWORK_SKU;
+if (inventoryEnabled && (!artworkConfig || !isAbsolute(artworkConfig) || !artworkOutput || !isAbsolute(artworkOutput))) {
+  throw new Error('CYCLE_ARTWORK_CONFIGURATION_REQUIRED');
+}
+if (artworkSku && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(artworkSku)) {
+  throw new Error('CYCLE_ARTWORK_SKU_INVALID');
+}
 
 if (requestedLive && (!active || !tickets || !isAbsolute(tickets))) {
   throw new Error('CYCLE_EXECUTION_POLICY_REQUIRED');
@@ -37,6 +47,8 @@ if (requestedLive && (!process.env.TEES4_PIPELINE_ROLLOUT_FILE ||
 
 const steps = [
   [workerScript, 'production-discover', '--summary'],
+  ...(inventoryEnabled ? [[workerScript, 'production-artwork-inventory', '--config', artworkConfig, '--output', artworkOutput,
+    ...(artworkSku ? ['--artwork-sku', artworkSku] : [])]] : []),
   [pipelineScript, 'run-eligible', '--limit', String(limit),
     ...(tickets ? ['--tickets', tickets] : []), ...(requestedLive ? ['--execute'] : [])],
 ];
