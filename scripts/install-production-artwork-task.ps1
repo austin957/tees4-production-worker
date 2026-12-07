@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Install', 'Verify', 'Status', 'Pause', 'Resume', 'Uninstall')]
+    [ValidateSet('Install', 'Migrate', 'Verify', 'Status', 'Pause', 'Resume', 'Uninstall')]
     [string]$Action = 'Install',
     [ValidateRange(1, 60)]
     [int]$EveryMinutes = 15,
@@ -25,8 +25,10 @@ function Get-ArtworkTask([string]$Name) {
     Get-ScheduledTask -TaskName $Name -TaskPath '\' -ErrorAction SilentlyContinue
 }
 
-function Get-RunnerArguments([bool]$Live) {
-    $arguments = '-NoProfile -NonInteractive -File "' + $runner + '"'
+function Get-RunnerArguments([bool]$Live, [switch]$Legacy) {
+    $arguments = '-NoProfile -NonInteractive'
+    if (!$Legacy) { $arguments += ' -ExecutionPolicy Bypass' }
+    $arguments += ' -File "' + $runner + '"'
     if ($Live) { $arguments += ' -Upload' }
     $arguments
 }
@@ -52,12 +54,36 @@ function Resolve-ArtworkTaskSid([string]$UserId) {
     }
 }
 
-function Assert-ArtworkTask($Task, [bool]$Live) {
+function Assert-ArtworkTask($Task, [bool]$Live, [switch]$AllowLegacyArguments) {
     if (!$Task -or @($Task.Actions).Count -ne 1 -or
-        $Task.Actions[0].Execute -ne $powershell -or $Task.Actions[0].Arguments -cne (Get-RunnerArguments $Live) -or
+        $Task.Actions[0].Execute -ne $powershell -or
+        ($Task.Actions[0].Arguments -cne (Get-RunnerArguments $Live) -and
+            (!$AllowLegacyArguments -or $Task.Actions[0].Arguments -cne (Get-RunnerArguments $Live -Legacy))) -or
         $Task.Actions[0].WorkingDirectory -ne $root -or
         !$identity.User.Equals((Resolve-ArtworkTaskSid $Task.Principal.UserId))) {
         throw 'The task is missing or belongs to another checkout or Windows identity.'
+    }
+}
+
+function Update-ArtworkTaskLaunch($Task, $Verification) {
+    Assert-ArtworkTask $Task $true -AllowLegacyArguments
+    Assert-ArtworkTask $Verification $false -AllowLegacyArguments
+    if ($Task.Settings.Enabled -ne $false -or $Task.State -in @('Running', 'Queued') -or
+        $Verification.State -in @('Running', 'Queued')) {
+        throw 'Keep the live artwork task disabled and wait for both tasks to be idle before migrating.'
+    }
+
+    foreach ($entry in @($Task, $Verification)) {
+        $live = $entry.TaskName -eq $Task.TaskName
+        $arguments = Get-RunnerArguments $live
+        if ($entry.Actions[0].Arguments -ceq $arguments) { continue }
+        $action = New-ScheduledTaskAction -Execute $powershell -Argument $arguments -WorkingDirectory $root
+        Set-ScheduledTask -TaskName $entry.TaskName -TaskPath $entry.TaskPath -Action $action | Out-Null
+        $updated = Get-ArtworkTask $entry.TaskName
+        Assert-ArtworkTask $updated $live
+        if ($updated.Settings.Enabled -ne $entry.Settings.Enabled) {
+            throw 'Task Scheduler returned an unexpected enabled state after updating the action.'
+        }
     }
 }
 
@@ -129,6 +155,10 @@ switch ($Action) {
         Register-ArtworkTask $taskName $true $RunWhenLoggedOff.IsPresent
         Write-Output 'Installed with scheduling disabled. Use Verify for the on-demand dry run.'
     }
+    'Migrate' {
+        Update-ArtworkTaskLaunch $task $verification
+        Write-Output 'Artwork task launch actions updated. The live task remains disabled.'
+    }
     'Verify' {
         Assert-ArtworkTask $task $true
         if ($task.Settings.Enabled -or $task.State -in @('Running', 'Queued')) {
@@ -147,12 +177,13 @@ switch ($Action) {
         foreach ($entry in @($task, $verification)) {
             if ($entry) {
                 $info = Get-ScheduledTaskInfo -InputObject $entry
+                $latestLog = Get-ChildItem -LiteralPath $state -Filter 'artwork-*.log' -ErrorAction SilentlyContinue |
+                    Sort-Object LastWriteTime -Descending | Select-Object -First 1
                 [pscustomobject]@{
                     TaskName = $entry.TaskName; State = $entry.State; Enabled = $entry.Settings.Enabled
                     Account = $entry.Principal.UserId; Logon = $entry.Principal.LogonType
                     LastRun = $info.LastRunTime; LastResult = $info.LastTaskResult; NextRun = $info.NextRunTime
-                    LatestLog = Get-ChildItem -LiteralPath $state -Filter 'artwork-*.log' -ErrorAction SilentlyContinue |
-                        Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName
+                    Arguments = $entry.Actions[0].Arguments; LatestLog = $latestLog.FullName; LatestLogWrite = $latestLog.LastWriteTime
                 }
             }
         }

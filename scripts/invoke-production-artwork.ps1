@@ -15,6 +15,8 @@ function Write-ArtworkLog([string]$Message) {
 }
 
 try {
+    $failure = 'ARTWORK_SCHEDULE_LOG_UNAVAILABLE'
+    Write-ArtworkLog 'RUNNER_START'
     $failure = 'ARTWORK_SCHEDULE_LOCK'
     $mutex = [System.Threading.Mutex]::new($false, 'Global\Tees4ProductionArtworkWorker')
     try {
@@ -27,7 +29,6 @@ try {
         exit 2
     }
 
-    Write-ArtworkLog 'START'
     $failure = 'ARTWORK_SCHEDULE_PROFILE'
     $artworkProfile = Import-Clixml -LiteralPath (Join-Path $state 'profile.clixml')
     if ($artworkProfile.UserSid -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {
@@ -42,6 +43,7 @@ try {
         if (!$file -or ![IO.Path]::IsPathRooted($file) -or !(Test-Path -LiteralPath $file -PathType Leaf)) { throw $failure }
     }
 
+    $failure = 'ARTWORK_SCHEDULE_ENVIRONMENT'
     Get-ChildItem Env: | Where-Object { $_.Name -like 'TEES4_*' -or $_.Name -eq 'NODE_OPTIONS' } |
         ForEach-Object { Remove-Item -LiteralPath ('Env:' + $_.Name) }
     foreach ($key in $fileSettings + @('TEES4_SHOPIFY_DOMAIN', 'TEES4_SHOPIFY_SHOP_ID', 'TEES4_SHOPIFY_CLIENT_ID', 'TEES4_SHOPIFY_API_VERSION')) {
@@ -59,12 +61,15 @@ try {
         $arguments += '--upload'
     }
     Set-Location -LiteralPath $root
-    $failure = 'ARTWORK_SCHEDULE_COMMAND_FAILED'
+    $failure = 'ARTWORK_SCHEDULE_WORKER_LAUNCH'
+    Write-ArtworkLog 'WORKER_LAUNCH'
     # Windows PowerShell can wrap native stderr in ErrorRecord objects. The CLI emits sanitized diagnostics.
     $ErrorActionPreference = 'Continue'
+    $LASTEXITCODE = $null
     & $artworkProfile.Node @arguments 2>&1 | Out-File -LiteralPath $log -Encoding utf8 -Append -ErrorAction Stop
-    $exitCode = $LASTEXITCODE
     $ErrorActionPreference = 'Stop'
+    if ($null -eq $LASTEXITCODE) { throw $failure }
+    $exitCode = $LASTEXITCODE
     Write-ArtworkLog "FINISH exit=$exitCode"
 } catch {
     $exitCode = 1

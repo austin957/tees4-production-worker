@@ -21,6 +21,32 @@ Load the settings from the successful artwork run in the same PowerShell session
 
 Keep both credential files private and readable by the task's Windows account. The installer stores their paths, the other settings, and the current Node path under `%LOCALAPPDATA%\Tees4-Production-Worker\artwork-scheduler`. Windows DPAPI protects the captured Shopify secret for that account on that machine. The Google reader needs read access, and the separate uploader needs permission to add children in Generated Production Artwork. Keep Original Artwork read-only. Reuse the existing Google identities.
 
+## Update existing task actions
+
+With the live task disabled and both registrations idle, update the existing Windows checkout and run these commands from its root under the same Windows account. `Migrate` validates both registrations and updates their actions in place. It can be rerun and preserves the saved profile, principals, triggers, task settings, and disabled live state.
+
+```powershell
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\scripts\install-production-artwork-task.ps1 -Action Migrate
+if ($LASTEXITCODE -ne 0) { throw 'Artwork task migration failed.' }
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\scripts\install-production-artwork-task.ps1 -Action Verify
+```
+
+Both task actions now request process-scoped `-ExecutionPolicy Bypass`. Group Policy still takes precedence. [Windows PowerShell execution policies](https://learn.microsoft.com/powershell/module/microsoft.powershell.core/about/about_execution_policies?view=powershell-5.1)
+
+Use `Status` to compare the dry-run task's `LastRun` with `LatestLogWrite` and confirm its registered `Arguments`. In the daily log, `RUNNER_START` confirms the script reached logging. `WORKER_LAUNCH` records the attempt to start Node. `FINISH exit=...` records the exit code returned by Node. A runner error code before `WORKER_LAUNCH` points to startup checks such as profile or input access. If there is no new `RUNNER_START`, check whether the task account can write to the log directory and inspect recent Task Scheduler events:
+
+```powershell
+$name = 'Tees4 Production Artwork - Dry Run'
+$info = Get-ScheduledTaskInfo -TaskName $name -TaskPath '\'
+Get-WinEvent -FilterHashtable @{
+    LogName = 'Microsoft-Windows-TaskScheduler/Operational'
+    StartTime = $info.LastRunTime.AddSeconds(-5)
+} -ErrorAction SilentlyContinue |
+    Where-Object { $_.Message -like "*$name*" } |
+    Select-Object -First 10 TimeCreated, Id, Message
+Get-ExecutionPolicy -List
+```
+
 ## Owner activation checklist
 
 1. Install the disabled repeating task from the reviewed checkout.

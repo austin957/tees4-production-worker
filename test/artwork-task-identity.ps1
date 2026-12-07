@@ -6,16 +6,22 @@ $parseErrors = $null
 $syntax = [System.Management.Automation.Language.Parser]::ParseFile($installer, [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors) { throw ($parseErrors | Out-String) }
 
-# Load just the validation functions. The installer itself must never run in this test.
-foreach ($name in @('Get-RunnerArguments', 'Resolve-ArtworkTaskSid', 'Assert-ArtworkTask')) {
+# Load just the functions under test. The installer itself must never run.
+foreach ($name in @('Get-ArtworkTask', 'Get-RunnerArguments', 'Resolve-ArtworkTaskSid', 'Assert-ArtworkTask', 'Update-ArtworkTaskLaunch')) {
     $definition = $syntax.Find({ param($node)
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
     }, $false)
-    if ($definition) { . ([scriptblock]::Create($definition.Extent.Text)) }
+    if (!$definition) { throw "Missing installer function $name" }
+    . ([scriptblock]::Create($definition.Extent.Text))
 }
 
-$runner = Join-Path $root 'scripts\invoke-production-artwork.ps1'
+$runner = Join-Path $root 'fixture with spaces\invoke-production-artwork.ps1'
 $powershell = Join-Path $PSHOME 'powershell.exe'
+$oldDryArguments = '-NoProfile -NonInteractive -File "' + $runner + '"'
+$newDryArguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $runner + '"'
+if ((Get-RunnerArguments $false) -cne $newDryArguments -or (Get-RunnerArguments $true) -cne ($newDryArguments + ' -Upload')) {
+    throw 'The action must request process-scoped Bypass before the quoted runner path and pass -Upload only for the live task.'
+}
 $localUser = Get-LocalUser | Where-Object { $_.SID.Value -like '*-500' } | Select-Object -First 1
 if (!$localUser) { throw 'The Windows test host has no built-in local administrator account.' }
 $identity = @{ Name = [Environment]::MachineName + '\' + $localUser.Name; User = $localUser.SID }
@@ -44,6 +50,10 @@ foreach ($userId in @(('unknown-fixture.invalid\' + $localUser.Name), 'S-1-5-18'
 }
 
 $task.Principal.UserId = $identity.Name
+$task.Actions[0].Arguments = $oldDryArguments + ' -Upload'
+Assert-RejectedTask $task
+Assert-ArtworkTask $task $true -AllowLegacyArguments
+$task.Actions[0].Arguments = Get-RunnerArguments $true
 foreach ($actionField in @('Execute', 'Arguments', 'WorkingDirectory')) {
     $original = $task.Actions[0][$actionField]
     $task.Actions[0][$actionField] = 'unexpected'
@@ -53,4 +63,33 @@ foreach ($actionField in @('Execute', 'Arguments', 'WorkingDirectory')) {
 $task.Actions += $task.Actions[0]
 Assert-RejectedTask $task
 Assert-RejectedTask $null
-Write-Output 'Artwork task SID and action checks passed.'
+
+# Migrate two isolated, disabled fixtures through the real Windows scheduler without starting either.
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$suffix = [guid]::NewGuid().ToString('N')
+$liveName = 'Tees4 Artwork CI Live ' + $suffix
+$dryName = 'Tees4 Artwork CI Dry ' + $suffix
+$principal = New-ScheduledTaskPrincipal -UserId $identity.Name -RunLevel Limited -LogonType Interactive
+$settings = New-ScheduledTaskSettingsSet -Disable
+$trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddDays(1)
+try {
+    $oldLive = New-ScheduledTaskAction -Execute $powershell -Argument ($oldDryArguments + ' -Upload') -WorkingDirectory $root
+    $oldDry = New-ScheduledTaskAction -Execute $powershell -Argument $oldDryArguments -WorkingDirectory $root
+    Register-ScheduledTask -TaskName $liveName -Action $oldLive -Settings $settings -Principal $principal -Trigger $trigger | Out-Null
+    Register-ScheduledTask -TaskName $dryName -Action $oldDry -Settings $settings -Principal $principal | Out-Null
+    Update-ArtworkTaskLaunch (Get-ArtworkTask $liveName) (Get-ArtworkTask $dryName)
+    $live = Get-ArtworkTask $liveName
+    $dry = Get-ArtworkTask $dryName
+    Assert-ArtworkTask $live $true
+    Assert-ArtworkTask $dry $false
+    if ($live.Settings.Enabled -or $dry.Settings.Enabled -or $live.Triggers[0].StartBoundary -ne $trigger.StartBoundary -or
+        $dry.Triggers.Count -ne 0 -or $live.Principal.LogonType -ne 'Interactive' -or $dry.Principal.LogonType -ne 'Interactive') {
+        throw 'Migration changed the task settings, schedule, or logon type.'
+    }
+    Update-ArtworkTaskLaunch $live $dry
+} finally {
+    foreach ($name in @($liveName, $dryName)) {
+        if (Get-ArtworkTask $name) { Unregister-ScheduledTask -TaskName $name -Confirm:$false }
+    }
+}
+Write-Output 'Artwork task SID, action, and migration checks passed.'
