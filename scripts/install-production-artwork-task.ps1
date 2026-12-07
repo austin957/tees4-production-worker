@@ -31,11 +31,32 @@ function Get-RunnerArguments([bool]$Live) {
     $arguments
 }
 
+function Resolve-ArtworkTaskSid([string]$UserId) {
+    if ([string]::IsNullOrWhiteSpace($UserId)) { return $null }
+
+    try {
+        if ($UserId -match '^S-[0-9]+(?:-[0-9]+)+$') {
+            return [Security.Principal.SecurityIdentifier]::new($UserId)
+        }
+
+        # A short Task Scheduler username is local. Qualify it before Windows can search trusted domains.
+        if ($UserId.StartsWith('.\')) {
+            $UserId = [Environment]::MachineName + $UserId.Substring(1)
+        } elseif ($UserId -notmatch '[@\\]') {
+            $UserId = [Environment]::MachineName + '\' + $UserId
+        }
+        $account = [Security.Principal.NTAccount]::new($UserId)
+        return $account.Translate([Security.Principal.SecurityIdentifier])
+    } catch {
+        return $null
+    }
+}
+
 function Assert-ArtworkTask($Task, [bool]$Live) {
     if (!$Task -or @($Task.Actions).Count -ne 1 -or
         $Task.Actions[0].Execute -ne $powershell -or $Task.Actions[0].Arguments -cne (Get-RunnerArguments $Live) -or
         $Task.Actions[0].WorkingDirectory -ne $root -or
-        ($Task.Principal.UserId -ne $identity.User.Value -and $Task.Principal.UserId -ne $identity.Name)) {
+        !$identity.User.Equals((Resolve-ArtworkTaskSid $Task.Principal.UserId))) {
         throw 'The task is missing or belongs to another checkout or Windows identity.'
     }
 }
