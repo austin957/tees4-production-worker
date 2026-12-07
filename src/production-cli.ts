@@ -1,6 +1,6 @@
 import { ArtworkUploadJournal } from './artwork-upload-journal.js';
-import { googleDriveArtworkWriter } from './google-drive-artwork-upload.js';
-import { runAutomaticArtwork } from './production-artwork-automatic.js';
+import { googleDriveArtworkWriter, renewableArtworkWrite, verifyArtworkWriterAccess } from './google-drive-artwork-upload.js';
+import { runAutomaticArtwork, verifyExistingArtwork } from './production-artwork-automatic.js';
 import { lstatSync, mkdirSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import type { RunBatchStage } from './batch-stages.js';
@@ -43,7 +43,7 @@ export const productionCommands = {
   'production-next': {},
   'production-prepare': { config: { type: 'string' }, 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, evidence: { type: 'string' } },
   'production-artwork-run': { 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, config: { type: 'string' },
-    'artwork-sku': { type: 'string' }, upload: { type: 'boolean' } },
+    'artwork-sku': { type: 'string' }, upload: { type: 'boolean' }, scheduled: { type: 'boolean' } },
   'production-artwork-discover': { 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, config: { type: 'string' }, evidence: { type: 'string' }, output: { type: 'string' }, limit: { type: 'string' } },
   'production-artwork-source-reconcile': { config: { type: 'string' }, 'folder-id': { type: 'string' },
     'artwork-sku': { type: 'string', multiple: true }, 'header-row': { type: 'string' } },
@@ -223,30 +223,56 @@ function readConfiguredSource(values: Record<string, unknown>) {
   return () => readMasterInputSupervisedRows(...configuredSourceHeaders(values));
 }
 
+const scheduledArtworkFolders = {
+  original: '1Dy_xUy5Q5Q9RZnqJyf2hCdG02bcXv8j_',
+  finished: '1DaNdRijssBa00cCh0CA77F9_5EVItTFQ',
+  drive: '0ANRupME4E-UlUk9PVA',
+};
+
+const priorElectricianOutput = {
+  name: '7392638536-Adult.png',
+  artworkSku: '7392638536',
+  variation: 'Adult' as const,
+  driveFileId: '1oCD-SmZtFmFxWHzMmFylQ1zcc2yBxYRt',
+  outputSha256: '5a7e38f0e695e20cd4a7de81e613d4e3ab70158020ce385ef3ded580bdbe8b80',
+};
+
 async function runArtworkOnly(values: Record<string, unknown>, env: NodeJS.ProcessEnv, clock: () => number,
   queuePath: string, workerPath: string) {
   const config = readArtworkConfig(requiredText(values.config ?? env.TEES4_PRODUCTION_ARTWORK_CONFIG, 'Artwork configuration path'));
   const scope = config.automaticProduction;
   const upload = values.upload === true;
+  const scheduled = values.scheduled === true;
   if (!scope || scope.filenameTemplate !== '{ArtworkSKU}-{Variation}.png') {
     throw new WorkerError('ARTWORK_AUTOMATIC_CONFIGURATION', 'Use the authorized Tees-4 original and finished artwork folders and approved filenames.');
+  }
+  if (scheduled && (env.TEES4_PIPELINE_UNATTENDED_ENABLED !== 'false' || values['artwork-sku'] !== undefined ||
+      scope.sourceFolderId !== scheduledArtworkFolders.original || scope.destination.id !== scheduledArtworkFolders.finished ||
+      scope.destination.driveId !== scheduledArtworkFolders.drive || !scope.namingApproval)) {
+    throw new WorkerError('ARTWORK_SCHEDULE_SCOPE', 'Use the approved folders and naming rules, all eligible artwork, and a disabled production pipeline.');
   }
   if (upload && (env.TEES4_ARTWORK_DRIVE_UPLOAD_ENABLED !== 'true' || !scope.namingApproval)) {
     throw new WorkerError('ARTWORK_UPLOAD_DISABLED', 'Live Drive creates require the artwork-only activation flag and naming approval.');
   }
   let writer;
-  if (upload) {
+  let renewableWrite;
+  if (upload || scheduled) {
     const credential = env.TEES4_ARTWORK_DRIVE_WRITER_CREDENTIALS;
     if (!credential || !isAbsolute(credential) || !lstatSync(credential, { throwIfNoEntry: false })?.isFile() ||
-        (env.GOOGLE_APPLICATION_CREDENTIALS && realpathSync(credential) === canonicalFile(resolve(env.GOOGLE_APPLICATION_CREDENTIALS)))) {
+        (env.GOOGLE_APPLICATION_CREDENTIALS && fileIdentity(credential) === fileIdentity(resolve(env.GOOGLE_APPLICATION_CREDENTIALS)))) {
       throw new WorkerError('ARTWORK_UPLOAD_CREDENTIAL_REQUIRED', 'Use a separate absolute credential file for the destination-only Drive writer.');
     }
-    writer = googleDriveArtworkWriter(scope.sourceFolderId, scope.destination, credential);
+    if (scheduled) renewableWrite = renewableArtworkWrite(credential);
+    if (upload) writer = googleDriveArtworkWriter(scope.sourceFolderId, scope.destination, credential, renewableWrite);
   }
   const shopifyConfig = shopifyReadConfig(env);
   const selected = values['artwork-sku'] === undefined ? undefined : requiredText(values['artwork-sku'], 'Exact Artwork SKU');
   const journalPath = resolve(env.TEES4_ARTWORK_UPLOAD_JOURNAL ?? '.tees4/artwork-uploads.sqlite');
   const separateJournalPath = separateQueuePath(separateQueuePath(journalPath, workerPath), queuePath);
+  if (scheduled && (!env.TEES4_ARTWORK_UPLOAD_JOURNAL || !isAbsolute(env.TEES4_ARTWORK_UPLOAD_JOURNAL) ||
+      [workerPath, queuePath, separateJournalPath].some(path => !lstatSync(path, { throwIfNoEntry: false })?.isFile()))) {
+    throw new WorkerError('ARTWORK_SCHEDULE_STATE', 'Use the existing registry, queue, and artwork upload journal.');
+  }
   mkdirSync(dirname(separateJournalPath), { recursive: true, mode: 0o700 });
   const queue = new ProductionQueue(queuePath);
   try {
@@ -262,10 +288,16 @@ async function runArtworkOnly(values: Record<string, unknown>, env: NodeJS.Proce
         journal.recordRun(clock(), report);
         return report;
       }
+      const drive = googleDriveArtwork([{ id: scope.sourceFolderId, driveId: scope.destination.driveId }, scope.destination]);
+      const verifySchedule = !upload && renewableWrite ? async () => {
+        await verifyArtworkWriterAccess(scope.destination, renewableWrite);
+        await drive.list(scope.sourceFolderId);
+        const priorUpload = await verifyExistingArtwork(drive, scope.destination, priorElectricianOutput);
+        return { uploaderRefresh: 'VERIFIED', priorUpload };
+      } : undefined;
       return await runAutomaticArtwork({ config, readRows: () => readMasterInputArtworkRows(...configuredSourceHeaders(values)),
-        readiness: () => ({ snapshot: queue.snapshot(), registry: readRegistry() }),
-        drive: googleDriveArtwork([{ id: scope.sourceFolderId, driveId: scope.destination.driveId }, scope.destination]),
-        journal, clock, writer, selected });
+        readiness: () => ({ snapshot: queue.snapshot(), registry: readRegistry() }), drive,
+        journal, clock, writer, selected, knownOutput: scheduled ? priorElectricianOutput : undefined, verifySchedule });
     } finally {
       journal.close();
     }

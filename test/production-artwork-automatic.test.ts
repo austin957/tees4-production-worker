@@ -7,13 +7,13 @@ import { test } from 'node:test';
 import sharp from 'sharp';
 import { ArtworkUploadJournal } from '../src/artwork-upload-journal.js';
 import type { DriveArtworkFile } from '../src/google-drive-artwork.js';
-import { destinationArtworkUpload, googleDriveArtworkWriter } from '../src/google-drive-artwork-upload.js';
+import { destinationArtworkUpload, googleDriveArtworkWriter, verifyArtworkWriterAccess } from '../src/google-drive-artwork-upload.js';
 import type { ArtworkCreateWriter } from '../src/google-drive-artwork-upload.js';
 import type { MasterInputArtworkRow } from '../src/google-sheets.js';
 import { mockupifyDigest } from '../src/mockupify-writer-model.js';
 import { WorkerError } from '../src/model.js';
 import { emptyCoverage } from '../src/production-catalog.js';
-import { runAutomaticArtwork } from '../src/production-artwork-automatic.js';
+import { runAutomaticArtwork, verifyExistingArtwork } from '../src/production-artwork-automatic.js';
 import { parseArtworkConfig } from '../src/production-artwork-config.js';
 import type { ProductionItem } from '../src/production-discovery.js';
 import { masterInput } from '../src/sheets.js';
@@ -91,9 +91,9 @@ function setup(path: string) {
   };
   const registry = { bindings: [], exports: [], dispatches: [] };
   return {
-    rows, snapshot, config, files, writer, sends, downloads: () => downloads,
-    run: (live = false, readRows = async () => rows) => runAutomaticArtwork({ config, readRows, drive, journal,
-      readiness: () => ({ snapshot, registry }), writer: live ? writer : undefined, clock: () => now }),
+    rows, snapshot, config, files, writer, sends, drive, downloads: () => downloads,
+    run: (live = false, readRows = async () => rows, knownOutput?: Parameters<typeof runAutomaticArtwork>[0]['knownOutput']) => runAutomaticArtwork({ config, readRows, drive, journal,
+      readiness: () => ({ snapshot, registry }), writer: live ? writer : undefined, knownOutput, clock: () => now }),
     advance() { now += 180_001; },
     reopen() { journal.close(); journal = new ArtworkUploadJournal(path); },
     close() { journal.close(); },
@@ -150,6 +150,7 @@ test('blocks unknown artwork, changed attribution, and unapproved enlargement', 
 test('protects rows 2–11, the pilot SKU after a row move, and completed products before sizing', async () => fixture(async f => {
   const protectedRows = [
     ...Array.from({ length: 10 }, (_, offset) => sheetRow(offset + 2, 'test-' + offset, { garment: 'Youth Shirt' })),
+    sheetRow(15, 'fixture-row-15', { garment: 'Youth Shirt' }),
     sheetRow(19, '9412568726-202', { garment: 'Youth Shirt' }),
     sheetRow(20, 'sheet-complete', { completion: 'Yes', garment: 'Youth Shirt' }),
     sheetRow(21, 'shopify-complete', { garment: 'Youth Shirt' }),
@@ -159,8 +160,8 @@ test('protects rows 2–11, the pilot SKU after a row move, and completed produc
   f.snapshot.items.at(-1)!.shopifyProductId = 'gid://shopify/Product/123';
   const result = await f.run(true);
   assert.equal(result.blockers.filter(blocker => blocker.issue === 'PROTECTED_SHEET_ROW').length, 10);
-  assert.deepEqual(result.blockers.slice(-3).map(blocker => blocker.issue),
-    ['PROTECTED_COMPLETED_PRODUCT', 'PROTECTED_COMPLETED_PRODUCT', 'ARTWORK_EXISTING_PRODUCT_OR_DISPATCH']);
+  assert.deepEqual(result.blockers.slice(-4).map(blocker => blocker.issue),
+    ['PROTECTED_COMPLETED_PRODUCT', 'PROTECTED_COMPLETED_PRODUCT', 'PROTECTED_COMPLETED_PRODUCT', 'ARTWORK_EXISTING_PRODUCT_OR_DISPATCH']);
   assert.partialDeepStrictEqual(result.results, [{ variation: 'Adult', status: 'UPLOADED' }]);
   assert.deepEqual(f.sends, ['generated-1']);
 }));
@@ -174,7 +175,7 @@ test('blocks conflicting file identities, duplicate names and changed bytes', as
   assert.partialDeepStrictEqual((await f.run(true)).results, [{ issue: 'ARTWORK_DESTINATION_CONFLICT' }]);
   f.files.delete('already-there');
   f.files.set('generated-1', existing);
-  assert.partialDeepStrictEqual((await f.run(true)).results, [{ status: 'UPLOADED', driveFileId: 'generated-1' }]);
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ status: 'REUSED', driveFileId: 'generated-1' }]);
   f.files.set('dupe', { ...existing, file: { ...existing.file, id: 'dupe', name: productionName.toUpperCase() } });
   assert.partialDeepStrictEqual((await f.run(true)).results, [{ issue: 'ARTWORK_DESTINATION_CONFLICT' }]);
   f.files.delete('dupe');
@@ -271,5 +272,34 @@ test('large uploads send data to a create session and reject a location on anoth
 test('concurrent cycles sharing a journal dispatch at most one create for the same destination', async () => fixture(async f => {
   await Promise.all([f.run(true), f.run(true)]);
   assert.deepEqual(f.sends, ['generated-1']);
-  assert.partialDeepStrictEqual((await f.run(true)).results, [{ status: 'UPLOADED', driveFileId: 'generated-1' }]);
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ status: 'REUSED', driveFileId: 'generated-1' }]);
 }));
+
+
+test('scheduled verification confirms a pinned existing file even with no eligible sheet rows', async () => fixture(async f => {
+  const png = await (await import('../src/production-artwork-resize.js')).resizeProductionArtwork(sourceBytes, 'Adult', false);
+  const known = { artworkSku: 'fixture-Art', variation: 'Adult', name: productionName,
+    driveFileId: 'prior-upload', outputSha256: png.sha256 };
+  f.files.set(known.driveFileId, { file: driveFile(known.driveFileId, known.name, folder.id, png.bytes), bytes: png.bytes });
+  assert.deepEqual(await verifyExistingArtwork(f.drive, folder, known), { ...known, status: 'REUSED' });
+  assert.partialDeepStrictEqual((await f.run(false, undefined, known)).results, [{ status: 'REUSED', driveFileId: known.driveFileId }]);
+  assert.partialDeepStrictEqual((await f.run(true, undefined, known)).results, [{ status: 'REUSED', driveFileId: known.driveFileId }]);
+  f.files.delete(known.driveFileId);
+  await assert.rejects(() => verifyExistingArtwork(f.drive, folder, known), { code: 'ARTWORK_VERIFIED_FILE_MISSING' });
+  assert.partialDeepStrictEqual((await f.run(true, undefined, known)).results, [{ issue: 'ARTWORK_VERIFIED_FILE_MISSING' }]);
+  assert.deepEqual(f.sends, []);
+}));
+
+test('checks the uploader with read-only destination capabilities and fails closed without create access', async () => {
+  let canAddChildren = true;
+  const request = async (url: URL, init: RequestInit) => {
+    assert.equal(url.origin, 'https://www.googleapis.com');
+    assert.equal(url.pathname, '/drive/v3/files/finished-folder');
+    assert.equal(init.method, 'GET');
+    return Response.json({ id: folder.id, driveId: folder.driveId, mimeType: 'application/vnd.google-apps.folder',
+      trashed: false, capabilities: { canAddChildren } });
+  };
+  await verifyArtworkWriterAccess(folder, request);
+  canAddChildren = false;
+  await assert.rejects(() => verifyArtworkWriterAccess(folder, request), { code: 'ARTWORK_UPLOAD_REFRESH_FAILED' });
+});

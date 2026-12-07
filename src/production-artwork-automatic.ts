@@ -18,6 +18,7 @@ import { discoveryIssue, hasNearbyShopifyEvidence, hasRecordedMockupifyOperation
 import type { ProductionQueue } from './production-queue.js';
 import type { ProductionRegistry } from './production-registry.js';
 import { masterInput } from './sheets.js';
+import { starsRow15 } from './stars-supervised.js';
 
 type Drive = ReturnType<typeof googleDriveArtwork>;
 type Snapshot = ReturnType<ProductionQueue['snapshot']>;
@@ -47,7 +48,7 @@ function assignmentPlan(rows: MasterInputArtworkRow[], { snapshot, registry }: R
     if (selected && artworkSku !== selected || !productSku && !artworkSku && !row.sheetArtworkName) continue;
     const block = (issue: string) => blockers.push({ rowNumber: sourceRow, productSku, artworkSku, issue });
     if (sourceRow < 12) { block('PROTECTED_SHEET_ROW'); continue; }
-    if (productSku === '9412568726-202' || completion !== null) { block('PROTECTED_COMPLETED_PRODUCT'); continue; }
+    if (sourceRow === starsRow15.row || productSku === starsRow15.productSku || completion !== null) { block('PROTECTED_COMPLETED_PRODUCT'); continue; }
     if (!productSku || productSku.trim() !== productSku || counts.get(productSku) !== 1 || !artworkSku) {
       block('ARTWORK_ASSIGNMENT_IDENTITY'); continue;
     }
@@ -85,15 +86,14 @@ function assertSheetReference(siblings: MasterInputArtworkRow[], file: DriveArtw
   }
 }
 
-async function verifyDestination(drive: Drive, plan: UploadPlan, claim: ArtworkUploadClaim | undefined) {
-  if (claim && claim.operationId !== plan.operationId) {
-    stop('ARTWORK_UPLOAD_CLAIM_CONFLICT', 'A different approved source or output already claimed this finished filename.');
-  }
+type FinishedArtwork = Pick<UploadPlan, 'destination' | 'name' | 'artworkSku' | 'variation' | 'outputSha256'>;
+export type VerifiedArtwork = Omit<FinishedArtwork, 'destination'> & { driveFileId: string };
+
+async function verifyDestination(drive: Drive, plan: FinishedArtwork, expectedId?: string | null, requireExisting = false) {
   const files = await drive.list(plan.destination.id, true);
-  const expectedId = claim?.verifiedId ?? claim?.reservedId;
   const matches = files.filter(file => driveArtworkNameKey(file.name) === driveArtworkNameKey(plan.name) || file.id === expectedId);
   if (!matches.length) {
-    if (claim?.verifiedId) stop('ARTWORK_VERIFIED_FILE_MISSING', 'The previously verified output is missing from the destination.');
+    if (requireExisting) stop('ARTWORK_VERIFIED_FILE_MISSING', 'The previously verified output is missing from the destination.');
     return null;
   }
   const file = matches[0]!;
@@ -112,25 +112,38 @@ async function verifyDestination(drive: Drive, plan: UploadPlan, claim: ArtworkU
   return file.id;
 }
 
+export async function verifyExistingArtwork(drive: Drive, destination: FinishedArtwork['destination'], artwork: VerifiedArtwork) {
+  await verifyDestination(drive, { destination, ...artwork }, artwork.driveFileId, true);
+  return { ...artwork, status: 'REUSED' as const };
+}
+
 async function deliver(options: { plan: UploadPlan; drive: Drive; bytes: Buffer; journal: ArtworkUploadJournal;
-  writer?: ArtworkCreateWriter | undefined; clock: () => number; assertCurrent: () => Promise<void> }): Promise<Reconciliation> {
-  const { plan, drive, bytes, journal, writer, clock, assertCurrent } = options;
+  writer?: ArtworkCreateWriter | undefined; clock: () => number; assertCurrent: () => Promise<void>; knownOutput?: VerifiedArtwork | undefined }): Promise<Reconciliation> {
+  const { plan, drive, bytes, journal, writer, clock, assertCurrent, knownOutput } = options;
   const key = JSON.stringify([plan.destination.driveId, plan.destination.id, driveArtworkNameKey(plan.name)]);
   let claim = journal.read(key);
-  const existing = await verifyDestination(drive, plan, claim);
+  const verifyClaim = (current: ArtworkUploadClaim | undefined) => {
+    const expectedId = current?.verifiedId ?? current?.reservedId;
+    if (current && current.operationId !== plan.operationId ||
+        knownOutput && (knownOutput.outputSha256 !== plan.outputSha256 || expectedId && expectedId !== knownOutput.driveFileId)) {
+      stop('ARTWORK_UPLOAD_CLAIM_CONFLICT', 'A different approved source or output already claimed this finished filename.');
+    }
+    return verifyDestination(drive, plan, knownOutput?.driveFileId ?? expectedId, !!(knownOutput || current?.verifiedId));
+  };
+  const existing = await verifyClaim(claim);
   if (existing) {
     if (writer) journal.verify(key, plan.operationId, existing);
-    return { status: claim?.reservedId ? 'UPLOADED' : 'REUSED', driveFileId: existing };
+    return { status: claim?.reservedId && !claim.verifiedId ? 'UPLOADED' : 'REUSED', driveFileId: existing };
   }
   if (!writer) return { status: 'READY' };
   if (claim && claim.retryAt > clock()) return { status: 'RETRY_WAIT', retryAt: claim.retryAt };
 
   if (!claim) claim = journal.reserve(key, plan.operationId, await writer.reserveId());
   await assertCurrent();
-  const reconciled = await verifyDestination(drive, plan, claim);
+  const reconciled = await verifyClaim(claim);
   if (reconciled) {
     journal.verify(key, plan.operationId, reconciled);
-    return { status: claim.reservedId ? 'UPLOADED' : 'REUSED', driveFileId: reconciled };
+    return { status: claim.reservedId && !claim.verifiedId ? 'UPLOADED' : 'REUSED', driveFileId: reconciled };
   }
   if (!claim.reservedId || !journal.beginAttempt(key, claim, clock())) return { status: 'RETRY_WAIT' };
 
@@ -141,7 +154,7 @@ async function deliver(options: { plan: UploadPlan; drive: Drive; bytes: Buffer;
     if (!(error instanceof WorkerError)) throw error;
     writeIssue = error;
   }
-  const created = await verifyDestination(drive, plan, claim);
+  const created = await verifyClaim(claim);
   if (!created) {
     if (writeIssue) throw writeIssue;
     return stop('ARTWORK_UPLOAD_READBACK_PENDING', 'Drive has not returned the reserved file in a complete destination listing.');
@@ -153,15 +166,17 @@ async function deliver(options: { plan: UploadPlan; drive: Drive; bytes: Buffer;
 export async function runAutomaticArtwork(options: {
   config: ArtworkConfig; readRows: () => Promise<MasterInputArtworkRow[]>; readiness: () => Readiness; drive: Drive;
   journal: ArtworkUploadJournal; clock: () => number; writer?: ArtworkCreateWriter | undefined; selected?: string | undefined;
+  knownOutput?: VerifiedArtwork | undefined; verifySchedule?: (() => Promise<unknown>) | undefined;
 }) {
-  const { config, readRows, readiness, drive, journal, clock, writer, selected } = options;
+  const { config, readRows, readiness, drive, journal, clock, writer, selected, knownOutput, verifySchedule } = options;
   const policy = config.automaticProduction;
   if (!policy || policy.filenameTemplate !== '{ArtworkSKU}-{Variation}.png') {
     return stop('ARTWORK_AUTOMATIC_CONFIGURATION', 'Configure the approved original and finished folders and the standard production filename.');
   }
   const startedAt = clock();
-  const report = { mode: writer ? 'drive_create_only' : 'dry_run', selectedArtworkSku: selected ?? null, startedAt, blockers: [] as Blocker[], results: [] as unknown[] };
+  const report = { mode: writer ? 'drive_create_only' : 'dry_run', selectedArtworkSku: selected ?? null, startedAt, blockers: [] as Blocker[], results: [] as unknown[], scheduleVerification: null as unknown };
   try {
+    if (verifySchedule) report.scheduleVerification = await verifySchedule();
     const rows = await readRows();
     const { groups, blockers } = assignmentPlan(rows, readiness(), config, clock(), selected);
     report.blockers = blockers;
@@ -220,7 +235,8 @@ export async function runAutomaticArtwork(options: {
           }
         };
         try {
-          const delivery = await deliver({ plan, drive, bytes, journal, writer, clock, assertCurrent });
+          const delivery = await deliver({ plan, drive, bytes, journal, writer, clock, assertCurrent,
+            knownOutput: knownOutput && driveArtworkNameKey(knownOutput.name) === driveArtworkNameKey(plan.name) ? knownOutput : undefined });
           report.results.push({ ...evidence, operationId: plan.operationId, ...delivery });
         } catch (error) {
           if (!(error instanceof WorkerError)) throw error;

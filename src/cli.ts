@@ -41,7 +41,7 @@ const help = `Tees-4 Production Worker
   approve <job-id> <stage-id> --by <approver>
   effects
   production-incoming-artwork-preview  # read-only exact Drive-file matching for new sources
-  production-artwork-run [--config <file>] [--artwork-sku <sku>] [--upload]
+  production-artwork-run [--config <file>] [--artwork-sku <sku>] [--upload] [--scheduled]
   production-discover [--header-row <number>] [--garment-header <name>] [--summary]
   production-status [--summary]
   production-coverage
@@ -245,7 +245,10 @@ async function main(): Promise<void> {
     return;
   }
   if (Object.hasOwn(productionCommands, command)) {
-    console.log(JSON.stringify(await runProductionCommand(command, positionals, values), null, 2));
+    const result = await runProductionCommand(command, positionals, values);
+    console.log(JSON.stringify(result, null, 2));
+    if (command === 'production-artwork-run' && 'scheduled' in values && values.scheduled &&
+        'status' in result && result.status === 'BLOCKED') process.exitCode = 1;
     return;
   }
   if (Object.hasOwn(shopifyCommands, command)) {

@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { GoogleAuth } from 'google-auth-library';
+import { readFileSync } from 'node:fs';
+import { GoogleAuth, Impersonated, UserRefreshClient } from 'google-auth-library';
 import { driveId, maxArtworkBytes } from './google-drive-artwork.js';
 import { WorkerError } from './model.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
@@ -44,11 +45,56 @@ type DriveWrite = (url: URL, init: RequestInit) => Promise<Response>;
 function authenticatedWriter(keyFilename: string): DriveWrite {
   // The writer is a separate identity with Contributor access to the destination only.
   const auth = new GoogleAuth({ keyFilename, scopes: ['https://www.googleapis.com/auth/drive'] });
+  return authenticatedRequest(url => auth.getRequestHeaders(url));
+}
+
+function authenticatedRequest(getHeaders: (url: URL) => Promise<HeadersInit>): DriveWrite {
   return async (url, init) => {
-    const headers = new Headers(await auth.getRequestHeaders(url));
+    const headers = new Headers(await getHeaders(url));
     new Headers(init.headers).forEach((value, key) => headers.set(key, value));
     return fetch(url, { ...init, headers, redirect: 'error', signal: AbortSignal.timeout(60_000) });
   };
+}
+
+const driveWriterScope = 'https://www.googleapis.com/auth/drive';
+
+export function renewableArtworkWrite(keyFilename: string): DriveWrite {
+  try {
+    const credential = JSON.parse(readFileSync(keyFilename, 'utf8'));
+    const impersonating = credential.type === 'impersonated_service_account';
+    const user = impersonating ? credential.source_credentials : credential;
+    if (user?.type !== 'authorized_user' || user.private_key || credential.private_key ||
+        (user.universe_domain && user.universe_domain !== 'googleapis.com')) throw new Error();
+    const client = new UserRefreshClient();
+    client.fromJSON(user);
+    if (!impersonating) return authenticatedRequest(url => client.getRequestHeaders(url));
+
+    const principal = /^https:\/\/iamcredentials\.googleapis\.com\/v1\/projects\/-\/serviceAccounts\/([a-z0-9-]+@[a-z0-9.-]+\.gserviceaccount\.com):generateAccessToken$/
+      .exec(credential.service_account_impersonation_url)?.[1];
+    if (!principal) throw new Error();
+    const delegated = new Impersonated({ sourceClient: client, targetPrincipal: principal, targetScopes: [driveWriterScope] });
+    return authenticatedRequest(url => delegated.getRequestHeaders(url));
+  } catch {
+    throw new WorkerError('ARTWORK_UPLOAD_REFRESH_CREDENTIAL', 'Use the existing protected Google OAuth refresh credential or user-backed Google service account impersonation.');
+  }
+}
+
+export async function verifyArtworkWriterAccess(destination: AuthorizedArtworkFolder, write: DriveWrite) {
+  try {
+    const url = new URL(`https://www.googleapis.com/drive/v3/files/${destination.id}`);
+    url.search = new URLSearchParams({ supportsAllDrives: 'true', fields: 'id,driveId,mimeType,trashed,capabilities(canAddChildren)' }).toString();
+    const response = await write(url, { method: 'GET' });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error();
+    }
+    const folder = await response.json();
+    if (folder.id !== destination.id || folder.driveId !== destination.driveId ||
+        folder.mimeType !== 'application/vnd.google-apps.folder' || folder.trashed !== false ||
+        folder.capabilities?.canAddChildren !== true) throw new Error();
+  } catch {
+    throw new WorkerError('ARTWORK_UPLOAD_REFRESH_FAILED', 'The renewable uploader could not authenticate with create access to the approved destination.');
+  }
 }
 
 export function googleDriveArtworkWriter(sourceFolderId: string, destination: AuthorizedArtworkFolder, keyFilename: string,

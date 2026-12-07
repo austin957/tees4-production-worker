@@ -1,25 +1,69 @@
-# Run production artwork automatically
+# Schedule production artwork on Windows
 
-Use the artwork-only command with the existing worker configuration on the production host. It reads Master Input and the Shopify catalog, prepares the needed static PNGs, and can create files in Generated Production Artwork. It has no Mockupify, Shopify, Sheets, or original-artwork write path.
+The artwork task runs `production-artwork-run --scheduled --upload` against Master Input every 15 minutes by default. It uses Shopify for catalog reads, reads both authorized Drive artwork folders, and creates missing PNGs only in Generated Production Artwork. It uses the existing registry, production queue, and upload journal. The runner sets `TEES4_PIPELINE_UNATTENDED_ENABLED=false` in its own process and passes no SKU filter.
 
-## Dry run
+## Prepare the Windows host
 
-Use the existing worker registry, production queue, read-only Shopify settings and Google ADC. In the ignored local artwork config, keep the existing garment-to-variation mappings, exact source approvals and designer attributions. Enable the automatic production block with the authorized Original Artwork folder, Generated Production Artwork folder, shared drive, and the reviewed filename convention described in [artwork configuration](production-artwork-automatic.md#configuration). Every automatic original needs both the approved Drive version and head revision ID, alongside the exact file ID and SHA-256. A sheet filename can identify the pinned original when there is no explicit Drive reference. Any recorded Drive link or original filename must agree with that pin. An explicit enlargement approval must name the exact source revision and variation.
+Use Windows PowerShell 5.1 and Node.js 24 from the existing production account. In the reviewed checkout, run `npm.cmd ci`, `npm.cmd run typecheck`, `npm.cmd run build`, and `npm.cmd test`.
 
-From the repository root on the production host, with the existing environment loaded, run:
+Load the settings from the successful artwork run in the same PowerShell session before installing. Use the existing absolute local file paths. If changing checkouts, keep these files in a stable location and use SQLite-aware backups for any database migration. Keep the registry, queue, and journal separate.
 
-\`\`\`powershell
-npm run --silent worker -- production-artwork-run --artwork-sku 7392638536
-\`\`\`
+| Setting | Existing value to use |
+| --- | --- |
+| `TEES4_DATABASE` | Worker registry SQLite file |
+| `TEES4_PRODUCTION_QUEUE_DATABASE` | Production queue SQLite file |
+| `TEES4_ARTWORK_UPLOAD_JOURNAL` | Artwork upload journal from the first successful create |
+| `TEES4_PRODUCTION_ARTWORK_CONFIG` | Reviewed artwork approvals, attribution, garment mappings, and [approved folder and filename policy](production-artwork-automatic.md#configuration) |
+| `GOOGLE_APPLICATION_CREDENTIALS` | Existing ADC for Master Input and both Drive folders |
+| `TEES4_ARTWORK_DRIVE_WRITER_CREDENTIALS` | Separate existing Google OAuth refresh credential or user-backed service account impersonation credential for the finished folder |
+| `TEES4_SHOPIFY_DOMAIN`, `TEES4_SHOPIFY_SHOP_ID`, `TEES4_SHOPIFY_CLIENT_ID`, `TEES4_SHOPIFY_CLIENT_SECRET` | Existing Shopify catalog-read connection, using an app with `read_products` and optionally `read_publications` |
+| `TEES4_SHOPIFY_API_VERSION` | Optional existing Shopify API version |
 
-Inspect the JSON result. \`READY\` means the PNG passed checks and there is no conflicting destination match. \`REUSED\` means a byte-identical file is already present. A missing or stale Shopify scan, unsupported garment, unknown source or revision, credit mismatch, or destination conflict produces a blocker. Physical rows 2–11, the prior pilot SKU 9412568726-202, nonblank Tees-4 completion cells, and products with existing Shopify or prior dispatch evidence are fenced. The reference SKU should produce one 3300 × 3410 PNG at 300 DPI when at least one eligible Adult assignment remains after the catalog check. The worker does not need another visual review for the same approved artwork.
+Keep both credential files private and readable by the task's Windows account. The installer stores their paths, the other settings, and the current Node path under `%LOCALAPPDATA%\Tees4-Production-Worker\artwork-scheduler`. Windows DPAPI protects the captured Shopify secret for that account on that machine. The Google reader needs read access, and the separate uploader needs permission to add children in Generated Production Artwork. Keep Original Artwork read-only. Reuse the existing Google identities.
 
-## Enable Drive creates
+## Owner activation checklist
 
-1. After the credentialed dry run passes, configure a separate Google service identity with Contributor access to the finished folder only. Keep the existing Google ADC and Shopify catalog settings for reads, and make sure the read identity can list and download from both artwork folders. Set \`TEES4_ARTWORK_DRIVE_WRITER_CREDENTIALS\` to the protected absolute path of the separate writer credential file.
-2. Set \`TEES4_ARTWORK_UPLOAD_JOURNAL\` to a persistent local SQLite path separate from the worker registry and production queue. Keep one journal and one scheduled artwork writer for this destination. Drive allows multiple files with the same name, so coordinate other writers to the same finished folder.
-3. Set \`TEES4_ARTWORK_DRIVE_UPLOAD_ENABLED=true\` for the artwork task. Run \`npm run --silent worker -- production-artwork-run --upload --artwork-sku 7392638536\` for the first artwork-only create and verify that the result records a Drive file ID and the PNG SHA-256. Schedule the same command without the SKU filter for routine processing. Leave the separate export workflow disabled.
+1. Install the disabled repeating task from the reviewed checkout.
 
-Remove \`--upload\` or unset \`TEES4_ARTWORK_DRIVE_UPLOAD_ENABLED\` to return to dry-run mode. Keep the journal when changing schedules, upgrading, or pausing. It preserves reserved Drive IDs, attempt timing, verified outputs and run reports. The worker reconciles the destination before retrying with the same ID. After an interrupted large transfer, it starts a fresh upload session with the same file ID. Removed, renamed or changed verified files and conflicting duplicates are held for review. The worker does not use Drive delete or update operations.
+   ```powershell
+   .\scripts\install-production-artwork-task.ps1 -Action Install
+   .\scripts\install-production-artwork-task.ps1 -Action Status
+   ```
 
-The existing protected period for downstream exports and initial Shopify SKU writes remains 4:20 PM through 9:10 PM America/Chicago, with work eligible to resume at 9:10 PM. The artwork-only command has no downstream dispatch.
+   Pass `-EveryMinutes 30` at installation to change the interval, within 1–60 minutes. The default task uses the existing logged-in Windows session and can run with the screen locked. If it must run after sign-out, install with `-RunWhenLoggedOff`. Windows Task Scheduler will ask for the existing account's password and may require its batch logon permission. Never put the password in a script. [Windows Task Scheduler logon types](https://learn.microsoft.com/windows/win32/taskschd/taskschedulerschema-logontype-principaltype-element)
+
+2. Start the separate, on-demand-only dry run through Task Scheduler under the same account and logon mode. Keep the repeating task disabled. Password mode prompts for the account password when the dry-run task is first registered.
+
+   ```powershell
+   .\scripts\install-production-artwork-task.ps1 -Action Verify
+   .\scripts\install-production-artwork-task.ps1 -Action Status
+   ```
+
+3. Confirm that `Tees4 Production Artwork - Dry Run` has finished with `LastResult = 0`. Open the latest daily log shown by `Status` and look for:
+   - `mode: dry_run` and `selectedArtworkSku: null`
+   - `uploaderRefresh: VERIFIED` from a fresh process using a read-only Drive capability request
+   - `priorUpload.status: REUSED` for `7392638536-Adult.png`, file ID `1oCD-SmZtFmFxWHzMmFylQ1zcc2yBxYRt` and SHA-256 `5a7e38f0e695e20cd4a7de81e613d4e3ab70158020ce385ef3ded580bdbe8b80`
+   - Expected eligible artwork and blockers, including fenced sheet rows 2–11, physical row 15 and the pilot SKU if moved, completed rows, and existing Shopify or prior dispatch evidence.
+
+4. Leave the repeating task disabled until the owner approves live creates. After approval, use:
+
+   ```powershell
+   .\scripts\install-production-artwork-task.ps1 -Action Resume -ApproveUploads
+   .\scripts\install-production-artwork-task.ps1 -Action Status
+   ```
+
+5. After the first recurring run, check the task result and daily log. `UPLOADED` records a newly confirmed create or recovery of a previously unconfirmed create. `REUSED` records a verified existing file. `READY` is a dry-run candidate. Review row blockers, `RETRY_WAIT`, and per-artwork error codes, including missing approval, source revision mismatch, attribution mismatch and destination conflict. A successful task exit can include row-level blockers.
+
+## Pause, resume, or remove
+
+```powershell
+.\scripts\install-production-artwork-task.ps1 -Action Status
+.\scripts\install-production-artwork-task.ps1 -Action Pause
+.\scripts\install-production-artwork-task.ps1 -Action Resume -ApproveUploads
+# For removal, pause first and wait for the current run to finish.
+.\scripts\install-production-artwork-task.ps1 -Action Uninstall
+```
+
+Pause prevents future starts. A current run may finish. Uninstall removes both task registrations and preserves the profile, credentials, approved configuration, SQLite files, and logs. To change settings or move the checkout, pause, wait for completion, uninstall from the original checkout, reinstall, and rerun the dry-run verification.
+
+Run one artwork writer per destination and keep the same journal. Task Scheduler skips overlapping starts and the runner also holds a Windows mutex across dry and live runs. The journal records reserved Drive IDs before file creation. If a create is interrupted, the worker checks Drive before retrying with that same ID. Conflicting, changed, or missing verified files are held for review. The previously uploaded Adult PNG is pinned to its known ID and checksum for this schedule.
