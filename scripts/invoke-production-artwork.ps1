@@ -65,11 +65,11 @@ try {
     Write-ArtworkLog 'WORKER_LAUNCH'
     # Windows PowerShell can wrap native stderr in ErrorRecord objects. The CLI emits sanitized diagnostics.
     $ErrorActionPreference = 'Continue'
-    $LASTEXITCODE = $null
+    $global:LASTEXITCODE = $null
     & $artworkProfile.Node @arguments 2>&1 | Out-File -LiteralPath $log -Encoding utf8 -Append -ErrorAction Stop
     $ErrorActionPreference = 'Stop'
-    if ($null -eq $LASTEXITCODE) { throw $failure }
-    $exitCode = $LASTEXITCODE
+    if ($null -eq $global:LASTEXITCODE) { throw $failure }
+    $exitCode = $global:LASTEXITCODE
     Write-ArtworkLog "FINISH exit=$exitCode"
 } catch {
     $exitCode = 1
