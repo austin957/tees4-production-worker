@@ -122,3 +122,40 @@ The proposed policy would allow a live artwork-only run to pin a source when all
 - There is no conflicting manual pin, earlier observed source identity, or prior standing approval. All existing protected-row, product, filename, and destination checks still apply.
 
 Dry runs can report candidates that meet the rule. A live grant is recorded locally for that exact file, version, head revision, and checksum. A changed revision, file, or policy authorization requires manual review. The worker detects changes to sources it has observed or pinned. It cannot determine the revision history of a newly encountered file from its current identity alone. Only use the policy if the owner trusts the people and systems that populate the intake folder and its identity metadata. Removing the policy setting stops use of standing approvals and retains their records.
+
+## Local visual artwork review
+
+Stage the reviewed commit in a side-by-side checkout on PRINTHOST. The browser interface uses the artwork scheduler profile's existing artwork config, SQLite upload journal, and read-only Google credentials. The launcher passes only the artwork config, journal path, and read-only credentials to the interface. The launcher records the signed-in Windows account as the approver. Run it in that account's interactive session.
+
+From Windows PowerShell, set `$reviewCommit` to the full reviewed PR #19 commit:
+
+```powershell
+Set-Location 'C:\Users\austi\tees4-stars-pr17-reviewed'
+git fetch origin fix-18-accepted-shopify-output
+if ($LASTEXITCODE -ne 0) { throw 'Git fetch failed.' }
+$reviewPath = Join-Path $env:USERPROFILE 'tees4-artwork-review'
+git worktree add --detach $reviewPath $reviewCommit
+if ($LASTEXITCODE -ne 0) { throw 'Review checkout could not be created.' }
+Set-Location $reviewPath
+npm.cmd ci
+if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed.' }
+npm.cmd run build
+if ($LASTEXITCODE -ne 0) { throw 'Review build failed.' }
+```
+
+After the owner approves deployment, launch the interface from that checkout:
+
+```powershell
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\scripts\invoke-production-artwork-approval.ps1
+```
+
+Keep the PowerShell window open and use [http://127.0.0.1:4179](http://127.0.0.1:4179) from a browser on PRINTHOST. Press Ctrl+C in that window to stop the interface. It has an IPv4 loopback listener and enforces the exact local origin for browser actions. Use it on the trusted local machine, without a port forward or public proxy.
+
+1. Select **Pending approvals**, open an original preview, and inspect the full artwork and associated rows. **Missing originals** and **Errors** show items needing source or data corrections. **Approved artwork** shows saved or existing approvals. The interface displays the reviewed attribution from the existing config, which must independently agree with the live rows and any Drive credit before approval.
+2. Choose **Approve original**, **Reject**, or **Needs Correction**. A source approval covers every eligible size for the reviewed Artwork SKUs. When multiple Artwork SKUs share one file, each must independently reference its exact Drive ID and have the same reviewed designer. The interface re-downloads and verifies the file on approval and checks the current sheet, source identity, and assigned variants.
+3. For bulk approval, open each original individually and choose **Add to bulk selection**. Select up to 20 originals and confirm **Approve selected**. Every source is verified again. If one fails, the entire batch remains unapproved.
+4. For a print size below 300 effective DPI, approve the original separately. From **Approved artwork**, reopen its preview, choose the named size, and record **Approve upscaling** with a reason. Each enlargement approval binds the source revision and checksum to the named Artwork SKU and variation.
+
+Decisions are recorded in additive tables in the existing upload journal. Existing manual source approvals remain authoritative. The upgraded artwork-only worker uses these exact receipts automatically and still re-verifies the source, protected rows, and duplicate checks. The side-by-side interface installation neither switches the scheduler to the new worker nor starts uploads. Keep the existing scheduled release in place until the owner separately approves its upgrade.
+
+When earlier rows are missing, check the new findings for a recorded Drive ID or filename absent from the approved inventory versus the absence of any exact sheet name or Artwork SKU match. The worker accepts filename case, Unicode composition, and whitespace differences only when the normalized name is unambiguous. Add the verified file to Original Artwork and record its exact Drive ID in Notes if no exact match exists. Similar titles or numbered files alone are insufficient evidence.

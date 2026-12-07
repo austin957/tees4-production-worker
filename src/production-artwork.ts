@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { conflictingDriveCredit, verifyArtworkAttribution } from './artwork-attribution.js';
-import { artworkName, classifyArtwork } from './artwork-classification.js';
+import { artworkName, classifyArtwork, sourceArtworkName } from './artwork-classification.js';
 import type { ArtworkClassification } from './artwork-classification.js';
 import { inspectArtworkPng } from './artwork-png.js';
 import { isDriveArtworkEntry, maxArtworkBytes } from './google-drive-artwork.js';
@@ -231,6 +231,9 @@ export function artworkSourceDigest(row: SupervisedSourceRow) {
 export async function verifyLocalArtworkSource(request: LocalArtworkRequest, config: ArtworkConfig, drive: Drive,
   readSource: () => Promise<SupervisedSourceRow[]>, clock: () => number) {
   const { rowNumber, productSku, artworkSku, fileId, sourceName, attribution, variation } = request;
+  const matchName = config.automaticProduction && config.approvedLinks.some(pin => pin.artworkSku === artworkSku &&
+    pin.slot === 'original' && pin.folderId === config.automaticProduction?.sourceFolderId && pin.fileId === fileId) ?
+    sourceArtworkName : artworkName;
   const verifyRow = (rows: SupervisedSourceRow[]) => {
     const matches = rows.filter(row => row.productSku === productSku);
     const row = matches[0];
@@ -246,9 +249,9 @@ export async function verifyLocalArtworkSource(request: LocalArtworkRequest, con
       const code = verification.attribution?.sheetVendor ? 'CONFLICTING_DESIGNER_ATTRIBUTION' : 'ARTWORK_LOCAL_SOURCE_UNVERIFIED';
       throw new WorkerError(code, 'Verify the reviewed attribution against Master Input for this artwork.');
     }
-    const sheetArtworkStem = artworkName(row.sheetArtworkName);
+    const sheetArtworkStem = matchName(row.sheetArtworkName);
     if (rows.some(other => other.artworkSku === artworkSku && other.sheetArtworkName !== null &&
-        artworkName(other.sheetArtworkName) !== sheetArtworkStem)) {
+        matchName(other.sheetArtworkName) !== sheetArtworkStem)) {
       throw new WorkerError('CONFLICTING_SHEET_ARTWORK_NAMES', 'Master Input has conflicting artwork names for this Artwork SKU.');
     }
     return { sourceDigest: mockupifyDigest([masterInput, [row]]), artworkDigest: artworkSourceDigest(row), sheetArtworkStem };
@@ -280,10 +283,10 @@ export async function verifyLocalArtworkSource(request: LocalArtworkRequest, con
   }
   const token = skuToken(artworkSku);
   // Both names can reveal competing files. Only the exact approved Drive pin identifies the original.
-  const relatedStems = new Set([artworkName(sourceName), sheetArtworkStem]);
+  const relatedStems = new Set([matchName(sourceName), sheetArtworkStem]);
   const competingOriginal = (entry: DriveArtworkFile) => {
     if (entry.id === fileId) return false;
-    const stem = artworkName(entry.name);
+    const stem = matchName(entry.name);
     if (relatedStems.has(stem)) return true;
     const usesRelatedName = folder.classificationRules.some(({ nameSuffix }) =>
       nameSuffix && stem.endsWith(nameSuffix) && relatedStems.has(stem.slice(0, -nameSuffix.length)));

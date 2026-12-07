@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { artworkName } from './artwork-classification.js';
+import { artworkName, sourceArtworkName } from './artwork-classification.js';
 import { inspectArtworkPngResolution } from './artwork-png.js';
 import type { DriveArtworkFile, googleDriveArtwork } from './google-drive-artwork.js';
 import type { MasterInputArtworkRow } from './google-sheets.js';
@@ -49,16 +49,33 @@ export async function inspectSource(drive: ReturnType<typeof googleDriveArtwork>
   return source;
 }
 
+export function assertSheetReference(siblings: MasterInputArtworkRow[], file: DriveArtworkFile) {
+  for (const row of siblings) {
+    const references = parseArtworkSourceNotes(row.notes);
+    const explicit = references.ids.length > 0 || references.filenames.length > 0;
+    if (references.invalidReference || references.ids.some(id => id !== file.id) ||
+        references.filenames.some(name => name !== file.name) ||
+        !explicit && (!row.sheetArtworkName || sourceArtworkName(row.sheetArtworkName) !== sourceArtworkName(file.name))) {
+      throw new WorkerError('ARTWORK_SHEET_REFERENCE_CONFLICT', 'The original must agree with the exact sheet reference or the normalized artwork filename.');
+    }
+  }
+}
+
 export function locateArtworkOriginal(artworkSku: string, rows: MasterInputArtworkRow[], files: DriveArtworkFile[], pin?: ApprovedArtworkLink) {
   const notes = rows.map(row => parseArtworkSourceNotes(row.notes));
   const ids = new Set(notes.flatMap(note => note.ids));
   const filenames = new Set(notes.flatMap(note => note.filenames));
   const names = new Set(rows.flatMap(row => row.sheetArtworkName ? [artworkName(row.sheetArtworkName)] : []));
   const pinnedName = files.find(file => file.id === pin?.fileId)?.name;
+  const normalizedNames = new Set(rows.flatMap(row => row.sheetArtworkName ? [sourceArtworkName(row.sheetArtworkName)] : []));
   const matchNames = new Set([...names, ...(pinnedName ? [artworkName(pinnedName)] : [])]);
+  const normalizedMatches = new Set([...normalizedNames, ...(pinnedName ? [sourceArtworkName(pinnedName)] : [])]);
   const identity = { names: matchNames, token: skuToken(artworkSku) };
   const matches = files.flatMap(file => {
     const reasons = artworkMatchReasons(identity, artworkSku, file, artworkName(file.name), [], pin?.fileId === file.id ? pin : null);
+    if (!reasons.includes('EXACT_SOURCE_ARTWORK_NAME') && normalizedMatches.has(sourceArtworkName(file.name))) {
+      reasons.push('NORMALIZED_SOURCE_ARTWORK_NAME');
+    }
     if (ids.has(file.id)) reasons.push('NOTES_FILE_ID');
     if (filenames.has(file.name)) reasons.push('NOTES_FILENAME');
     return reasons.length ? [{ file, reasons }] : [];
@@ -69,7 +86,7 @@ export function locateArtworkOriginal(artworkSku: string, rows: MasterInputArtwo
   const file = matches.length === 1 ? matches[0]!.file : preferred?.file ?? null;
   const exactReference = !!file && notes.some(note => note.ids.includes(file.id) && note.filenames.includes(file.name));
   let issue: string | null = null;
-  if (notes.some(note => note.invalidReference) || ids.size > 1 || filenames.size > 1 || names.size > 1) {
+  if (notes.some(note => note.invalidReference) || ids.size > 1 || filenames.size > 1 || normalizedNames.size > 1) {
     issue = 'ARTWORK_SHEET_REFERENCE_CONFLICT';
   } else if ([...ids].some(id => !files.some(entry => entry.id === id)) ||
       [...filenames].some(name => !files.some(entry => entry.name === name)) ||
@@ -84,7 +101,15 @@ export function locateArtworkOriginal(artworkSku: string, rows: MasterInputArtwo
   } else if (file && pin) {
     issue = checkArtworkLink({ file, artworkSku, sha256: null }, pin);
   }
-  return { file, candidates, issue, exactReference };
+  const findings: string[] = [];
+  if ([...ids].some(id => !files.some(entry => entry.id === id)) || pin && !files.some(entry => entry.id === pin.fileId)) {
+    findings.push('ARTWORK_EXACT_ID_ABSENT_FROM_ORIGINAL_FOLDER');
+  }
+  if ([...filenames].some(name => !files.some(entry => entry.name === name))) {
+    findings.push('ARTWORK_EXACT_FILENAME_ABSENT_FROM_ORIGINAL_FOLDER');
+  }
+  if (!matches.length && !ids.size && !filenames.size && !pin) findings.push('ARTWORK_NO_EXACT_SHEET_NAME_OR_SKU_MATCH');
+  return { file, candidates, issue, exactReference, findings };
 }
 
 export function artworkSourceQuality(source: SourceInspection | null, variation: ArtworkVariation) {

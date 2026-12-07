@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { artworkName } from './artwork-classification.js';
 import { conflictingDriveCredit, verifyArtworkAttribution } from './artwork-attribution.js';
 import type { ArtworkUploadClaim, ArtworkUploadJournal } from './artwork-upload-journal.js';
 import type { MasterInputArtworkRow } from './google-sheets.js';
@@ -12,7 +11,7 @@ import { mockupifyDigest } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
 import { checkArtworkLink, verifyLocalArtworkSource } from './production-artwork.js';
 import type { ApprovedArtworkLink, ArtworkConfig, ArtworkVariation } from './production-artwork-config.js';
-import { artworkSourceQuality, inspectSource, locateArtworkOriginal, standingSourcePin } from './production-artwork-intake.js';
+import { assertSheetReference, artworkSourceQuality, inspectSource, locateArtworkOriginal, standingSourcePin } from './production-artwork-intake.js';
 import type { SourceInspection } from './production-artwork-intake.js';
 import { parseArtworkSourceNotes } from './production-artwork-source.js';
 import { resizeProductionArtwork } from './production-artwork-resize.js';
@@ -74,18 +73,6 @@ function assignmentPlan(rows: MasterInputArtworkRow[], { snapshot, registry }: R
     groups.set(key, group);
   }
   return { groups, blockers };
-}
-
-function assertSheetReference(siblings: MasterInputArtworkRow[], file: DriveArtworkFile) {
-  for (const row of siblings) {
-    const references = parseArtworkSourceNotes(row.notes);
-    const explicit = references.ids.length > 0 || references.filenames.length > 0;
-    if (references.invalidReference || references.ids.some(id => id !== file.id) ||
-        references.filenames.some(name => name !== file.name) ||
-        !explicit && (!row.sheetArtworkName || artworkName(row.sheetArtworkName) !== artworkName(file.name))) {
-      stop('ARTWORK_SHEET_REFERENCE_CONFLICT', 'The original must agree with the exact sheet reference or the normalized artwork filename.');
-    }
-  }
 }
 
 type FinishedArtwork = Pick<UploadPlan, 'destination' | 'name' | 'artworkSku' | 'variation' | 'outputSha256'>;
@@ -217,7 +204,11 @@ export async function runAutomaticArtwork(options: {
       const targets = assignments.map(({ row, productSku }) => ({ rowNumber: row.sourceRow, productSku }));
       const result = { artworkSku, variation, assignments: targets };
       const siblings = rows.filter(row => row.artworkSku === artworkSku);
-      const pins = config.approvedLinks.filter(pin => pin.artworkSku === artworkSku && pin.slot === 'original');
+      const configuredPins = config.approvedLinks.filter(pin => pin.artworkSku === artworkSku && pin.slot === 'original');
+      const visual = !configuredPins.length ? journal.visualSourcePin(policy.sourceFolderId, artworkSku) : undefined;
+      const sourcePin = configuredPins[0] ?? visual;
+      const reviewed = sourcePin && journal.withVisualUpscale(sourcePin, variation);
+      const pins = configuredPins.length > 1 ? configuredPins : reviewed ? [reviewed] : [];
       const stored = journal.standingSourceApproval(policy.sourceFolderId, artworkSku);
       const credit = config.attributions.find(item => item.artworkSku === artworkSku);
       const assessSource = async () => {
@@ -261,7 +252,8 @@ export async function runAutomaticArtwork(options: {
         if (!file) throw new WorkerError('ARTWORK_ORIGINAL_NOT_FOUND', 'The approved original is absent from the authorized folder.');
         assertSheetReference(siblings, file);
         if (!credit) throw new WorkerError('ARTWORK_ATTRIBUTION_APPROVAL_REQUIRED', 'Record reviewed designer attribution for the Artwork SKU.');
-        const sourceConfig = pins.length ? config : { ...config, approvedLinks: [...config.approvedLinks, pin] };
+        const sourceConfig = configuredPins[0] === pin ? config : { ...config,
+          approvedLinks: [...config.approvedLinks.filter(link => link !== configuredPins[0]), pin] };
         const first = targets[0]!;
         const verified = await verifyLocalArtworkSource({ ...first, artworkSku, variation,
           fileId: file.id, sourceName: file.name, attribution: credit.value }, sourceConfig, sourceReader,
@@ -274,7 +266,7 @@ export async function runAutomaticArtwork(options: {
         journal.observeSource(policy.sourceFolderId, artworkSku, fingerprint(file, pin.sha256));
         const { bytes, ...png } = await resizeProductionArtwork(verified.originalBytes, variation, !!verified.upscaleApproval);
         const evidence = { ...result, name: verified.name, source: verified.original,
-          sourceApproval: pins.length ? 'manual' : authorization?.policy,
+          sourceApproval: visual ? 'visual' : pins.length ? 'manual' : authorization?.policy,
           attribution: credit.value,
           attributionEvidence: credit.evidence, namingApproval: policy.namingApproval,
           upscaleApproval: png.upscaled ? verified.upscaleApproval : null, output: { ...png, sizeBytes: bytes.length } };
@@ -292,6 +284,9 @@ export async function runAutomaticArtwork(options: {
           const currentGroup = assignmentPlan(current, readiness(), config, clock(), selected).groups.get(key);
           if (!isDeepStrictEqual(currentGroup, group) || !isDeepStrictEqual(current.filter(row => row.artworkSku === artworkSku), siblings)) {
             stop('ARTWORK_ASSIGNMENTS_CHANGED', 'Master Input assignments or existing-product evidence changed before upload.');
+          }
+          if (visual && !isDeepStrictEqual(visual, journal.visualSourcePin(policy.sourceFolderId, artworkSku))) {
+            stop('ARTWORK_VISUAL_APPROVAL_CHANGED', 'The visual approval changed before delivery.');
           }
           if (!pins.length) {
             const currentLocation = locateArtworkOriginal(artworkSku, siblings, await drive.list(policy.sourceFolderId), pin);
@@ -327,7 +322,7 @@ export async function runAutomaticArtwork(options: {
           if (!(inspectionError instanceof WorkerError)) throw inspectionError;
           inspectionIssue = inspectionError.code;
         }
-        const findings = [...new Set([assessment?.issue, inspectionIssue].filter((issue): issue is string => !!issue && issue !== error.code))];
+        const findings = [...new Set([assessment?.issue, inspectionIssue, ...(assessment?.findings ?? [])].filter((issue): issue is string => !!issue && issue !== error.code))];
         journal.recordSourceReview(clock(), { folderId: policy.sourceFolderId, ...result, issue: error.code, findings,
           source: assessment?.source ? { ...assessment.source,
             reasons: assessment.candidates.find(candidate => candidate.fileId === assessment?.source?.fileId)?.reasons ?? [] } : null,

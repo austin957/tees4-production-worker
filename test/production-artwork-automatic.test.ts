@@ -94,6 +94,8 @@ function setup(path: string) {
   return {
     rows, snapshot, config, files, writer, sends, drive,
     reviews: () => journal.sourceReviews(null, 100),
+    recordVisual: (decision: Parameters<ArtworkUploadJournal['recordVisualDecisions']>[0][number]) =>
+      journal.recordVisualDecisions([decision], () => {}),
     standing: () => journal.standingSourceApproval('originals', 'fixture-Art'),
     readQueue: (sku?: string) => runProductionCommand('production-artwork-source-queue', [], { 'artwork-sku': sku },
       { TEES4_ARTWORK_UPLOAD_JOURNAL: path }),
@@ -391,4 +393,49 @@ test('standing authorization holds backlog and implicit references', async () =>
   assert.partialDeepStrictEqual((await f.run(true)).results, [{ issue: 'ARTWORK_SOURCE_APPROVAL_REQUIRED' }]);
   assert.equal(f.standing(), undefined);
   assert.deepEqual(f.sends, []);
+}));
+
+
+test('the artwork worker consumes a visual pin for every eligible size, while a larger output needs its own grant', async () => fixture(async f => {
+  const pin = f.config.approvedLinks.pop()!;
+  const original = f.files.get(pin.fileId)!;
+  const smaller = await sharp(sourceBytes).resize({ width: 3000 }).png().toBuffer();
+  original.bytes = smaller;
+  original.file.size = smaller.length;
+  f.config.garmentVariations.set('Toddler Shirt', 'Toddler');
+  f.config.garmentVariations.set('Infant Shirt', 'Infant');
+  f.rows.push(sheetRow(14, 'sku-14', { garment: 'Youth Shirt' }), sheetRow(16, 'sku-16', { garment: 'Toddler Shirt' }),
+    sheetRow(17, 'sku-17', { garment: 'Infant Shirt' }));
+  f.snapshot.items.splice(0, f.snapshot.items.length, ...f.rows.map(queueItem));
+  const source = { fileId: pin.fileId, filename: original.file.name, mimeType: 'image/png',
+    version: '4', revisionId: 'fixture-revision', createdTime: null, reasons: [], image: null, issue: null,
+    sha256: digest(smaller) };
+  const receipt = { groupId: 'fixture-decision', folderId: 'originals', skus: [pin.artworkSku], source,
+    approver: 'Fixture Owner', at: time, note: '' };
+  f.recordVisual({ ...receipt, action: 'approve', variations: [] });
+  f.reopen();
+  const first = await f.run(true);
+  assert.partialDeepStrictEqual(first.results, [{ variation: 'Adult', issue: 'ARTWORK_UPSCALE_APPROVAL_REQUIRED' },
+    { variation: 'Youth', status: 'UPLOADED', sourceApproval: 'visual' },
+    { variation: 'Toddler', status: 'UPLOADED', sourceApproval: 'visual' },
+    { variation: 'Infant', status: 'UPLOADED', sourceApproval: 'visual' }]);
+  f.recordVisual({ ...receipt, action: 'upscale', note: 'Approved Adult enlargement',
+    variations: [{ artworkSku: pin.artworkSku, variation: 'Adult' }] });
+  const second = await f.run(true);
+  assert.partialDeepStrictEqual(second.results, [{ variation: 'Adult', status: 'UPLOADED', sourceApproval: 'visual' },
+    { variation: 'Youth', status: 'REUSED' }, { variation: 'Toddler', status: 'REUSED' }, { variation: 'Infant', status: 'REUSED' }]);
+  assert.equal(f.sends.length, 4);
+}));
+
+test('source discovery normalizes case and spacing but blocks competing normalized names', async () => fixture(async f => {
+  const pin = f.config.approvedLinks.pop()!;
+  const original = f.files.get(pin.fileId)!;
+  original.file.name = 'ORIGINAL   ARTWORK.png';
+  assert.partialDeepStrictEqual((await f.run()).results, [{ issue: 'ARTWORK_SOURCE_APPROVAL_REQUIRED' }]);
+  assert.deepEqual(f.reviews()[0]?.source?.reasons, ['NORMALIZED_SOURCE_ARTWORK_NAME']);
+  f.files.set('competing-file', { ...original, file: { ...original.file, id: 'competing-file', name: 'Original Artwork.png' } });
+  assert.partialDeepStrictEqual((await f.run()).results, [{ issue: 'ARTWORK_ORIGINAL_AMBIGUOUS' }]);
+  f.files.delete('competing-file');
+  f.config.approvedLinks.push(pin);
+  assert.partialDeepStrictEqual((await f.run()).results, [{ status: 'READY' }]);
 }));

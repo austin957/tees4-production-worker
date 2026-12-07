@@ -1,4 +1,6 @@
 import { ArtworkUploadJournal } from './artwork-upload-journal.js';
+import { artworkReviewService } from './artwork-review-service.js';
+import { startArtworkReviewServer } from './artwork-review-server.js';
 import { googleDriveArtworkWriter, renewableArtworkWrite, verifyArtworkWriterAccess } from './google-drive-artwork-upload.js';
 import { runAutomaticArtwork, verifyExistingArtwork } from './production-artwork-automatic.js';
 import { lstatSync, mkdirSync, realpathSync } from 'node:fs';
@@ -45,6 +47,8 @@ export const productionCommands = {
   'production-artwork-run': { 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, config: { type: 'string' },
     'artwork-sku': { type: 'string' }, upload: { type: 'boolean' }, scheduled: { type: 'boolean' } },
   'production-artwork-discover': { 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, config: { type: 'string' }, evidence: { type: 'string' }, output: { type: 'string' }, limit: { type: 'string' } },
+  'production-artwork-approval-ui': { config: { type: 'string' }, journal: { type: 'string' }, operator: { type: 'string' },
+    port: { type: 'string' }, 'header-row': { type: 'string' }, 'garment-header': { type: 'string' } },
   'production-artwork-source-queue': { 'artwork-sku': { type: 'string' }, limit: { type: 'string' } },
   'production-artwork-source-reconcile': { config: { type: 'string' }, 'folder-id': { type: 'string' },
     'artwork-sku': { type: 'string', multiple: true }, 'header-row': { type: 'string' } },
@@ -361,6 +365,33 @@ export async function runProductionCommand(command: string, positionals: string[
   const prepare = command === 'production-prepare';
   if (positionals.length !== (prepare ? 1 : 0)) {
     throw new WorkerError('CLI_USAGE', 'Wrong number of arguments. Run worker help for usage.');
+  }
+  if (command === 'production-artwork-approval-ui') {
+    const path = resolve(requiredText(values.journal ?? env.TEES4_ARTWORK_UPLOAD_JOURNAL, 'Existing artwork journal path'));
+    if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) {
+      throw new WorkerError('ARTWORK_SOURCE_QUEUE_UNAVAILABLE', 'Supply the existing local artwork upload journal.');
+    }
+    const configPath = requiredText(values.config ?? env.TEES4_PRODUCTION_ARTWORK_CONFIG, 'Artwork configuration path');
+    const config = () => readArtworkConfig(configPath);
+    const policy = config().automaticProduction;
+    if (!policy || policy.standingSourceApproval) {
+      throw new WorkerError('ARTWORK_REVIEW_SCOPE', 'Use the original artwork scope with standing approval disabled.');
+    }
+    const port = values.port === undefined ? 4179 : integer(typeof values.port === 'string' && /^\d+$/.test(values.port)
+      ? Number(values.port) : NaN, 'Local artwork review port', 1024, 65535);
+    const operator = requiredText(values.operator, 'Local operator');
+    const journal = new ArtworkUploadJournal(path);
+    try {
+      const service = artworkReviewService({ journal, config, folderId: policy.sourceFolderId, operator, clock,
+        readRows: () => readMasterInputArtworkRows(...configuredSourceHeaders(values)),
+        drive: googleDriveArtwork([{ id: policy.sourceFolderId, driveId: policy.destination.driveId }]) });
+      const { server, url } = await startArtworkReviewServer(service, operator, port);
+      server.once('close', () => journal.close());
+      return { url, operator, mode: 'local_artwork_review' };
+    } catch (error) {
+      journal.close();
+      throw error;
+    }
   }
   if (command === 'production-artwork-source-queue') {
     const path = resolve(env.TEES4_ARTWORK_UPLOAD_JOURNAL ?? '.tees4/artwork-uploads.sqlite');

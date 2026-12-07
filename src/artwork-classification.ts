@@ -14,6 +14,11 @@ export function artworkName(value: string) {
   return value.replace(/\.(?:png|jpe?g|psd|tiff?|gif|webp|svg|pdf|ai|eps)$/i, '');
 }
 
+// Process the same exact filename stem despite casing, Unicode composition or repeated whitespace.
+export function sourceArtworkName(value: string) {
+  return artworkName(value.normalize('NFC').trim()).toLowerCase().replace(/\s+/gu, ' ');
+}
+
 export function classifyArtwork(folder: ArtworkFolder, file: DriveArtworkFile, pin: ApprovedArtworkLink | null,
   dimensions: { width: number; height: number } | null, inspectionUncertain = false, filenameSlot?: ArtworkSlot): ArtworkClassification {
   if (folder.role !== 'mixed' && folder.role !== 'finished') {

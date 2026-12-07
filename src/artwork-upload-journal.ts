@@ -1,7 +1,19 @@
 import { DatabaseSync } from 'node:sqlite';
 import { WorkerError } from './model.js';
-import type { ApprovedArtworkLink } from './production-artwork-config.js';
+import type { ApprovedArtworkLink, ArtworkVariation } from './production-artwork-config.js';
 import type { ArtworkSourceReview, SourceInspection } from './production-artwork-intake.js';
+
+export type VisualAction = 'approve' | 'reject' | 'correction' | 'upscale';
+export type VisualDecision = {
+  groupId: string; folderId: string; skus: string[]; source: SourceInspection | null;
+  action: VisualAction; approver: string; at: number; note: string;
+  variations: { artworkSku: string; variation: ArtworkVariation }[];
+};
+
+export function sameVisualSource(pin: ApprovedArtworkLink, source: SourceInspection | null) {
+  return !!source && pin.fileId === source.fileId && pin.version === source.version &&
+    pin.revisionId === source.revisionId && pin.sha256 === source.sha256;
+}
 
 export interface ArtworkUploadClaim {
   operationId: string;
@@ -49,6 +61,14 @@ export class ArtworkUploadJournal {
         inspection TEXT NOT NULL,
         PRIMARY KEY (folder_id, file_id)
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS artwork_visual_reviews (
+        id INTEGER PRIMARY KEY,
+        folder_id TEXT NOT NULL,
+        group_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        receipt TEXT NOT NULL
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS artwork_visual_reviews_folder ON artwork_visual_reviews(folder_id, id);
       CREATE TABLE IF NOT EXISTS artwork_source_observations (
         folder_id TEXT NOT NULL,
         artwork_sku TEXT NOT NULL,
@@ -108,12 +128,12 @@ export class ArtworkUploadJournal {
       AND resolved_at IS NULL AND last_seen <= ?`).run(now, folderId, artworkSku, variation, now);
   }
 
-  sourceReviews(artworkSku: string | null, limit: number) {
+  sourceReviews(artworkSku: string | null, limit: number, includeResolved = false) {
     if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'artwork_source_reviews'").get()) return [];
-    const rows = this.db.prepare(`SELECT first_seen, last_seen, review FROM artwork_source_reviews
-      WHERE resolved_at IS NULL AND (? IS NULL OR artwork_sku = ?) ORDER BY first_seen, artwork_sku, variation, folder_id LIMIT ?`)
-      .all(artworkSku, artworkSku, limit) as { first_seen: number; last_seen: number; review: string }[];
-    return rows.map(row => ({ firstSeen: row.first_seen, lastSeen: row.last_seen, ...(JSON.parse(row.review) as ArtworkSourceReview) }));
+    const rows = this.db.prepare(`SELECT first_seen, last_seen, resolved_at, review FROM artwork_source_reviews
+      WHERE (? = 1 OR resolved_at IS NULL) AND (? IS NULL OR artwork_sku = ?) ORDER BY first_seen, artwork_sku, variation, folder_id LIMIT ?`)
+      .all(Number(includeResolved), artworkSku, artworkSku, limit) as { first_seen: number; last_seen: number; resolved_at: number | null; review: string }[];
+    return rows.map(row => ({ firstSeen: row.first_seen, lastSeen: row.last_seen, ...(includeResolved ? { resolvedAt: row.resolved_at } : {}), ...(JSON.parse(row.review) as ArtworkSourceReview) }));
   }
 
   sourceInspection(folderId: string, fileId: string, metadataDigest: string) {
@@ -149,6 +169,49 @@ export class ArtworkUploadJournal {
     const current = this.standingSourceApproval(pin.folderId, pin.artworkSku);
     if (current?.authorization !== authorization || JSON.stringify(current.pin) !== encoded) {
       throw new WorkerError('ARTWORK_STANDING_APPROVAL_CONFLICT', 'A different source or policy already holds a standing approval.');
+    }
+  }
+
+  visualDecisions(folderId: string) {
+    const rows = this.db.prepare('SELECT id, receipt FROM artwork_visual_reviews WHERE folder_id = ? ORDER BY id DESC').all(folderId);
+    return rows.map(row => ({ id: Number(row.id), ...(JSON.parse(row.receipt as string) as VisualDecision) }));
+  }
+
+  visualSourcePin(folderId: string, artworkSku: string): ApprovedArtworkLink | undefined {
+    const row = this.db.prepare(`SELECT id, receipt FROM artwork_visual_reviews
+      WHERE folder_id = ? AND action = 'approve' AND EXISTS (
+        SELECT 1 FROM json_each(receipt, '$.skus') WHERE value = ?
+      ) ORDER BY id DESC LIMIT 1`).get(folderId, artworkSku);
+    if (!row) return undefined;
+    const receipt = JSON.parse(row.receipt as string) as VisualDecision;
+    const source = receipt.source;
+    if (!source?.version || !source.revisionId || !source.sha256) return undefined;
+    return { folderId, artworkSku, fileId: source.fileId, slot: 'original', version: source.version,
+      revisionId: source.revisionId, sha256: source.sha256, ownerEmail: null,
+      approvedBy: receipt.approver, evidence: `Local artwork review #${row.id} at ${new Date(receipt.at).toISOString()}` };
+  }
+
+  withVisualUpscale(pin: ApprovedArtworkLink, variation: ArtworkVariation): ApprovedArtworkLink {
+    if (pin.upscaleApproval?.variations.includes(variation)) return pin;
+    const rows = this.db.prepare(`SELECT id, receipt FROM artwork_visual_reviews
+      WHERE folder_id = ? AND action = 'upscale' ORDER BY id DESC`).all(pin.folderId);
+    const grant = rows.map(row => ({ id: row.id, ...(JSON.parse(row.receipt as string) as VisualDecision) }))
+      .find(grant => sameVisualSource(pin, grant.source) &&
+        grant.variations.some(entry => entry.artworkSku === pin.artworkSku && entry.variation === variation));
+    return grant ? { ...pin, upscaleApproval: { approvedBy: grant.approver,
+      evidence: `Local upscale review #${grant.id}`, variations: [variation] } } : pin;
+  }
+
+  recordVisualDecisions(decisions: VisualDecision[], assertCurrent: () => void) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      assertCurrent();
+      const insert = this.db.prepare('INSERT INTO artwork_visual_reviews (folder_id, group_id, action, receipt) VALUES (?, ?, ?, ?)');
+      for (const decision of decisions) insert.run(decision.folderId, decision.groupId, decision.action, JSON.stringify(decision));
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
     }
   }
 
