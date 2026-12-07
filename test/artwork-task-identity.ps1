@@ -77,14 +77,18 @@ try {
     $oldDry = New-ScheduledTaskAction -Execute $powershell -Argument $oldDryArguments -WorkingDirectory $root
     Register-ScheduledTask -TaskName $liveName -Action $oldLive -Settings $settings -Principal $principal -Trigger $trigger | Out-Null
     Register-ScheduledTask -TaskName $dryName -Action $oldDry -Settings $settings -Principal $principal | Out-Null
-    Update-ArtworkTaskLaunch (Get-ArtworkTask $liveName) (Get-ArtworkTask $dryName)
+    $beforeLive = Get-ArtworkTask $liveName
+    $beforeDry = Get-ArtworkTask $dryName
+    Update-ArtworkTaskLaunch $beforeLive $beforeDry
     $live = Get-ArtworkTask $liveName
     $dry = Get-ArtworkTask $dryName
     Assert-ArtworkTask $live $true
     Assert-ArtworkTask $dry $false
-    if ($live.Settings.Enabled -or $dry.Settings.Enabled -or $live.Triggers[0].StartBoundary -ne $trigger.StartBoundary -or
-        $dry.Triggers.Count -ne 0 -or $live.Principal.LogonType -ne 'Interactive' -or $dry.Principal.LogonType -ne 'Interactive') {
-        throw 'Migration changed the task settings, schedule, or logon type.'
+    if ($live.Settings.Enabled -or $dry.Settings.Enabled) { throw 'Migration enabled a disabled fixture.' }
+    if ($live.Triggers.Count -ne $beforeLive.Triggers.Count -or $live.Triggers[0].StartBoundary -ne $beforeLive.Triggers[0].StartBoundary -or
+        $dry.Triggers.Count -ne $beforeDry.Triggers.Count) { throw 'Migration changed the registered triggers.' }
+    if ($live.Principal.LogonType -ne $beforeLive.Principal.LogonType -or $dry.Principal.LogonType -ne $beforeDry.Principal.LogonType) {
+        throw 'Migration changed the registered logon type.'
     }
     Update-ArtworkTaskLaunch $live $dry
 } finally {
