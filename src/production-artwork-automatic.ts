@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { conflictingDriveCredit, verifyArtworkAttribution } from './artwork-attribution.js';
+import { conflictingDriveCredit } from './artwork-attribution.js';
 import type { ArtworkUploadClaim, ArtworkUploadJournal } from './artwork-upload-journal.js';
+import { resolveMasterInputArtworkCredit } from './master-input-artwork-credit.js';
 import type { MasterInputArtworkRow } from './google-sheets.js';
 import type { DriveArtworkFile, googleDriveArtwork } from './google-drive-artwork.js';
 import { maxArtworkBytes } from './google-drive-artwork.js';
@@ -32,7 +33,7 @@ type Reconciliation = { status: 'REUSED' | 'UPLOADED'; driveFileId: string } | {
 const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const stop = (code: string, message: string): never => { throw new WorkerError(code, message); };
 
-function supervisedRow({ notes: _notes, ...row }: MasterInputArtworkRow) {
+function supervisedRow({ notes: _notes, ledgerCredits: _credits, ...row }: MasterInputArtworkRow) {
   return row;
 }
 
@@ -210,7 +211,12 @@ export async function runAutomaticArtwork(options: {
       const reviewed = sourcePin && journal.withVisualUpscale(sourcePin, variation);
       const pins = configuredPins.length > 1 ? configuredPins : reviewed ? [reviewed] : [];
       const stored = journal.standingSourceApproval(policy.sourceFolderId, artworkSku);
-      const credit = config.attributions.find(item => item.artworkSku === artworkSku);
+      const initialCredit = resolveMasterInputArtworkCredit(artworkSku, rows, config.attributions);
+      const credit = initialCredit.attribution;
+      const assertCredit = () => {
+        if (initialCredit.status === 'conflict') stop('ARTWORK_ATTRIBUTION_MISMATCH', 'Reconcile conflicting Master Input designer records.');
+        return credit ?? stop('ARTWORK_ATTRIBUTION_APPROVAL_REQUIRED', 'Record reviewed designer attribution for the Artwork SKU.');
+      };
       const assessSource = async () => {
         const location = locateArtworkOriginal(artworkSku, siblings, await list(), pins[0] ?? stored?.pin);
         const source = location.file ? await inspect(location.file) : null;
@@ -229,8 +235,9 @@ export async function runAutomaticArtwork(options: {
           assessment = await assessSource();
           const { file, source, exactReference, unchanged, issue } = assessment;
           if (issue) stop(issue, 'The discovered source requires manual review.');
-          if (!credit) stop('ARTWORK_ATTRIBUTION_APPROVAL_REQUIRED', 'Record reviewed designer attribution for the Artwork SKU.');
-          if (authorization && authorizationDigest && file && source && credit && policy.namingApproval) {
+          assertCredit();
+          if (authorization && authorizationDigest && file && source && credit && policy.namingApproval &&
+              config.attributions.some(record => record.artworkSku === artworkSku)) {
             const candidate = standingSourcePin({ authorization, artworkSku, folderId: policy.sourceFolderId, now: clock(),
               file, source, exactReference, observedChange: !unchanged, credit: credit.value,
               referencedByAnotherSku: [...(explicitReferences.get(file.id) ?? [])].some(sku => sku !== artworkSku) ||
@@ -251,24 +258,22 @@ export async function runAutomaticArtwork(options: {
         const file = (await list()).find(candidate => candidate.id === pin.fileId);
         if (!file) throw new WorkerError('ARTWORK_ORIGINAL_NOT_FOUND', 'The approved original is absent from the authorized folder.');
         assertSheetReference(siblings, file);
-        if (!credit) throw new WorkerError('ARTWORK_ATTRIBUTION_APPROVAL_REQUIRED', 'Record reviewed designer attribution for the Artwork SKU.');
-        const sourceConfig = configuredPins[0] === pin ? config : { ...config,
-          approvedLinks: [...config.approvedLinks.filter(link => link !== configuredPins[0]), pin] };
+        const attribution = resolveMasterInputArtworkCredit(artworkSku, rows, config.attributions, file.attributions);
+        const verifiedCredit = assertCredit();
+        if (attribution.status !== 'verified') stop('ARTWORK_ATTRIBUTION_MISMATCH', 'Designer attribution does not match all pending assignments.');
+        const sourceConfig = { ...config, approvedLinks: configuredPins[0] === pin ? config.approvedLinks :
+          [...config.approvedLinks.filter(link => link !== configuredPins[0]), pin],
+          attributions: [...config.attributions.filter(entry => entry.artworkSku !== artworkSku), verifiedCredit] };
         const first = targets[0]!;
         const verified = await verifyLocalArtworkSource({ ...first, artworkSku, variation,
-          fileId: file.id, sourceName: file.name, attribution: credit.value }, sourceConfig, sourceReader,
-        async () => rows.map(supervisedRow), clock);
-        const attribution = verifyArtworkAttribution({ artworkSku, records: config.attributions,
-          rows: assignments.map(({ row }) => row), companyRows: rows, exactDescription: true, driveCredits: file.attributions });
-        if (attribution.status !== 'verified') {
-          throw new WorkerError('ARTWORK_ATTRIBUTION_MISMATCH', 'Designer attribution does not match all pending assignments.');
-        }
+          fileId: file.id, sourceName: file.name, attribution: verifiedCredit.value }, sourceConfig, sourceReader,
+        async () => rows.map(supervisedRow), clock, { verifyCredit: () => attribution.status === 'verified' });
         journal.observeSource(policy.sourceFolderId, artworkSku, fingerprint(file, pin.sha256));
         const { bytes, ...png } = await resizeProductionArtwork(verified.originalBytes, variation, !!verified.upscaleApproval);
         const evidence = { ...result, name: verified.name, source: verified.original,
           sourceApproval: visual ? 'visual' : pins.length ? 'manual' : authorization?.policy,
-          attribution: credit.value,
-          attributionEvidence: credit.evidence, namingApproval: policy.namingApproval,
+          attribution: verifiedCredit.value,
+          attributionEvidence: verifiedCredit.evidence, namingApproval: policy.namingApproval,
           upscaleApproval: png.upscaled ? verified.upscaleApproval : null, output: { ...png, sizeBytes: bytes.length } };
         if (bytes.length > maxArtworkBytes || !policy.namingApproval) {
           report.results.push({ ...evidence, status: 'BLOCKED',
@@ -297,7 +302,7 @@ export async function runAutomaticArtwork(options: {
           }
           const latest = await drive.stat(policy.sourceFolderId, file.id);
           if (!isDeepStrictEqual(latest, file) || checkArtworkLink({ file: latest, artworkSku, sha256: null }, pin) ||
-              conflictingDriveCredit(credit.value, latest.attributions)) {
+              conflictingDriveCredit(verifiedCredit.value, latest.attributions)) {
             stop('ARTWORK_REVISION_CHANGED', 'The approved source changed before upload.');
           }
         };

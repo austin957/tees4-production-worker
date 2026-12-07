@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { verifyArtworkAttribution } from './artwork-attribution.js';
+import { resolveMasterInputArtworkCredit } from './master-input-artwork-credit.js';
 import { sameVisualSource } from './artwork-upload-journal.js';
 import type { ArtworkUploadJournal, VisualAction, VisualDecision } from './artwork-upload-journal.js';
 import { inspectArtworkPngResolution } from './artwork-png.js';
@@ -72,7 +72,10 @@ export function artworkReviewService(options: { journal: ArtworkUploadJournal; c
 
     return [...work.values()].map(entry => {
       const skus = entry.skus.sort();
-      const attributions = skus.map(sku => ({ sku, credit: config.attributions.find(record => record.artworkSku === sku)?.value ?? null }));
+      const attributions = skus.map(sku => {
+        const credit = resolveMasterInputArtworkCredit(sku, rows, config.attributions);
+        return { sku, credit: credit.attribution?.value ?? null, status: credit.status };
+      });
       const pins = skus.map(sku => manual.find(pin => pin.artworkSku === sku) ?? journal.visualSourcePin(folderId, sku));
       const approved = pins.every(pin => pin && sameVisualSource(pin, entry.source));
       const history = decisions.filter(decision => decision.groupId === entry.id);
@@ -83,7 +86,10 @@ export function artworkReviewService(options: { journal: ArtworkUploadJournal; c
             entry.source.image.width >= productionWidths[variation] || journal.withVisualUpscale(pin, variation).upscaleApproval?.variations.includes(variation)) return [];
         return [{ artworkSku, variation }];
       }).filter((entry, index, all) => all.findIndex(item => isDeepStrictEqual(item, entry)) === index);
-      const issues = [...new Set(entry.issues)];
+      const attributionIssues = ['ARTWORK_ATTRIBUTION_APPROVAL_REQUIRED', 'ARTWORK_ATTRIBUTION_MISMATCH'];
+      const issues = [...new Set([...entry.issues.filter(issue => !attributionIssues.includes(issue)),
+        ...attributions.flatMap(({ status }) => status === 'verified' ? [] :
+          [status === 'conflict' ? attributionIssues[1]! : attributionIssues[0]!])])];
       const status = approved ? 'approved' : latest?.action === 'reject' || latest?.action === 'correction' ? 'errors' :
         issues.includes('ARTWORK_ORIGINAL_NOT_FOUND') ? 'missing' :
         entry.source?.image && !entry.source.issue &&
@@ -159,8 +165,7 @@ export function artworkReviewService(options: { journal: ArtworkUploadJournal; c
               row.sheetArtworkName?.trim() && config.garmentVariations.get(row.garment ?? '') === assignment.variation &&
               rows.filter(other => other.productSku === row.productSku).length === 1));
             if (!assignments.length || active.length !== assignments.length) fail('ARTWORK_REVIEW_ASSIGNMENT_CHANGED', 'Refresh discovery for the changed product rows.');
-            const attribution = verifyArtworkAttribution({ artworkSku: sku, rows: active, companyRows: rows, records: config.attributions,
-              exactDescription: true, driveCredits: verified.file.attributions });
+            const attribution = resolveMasterInputArtworkCredit(sku, rows, config.attributions, verified.file.attributions);
             if (attribution.status !== 'verified') fail('ARTWORK_REVIEW_ATTRIBUTION', 'The reviewed designer must agree with the live sheet and Drive.');
             eligible.add(attribution.attribution!.value);
           }

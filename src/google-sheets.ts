@@ -85,7 +85,7 @@ function authenticatedReader(): ReadValues {
 }
 
 async function readSheetRows(
-  source: typeof masterInput, start: string, end: string, headerRow: number,
+  source: { spreadsheetId: string; tab: string }, start: string, end: string, headerRow: number,
   expectedHeaders: [string, string | readonly string[]][], readValues: ReadValues,
 ) {
   const tab = `'${source.tab.replaceAll("'", "''")}'`;
@@ -179,7 +179,26 @@ export async function readMasterInputSupervisedRows(
     .map(({ notes: _notes, ...row }) => row);
 }
 
-export type MasterInputArtworkRow = SupervisedSourceRow & { notes: string | null };
+export type ArtworkLedgerCredit = { artworkId: string | null; contributor: string | null; designer: string | null };
+export type MasterInputArtworkRow = SupervisedSourceRow & { notes: string | null; ledgerCredits?: ArtworkLedgerCredit[] };
+
+export async function readMasterInputArtworkCreditRows(headerRow = 1, garmentHeader = 'Product', readValues = authenticatedReader()) {
+  const [rows, ledger] = await Promise.all([
+    readMasterInputArtworkRows(headerRow, garmentHeader, readValues),
+    readSheetRows({ ...masterInput, tab: 'Artwork Production Ledger' }, 'A', 'G', 1,
+      [['B', 'Artwork ID'], ['D', 'Artwork SKU'], ['F', 'Contributor ID'], ['G', 'Designer Name']], readValues),
+  ]);
+  const bySku = new Map<string, ArtworkLedgerCredit[]>();
+  for (const { cells } of ledger) {
+    if (!Array.isArray(cells)) throw new WorkerError('INVALID_SHEET_ROW', 'The artwork ledger returned an invalid row.');
+    const sku = displayedText(cells[3]);
+    if (!sku) continue;
+    const credits = bySku.get(sku) ?? [];
+    credits.push({ artworkId: displayedText(cells[1]), contributor: displayedText(cells[5]), designer: displayedText(cells[6]) });
+    bySku.set(sku, credits);
+  }
+  return rows.map(row => ({ ...row, ledgerCredits: bySku.get(row.artworkSku ?? '') ?? [] }));
+}
 
 export async function readMasterInputArtworkRows(
   headerRow = 1, garmentHeader = 'Product', readValues = authenticatedReader(), includeNotes = true,

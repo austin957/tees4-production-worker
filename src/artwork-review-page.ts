@@ -137,7 +137,7 @@ function renderDetail() {
   const facts = node('dl', null, grid);
   function fact(name, value) { node('dt', name, facts); node('dd', value || 'Unavailable', facts); }
   fact('Artwork SKUs', entry.skus.join(', '));
-  fact('Reviewed designer attribution', entry.attributions.map(item => item.sku + ' · ' + (item.credit || 'Missing')).join(' / '));
+  fact('Reviewed designer attribution', entry.attributions.map(item => item.sku + ' · ' + (item.credit || (item.status === 'conflict' ? 'Conflicting records — review required' : 'Missing'))).join(' / '));
   if (picture?.driveCredit.length) fact('Drive designer attribution', picture.driveCredit.join(' / '));
   const image = picture?.image || entry.source?.image;
   if (image) {

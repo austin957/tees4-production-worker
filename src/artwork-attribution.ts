@@ -2,8 +2,13 @@ import type { ArtworkAttribution } from './production-artwork-config.js';
 
 export const isCompanyArtworkCredit = (credit: string, vendor: string) => credit === 'Tees-4' && vendor === 'Tees 4';
 
+export function normalizeDesignerCredit(value: string | null | undefined) {
+  return value === 'Tees 4' || value === 'Tees-4' ? 'Tees-4' : value;
+}
+
 export function conflictingDriveCredit(credit: string | null | undefined, observed: readonly string[]) {
-  return new Set(observed).size > 1 || !!credit && observed.some(value => value !== credit);
+  const credits = new Set(observed.map(normalizeDesignerCredit));
+  return credits.size > 1 || !!credit && credits.size === 1 && !credits.has(normalizeDesignerCredit(credit));
 }
 
 type AttributionRow = { artworkSku: string | null; description: string | null; vendor: string | null };

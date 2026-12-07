@@ -63,7 +63,7 @@ async function setup() {
     note = '', variation?: string, origin = url) => fetch(url + '/api/decisions', { method: 'POST',
     headers: { Origin: origin, 'Content-Type': 'application/json', 'X-Artwork-Action': token },
     body: JSON.stringify({ action, entries, note, variation }) });
-  return { journal, path, url, row, file, queue, preview, submit, async close() {
+  return { journal, path, url, row, rows, config, file, queue, preview, submit, async close() {
     await new Promise<void>(resolve => server.close(() => resolve()));
     journal.close();
     rmSync(directory, { recursive: true, force: true });
@@ -149,5 +149,60 @@ test('correction and rejection decisions persist without granting source approva
     assert.deepEqual((await f.queue()).entries.map(row => row.status), ['errors', 'errors']);
     assert.equal(f.journal.visualSourcePin(root, 'missing'), undefined);
     assert.equal(f.journal.visualSourcePin(root, 'rejected'), undefined);
+  } finally { await f.close(); }
+});
+
+
+test('one visual approval credits the owner-confirmed original across both Gingerbread SKUs', async () => {
+  const f = await setup();
+  try {
+    const file = f.file('1VIwEkNZMXAmlMswHI9_EQ0UAf9SIw9l8', 'And then i just snapped.png');
+    file.attributions = [];
+    f.row(192, '7742861266', 'Tee', 'Adult', file);
+    f.row(193, '7958681710', 'Youth', 'Youth', file);
+    f.config.attributions = [];
+    const submission = 'attempt_fdbf50a2745512c89b3990185e397ca4f032142a4ec621030f4ea02725dcc527';
+    const contributor = 'cmvt4s2cn0000oa3qzconleyq';
+    for (const row of f.rows) {
+      row.vendor = 'Tees 4';
+      row.description = 'An ordinary product description.';
+      row.notes = 'Affiliate submission ' + submission + ' · contributor ' + contributor +
+        ' · Drive file ' + file.id + ' · original file ' + file.name;
+      row.ledgerCredits = [{ artworkId: 'affiliate:' + submission, contributor, designer: 'test test' }];
+    }
+    const { entries: [entry], actionToken } = await f.queue();
+    assert.ok(entry);
+    assert.deepEqual(entry.attributions.map(row => row.credit), ['Tees-4', 'Tees-4']);
+    const preview = await f.preview(entry);
+    await preview.arrayBuffer();
+    assert.equal((await f.submit('approve', [{ ...entry, ticket: preview.headers.get('X-Artwork-Preview') }], actionToken)).status, 200);
+    const [receipt] = f.journal.visualDecisions(root);
+    assert.deepEqual(receipt?.skus, ['7742861266', '7958681710']);
+    assert.equal(f.journal.visualDecisions(root).length, 1);
+    assert.equal(f.config.attributions.length, 0);
+  } finally { await f.close(); }
+});
+
+test('the workbook supplies matching affiliate designer credit and holds genuine disagreements', async () => {
+  const f = await setup();
+  try {
+    const file = f.file('fixture-affiliate-original', 'Affiliate Original.png');
+    f.row(12, 'affiliate-sku', 'Youth', 'Youth', file);
+    f.config.attributions = [];
+    const row = f.rows[0]!;
+    row.vendor = 'Fixture Designer';
+    row.description = 'A description without a byline.';
+    row.ledgerCredits = [{ artworkId: 'affiliate:fixture', contributor: 'fixture-affiliate', designer: 'Fixture Designer' }];
+    const { entries: [entry] } = await f.queue();
+    assert.equal(entry?.attributions[0]?.credit, 'Fixture Designer');
+    row.vendor = 'Tees 4';
+    const mismatch = (await f.queue()).entries[0]!;
+    assert.equal(mismatch.status, 'errors');
+    assert.ok(mismatch.issues.includes('ARTWORK_ATTRIBUTION_MISMATCH'));
+    assert.equal(mismatch.attributions[0]?.credit, null);
+    row.ledgerCredits = [];
+    const missing = (await f.queue()).entries[0]!;
+    assert.ok(missing.issues.includes('ARTWORK_ATTRIBUTION_APPROVAL_REQUIRED'));
+    assert.equal(missing.attributions[0]?.credit, null);
   } finally { await f.close(); }
 });

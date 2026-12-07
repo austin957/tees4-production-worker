@@ -229,7 +229,7 @@ export function artworkSourceDigest(row: SupervisedSourceRow) {
 }
 
 export async function verifyLocalArtworkSource(request: LocalArtworkRequest, config: ArtworkConfig, drive: Drive,
-  readSource: () => Promise<SupervisedSourceRow[]>, clock: () => number) {
+  readSource: () => Promise<SupervisedSourceRow[]>, clock: () => number, options?: { verifyCredit: () => boolean }) {
   const { rowNumber, productSku, artworkSku, fileId, sourceName, attribution, variation } = request;
   const matchName = config.automaticProduction && config.approvedLinks.some(pin => pin.artworkSku === artworkSku &&
     pin.slot === 'original' && pin.folderId === config.automaticProduction?.sourceFolderId && pin.fileId === fileId) ?
@@ -245,7 +245,7 @@ export async function verifyLocalArtworkSource(request: LocalArtworkRequest, con
     }
     const verification = verifyArtworkAttribution({ artworkSku, records: config.attributions, rows: [row],
       companyRows: rows, expectedCredit: attribution, exactDescription: true, allowUnconfiguredCredit: true });
-    if (verification.status !== 'verified') {
+    if (!(options ? options.verifyCredit() : verification.status === 'verified')) {
       const code = verification.attribution?.sheetVendor ? 'CONFLICTING_DESIGNER_ATTRIBUTION' : 'ARTWORK_LOCAL_SOURCE_UNVERIFIED';
       throw new WorkerError(code, 'Verify the reviewed attribution against Master Input for this artwork.');
     }

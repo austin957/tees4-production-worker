@@ -7,7 +7,7 @@ import { lstatSync, mkdirSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import type { RunBatchStage } from './batch-stages.js';
 import { integer, requiredText, settings } from './config.js';
-import { readMasterInputArtworkRows, readMasterInputSupervisedRows } from './google-sheets.js';
+import { readMasterInputArtworkCreditRows, readMasterInputSupervisedRows } from './google-sheets.js';
 import { asWorkerError, WorkerError } from './model.js';
 import { googleDriveArtwork } from './google-drive-artwork.js';
 import { previewIncomingArtwork } from './incoming-artwork.js';
@@ -300,7 +300,7 @@ async function runArtworkOnly(values: Record<string, unknown>, env: NodeJS.Proce
         const priorUpload = await verifyExistingArtwork(drive, scope.destination, priorElectricianOutput);
         return { uploaderRefresh: 'VERIFIED', priorUpload };
       } : undefined;
-      return await runAutomaticArtwork({ config, readRows: () => readMasterInputArtworkRows(...configuredSourceHeaders(values)),
+      return await runAutomaticArtwork({ config, readRows: () => readMasterInputArtworkCreditRows(...configuredSourceHeaders(values)),
         readiness: () => ({ snapshot: queue.snapshot(), registry: readRegistry() }), drive,
         journal, clock, writer, selected, knownOutput: scheduled ? priorElectricianOutput : undefined, verifySchedule });
     } finally {
@@ -383,7 +383,7 @@ export async function runProductionCommand(command: string, positionals: string[
     const journal = new ArtworkUploadJournal(path);
     try {
       const service = artworkReviewService({ journal, config, folderId: policy.sourceFolderId, operator, clock,
-        readRows: () => readMasterInputArtworkRows(...configuredSourceHeaders(values)),
+        readRows: () => readMasterInputArtworkCreditRows(...configuredSourceHeaders(values)),
         drive: googleDriveArtwork([{ id: policy.sourceFolderId, driveId: policy.destination.driveId }]) });
       const { server, url } = await startArtworkReviewServer(service, operator, port);
       server.once('close', () => journal.close());
