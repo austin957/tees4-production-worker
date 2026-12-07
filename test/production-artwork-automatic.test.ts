@@ -15,6 +15,7 @@ import { WorkerError } from '../src/model.js';
 import { emptyCoverage } from '../src/production-catalog.js';
 import { runAutomaticArtwork, verifyExistingArtwork } from '../src/production-artwork-automatic.js';
 import { parseArtworkConfig } from '../src/production-artwork-config.js';
+import { runProductionCommand } from '../src/production-cli.js';
 import type { ProductionItem } from '../src/production-discovery.js';
 import { masterInput } from '../src/sheets.js';
 
@@ -91,7 +92,12 @@ function setup(path: string) {
   };
   const registry = { bindings: [], exports: [], dispatches: [] };
   return {
-    rows, snapshot, config, files, writer, sends, drive, downloads: () => downloads,
+    rows, snapshot, config, files, writer, sends, drive,
+    reviews: () => journal.sourceReviews(null, 100),
+    standing: () => journal.standingSourceApproval('originals', 'fixture-Art'),
+    readQueue: (sku?: string) => runProductionCommand('production-artwork-source-queue', [], { 'artwork-sku': sku },
+      { TEES4_ARTWORK_UPLOAD_JOURNAL: path }),
+    downloads: () => downloads,
     run: (live = false, readRows = async () => rows, knownOutput?: Parameters<typeof runAutomaticArtwork>[0]['knownOutput']) => runAutomaticArtwork({ config, readRows, drive, journal,
       readiness: () => ({ snapshot, registry }), writer: live ? writer : undefined, knownOutput, clock: () => now }),
     advance() { now += 180_001; },
@@ -303,3 +309,86 @@ test('checks the uploader with read-only destination capabilities and fails clos
   canAddChildren = false;
   await assert.rejects(() => verifyArtworkWriterAccess(folder, request), { code: 'ARTWORK_UPLOAD_REFRESH_FAILED' });
 });
+
+
+test('discovers and persists an unapproved original, then resolves the queue after an exact manual pin', async () => fixture(async f => {
+  const pin = f.config.approvedLinks.pop()!;
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ issue: 'ARTWORK_SOURCE_APPROVAL_REQUIRED', sourceReviewQueued: true }]);
+  f.reopen();
+  const queue = await f.readQueue('fixture-Art');
+  assert.partialDeepStrictEqual(queue, { reviews: [{ artworkSku: 'fixture-Art', issue: 'ARTWORK_SOURCE_APPROVAL_REQUIRED',
+    firstSeen: time, targetWidth: 3300, effectiveDpi: 300, source: { fileId: pin.fileId, filename: 'Original Artwork.png',
+      version: '4', revisionId: 'fixture-revision', sha256: pin.sha256, image: { width: 3300, height: 120 },
+      reasons: ['EXACT_SOURCE_ARTWORK_NAME'] } }] });
+  await f.run(true);
+  assert.equal(f.downloads(), 1);
+  assert.deepEqual(f.sends, []);
+  f.config.approvedLinks.push(pin);
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ status: 'UPLOADED' }]);
+  assert.deepEqual(f.reviews(), []);
+  assert.deepEqual(f.sends, ['generated-1']);
+}));
+
+test('queues missing, ambiguous, insufficient-quality and revised originals without creating a file', async () => fixture(async f => {
+  const pin = f.config.approvedLinks.pop()!;
+  const original = f.files.get(pin.fileId)!;
+  f.files.delete(pin.fileId);
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ issue: 'ARTWORK_ORIGINAL_NOT_FOUND' }]);
+  assert.equal(f.reviews()[0]?.source, null);
+
+  const smaller = await sharp(sourceBytes).resize({ width: 1650 }).withDensity(150).png().toBuffer();
+  f.files.set(pin.fileId, { file: driveFile(pin.fileId, 'Original Artwork.png', 'originals', smaller), bytes: smaller });
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ issue: 'ARTWORK_UPSCALE_APPROVAL_REQUIRED' }]);
+  const review = f.reviews()[0]!;
+  assert.equal(review.effectiveDpi, 150);
+  assert.equal(Math.round(review.source!.image!.resolution!.xDpi), 150);
+  f.files.set('competing-file', { ...original, file: { ...original.file, id: 'competing-file', name: 'fixture-Art original.png' } });
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ issue: 'ARTWORK_ORIGINAL_AMBIGUOUS' }]);
+  assert.equal(f.reviews()[0]?.candidates.length, 2);
+  f.files.delete('competing-file');
+  f.files.set(pin.fileId, { ...original, file: { ...original.file, version: '5', revisionId: 'new-revision' } });
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ issue: 'ARTWORK_SOURCE_CHANGED_SINCE_DISCOVERY' }]);
+  assert.equal(f.reviews()[0]?.source?.sha256, pin.sha256);
+  assert.deepEqual(f.sends, []);
+}));
+
+function authorizeFixturePolicy(f: ReturnType<typeof setup>) {
+  const pin = f.config.approvedLinks.pop()!;
+  f.config.automaticProduction!.standingSourceApproval = { policy: 'new-exact-originals-v1',
+    effectiveAt: new Date(time - 2000).toISOString(), approvedBy: 'Fixture Owner', evidence: 'Fixture policy authorization' };
+  const { file } = f.files.get(pin.fileId)!;
+  file.createdTime = new Date(time - 1000).toISOString();
+  file.artworkSkus = [pin.artworkSku];
+  file.artworkRoles = ['original'];
+  file.attributions = ['Fixture Designer'];
+  f.rows[0]!.notes = 'Drive file ID: fixture-original-id · Original filename: Original Artwork.png';
+  return file;
+}
+
+test('standing authorization is explicit, pins the first eligible revision in live mode only, and never advances that pin', async () => fixture(async f => {
+  const file = authorizeFixturePolicy(f);
+  assert.partialDeepStrictEqual((await f.run()).results, [{ issue: 'ARTWORK_STANDING_APPROVAL_ELIGIBLE' }]);
+  assert.equal(f.standing(), undefined);
+  assert.deepEqual(f.sends, []);
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ status: 'UPLOADED' }]);
+  f.reopen();
+  assert.equal(f.standing()?.pin.revisionId, 'fixture-revision');
+  assert.deepEqual(f.reviews(), []);
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ status: 'REUSED' }]);
+  file.version = '5';
+  file.revisionId = 'unapproved-new-head';
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ issue: 'ARTWORK_APPROVED_REVISION_MISMATCH' }]);
+  assert.equal(f.standing()?.pin.revisionId, 'fixture-revision');
+  assert.deepEqual(f.sends, ['generated-1']);
+}));
+
+test('standing authorization holds backlog and implicit references', async () => fixture(async f => {
+  const file = authorizeFixturePolicy(f);
+  file.createdTime = new Date(time - 3000).toISOString();
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ issue: 'ARTWORK_SOURCE_APPROVAL_REQUIRED' }]);
+  file.createdTime = new Date(time - 1000).toISOString();
+  f.rows[0]!.notes = null;
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ issue: 'ARTWORK_SOURCE_APPROVAL_REQUIRED' }]);
+  assert.equal(f.standing(), undefined);
+  assert.deepEqual(f.sends, []);
+}));

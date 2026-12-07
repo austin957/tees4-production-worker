@@ -7,7 +7,7 @@ import { WorkerError } from './model.js';
 export const driveArtworkScope = 'https://www.googleapis.com/auth/drive.readonly';
 export const maxArtworkBytes = 25_000_000;
 const folderMime = 'application/vnd.google-apps.folder';
-const fields = 'id,name,mimeType,parents,driveId,version,headRevisionId,size,trashed,modifiedTime,owners(emailAddress,displayName),capabilities(canDownload),properties,appProperties,imageMediaMetadata(width,height)';
+const fields = 'id,name,mimeType,parents,driveId,version,headRevisionId,size,trashed,createdTime,modifiedTime,owners(emailAddress,displayName),capabilities(canDownload),properties,appProperties,imageMediaMetadata(width,height)';
 const origin = 'https://www.googleapis.com';
 const maxPages = 1000;
 
@@ -21,6 +21,7 @@ export interface DriveArtworkFile {
   version: string | null;
   revisionId: string | null;
   size: number | null;
+  createdTime?: string | null;
   modifiedTime: string | null;
   owners: { email: string | null; name: string | null }[];
   canDownload: boolean;
@@ -70,6 +71,7 @@ function metadata(raw: unknown): DriveArtworkFile {
     id, name: text(value.name), mimeType: text(value.mimeType), parents: [...parents].sort(), driveId: sharedDriveId ?? null,
     version: decimal(value.version), revisionId: nullableText(value.headRevisionId),
     size: size === null ? null : Number.isSafeInteger(Number(size)) ? Number(size) : invalid(),
+    ...(value.createdTime === undefined ? {} : { createdTime: nullableText(value.createdTime) }),
     modifiedTime: nullableText(value.modifiedTime), owners: owners.map(owner => {
       const entry = record(owner);
       return { email: nullableText(entry.emailAddress), name: nullableText(entry.displayName) };

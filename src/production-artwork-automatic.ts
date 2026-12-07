@@ -11,7 +11,9 @@ import type { ArtworkCreateWriter } from './google-drive-artwork-upload.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
 import { checkArtworkLink, verifyLocalArtworkSource } from './production-artwork.js';
-import type { ArtworkConfig, ArtworkVariation } from './production-artwork-config.js';
+import type { ApprovedArtworkLink, ArtworkConfig, ArtworkVariation } from './production-artwork-config.js';
+import { artworkSourceQuality, inspectSource, locateArtworkOriginal, standingSourcePin } from './production-artwork-intake.js';
+import type { SourceInspection } from './production-artwork-intake.js';
 import { parseArtworkSourceNotes } from './production-artwork-source.js';
 import { resizeProductionArtwork } from './production-artwork-resize.js';
 import { discoveryIssue, hasNearbyShopifyEvidence, hasRecordedMockupifyOperation, nearbyEvidence } from './production-preparation.js';
@@ -184,33 +186,96 @@ export async function runAutomaticArtwork(options: {
     let inventory: Promise<DriveArtworkFile[]> | undefined;
     const list = () => inventory ??= drive.list(policy.sourceFolderId);
     const sourceReader = { ...drive, list: (folderId: string) => folderId === policy.sourceFolderId ? list() : drive.list(folderId) };
+    const inspected = new Map<string, Promise<SourceInspection>>();
+    const inspect = (file: DriveArtworkFile) => {
+      let pending = inspected.get(file.id);
+      if (!pending) {
+        const metadataDigest = mockupifyDigest(file);
+        const saved = journal.sourceInspection(policy.sourceFolderId, file.id, metadataDigest);
+        pending = saved ? Promise.resolve(saved) : inspectSource(drive, policy.sourceFolderId, file).then(inspection => {
+          // Cache inspection evidence for the queue. Delivery independently checks the source bytes against its pin.
+          if (inspection.sha256) journal.recordSourceInspection(policy.sourceFolderId, file.id, metadataDigest, inspection);
+          return inspection;
+        });
+        inspected.set(file.id, pending);
+      }
+      return pending;
+    };
+    const fingerprint = (file: DriveArtworkFile, checksum: string) => mockupifyDigest([file.id, file.version, file.revisionId, checksum]);
+    const authorization = policy.standingSourceApproval;
+    const authorizationDigest = authorization ? mockupifyDigest(authorization) : null;
+    const explicitReferences = new Map<string, Set<string>>();
+    for (const row of rows) if (row.artworkSku) {
+      for (const id of parseArtworkSourceNotes(row.notes).ids) {
+        const skus = explicitReferences.get(id) ?? new Set<string>();
+        skus.add(row.artworkSku);
+        explicitReferences.set(id, skus);
+      }
+    }
     for (const [key, group] of groups) {
       const { artworkSku, variation, assignments } = group;
       const targets = assignments.map(({ row, productSku }) => ({ rowNumber: row.sourceRow, productSku }));
       const result = { artworkSku, variation, assignments: targets };
+      const siblings = rows.filter(row => row.artworkSku === artworkSku);
+      const pins = config.approvedLinks.filter(pin => pin.artworkSku === artworkSku && pin.slot === 'original');
+      const stored = journal.standingSourceApproval(policy.sourceFolderId, artworkSku);
+      const credit = config.attributions.find(item => item.artworkSku === artworkSku);
+      const assessSource = async () => {
+        const location = locateArtworkOriginal(artworkSku, siblings, await list(), pins[0] ?? stored?.pin);
+        const source = location.file ? await inspect(location.file) : null;
+        const quality = artworkSourceQuality(source, variation);
+        const unchanged = !location.file || !source?.sha256 || !location.file.version || !location.file.revisionId ||
+          journal.observeSource(policy.sourceFolderId, artworkSku, fingerprint(location.file, source.sha256));
+        const issue = location.issue ?? source?.issue ?? (!unchanged ? 'ARTWORK_SOURCE_CHANGED_SINCE_DISCOVERY' :
+          quality.needsUpscale ? 'ARTWORK_UPSCALE_APPROVAL_REQUIRED' : null);
+        return { ...location, source, quality, unchanged, issue };
+      };
+      let assessment: Awaited<ReturnType<typeof assessSource>> | undefined;
       try {
-        const pins = config.approvedLinks.filter(pin => pin.artworkSku === artworkSku && pin.slot === 'original');
-        const pin = pins[0];
-        if (pins.length !== 1 || !pin?.revisionId || !pin.version || pin.folderId !== policy.sourceFolderId) {
+        let pin: ApprovedArtworkLink | undefined = pins[0];
+        let proposedStandingPin = false;
+        if (!pins.length) {
+          assessment = await assessSource();
+          const { file, source, exactReference, unchanged, issue } = assessment;
+          if (issue) stop(issue, 'The discovered source requires manual review.');
+          if (!credit) stop('ARTWORK_ATTRIBUTION_APPROVAL_REQUIRED', 'Record reviewed designer attribution for the Artwork SKU.');
+          if (authorization && authorizationDigest && file && source && credit && policy.namingApproval) {
+            const candidate = standingSourcePin({ authorization, artworkSku, folderId: policy.sourceFolderId, now: clock(),
+              file, source, exactReference, observedChange: !unchanged, credit: credit.value,
+              referencedByAnotherSku: [...(explicitReferences.get(file.id) ?? [])].some(sku => sku !== artworkSku) ||
+                config.approvedLinks.some(link => link.fileId === file.id && link.folderId === policy.sourceFolderId && link.artworkSku !== artworkSku) });
+            if (stored && (stored.authorization !== authorizationDigest || !isDeepStrictEqual(stored.pin, candidate))) {
+              stop('ARTWORK_STANDING_APPROVAL_CONFLICT', 'The prior standing approval requires manual review.');
+            }
+            if (candidate) {
+              if (!stored && !writer) stop('ARTWORK_STANDING_APPROVAL_ELIGIBLE', 'Dry run identified a candidate for the authorized policy.');
+              pin = stored?.pin ?? candidate;
+              proposedStandingPin = !stored;
+            }
+          }
+        }
+        if (pins.length > 1 || !pin?.revisionId || !pin.version || pin.folderId !== policy.sourceFolderId) {
           throw new WorkerError('ARTWORK_SOURCE_APPROVAL_REQUIRED', 'Approve the exact original file, Drive version and revision, and SHA-256.');
         }
         const file = (await list()).find(candidate => candidate.id === pin.fileId);
         if (!file) throw new WorkerError('ARTWORK_ORIGINAL_NOT_FOUND', 'The approved original is absent from the authorized folder.');
-        const siblings = rows.filter(row => row.artworkSku === artworkSku);
         assertSheetReference(siblings, file);
-        const credit = config.attributions.find(item => item.artworkSku === artworkSku);
         if (!credit) throw new WorkerError('ARTWORK_ATTRIBUTION_APPROVAL_REQUIRED', 'Record reviewed designer attribution for the Artwork SKU.');
+        const sourceConfig = pins.length ? config : { ...config, approvedLinks: [...config.approvedLinks, pin] };
         const first = targets[0]!;
         const verified = await verifyLocalArtworkSource({ ...first, artworkSku, variation,
-          fileId: file.id, sourceName: file.name, attribution: credit.value }, config, sourceReader,
+          fileId: file.id, sourceName: file.name, attribution: credit.value }, sourceConfig, sourceReader,
         async () => rows.map(supervisedRow), clock);
         const attribution = verifyArtworkAttribution({ artworkSku, records: config.attributions,
           rows: assignments.map(({ row }) => row), companyRows: rows, exactDescription: true, driveCredits: file.attributions });
         if (attribution.status !== 'verified') {
           throw new WorkerError('ARTWORK_ATTRIBUTION_MISMATCH', 'Designer attribution does not match all pending assignments.');
         }
+        journal.observeSource(policy.sourceFolderId, artworkSku, fingerprint(file, pin.sha256));
         const { bytes, ...png } = await resizeProductionArtwork(verified.originalBytes, variation, !!verified.upscaleApproval);
-        const evidence = { ...result, name: verified.name, source: verified.original, attribution: credit.value,
+        const evidence = { ...result, name: verified.name, source: verified.original,
+          sourceApproval: pins.length ? 'manual' : authorization?.policy,
+          attribution: credit.value,
           attributionEvidence: credit.evidence, namingApproval: policy.namingApproval,
           upscaleApproval: png.upscaled ? verified.upscaleApproval : null, output: { ...png, sizeBytes: bytes.length } };
         if (bytes.length > maxArtworkBytes || !policy.namingApproval) {
@@ -228,12 +293,24 @@ export async function runAutomaticArtwork(options: {
           if (!isDeepStrictEqual(currentGroup, group) || !isDeepStrictEqual(current.filter(row => row.artworkSku === artworkSku), siblings)) {
             stop('ARTWORK_ASSIGNMENTS_CHANGED', 'Master Input assignments or existing-product evidence changed before upload.');
           }
+          if (!pins.length) {
+            const currentLocation = locateArtworkOriginal(artworkSku, siblings, await drive.list(policy.sourceFolderId), pin);
+            if (currentLocation.issue || !currentLocation.exactReference || !isDeepStrictEqual(currentLocation.file, file) ||
+                current.some(row => row.artworkSku && row.artworkSku !== artworkSku && parseArtworkSourceNotes(row.notes).ids.includes(file.id))) {
+              stop('ARTWORK_STANDING_SOURCE_CHANGED', 'The original or its sheet references changed before standing approval or delivery.');
+            }
+          }
           const latest = await drive.stat(policy.sourceFolderId, file.id);
           if (!isDeepStrictEqual(latest, file) || checkArtworkLink({ file: latest, artworkSku, sha256: null }, pin) ||
               conflictingDriveCredit(credit.value, latest.attributions)) {
             stop('ARTWORK_REVISION_CHANGED', 'The approved source changed before upload.');
           }
         };
+        if (proposedStandingPin && authorizationDigest) {
+          await assertCurrent();
+          journal.recordStandingSourceApproval(clock(), authorizationDigest, pin);
+        }
+        journal.resolveSourceReview(clock(), policy.sourceFolderId, artworkSku, variation);
         try {
           const delivery = await deliver({ plan, drive, bytes, journal, writer, clock, assertCurrent,
             knownOutput: knownOutput && driveArtworkNameKey(knownOutput.name) === driveArtworkNameKey(plan.name) ? knownOutput : undefined });
@@ -244,7 +321,19 @@ export async function runAutomaticArtwork(options: {
         }
       } catch (error) {
         if (!(error instanceof WorkerError)) throw error;
-        report.results.push({ ...result, status: 'BLOCKED', issue: error.code });
+        let inspectionIssue: string | null = null;
+        try { assessment ??= await assessSource(); }
+        catch (inspectionError) {
+          if (!(inspectionError instanceof WorkerError)) throw inspectionError;
+          inspectionIssue = inspectionError.code;
+        }
+        const findings = [...new Set([assessment?.issue, inspectionIssue].filter((issue): issue is string => !!issue && issue !== error.code))];
+        journal.recordSourceReview(clock(), { folderId: policy.sourceFolderId, ...result, issue: error.code, findings,
+          source: assessment?.source ? { ...assessment.source,
+            reasons: assessment.candidates.find(candidate => candidate.fileId === assessment?.source?.fileId)?.reasons ?? [] } : null,
+          candidates: assessment?.candidates ?? [],
+          targetWidth: artworkSourceQuality(null, variation).targetWidth, effectiveDpi: assessment?.quality.effectiveDpi ?? null });
+        report.results.push({ ...result, status: 'BLOCKED', issue: error.code, sourceReviewQueued: true });
       }
     }
     return report;

@@ -165,6 +165,15 @@ function conflictingFileLinks(links: ApprovedArtworkLink[]) {
       new Set(links.map(link => link[field]).filter(value => value !== null)).size > 1);
 }
 
+export async function readStableArtwork(drive: Drive, folderId: string, file: DriveArtworkFile) {
+  const before = await drive.stat(folderId, file.id);
+  if (!isDeepStrictEqual(before, file)) throw new WorkerError('ARTWORK_REVISION_CHANGED', 'Drive file changed before download.');
+  const bytes = await drive.download(folderId, before);
+  const after = await drive.stat(folderId, file.id);
+  if (!isDeepStrictEqual(before, after)) throw new WorkerError('ARTWORK_REVISION_CHANGED', 'Drive file changed during download.');
+  return bytes;
+}
+
 async function inspectCandidate(candidate: Candidate, drive: Drive, clock: () => number) {
   const { file, folder } = candidate;
   if (!file.version && !file.revisionId) {
@@ -172,11 +181,7 @@ async function inspectCandidate(candidate: Candidate, drive: Drive, clock: () =>
     return null;
   }
   try {
-    const before = await drive.stat(folder.id, file.id);
-    if (!isDeepStrictEqual(before, file)) throw new WorkerError('ARTWORK_REVISION_CHANGED', 'Drive file changed before download.');
-    const bytes = await drive.download(folder.id, before);
-    const after = await drive.stat(folder.id, file.id);
-    if (!isDeepStrictEqual(before, after)) throw new WorkerError('ARTWORK_REVISION_CHANGED', 'Drive file changed during download.');
+    const bytes = await readStableArtwork(drive, folder.id, file);
     candidate.sha256 = createHash('sha256').update(bytes).digest('hex');
     candidate.verifiedAt = new Date(clock()).toISOString();
     if (file.mimeType !== 'image/png') {

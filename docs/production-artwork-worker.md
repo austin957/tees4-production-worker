@@ -93,3 +93,32 @@ Get-ExecutionPolicy -List
 Pause prevents future starts. A current run may finish. Uninstall removes both task registrations and preserves the profile, credentials, approved configuration, SQLite files, and logs. To change settings or move the checkout, pause, wait for completion, uninstall from the original checkout, reinstall, and rerun the dry-run verification.
 
 Run one artwork writer per destination and keep the same journal. Task Scheduler skips overlapping starts and the runner also holds a Windows mutex across dry and live runs. The journal records reserved Drive IDs before file creation. If a create is interrupted, the worker checks Drive before retrying with that same ID. Conflicting, changed, or missing verified files are held for review. The previously uploaded Adult PNG is pinned to its known ID and checksum for this schedule.
+
+## Review discovered sources
+
+When the scheduled worker encounters an eligible assignment without a verified source, it matches files in Original Artwork using the Artwork SKU, the column A artwork name, and exact Drive references in column P Notes. Exact Drive IDs, filenames, SKU metadata, and SKU tokens in filenames are evidence. Competing matches stay in review, even when one has stronger evidence. Missing files, changed revisions and bytes, unsupported PNGs, and insufficient pixels are recorded for review.
+
+Use the same `TEES4_ARTWORK_UPLOAD_JOURNAL` path as the scheduled worker. These commands read the local SQLite journal directly and can run while the task is active.
+
+```powershell
+npm.cmd run --silent worker -- production-artwork-source-queue
+npm.cmd run --silent worker -- production-artwork-source-queue --artwork-sku EXAMPLE-SKU
+```
+
+Each pending record shows the affected rows and variation, matching candidates, the recommended file when one can be identified, and the latest blocking reason. The recommendation includes its Drive file ID, exact filename, version, head revision, verified SHA-256, and PNG dimensions when inspection could complete. Embedded DPI is shown when available. Effective DPI is calculated from pixel width at the intended print size. The queue keeps the latest observation and its timestamps. A record can remain pending if the assignment stops appearing in eligible work, so check `lastSeen` before reviewing an older entry.
+
+For manual approval, inspect the exact original and its designer attribution. Add the verified file ID, folder ID, version, head revision, and digest to the existing `approvedLinks` configuration with the reviewer's name and evidence. The source must still agree with Master Input. If column A describes the design and differs from the Drive filename, record the exact Drive ID and filename in Notes before re-verification. Maintain the separate reviewed attribution. Enlargement still requires separate variation-specific approval. The next eligible run verifies the pin, clears the source issue from the pending queue, and uses the existing create-only upload journal.
+
+### Proposed standing source approval
+
+Standing approval is off when `automaticProduction.standingSourceApproval` is absent. Keep it absent until the owner explicitly approves policy `new-exact-originals-v1`, the effective UTC time, and the use of this intake process. The owner authorization record consists of the policy identifier, the effective time in ISO 8601 UTC with milliseconds, the approver name, and a reference to their authorization.
+
+The proposed policy would allow a live artwork-only run to pin a source when all these conditions hold:
+
+- It is the sole match in the authorized Original Artwork folder, and Drive reports it was created on or after the authorization's effective time.
+- Master Input Notes identify the same Drive ID and exact filename together. All rows for that artwork agree with the source, and no other SKU explicitly references or has an approved pin to that original.
+- Drive metadata identifies the exact Artwork SKU and original role. Designer credit agrees with Drive, the current eligible rows, and the independently reviewed attribution already in the worker config.
+- The exact Drive version, head revision, and downloaded SHA-256 verify. The source is a valid static PNG with enough pixels for at least 300 effective DPI at the requested print width. Source density tags aid review, and the generated PNG must still independently verify at 300 DPI.
+- There is no conflicting manual pin, earlier observed source identity, or prior standing approval. All existing protected-row, product, filename, and destination checks still apply.
+
+Dry runs can report candidates that meet the rule. A live grant is recorded locally for that exact file, version, head revision, and checksum. A changed revision, file, or policy authorization requires manual review. The worker detects changes to sources it has observed or pinned. It cannot determine the revision history of a newly encountered file from its current identity alone. Only use the policy if the owner trusts the people and systems that populate the intake folder and its identity metadata. Removing the policy setting stops use of standing approvals and retains their records.

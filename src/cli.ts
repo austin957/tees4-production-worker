@@ -55,6 +55,7 @@ const help = `Tees-4 Production Worker
   production-preparation-status [--evidence <file>] [--config <file>] [--sku <product-sku>] [--limit <count>]
   production-artwork-discover [--config <file>] [--evidence <file>] [--output <directory>] [--limit <count>]
   production-artwork-status [--output <directory>] [--limit <count>]
+  production-artwork-source-queue [--artwork-sku <sku>] [--limit <count>]
   production-artwork-source-reconcile --folder-id <id> [--config <file>] [--artwork-sku <sku>]... [--header-row <number>]
   production-artwork-diagnose --folder-id <id> [--config <file>] [--sample-limit <count>] [--list-files]
   production-artwork-inventory --output <inventory-directory> [--config <file>] [--artwork-sku <sku>]

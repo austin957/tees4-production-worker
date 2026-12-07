@@ -45,6 +45,7 @@ export const productionCommands = {
   'production-artwork-run': { 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, config: { type: 'string' },
     'artwork-sku': { type: 'string' }, upload: { type: 'boolean' }, scheduled: { type: 'boolean' } },
   'production-artwork-discover': { 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, config: { type: 'string' }, evidence: { type: 'string' }, output: { type: 'string' }, limit: { type: 'string' } },
+  'production-artwork-source-queue': { 'artwork-sku': { type: 'string' }, limit: { type: 'string' } },
   'production-artwork-source-reconcile': { config: { type: 'string' }, 'folder-id': { type: 'string' },
     'artwork-sku': { type: 'string', multiple: true }, 'header-row': { type: 'string' } },
   'production-artwork-diagnose': { config: { type: 'string' }, 'folder-id': { type: 'string' }, 'sample-limit': { type: 'string' }, 'list-files': { type: 'boolean' } },
@@ -360,6 +361,16 @@ export async function runProductionCommand(command: string, positionals: string[
   const prepare = command === 'production-prepare';
   if (positionals.length !== (prepare ? 1 : 0)) {
     throw new WorkerError('CLI_USAGE', 'Wrong number of arguments. Run worker help for usage.');
+  }
+  if (command === 'production-artwork-source-queue') {
+    const path = resolve(env.TEES4_ARTWORK_UPLOAD_JOURNAL ?? '.tees4/artwork-uploads.sqlite');
+    const sku = values['artwork-sku'] === undefined ? null : requiredText(values['artwork-sku'], 'Exact Artwork SKU');
+    const limit = values.limit === undefined ? 100 : integer(typeof values.limit === 'string' && /^\d+$/.test(values.limit)
+      ? Number(values.limit) : NaN, 'Source review limit', 1, 1000);
+    if (!fileIdentity(path)) throw new WorkerError('ARTWORK_SOURCE_QUEUE_UNAVAILABLE', 'Open the existing artwork upload journal.');
+    const journal = new ArtworkUploadJournal(path, true);
+    try { return { mode: 'read_only', reviews: journal.sourceReviews(sku, limit) }; }
+    finally { journal.close(); }
   }
   if (command === 'production-artwork-source-reconcile') return runArtworkSourceReconcile(values, env);
   if (command === 'production-artwork-review') {
