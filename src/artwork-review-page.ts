@@ -2,9 +2,13 @@ export const reviewPage = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Artwork review · Tees-4</title><link rel="stylesheet" href="/review.css"><script src="/review.js" defer></script></head>
 <body><header><div class="brand">Tees-4 <span>Production</span></div><h1>Artwork review</h1><span class="operator" id="operator"></span></header>
-<main><nav id="views" aria-label="Queue views"></nav><p id="status" role="status"></p>
+<main><nav id="views" aria-label="Queue views"><button type="button" data-view="pending" aria-current="true">Pending approvals</button>
+<button type="button" data-view="approved">Approved artwork</button><button type="button" data-view="missing">Missing originals</button>
+<button type="button" data-view="errors">Errors</button></nav>
+<div class="queue-sync"><p id="sync-status" role="status" data-loading="true">Loading local queue…</p><button type="button" id="refresh">Refresh queue</button></div>
+<p id="status" role="status"></p>
 <div class="workspace"><aside><label for="search">Search queue</label><input id="search" type="search" placeholder="Filename, artwork SKU or product">
-<div id="bulk"></div><ul id="queue" aria-label="Original artwork"></ul></aside><article id="detail" aria-label="Selected artwork"></article></div></main></body></html>`;
+<div id="bulk"></div><ul id="queue" aria-label="Original artwork"><li>Loading artwork…</li></ul></aside><article id="detail" aria-label="Selected artwork"><p>Select an original to review.</p></article></div></main></body></html>`;
 
 export const reviewStyle = `
 :root{color-scheme:light;--ink:#232139;--muted:#625d72;--line:#e6e0ed;--brand:#5d52a2;--paper:#fff;--bg:#f8f6fa}
@@ -16,7 +20,11 @@ main{max-width:1400px;padding:22px 24px 40px;margin:auto}nav{display:flex;gap:10
 button,input,select,textarea{font:inherit}button{cursor:pointer;background:#fff;color:var(--ink);border:1px solid var(--line);border-radius:7px;padding:8px 12px}
 button:hover{border-color:var(--brand)}button:disabled{opacity:.55;cursor:default}button[aria-current=true],button.primary{background:var(--brand);color:#fff;border-color:var(--brand)}
 button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
-#status{min-height:23px;color:var(--muted);margin:10px 0}.workspace{display:grid;grid-template-columns:minmax(250px,330px) minmax(0,1fr);gap:18px}
+.queue-sync{display:flex;align-items:center;gap:12px;min-height:40px;margin:8px 0;color:var(--muted)}
+#sync-status{margin:0}#sync-status[data-loading=true]::before{content:"";display:inline-block;width:11px;height:11px;margin-right:8px;
+border:2px solid var(--line);border-top-color:var(--brand);border-radius:50%;animation:queue-spin 1s linear infinite}
+@keyframes queue-spin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){#sync-status[data-loading=true]::before{animation:none}}
+#status{color:var(--muted);margin:10px 0}#status:empty{margin:0}.workspace{display:grid;grid-template-columns:minmax(250px,330px) minmax(0,1fr);gap:18px}
 aside,article{background:var(--paper);border:1px solid var(--line);border-radius:12px;padding:16px;min-width:0}aside label{font-weight:600}
 input,textarea,select{background:#fff;color:var(--ink);padding:8px 10px;border:1px solid var(--line);border-radius:7px}
 input[type=search],textarea{width:100%;margin:6px 0}ul{padding:0;margin:12px 0 0;list-style:none}li+li{margin-top:6px}
@@ -35,6 +43,8 @@ export const reviewScript = String.raw`
 const get = id => document.getElementById(id);
 const views = {pending:'Pending approvals', approved:'Approved artwork', missing:'Missing originals', errors:'Errors'};
 let data = [], view = 'pending', active, picture, pictureTicket, pictureUrl, actionToken, updating = false;
+let loaded = false, digest = '', poll, queueRequest;
+const tabs = [...get('views').querySelectorAll('[data-view]')];
 const selected = new Map();
 function node(tag, text, parent) {
   const item = document.createElement(tag);
@@ -63,20 +73,16 @@ function clearPreview() {
   pictureTicket = pictureUrl = picture = undefined;
 }
 function refreshList() {
-  const nav = get('views');
-  nav.replaceChildren();
-  for (const [key, label] of Object.entries(views)) {
-    const tab = button(label + ' (' + data.filter(entry => entry.status === key).length + ')', () => {
-      clearPreview(); view = key; active = undefined; refreshList(); renderDetail();
-    }, nav);
+  for (const tab of tabs) {
+    const key = tab.dataset.view;
+    tab.textContent = views[key] + (loaded ? ' (' + data.filter(entry => entry.status === key).length + ')' : '');
     if (view === key) tab.setAttribute('aria-current', 'true');
+    else tab.removeAttribute('aria-current');
   }
   const search = get('search').value.toLowerCase();
   const queue = get('queue');
   queue.replaceChildren();
-  for (const entry of data.filter(entry => entry.status === view && [
-    entry.source?.filename, ...entry.skus, ...entry.assignments.flatMap(item => [item.productSku, item.title])
-  ].join(' ').toLowerCase().includes(search))) {
+  for (const entry of data.filter(entry => entry.status === view && entry.searchText.includes(search))) {
     const item = button(entry.source?.filename || entry.skus.join(', '), () => {
       clearPreview(); active = entry; refreshList(); renderDetail();
     }, node('li', null, queue));
@@ -84,7 +90,7 @@ function refreshList() {
     if (entry === active) item.setAttribute('aria-current', 'true');
     node('small', entry.skus.join(', ') + (selected.has(entry.id) ? ' · Selected' : ''), item);
   }
-  if (!queue.children.length) node('li', 'No matching artwork.', queue);
+  if (!queue.children.length) node('li', loaded ? 'No matching artwork.' : 'Loading artwork…', queue);
   const bulk = get('bulk');
   bulk.replaceChildren();
   if (selected.size) {
@@ -137,7 +143,7 @@ function renderDetail() {
   const facts = node('dl', null, grid);
   function fact(name, value) { node('dt', name, facts); node('dd', value || 'Unavailable', facts); }
   fact('Artwork SKUs', entry.skus.join(', '));
-  fact('Reviewed designer attribution', entry.attributions.map(item => item.sku + ' · ' + (item.credit || (item.status === 'conflict' ? 'Conflicting records — review required' : 'Missing'))).join(' / '));
+  fact('Reviewed designer attribution', entry.attributions.map(item => item.sku + ' · ' + (item.credit || (item.status === 'conflict' ? 'Conflicting records — review required' : item.status === 'unchecked' ? 'Checking Master Input…' : 'Missing'))).join(' / '));
   if (picture?.driveCredit.length) fact('Drive designer attribution', picture.driveCredit.join(' / '));
   const image = picture?.image || entry.source?.image;
   if (image) {
@@ -201,13 +207,64 @@ function renderDetail() {
     button('Needs Correction', () => decide('correction', [selection()], note.value), controls);
   }
 }
-async function load() {
-  const result = await (await request('/api/queue')).json();
-  data = result.entries;
-  actionToken = result.actionToken;
-  get('operator').textContent = result.operator;
+function syncStatus(text, loading) {
+  get('sync-status').textContent = text;
+  get('sync-status').dataset.loading = String(loading);
+}
+function applyQueue(entries) {
+  const nextDigest = entries.map(entry => entry.id + entry.snapshot + entry.status).join('|');
+  if (loaded && digest === nextDigest) return;
+  digest = nextDigest;
+  loaded = true;
+  data = entries.map(entry => ({...entry, searchText: [entry.source?.filename, ...entry.skus,
+    ...entry.assignments.flatMap(item => [item.productSku, item.title])].join(' ').toLowerCase()}));
+  const current = new Map(data.map(entry => [entry.id, entry]));
+  for (const [id, selection] of selected) {
+    if (current.get(id)?.snapshot !== selection.snapshot) selected.delete(id);
+  }
+  let updateDetail = !active;
+  if (active && current.get(active.id)?.snapshot !== active.snapshot) {
+    const entry = current.get(active.id);
+    active = entry?.status === view ? entry : undefined;
+    clearPreview();
+    updateDetail = true;
+    status('This review changed. Reopen the original before approving.');
+  } else if (active) {
+    // Keep the selected object and its event handlers when the verified review has not changed.
+    const index = data.findIndex(entry => entry.id === active.id);
+    if (index >= 0) data[index] = active;
+  }
   refreshList();
-  renderDetail();
+  if (updateDetail) renderDetail();
+}
+function load(force = false) {
+  if (!queueRequest) queueRequest = loadQueue(force).finally(() => { queueRequest = undefined; });
+  return queueRequest;
+}
+async function loadQueue(force) {
+  clearTimeout(poll);
+  let nextLoad = 30000;
+  if (force) syncStatus('Refreshing Master Input…', true);
+  try {
+    const result = await (await request('/api/queue' + (force ? '?refresh=1' : ''))).json();
+    actionToken = result.actionToken;
+    get('operator').textContent = result.operator;
+    applyQueue(result.entries);
+    const updated = result.refreshedAt === null ? '' : ' · Last checked ' + new Date(result.refreshedAt).toLocaleTimeString();
+    if (result.state === 'refreshing') {
+      syncStatus('Refreshing Master Input' + (result.refreshedAt === null ? '…' : ' · Showing cached queue' + updated), true);
+      nextLoad = 850;
+    } else if (result.state === 'error') {
+      syncStatus('Master Input refresh failed. ' + result.refreshError + ' Use Refresh queue to retry.' + updated, false);
+    } else {
+      syncStatus('Queue up to date' + updated, false);
+    }
+  } catch (error) {
+    syncStatus('Could not load the queue. ' + error.message + ' Use Refresh queue to retry.', false);
+    if (!loaded) get('queue').replaceChildren(node('li', 'Queue unavailable.'));
+  } finally {
+    poll = setTimeout(() => load(), nextLoad);
+  }
 }
 async function decide(action, entries, note, variation) {
   if (updating) return;
@@ -219,11 +276,18 @@ async function decide(action, entries, note, variation) {
       body:JSON.stringify({action, entries, note, variation})});
     entries.forEach(item => selected.delete(item.id));
     clearPreview(); active = undefined;
+    renderDetail();
+    if (queueRequest) await queueRequest;
     await load();
     status('Review saved.');
   } catch (error) { status(error.message); }
   finally { updating = false; }
 }
+for (const tab of tabs) tab.addEventListener('click', () => {
+  if (view === tab.dataset.view) return;
+  clearPreview(); view = tab.dataset.view; active = undefined; refreshList(); renderDetail();
+});
 get('search').addEventListener('input', refreshList);
-load().catch(error => status(error.message));
+get('refresh').addEventListener('click', () => load(true));
+load();
 `;

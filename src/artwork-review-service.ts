@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { resolveMasterInputArtworkCredit } from './master-input-artwork-credit.js';
-import { sameVisualSource } from './artwork-upload-journal.js';
+import { sameVisualSource, visualPinFromDecision } from './artwork-upload-journal.js';
 import type { ArtworkUploadJournal, VisualAction, VisualDecision } from './artwork-upload-journal.js';
 import { inspectArtworkPngResolution } from './artwork-png.js';
 import type { googleDriveArtwork } from './google-drive-artwork.js';
@@ -21,6 +21,7 @@ type Assignment = { artworkSku: string; variation: ArtworkVariation; rowNumber: 
 type Work = { id: string; source: SourceInspection | null; skus: string[]; assignments: Assignment[];
   issues: string[]; candidates: { fileId: string; filename: string }[]; pending: boolean };
 type Selection = { id: string; snapshot: string };
+type RefreshTimings = { sheetsMs: number; sqliteMs: number; attributionMs: number; buildMs: number };
 const fail = (code: string, message: string): never => { throw new WorkerError(code, message); };
 const sourceKey = (folder: string, sku: string, source: SourceInspection | null) => mockupifyDigest(
   source?.sha256 ? [folder, source.fileId, source.version, source.revisionId, source.sha256] : [folder, sku]);
@@ -31,7 +32,7 @@ function syntheticSource(pin: ApprovedArtworkLink): SourceInspection {
 }
 
 export function artworkReviewService(options: { journal: ArtworkUploadJournal; config: () => ArtworkConfig; folderId: string;
-  readRows: () => Promise<MasterInputArtworkRow[]>; drive: Drive; operator: string; clock?: () => number }) {
+  readRows: () => Promise<MasterInputArtworkRow[]>; drive: Drive; operator: string; clock?: () => number; refreshMs?: number }) {
   const { journal, readRows, drive, folderId, operator } = options;
   const clock = options.clock ?? Date.now;
 
@@ -43,9 +44,22 @@ export function artworkReviewService(options: { journal: ArtworkUploadJournal; c
     return config;
   }
 
-  function groups(config: ArtworkConfig, rows: MasterInputArtworkRow[]) {
+  function groups(config: ArtworkConfig, rows: MasterInputArtworkRow[], timings?: RefreshTimings, provisional = false) {
+    const sqliteStarted = performance.now();
     const queue = journal.sourceReviews(null, 10000, true).filter(item => item.folderId === folderId);
     const decisions = journal.visualDecisions(folderId);
+    if (timings) timings.sqliteMs = performance.now() - sqliteStarted;
+    const latestByGroup = new Map<string, (typeof decisions)[number]>();
+    const visualPins = new Map<string, ApprovedArtworkLink | undefined>();
+    const upscaleGrants = decisions.filter(decision => decision.action === 'upscale');
+    const rowByNumber = new Map(rows.map(row => [row.sourceRow, row]));
+    for (const decision of decisions) {
+      if (!latestByGroup.has(decision.groupId)) latestByGroup.set(decision.groupId, decision);
+      if (decision.action === 'approve') for (const sku of decision.skus) {
+        if (!visualPins.has(sku)) visualPins.set(sku, visualPinFromDecision(folderId, sku, decision));
+      }
+    }
+    const credits = new Map<string, { sku: string; credit: string | null; status: 'verified' | 'conflict' | 'missing' | 'unchecked' }>();
     const work = new Map<string, Work>();
     function group(sku: string, source: SourceInspection | null) {
       const id = sourceKey(folderId, sku, source);
@@ -61,9 +75,9 @@ export function artworkReviewService(options: { journal: ArtworkUploadJournal; c
       if (active) current.issues.push(entry.issue, ...entry.findings);
       current.candidates.push(...entry.candidates);
       for (const assignment of entry.assignments) {
-        const row = rows.find(row => row.sourceRow === assignment.rowNumber && row.productSku === assignment.productSku);
+        const row = rowByNumber.get(assignment.rowNumber);
         current.assignments.push({ ...assignment, artworkSku: entry.artworkSku, variation: entry.variation,
-          title: row?.title ?? null, effectiveDpi: entry.effectiveDpi });
+          title: row?.productSku === assignment.productSku ? row.title : null, effectiveDpi: entry.effectiveDpi });
       }
     }
     const manual = config.approvedLinks.filter(pin => pin.folderId === folderId && pin.slot === 'original');
@@ -73,21 +87,29 @@ export function artworkReviewService(options: { journal: ArtworkUploadJournal; c
     return [...work.values()].map(entry => {
       const skus = entry.skus.sort();
       const attributions = skus.map(sku => {
+        const existing = credits.get(sku);
+        if (existing) return existing;
+        if (provisional) return { sku, credit: null, status: 'unchecked' as const };
+        const started = performance.now();
         const credit = resolveMasterInputArtworkCredit(sku, rows, config.attributions);
-        return { sku, credit: credit.attribution?.value ?? null, status: credit.status };
+        if (timings) timings.attributionMs += performance.now() - started;
+        const info = { sku, credit: credit.attribution?.value ?? null, status: credit.status };
+        credits.set(sku, info);
+        return info;
       });
-      const pins = skus.map(sku => manual.find(pin => pin.artworkSku === sku) ?? journal.visualSourcePin(folderId, sku));
+      const pins = skus.map(sku => manual.find(pin => pin.artworkSku === sku) ?? visualPins.get(sku));
       const approved = pins.every(pin => pin && sameVisualSource(pin, entry.source));
-      const history = decisions.filter(decision => decision.groupId === entry.id);
-      const latest = history[0];
+      const latest = latestByGroup.get(entry.id);
       const upscales = entry.assignments.flatMap(({ artworkSku, variation }) => {
         const pin = pins[skus.indexOf(artworkSku)];
         if (!pin || !sameVisualSource(pin, entry.source) || !entry.source?.image ||
-            entry.source.image.width >= productionWidths[variation] || journal.withVisualUpscale(pin, variation).upscaleApproval?.variations.includes(variation)) return [];
+            entry.source.image.width >= productionWidths[variation] || pin.upscaleApproval?.variations.includes(variation) ||
+            upscaleGrants.some(grant => sameVisualSource(pin, grant.source) &&
+              grant.variations.some(item => item.artworkSku === artworkSku && item.variation === variation))) return [];
         return [{ artworkSku, variation }];
       }).filter((entry, index, all) => all.findIndex(item => isDeepStrictEqual(item, entry)) === index);
       const attributionIssues = ['ARTWORK_ATTRIBUTION_APPROVAL_REQUIRED', 'ARTWORK_ATTRIBUTION_MISMATCH'];
-      const issues = [...new Set([...entry.issues.filter(issue => !attributionIssues.includes(issue)),
+      const issues = provisional ? [...new Set(entry.issues)] : [...new Set([...entry.issues.filter(issue => !attributionIssues.includes(issue)),
         ...attributions.flatMap(({ status }) => status === 'verified' ? [] :
           [status === 'conflict' ? attributionIssues[1]! : attributionIssues[0]!])])];
       const status = approved ? 'approved' : latest?.action === 'reject' || latest?.action === 'correction' ? 'errors' :
@@ -95,10 +117,67 @@ export function artworkReviewService(options: { journal: ArtworkUploadJournal; c
         entry.source?.image && !entry.source.issue &&
           issues.every(issue => ['ARTWORK_SOURCE_APPROVAL_REQUIRED', 'ARTWORK_SOURCE_CHANGED_SINCE_DISCOVERY',
             'ARTWORK_UPSCALE_APPROVAL_REQUIRED', 'ARTWORK_APPROVED_REVISION_MISMATCH'].includes(issue)) ? 'pending' : 'errors';
-      const snapshot = mockupifyDigest([entry.source, skus, entry.assignments, attributions, issues, latest?.id ?? null]);
+      const snapshot = mockupifyDigest([entry.source, skus, entry.assignments, attributions, issues, entry.candidates, upscales, latest?.id ?? null]);
       return { ...entry, issues, skus, status, attributions, latest, upscales, snapshot,
         candidates: [...new Map(entry.candidates.map(candidate => [candidate.fileId, candidate])).values()] };
     }).filter(entry => entry.pending || entry.status === 'approved' || entry.latest);
+  }
+
+  type Dashboard = { schema: 1; entries: ReturnType<typeof groups>; refreshedAt: number | null; refreshTimings: RefreshTimings | null };
+  let dashboard: Dashboard | undefined;
+  let lastRows: MasterInputArtworkRow[] | undefined;
+  let dataVersion: number | undefined;
+  let refreshing: Promise<void> | undefined;
+  let lastAttempt = -Infinity;
+  let refreshError: string | null = null;
+  let generation = 0;
+  const refreshMs = options.refreshMs ?? 30_000;
+
+  function displaySnapshot() {
+    const version = journal.dashboardDataVersion();
+    if (!dashboard) {
+      const saved = journal.readDashboardSnapshot(folderId);
+      if (saved) {
+        try { dashboard = JSON.parse(saved) as Dashboard; }
+        catch { dashboard = undefined; }
+      }
+      if (dashboard?.schema !== 1 || !Array.isArray(dashboard.entries)) {
+        dashboard = { schema: 1, entries: groups(readConfig(), [], undefined, true), refreshedAt: null, refreshTimings: null };
+      }
+    } else if (dataVersion !== version && lastRows) {
+      dashboard = { ...dashboard, entries: groups(readConfig(), lastRows) };
+    }
+    dataVersion = version;
+    return dashboard;
+  }
+
+  function publish(rows: MasterInputArtworkRow[], sheetsMs: number) {
+    const started = performance.now();
+    const refreshTimings = { sheetsMs, sqliteMs: 0, attributionMs: 0, buildMs: 0 };
+    const version = journal.dashboardDataVersion();
+    const entries = groups(readConfig(), rows, refreshTimings);
+    refreshTimings.buildMs = performance.now() - started;
+    lastRows = rows;
+    dashboard = { schema: 1, entries, refreshedAt: clock(), refreshTimings };
+    dataVersion = version;
+    try { journal.writeDashboardSnapshot(folderId, JSON.stringify(dashboard)); }
+    catch {
+      // A cache write is optional. Never turn a committed review into a failed action.
+    }
+  }
+
+  function refresh(force: boolean) {
+    if (refreshing || (!force && clock() - lastAttempt < refreshMs)) return;
+    lastAttempt = clock();
+    refreshError = null;
+    const previousGeneration = generation;
+    const started = performance.now();
+    refreshing = Promise.resolve().then(readRows).then(rows => {
+      if (generation === previousGeneration) publish(rows, performance.now() - started);
+    }).catch(error => {
+      if (generation !== previousGeneration) return;
+      refreshError = error instanceof WorkerError ? error.message : 'Check the Sheets connection and try again.';
+    }).finally(() => { refreshing = undefined; });
   }
 
   const select = (entries: ReturnType<typeof groups>, selection: Selection) => entries.find(entry => entry.id === selection.id &&
@@ -123,14 +202,19 @@ export function artworkReviewService(options: { journal: ArtworkUploadJournal; c
   }
 
   return {
-    async queue() { const rows = await readRows(); return groups(readConfig(), rows); },
+    queue(forceRefresh = false) {
+      const { entries, refreshedAt, refreshTimings } = displaySnapshot();
+      refresh(forceRefresh);
+      return { entries, refreshedAt, refreshTimings, state: refreshing ? 'refreshing' : refreshError ? 'error' : 'ready', refreshError };
+    },
     async preview(selection: Selection) {
-      const rows = await readRows();
-      const entry = select(groups(readConfig(), rows), selection);
+      const entry = select(displaySnapshot().entries, selection);
       return original(entry, await drive.list(folderId));
     },
     async decide(selections: Selection[], action: VisualAction, note: string, variation?: ArtworkVariation) {
+      const started = performance.now();
       const rows = await readRows();
+      let sheetsMs = performance.now() - started;
       const config = readConfig();
       const current = groups(config, rows);
       const approvedAction = action === 'approve' || action === 'upscale';
@@ -181,13 +265,25 @@ export function artworkReviewService(options: { journal: ArtworkUploadJournal; c
         }
         decisions.push(receipt);
       }
-      if (approvedAction && !isDeepStrictEqual(rows, await readRows())) {
-        fail('ARTWORK_REVIEW_ASSIGNMENT_CHANGED', 'The sheet changed during verification. Refresh and try again.');
+      if (approvedAction) {
+        const recheck = performance.now();
+        if (!isDeepStrictEqual(rows, await readRows())) {
+          fail('ARTWORK_REVIEW_ASSIGNMENT_CHANGED', 'The sheet changed during verification. Refresh and try again.');
+        }
+        sheetsMs += performance.now() - recheck;
       }
       journal.recordVisualDecisions(decisions, () => {
         const latest = groups(readConfig(), rows);
         for (const selection of selections) select(latest, selection);
       });
+      generation++;
+      lastAttempt = clock();
+      refreshError = null;
+      try { publish(rows, sheetsMs); }
+      catch {
+        dashboard = undefined;
+        lastAttempt = -Infinity;
+      }
     },
   };
 }

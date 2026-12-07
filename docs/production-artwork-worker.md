@@ -160,4 +160,22 @@ Decisions are recorded in additive tables in the existing upload journal. Existi
 
 When earlier rows are missing, check the new findings for a recorded Drive ID or filename absent from the approved inventory versus the absence of any exact sheet name or Artwork SKU match. The worker accepts filename case, Unicode composition, and whitespace differences only when the normalized name is unambiguous. Add the verified file to Original Artwork and record its exact Drive ID in Notes if no exact match exists. Similar titles or numbered files alone are insufficient evidence.
 
+### Dashboard loading and diagnostics
+
+The four review views render immediately. The dashboard displays its last local snapshot while it refreshes Master Input and the Artwork Production Ledger in the background. If no snapshot has been saved, it displays provisional items from the local journal. The status line shows refresh progress, the last successful check, and an option to retry. Tabs, search, and item selection use local data. Opening the original preview reads from Drive, and approving or authorizing enlargement independently rereads the live sheet and verifies the exact Drive source.
+
+The dashboard saves a display-only snapshot in an additive journal table. The worker's saved reviews, approved pins, upload claims, and receipts remain authoritative. If the sheet is unavailable or a selection changes, the browser can still show the last available view and an approval cannot proceed on that display data.
+
+On PRINTHOST, use this check while the loopback review interface is running to measure application timing and the last background refresh:
+
+```powershell
+$queue = Invoke-WebRequest -UseBasicParsing 'http://127.0.0.1:4179/api/queue'
+$queue.Headers['Server-Timing']
+$state = $queue.Content | ConvertFrom-Json
+$state | Select-Object state, refreshedAt, refreshError
+$state.refreshTimings
+```
+
+The response header measures the local queue lookup. Refresh timings break out the combined Sheets reads, SQLite reads, attribution resolution, and total local snapshot build. Repeat after the status line shows the refresh has completed.
+
 The owner-confirmed Gingerbread Meltdown correction is scoped to `And then i just snapped.png`, its exact Drive ID and submission, and Artwork SKUs `7742861266` and `7958681710`. It reconciles the historical test submission with the current Tees-4 credit. Both SKUs can share a single visual source approval. Other conflicting vendor, designer, contributor, configured credit, or Drive records stay in review.

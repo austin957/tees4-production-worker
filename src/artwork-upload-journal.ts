@@ -15,6 +15,14 @@ export function sameVisualSource(pin: ApprovedArtworkLink, source: SourceInspect
     pin.revisionId === source.revisionId && pin.sha256 === source.sha256;
 }
 
+export function visualPinFromDecision(folderId: string, artworkSku: string, receipt: VisualDecision & { id: number }): ApprovedArtworkLink | undefined {
+  const source = receipt.source;
+  if (!source?.version || !source.revisionId || !source.sha256) return undefined;
+  return { folderId, artworkSku, fileId: source.fileId, slot: 'original', version: source.version,
+    revisionId: source.revisionId, sha256: source.sha256, ownerEmail: null,
+    approvedBy: receipt.approver, evidence: `Local artwork review #${receipt.id} at ${new Date(receipt.at).toISOString()}` };
+}
+
 export interface ArtworkUploadClaim {
   operationId: string;
   reservedId: string | null;
@@ -69,6 +77,10 @@ export class ArtworkUploadJournal {
         receipt TEXT NOT NULL
       ) STRICT;
       CREATE INDEX IF NOT EXISTS artwork_visual_reviews_folder ON artwork_visual_reviews(folder_id, id);
+      CREATE TABLE IF NOT EXISTS artwork_dashboard_snapshots (
+        folder_id TEXT PRIMARY KEY,
+        snapshot TEXT NOT NULL
+      ) STRICT;
       CREATE TABLE IF NOT EXISTS artwork_source_observations (
         folder_id TEXT NOT NULL,
         artwork_sku TEXT NOT NULL,
@@ -183,12 +195,7 @@ export class ArtworkUploadJournal {
         SELECT 1 FROM json_each(receipt, '$.skus') WHERE value = ?
       ) ORDER BY id DESC LIMIT 1`).get(folderId, artworkSku);
     if (!row) return undefined;
-    const receipt = JSON.parse(row.receipt as string) as VisualDecision;
-    const source = receipt.source;
-    if (!source?.version || !source.revisionId || !source.sha256) return undefined;
-    return { folderId, artworkSku, fileId: source.fileId, slot: 'original', version: source.version,
-      revisionId: source.revisionId, sha256: source.sha256, ownerEmail: null,
-      approvedBy: receipt.approver, evidence: `Local artwork review #${row.id} at ${new Date(receipt.at).toISOString()}` };
+    return visualPinFromDecision(folderId, artworkSku, { id: Number(row.id), ...(JSON.parse(row.receipt as string) as VisualDecision) });
   }
 
   withVisualUpscale(pin: ApprovedArtworkLink, variation: ArtworkVariation): ApprovedArtworkLink {
@@ -213,6 +220,19 @@ export class ArtworkUploadJournal {
       this.db.exec('ROLLBACK');
       throw error;
     }
+  }
+
+  dashboardDataVersion() {
+    return Number(this.db.prepare('PRAGMA data_version').get()?.data_version);
+  }
+
+  readDashboardSnapshot(folderId: string) {
+    return this.db.prepare('SELECT snapshot FROM artwork_dashboard_snapshots WHERE folder_id = ?').get(folderId)?.snapshot as string | undefined;
+  }
+
+  writeDashboardSnapshot(folderId: string, snapshot: string) {
+    this.db.prepare(`INSERT INTO artwork_dashboard_snapshots VALUES (?, ?) ON CONFLICT (folder_id)
+      DO UPDATE SET snapshot = excluded.snapshot`).run(folderId, snapshot);
   }
 
   recordRun(now: number, report: unknown) {

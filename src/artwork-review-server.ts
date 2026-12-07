@@ -75,7 +75,13 @@ export async function startArtworkReviewServer(service: ReturnType<typeof artwor
         if (url.pathname === '/') return respond(response, 200, 'text/html; charset=utf-8', reviewPage);
         if (url.pathname === '/review.css') return respond(response, 200, 'text/css; charset=utf-8', reviewStyle);
         if (url.pathname === '/review.js') return respond(response, 200, 'text/javascript; charset=utf-8', reviewScript);
-        if (url.pathname === '/api/queue') return json(200, { entries: await service.queue(), operator, actionToken });
+        if (url.pathname === '/api/queue') {
+          const started = performance.now();
+          const snapshot = service.queue(url.searchParams.get('refresh') === '1');
+          const elapsed = performance.now() - started;
+          response.setHeader('Server-Timing', `queue;dur=${elapsed.toFixed(2)}`);
+          return json(200, { ...snapshot, operator, actionToken });
+        }
         if (url.pathname === '/api/preview') {
           const id = url.searchParams.get('id') ?? '';
           const snapshot = url.searchParams.get('snapshot') ?? '';
