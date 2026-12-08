@@ -112,7 +112,10 @@ export function authenticatedSheetsReader(
           'Sheets could not complete the authenticated read. Check the Google connection.',
           artworkRetryAfter(response?.headers?.get?.('Retry-After') ?? null));
       }
-      throw new WorkerError('GOOGLE_SHEETS_READ', 'The Google Sheets values request failed.');
+      // Preserve the HTTP status and request phase for diagnostics without emitting
+      // credentials, full URLs, spreadsheet IDs, or response bodies.
+      throw new WorkerError('GOOGLE_SHEETS_READ',
+        `The Google Sheets values request failed (HTTP ${status ?? 'unknown'}, stage ${stage}).`);
     }
   }, 3, sleep);
 }
