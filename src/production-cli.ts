@@ -1,3 +1,12 @@
+import { readMockupifyPng } from './mockupify-preparation.js';
+import { assertProductionMockupPreview } from './production-mockupify-upload-policy.js';
+import { assertProductionRowPlan } from './stars-supervised.js';
+import { mockupifyRequestDigest } from './mockupify-writer-model.js';
+import type { SupervisedMockupifyPlan } from './mockupify-writer-model.js';
+import { SupervisedMockupifyWriter } from './mockupify-writer.js';
+import { Store } from './store.js';
+import { shopifyExportReadConfig } from './shopify-readonly.js';
+import { readJson } from './config.js';
 import { planMockupifyDispatchHandoffs, readMockupifyStagingManifest } from './production-mockupify-dispatch-plan.js';
 import { stageMockupifyHandoff } from './production-mockupify-stage.js';
 import { readArtworkUploadHandoffs } from './production-artwork-handoff.js';
@@ -53,6 +62,7 @@ export const productionCommands = {
   'production-product-automation-plan': {},
   'production-mockupify-artwork-stage': { 'artwork-sku': { type: 'string' }, output: { type: 'string' } },
   'production-mockupify-dispatch-plan': { manifest: { type: 'string', multiple: true } },
+  'production-mockupify-batch-register': { plan: { type: 'string' }, png: { type: 'string' }, register: { type: 'boolean' } },
   'production-prepare': { config: { type: 'string' }, 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, evidence: { type: 'string' } },
   'production-artwork-run': { 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, config: { type: 'string' },
     'artwork-sku': { type: 'string' }, upload: { type: 'boolean' }, scheduled: { type: 'boolean' } },
@@ -483,6 +493,39 @@ export async function runProductionCommand(command: string, positionals: string[
         // MUST still require a fresh scan, duplicate checks, and Phase C evidence.
         const handoffs = readArtworkUploadHandoffs(journal);
         return await stageMockupifyHandoff({ sku, outputDirectory, handoffs, automatic: config.automaticProduction });
+      }
+      if (command === 'production-mockupify-batch-register') {
+        const input = readJson(requiredText(values.plan, 'Reviewed general production-row plan'), 'Reviewed general production-row plan') as SupervisedMockupifyPlan;
+        const png = readMockupifyPng(requiredText(values.png, 'Standing-approved mockup PNG'));
+        assertProductionRowPlan(input);
+        assertProductionMockupPreview(input, png);
+        const request = { operation: 'create_batch' as const, path: '/api/batches/' as const,
+          json: { name: input.correlation.batchName } };
+        const preview = { mode: 'read_only', executionAuthorized: false,
+          stage: 'production_batch_registration', correlationId: input.correlation.correlationId,
+          productSku: input.source.productSku, artworkSku: input.source.artworkSku,
+          batchName: input.correlation.batchName, requestDigest: mockupifyRequestDigest(request),
+          mockupSha256: input.artwork.preparedSha256,
+          checked: ['STANDING_MOCKUP_POLICY', 'SOURCE_PIN_IN_PLAN', 'EXACT_PHASE_C_ROW_SCOPE'],
+          requirements: ['CURRENT_MASTER_INPUT_ROW', 'FRESH_SHOPIFY_DUPLICATE_SCAN',
+            'FRESH_MOCKUPIFY_BATCH_AND_DESIGN_SCAN', 'DURABLE_JOURNAL_VERIFIED'] };
+        if (values.register !== true) return preview;
+        // An explicit local register records the reviewed plan only; no provider
+        // POST is possible in this command. The existing durable writer still
+        // checks fresh live source, shop, catalog and duplicate evidence.
+        const store = new Store(settings(env).databasePath, { existing: true });
+        try {
+          const writer = new SupervisedMockupifyWriter({
+            store, env, mode: 'production',
+            shopify: new ShopifyReadonlyClient(shopifyExportReadConfig(env)),
+            clock,
+          });
+          const registered = await writer.registerProductionRow(input, png);
+          return { ...preview, stage: 'production_batch_registered', journalRevision: registered.revision,
+            registrationState: registered.registrationState ?? 'finalized',
+            externalWrites: 0, batchId: registered.batchId,
+            executionAuthorized: false };
+        } finally { store.close(); }
       }
       if (command === 'production-mockupify-dispatch-plan') {
         const paths = values.manifest;
