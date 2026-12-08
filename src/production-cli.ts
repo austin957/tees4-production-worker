@@ -1,3 +1,6 @@
+import { nextProductionMockupifyOperation } from './production-mockupify-operation-sequencer.js';
+import { mockupifyCorrelation } from './mockupify-preparation.js';
+import { masterInput } from './sheets.js';
 import { readMockupifyPng } from './mockupify-preparation.js';
 import { assertProductionMockupPreview } from './production-mockupify-upload-policy.js';
 import { assertProductionRowPlan } from './stars-supervised.js';
@@ -63,6 +66,7 @@ export const productionCommands = {
   'production-mockupify-artwork-stage': { 'artwork-sku': { type: 'string' }, output: { type: 'string' } },
   'production-mockupify-dispatch-plan': { manifest: { type: 'string', multiple: true } },
   'production-mockupify-batch-register': { plan: { type: 'string' }, png: { type: 'string' }, register: { type: 'boolean' } },
+  'production-mockupify-workflow-status': { 'product-sku': { type: 'string' } },
   'production-prepare': { config: { type: 'string' }, 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, evidence: { type: 'string' } },
   'production-artwork-run': { 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, config: { type: 'string' },
     'artwork-sku': { type: 'string' }, upload: { type: 'boolean' }, scheduled: { type: 'boolean' } },
@@ -493,6 +497,20 @@ export async function runProductionCommand(command: string, positionals: string[
         // MUST still require a fresh scan, duplicate checks, and Phase C evidence.
         const handoffs = readArtworkUploadHandoffs(journal);
         return await stageMockupifyHandoff({ sku, outputDirectory, handoffs, automatic: config.automaticProduction });
+      }
+      if (command === 'production-mockupify-workflow-status') {
+        const productSku = requiredText(values['product-sku'], 'Exact Product SKU');
+        const { correlationId } = mockupifyCorrelation(masterInput.spreadsheetId, productSku);
+        const store = new Store(settings(env).databasePath, { readOnly: true, existing: true });
+        try {
+          let journal = null;
+          try { journal = store.getMockupifyJournal(correlationId); }
+          catch (error) {
+            if (!(error instanceof WorkerError) || error.code !== 'MOCKUPIFY_JOURNAL_NOT_FOUND') throw error;
+          }
+          return { mode: 'read_only', executionAuthorized: false, productSku, correlationId,
+            ...nextProductionMockupifyOperation(journal) };
+        } finally { store.close(); }
       }
       if (command === 'production-mockupify-batch-register') {
         const input = readJson(requiredText(values.plan, 'Reviewed general production-row plan'), 'Reviewed general production-row plan') as SupervisedMockupifyPlan;
