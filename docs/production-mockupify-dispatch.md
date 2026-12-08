@@ -35,3 +35,37 @@ must generalize its registration without loosening duplicate verification,
 durable claims, publication/Hextom window safety, independent variant/price
 verification or Shopify readback. The standing approval authorizes a method of
 making mockup images only; it does not grant Mockupify or Shopify write access.
+
+## Step 3: generalized batch journal registration (not remote creation)
+
+The new `production-mockupify-batch-register` command accepts a complete
+reviewed `SupervisedMockupifyPlan` (including `productionRow.mockupAsset`
+source/size/checksum evidence) and the verified staging PNG.
+
+```powershell
+node dist/src/cli.js production-mockupify-batch-register --plan "C:\path\reviewed-production-row-plan.json" --png "C:\path\approved-mockup.png"
+```
+
+Without `--register`, the command performs local **read-only** plan, image,
+identity, and policy checks and shows its deterministic `create_batch` request.
+It does not reserve a journal or perform remote operations.
+
+With the explicit `--register` option, it additionally requires verified
+SQLite durability, rechecks the physical Master Input row, correct Shopify
+shop, Mockupify catalog/mapping and empty batch, complete Shopify duplicate
+scan and no matching designs or active exports. It writes an **unclaimed local
+journal only**; zero Mockupify POSTs and zero Shopify mutations. This is not
+a live batch or export command.
+
+The required reviewed production-row plan is **not** automatically generated
+by the six-image handoff planner yet. Its Phase C source/variant/pricing and
+provider evidence must be assembled and independently verified. Do not run the
+local `--register` option using invented plan details or until a corresponding
+Phase C packet has been produced. The existing production writer still gates
+remote writes behind separate operation approvals and provider-specific
+readback, as well as safety intervals and duplicate checks.
+
+The design upload operation now revalidates the exact standing-approved
+palette source proof at the moment of upload (not only at registration).
+The export stage remains disabled for unattended use until its supervised
+readback and Hextom constraints have been connected and tested.
