@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { crc32, deflateSync } from 'node:zlib';
 import { prepareMockupifyHandoffPng, stageMockupifyHandoff } from '../src/production-mockupify-stage.js';
+import { prepareMockupifyPreview } from '../src/production-mockupify-preview.js';
 import type { ArtworkUploadHandoff } from '../src/production-artwork-handoff.js';
 
 const sha = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
@@ -95,6 +96,48 @@ test('local PNG staging remains possible without a Shopify scan but never grants
     assert.equal((await readFile(result.outputs[0]!.candidatePath!)).equals(bytes), true);
     const savedManifest = JSON.parse(await readFile(join(dest, 'mockupify-artwork-staging.json'), 'utf8'));
     assert.equal(savedManifest.executionAuthorized, false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('separate preview recovers an oversized image without modifying production original', async () => {
+  const bytes = png(750, 750, true);
+  const digest = sha(bytes);
+  const result = await prepareMockupifyPreview(bytes);
+  assert.equal(result.status, 'AWAITING_MOCKUP_VISUAL_REVIEW');
+  assert.ok(result.candidate);
+  assert.ok(result.candidate.length <= 1_500_000);
+  assert.equal(result.pixelsIdentical, false);
+  assert.equal(result.candidateSha256, sha(result.candidate));
+  assert.equal(result.dimensions?.width, 750);
+  assert.equal(sha(bytes), digest);
+});
+
+test('staging manifest marks separate preview as review-only and preserves print evidence', async () => {
+  const bytes = png(750, 750, true);
+  const root = await mkdtemp(join(tmpdir(), 'tees4-mockup-preview-'));
+  const dest = join(root, 'stage');
+  const file = {
+    id: 'file-one', name: '123.png', mimeType: 'image/png', parents: ['finished-folder'],
+    driveId: null, size: bytes.length, version: '1', revisionId: 'revision-one',
+    modifiedTime: '2026-12-08T00:00:00Z', owners: [], canDownload: true,
+    artworkSkus: ['123'], artworkRoles: ['production'], artworkVariations: ['Adult'],
+    attributions: [], reportedDimensions: { width: 750, height: 750 },
+  };
+  const drive = { list: async () => [file], stat: async () => file, download: async () => bytes
+  } as unknown as NonNullable<Parameters<typeof stageMockupifyHandoff>[0]['drive']>;
+  try {
+    const result = await stageMockupifyHandoff({
+      sku: '123', outputDirectory: dest, handoffs: [receipt(bytes)],
+      automatic: { sourceFolderId: 'original-folder', destination: { id: 'finished-folder', driveId: null },
+        filenameTemplate: '{ArtworkSKU}.png', namingApproval: null }, drive,
+    });
+    assert.equal(result.executionAuthorized, false);
+    assert.equal(result.outputs[0]?.status, 'AWAITING_MOCKUP_VISUAL_REVIEW');
+    assert.equal(result.outputs[0]?.productionSha256, sha(bytes));
+    assert.equal(result.outputs[0]?.pixelSamplesPreserved, false);
+    assert.ok((await readFile(result.outputs[0]!.candidatePath!)).length <= 1_500_000);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
