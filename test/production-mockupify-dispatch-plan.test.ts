@@ -52,7 +52,7 @@ test('never send duplicate, existing, altered source or incorrect mockup bytes t
     [admission(), [manifest, manifest], data],
     [admission(), [{ ...manifest, outputs: [{ ...output, productionSha256: 'c'.repeat(64) }] }], data],
     [admission(), [manifest], Buffer.from([1,2,3])],
-  ] as const;
+  ] as [ReturnType<typeof admission>, StagingManifest[], Buffer][];
   for (const [plan, manifests, bytes] of variants) {
     const result = planMockupifyDispatchHandoffs(plan, [...manifests], () => bytes);
     assert.equal(result.executionAuthorized, false);
