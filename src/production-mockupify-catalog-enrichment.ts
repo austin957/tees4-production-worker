@@ -70,7 +70,7 @@ export function enrichMockupifyCatalogHandoffs(handoff: Handoff, rows: Supervise
   for (const item of results) {
     if (!item.template || !item.garment) continue;
     for (const code of item.requestedSupplierCodes) {
-      const key = item.template.id + '\\u0000' + code;
+      const key = item.template.id + ':' + code;
       const existing = mappingNeeds.get(key);
       if (existing) { if (item.productSku && !existing.productSkus.includes(item.productSku)) existing.productSkus.push(item.productSku); }
       else mappingNeeds.set(key, { garment: item.garment, templateId: item.template.id, code,
