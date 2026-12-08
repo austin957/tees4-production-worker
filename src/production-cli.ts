@@ -508,7 +508,7 @@ export async function runProductionCommand(command: string, positionals: string[
           catch (error) {
             if (!(error instanceof WorkerError) || error.code !== 'MOCKUPIFY_JOURNAL_NOT_FOUND') throw error;
           }
-          return { mode: 'read_only', executionAuthorized: false, productSku, correlationId,
+          return { mode: 'read_only', productSku, correlationId,
             ...nextProductionMockupifyOperation(journal) };
         } finally { store.close(); }
       }
