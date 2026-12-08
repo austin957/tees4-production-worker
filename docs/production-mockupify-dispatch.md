@@ -69,3 +69,25 @@ The design upload operation now revalidates the exact standing-approved
 palette source proof at the moment of upload (not only at registration).
 The export stage remains disabled for unattended use until its supervised
 readback and Hextom constraints have been connected and tested.
+
+## Step 4–5 state sequencing and recovery
+
+Once a product has its local durable journal, this read-only command reports
+the next intended stage without sending a provider request:
+
+```powershell
+node dist/src/cli.js production-mockupify-workflow-status --product-sku 7216454957-202
+```
+
+Possible stages:
+- `REGISTER_BATCH_PLAN`: complete the source-pinned Phase C plan and register it
+- `CREATE_ISOLATED_BATCH`: ready for separately approved Mockupify batch dispatch
+- `UPLOAD_APPROVED_MOCKUP`: verified batch is present and no design claim exists
+- `EXPORT_WINDOW_PREFLIGHT`: check Shopify duplicates, variants/prices, Hextom window and publication before any export
+- `VERIFY_SHOPIFY_EXPORT`: observe the export and independently read back the product
+- `RECONCILE_REMOTE_OPERATION`: uncertain or running durable claim; never resend
+- `HOLD`: incomplete or inconsistent recorded operation evidence
+
+The sequencer is **read-only** and never treats a standing image approval as
+permission to export. A first controlled live product still requires separate
+approval and the remaining general-production write preflight.
