@@ -34,6 +34,8 @@ type Group = { artworkSku: string; variation: ArtworkVariation; assignments: Ass
 type Readiness = { snapshot: Snapshot; registry: ProductionRegistry };
 type Blocker = { rowNumber: number; productSku: string | null; artworkSku: string | null; issue: string };
 type Reconciliation = { status: 'REUSED' | 'UPLOADED'; driveFileId: string } | { status: 'READY' | 'RETRY_WAIT'; retryAt?: number };
+// Owner-designated historical test designs, excluded by Artwork SKU even if sheet rows move.
+const excludedTestArtworkSkus = new Set(['9412568726', '1872146404', '8951008594', '2476119646', '6389032815']);
 const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const stop = (code: string, message: string): never => { throw new WorkerError(code, message); };
 
@@ -54,6 +56,7 @@ function assignmentPlan(rows: MasterInputArtworkRow[], { snapshot, registry }: R
     if (selected && artworkSku !== selected || !productSku && !artworkSku && !row.sheetArtworkName) continue;
     const block = (issue: string) => blockers.push({ rowNumber: sourceRow, productSku, artworkSku, issue });
     if (sourceRow < 12) { block('PROTECTED_SHEET_ROW'); continue; }
+    if (artworkSku && excludedTestArtworkSkus.has(artworkSku)) { block('PROTECTED_TEST_ARTWORK_SKU'); continue; }
     if (sourceRow === starsRow15.row || productSku === starsRow15.productSku || completion !== null) { block('PROTECTED_COMPLETED_PRODUCT'); continue; }
     if (!productSku || productSku.trim() !== productSku || counts.get(productSku) !== 1 || !artworkSku) {
       block('ARTWORK_ASSIGNMENT_IDENTITY'); continue;
