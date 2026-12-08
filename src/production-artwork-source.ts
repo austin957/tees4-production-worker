@@ -30,7 +30,7 @@ export function parseArtworkSourceNotes(notes: string | null) {
   const submissions: string[] = [];
   const contributors: string[] = [];
   let invalidReference = false;
-  for (const field of (notes ?? '').split(/[·\r\n]+|[;|](?=\s*(?:drive file|original file|(?:affiliate )?submission|contributor)\b)/iu)) {
+  for (const field of (notes ?? '').split(/[·\r\n]+|[;|](?=\s*(?:drive file|original file(?:name| name)?|(?:affiliate )?submission|contributor)\b)/iu)) {
     const text = field.trim();
     const drive = /^drive file(?: id| url| link)?(?:\s*[:=]\s*|\s+|$)(.*)$/iu.exec(text);
     const original = /^original file(?:name| name)?(?:\s*[:=]\s*|\s+|$)(.*)$/iu.exec(text);
