@@ -242,12 +242,13 @@ export async function runAutomaticArtwork(options: {
       // for that SKU identifies the same Drive ID and filename, and the verified
       // designer credit agrees. An implicit, incomplete, or conflicting reference
       // still requires individual source review.
-      const sharedSourceHasConflict = (file: DriveArtworkFile) => {
-        const linked = [...(explicitReferences.get(file.id) ?? [])].filter(sku => sku !== artworkSku);
-        const ownerCredit = resolveMasterInputArtworkCredit(artworkSku, rows, config.attributions, file.attributions);
+      const sharedSourceHasConflict = (file: DriveArtworkFile, currentRows: MasterInputArtworkRow[] = rows) => {
+        const linked = [...new Set(currentRows.filter(row => row.artworkSku && row.artworkSku !== artworkSku &&
+          parseArtworkSourceNotes(row.notes).ids.includes(file.id)).map(row => row.artworkSku!))];
+        const ownerCredit = resolveMasterInputArtworkCredit(artworkSku, currentRows, config.attributions, file.attributions);
         return linked.some(sku => {
-          const otherRows = rows.filter(row => row.artworkSku === sku);
-          const otherCredit = resolveMasterInputArtworkCredit(sku, rows, config.attributions, file.attributions);
+          const otherRows = currentRows.filter(row => row.artworkSku === sku);
+          const otherCredit = resolveMasterInputArtworkCredit(sku, currentRows, config.attributions, file.attributions);
           return ownerCredit.status !== 'verified' || otherCredit.status !== 'verified' ||
             ownerCredit.attribution?.value !== otherCredit.attribution?.value ||
             !otherRows.length || otherRows.some(row => {
@@ -348,7 +349,7 @@ export async function runAutomaticArtwork(options: {
             const currentLocation = locateArtworkOriginal(artworkSku, siblings, await stage('DRIVE_ORIGINAL_FOLDER_RELIST', () => drive.list(policy.sourceFolderId)), pin);
             if (currentLocation.issue || (authorization?.policy !== 'master-input-authorized-v1' && !currentLocation.exactReference) ||
                 !isDeepStrictEqual(currentLocation.file, file) ||
-                current.some(row => row.artworkSku && row.artworkSku !== artworkSku && parseArtworkSourceNotes(row.notes).ids.includes(file.id))) {
+                sharedSourceHasConflict(file, current)) {
               stop('ARTWORK_STANDING_SOURCE_CHANGED', 'The original or its sheet references changed before standing approval or delivery.');
             }
           }
