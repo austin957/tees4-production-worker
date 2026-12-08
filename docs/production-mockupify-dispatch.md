@@ -118,3 +118,41 @@ exact Mockupify color names, the planner holds
 `SUPPLIER_COLOR_CODE_MAPPING_REQUIRED` rather than guessing a color ID.
 The current retail-pricing policy and fresh Phase C verification remain the
 next prerequisites before production export.
+
+## Reusable supplier-code mapping (read-only catalog prerequisite)
+
+Numeric codes such as `01` and `50` in Master Input are supplier
+codes, **not** Mockupify color IDs. The source must be independently
+verified by exact Tultex style/template. Do not auto-convert codes using
+list order, guessed color names, or codes from another garment.
+
+After verifying the supplier's authoritative style-to-color crosswalk,
+create a local `verified-supplier-colors.json`:
+
+```json
+{
+  "schemaVersion": 1,
+  "entries": [
+    {
+      "templateId": 10679,
+      "code": "00",
+      "mockupifyColorName": "EXAMPLE - REPLACE WITH VERIFIED NAME",
+      "approvedBy": "EXAMPLE - REPLACE",
+      "evidence": "EXAMPLE - independently reviewed supplier crosswalk"
+    }
+  ]
+}
+```
+
+The sample above is **not** an approved mapping and must not be used
+as-is. Each entry must name the actual two-digit supplier code,
+a unique exact live color name in its approved Mockupify template,
+and its reviewer and independent source evidence. The planner requires
+unique `templateId:code` pairs and preserves leading zeroes.
+
+Run `production-mockupify-catalog-plan` with the same `--manifest` paths
+and add `--color-mappings "C:\path\verified-supplier-colors.json"`.
+Successfully verified pairs resolve the actual live color ID, sizes
+and catalog price, while unresolved pairs appear in a consolidated
+`supplierColorMappingRequired` array. The resulting plan is still
+read-only and does not authorize retail pricing, batch creation or export.
