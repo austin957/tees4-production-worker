@@ -71,6 +71,13 @@ const driveWriterScope = 'https://www.googleapis.com/auth/drive';
 export function renewableArtworkWrite(keyFilename: string): DriveWrite {
   try {
     const credential = JSON.parse(readFileSync(keyFilename, 'utf8'));
+    // Service-account and Workload Identity Federation credentials are short-lived
+    // workload identities, not a user refresh token subject to session reauth.
+    // GoogleAuth refreshes their access tokens automatically.
+    if (credential.type === 'service_account' || credential.type === 'external_account') {
+      const auth = new GoogleAuth({ keyFilename, scopes: [driveWriterScope], clientOptions: googleArtworkAuthOptions });
+      return authenticatedRequest(url => auth.getRequestHeaders(url));
+    }
     const impersonating = credential.type === 'impersonated_service_account';
     const user = impersonating ? credential.source_credentials : credential;
     if (user?.type !== 'authorized_user' || user.private_key || credential.private_key ||
@@ -85,7 +92,7 @@ export function renewableArtworkWrite(keyFilename: string): DriveWrite {
     const delegated = new Impersonated({ sourceClient: client, targetPrincipal: principal, targetScopes: [driveWriterScope], ...googleArtworkAuthOptions });
     return authenticatedRequest(url => delegated.getRequestHeaders(url));
   } catch {
-    throw new WorkerError('ARTWORK_UPLOAD_REFRESH_CREDENTIAL', 'Use the existing protected Google OAuth refresh credential or user-backed Google service account impersonation.');
+    throw new WorkerError('ARTWORK_UPLOAD_REFRESH_CREDENTIAL', 'Use a workload service account, Workload Identity Federation, or the existing protected OAuth credential during migration.');
   }
 }
 
