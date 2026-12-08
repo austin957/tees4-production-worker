@@ -179,3 +179,48 @@ $state.refreshTimings
 The response header measures the local queue lookup. Refresh timings break out the combined Sheets reads, SQLite reads, attribution resolution, and total local snapshot build. Repeat after the status line shows the refresh has completed.
 
 The owner-confirmed Gingerbread Meltdown correction is scoped to `And then i just snapped.png`, its exact Drive ID and submission, and Artwork SKUs `7742861266` and `7958681710`. It reconciles the historical test submission with the current Tees-4 credit. Both SKUs can share a single visual source approval. Other conflicting vendor, designer, contributor, configured credit, or Drive records stay in review.
+
+## Recover a stalled scheduled artwork run
+
+The Google Impersonated constructor warning is not a request result. Older releases emitted their report only at the end and a credential refresh could precede the Drive request deadline. Those logs alone cannot identify what PID 10580 was waiting on.
+
+Keep the live task disabled while recovering. On PRINTHOST, inspect only the artwork registrations and workers:
+
+```powershell
+Get-ScheduledTask -TaskName 'Tees4 Production Artwork','Tees4 Production Artwork - Dry Run' |
+    Select-Object TaskName, State, @{Name='Enabled';Expression={$_.Settings.Enabled}}
+Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" |
+    Where-Object { $_.CommandLine -match '(?:^|\s)production-artwork-run(?:\s|$)' } |
+    Select-Object ProcessId, CreationDate, ExecutablePath
+Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Tees4-Production-Worker\artwork-scheduler') -Filter 'artwork-*.log' |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 1 |
+    ForEach-Object { Get-Content -LiteralPath $_.FullName -Tail 60 }
+```
+
+Wait for the prior run and its worker to exit before updating or starting a dry run. If the owner determines the old run must stop, stop the verified **Tees4 Production Artwork** instance in Task Scheduler and recheck that the worker has exited. A stopped task can still have created a file before losing its response. Preserve the profile, databases, upload journal, approvals, and any files already in Drive. Keep the existing task registrations and update their checkout in place after all artwork workers are idle:
+
+```powershell
+Set-Location 'C:\Users\austi\tees4-stars-pr17-reviewed'
+$live = Get-ScheduledTask -TaskName 'Tees4 Production Artwork' -TaskPath '\'
+$dry = Get-ScheduledTask -TaskName 'Tees4 Production Artwork - Dry Run' -TaskPath '\'
+$artworkWorkers = @(Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" |
+    Where-Object { $_.CommandLine -match '(?:^|\s)production-artwork-run(?:\s|$)' })
+if ($live.Settings.Enabled -or $live.State -in @('Running','Queued') -or
+    $dry.State -in @('Running','Queued') -or $artworkWorkers.Count) {
+    throw 'Wait for both artwork tasks to be idle and keep the live task disabled.'
+}
+git fetch origin fix-18-accepted-shopify-output
+if ($LASTEXITCODE -ne 0) { throw 'Git fetch failed.' }
+git merge --ff-only $reviewedCommit
+if ($LASTEXITCODE -ne 0) { throw 'Checkout update failed.' }
+npm.cmd run build
+if ($LASTEXITCODE -ne 0) { throw 'Worker build failed.' }
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\scripts\install-production-artwork-task.ps1 -Action Verify
+if ($LASTEXITCODE -ne 0) { throw 'Dry-run task did not start.' }
+```
+
+Set `$reviewedCommit` to the full reviewed PR commit before running the block. Follow the daily log and confirm that the dry run finishes, the known Adult reference remains `REUSED`, and Gingerbread Meltdown outputs are either ready or already found and checksum-verified. In dry-run mode, an already-present reserved file may be reported as `UPLOADED` when an earlier attempt left its journal receipt pending. The dry run does not send a create or mark the claim verified.
+
+After owner approval, use the existing `Resume -ApproveUploads` action. Watch the next single scheduled execution first. A `DRIVE_UPLOAD` timeout can mean Drive accepted the create. The worker commits the reserved ID and attempt before sending bytes, checks the destination and matching bytes, and retries only under the same ID after the journal backoff. It starts a new upload session for large files without allocating a replacement ID. An existing match is journaled without a second create. If a same-name file has different bytes or the reserved ID conflicts with destination evidence, keep the claim and investigate. [Drive pre-generated file IDs](https://developers.google.com/workspace/drive/api/guides/create-file#generate_ids_to_use_with_your_files)
+
+The log now emits timestamped `artwork_stage` records for discovery, Sheets, Drive listings and transfers, PNG generation, readback, and journal commits. Check the last started stage and its matching completion or failure. Google read failures have bounded retries. Writer credential refresh and each request, including its response, have deadlines. Scheduled Node runs also have a 13-minute deadline so a stalled cycle can release the mutex before a later 15-minute interval. A task exit code and the cycle report should both be checked because a successful cycle may contain individual blocked or deferred outputs.

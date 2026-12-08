@@ -1,6 +1,6 @@
 import { GoogleAuth } from 'google-auth-library';
 import { Readable } from 'node:stream';
-import { setTimeout as wait } from 'node:timers/promises';
+import { artworkDeadline, ArtworkReadRetry, artworkRetryAfter, googleArtworkAuthOptions, retryArtworkRead } from './artwork-network.js';
 import { isDeepStrictEqual } from 'node:util';
 import { WorkerError } from './model.js';
 
@@ -99,40 +99,47 @@ async function* responseBytes(body: NonNullable<Response['body']>) {
   }
 }
 
-function authenticatedRead(): DriveRead {
-  const auth = new GoogleAuth({ scopes: [driveArtworkScope] });
-  return async (url, type) => {
+export function authenticatedArtworkRead(options: {
+  headers?: (url: URL) => Promise<HeadersInit>; fetcher?: typeof fetch; timeoutMs?: number; sleep?: (delay: number) => Promise<void>;
+} = {}): DriveRead {
+  const auth = new GoogleAuth({ scopes: [driveArtworkScope], clientOptions: googleArtworkAuthOptions });
+  const { headers = url => auth.getRequestHeaders(url), fetcher = fetch, timeoutMs = 20_000, sleep } = options;
+  return (url, type) => retryArtworkRead(async () => {
+    let stage = 'AUTH';
     try {
-      const headers = await auth.getRequestHeaders(url);
-      for (let attempt = 0; ; attempt++) {
-        const response = await fetch(url, { headers, method: 'GET', redirect: 'error', signal: AbortSignal.timeout(60_000) });
+      return await artworkDeadline(timeoutMs, new WorkerError('DRIVE_ARTWORK_TIMEOUT',
+        'Drive authentication, headers, or response exceeded its deadline.', true), async signal => {
+        const authenticated = await headers(url);
+        signal.throwIfAborted();
+        stage = 'READ';
+        const response = await fetcher(url, { headers: authenticated, method: 'GET', redirect: 'error', signal });
         if (response.ok) {
           if (type === 'json') return await response.json();
-          if (!response.body) throw new Error('Drive returned no response body');
+          if (!response.body) throw new WorkerError('DRIVE_ARTWORK_RESPONSE', 'Drive returned no download body.');
           return Readable.from(responseBytes(response.body));
         }
         const retryAfter = response.headers.get('retry-after');
-        const errorBody = response.status === 403 ? await response.json().catch(() => null) : null;
-        if (response.status !== 403) await response.body?.cancel();
-        const reasons: unknown = errorBody?.error?.errors;
-        const quota = response.status === 403 && (retryAfter !== null || Array.isArray(reasons) &&
+        const details = response.status === 403 ? await response.json().catch(() => null) : null;
+        if (response.status !== 403) void response.body?.cancel().catch(() => undefined);
+        const reasons: unknown = details?.error?.errors;
+        const quota = response.status === 429 || response.status === 403 && (retryAfter !== null || Array.isArray(reasons) &&
           reasons.some(error => ['rateLimitExceeded', 'userRateLimitExceeded'].includes(error?.reason)));
-        if (response.status !== 429 && response.status !== 503 && !quota) throw new Error('Drive rejected the request');
-        const requested = retryAfter && (/^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now());
-        const delay = Math.max(requested || 0, 1000 * 2 ** attempt);
-        if (attempt >= 2 || delay > 30_000) {
-          throw new WorkerError('DRIVE_ARTWORK_RATE_LIMIT', 'Drive is throttling artwork reads. Retry the inventory later.');
+        if (quota || response.status === 408 || response.status >= 500) {
+          throw new ArtworkReadRetry(quota ? 'DRIVE_ARTWORK_RATE_LIMIT' : 'DRIVE_ARTWORK_TRANSIENT',
+            'Drive throttled or failed the read. Retry later if the issue persists.', artworkRetryAfter(retryAfter));
         }
-        await wait(delay);
-      }
+        throw new WorkerError('DRIVE_ARTWORK_ACCESS', 'Drive rejected the read. Check credentials and folder access.');
+      });
     } catch (error) {
       if (error instanceof WorkerError) throw error;
-      throw new WorkerError('DRIVE_ARTWORK_ACCESS', 'Drive read access failed. Check ADC, the read-only scope, folder membership, and connectivity.');
+      throw new WorkerError(stage === 'AUTH' ? 'DRIVE_ARTWORK_AUTH_UNAVAILABLE' : 'DRIVE_ARTWORK_TRANSIENT',
+        'Drive could not complete the authenticated read.', true);
     }
-  };
+    // The download adapter retries a full transfer, including its body, under a separate deadline.
+  }, type === 'stream' ? 1 : 3, sleep);
 }
 
-export function googleDriveArtwork(authorized: readonly AuthorizedArtworkFolder[], read = authenticatedRead()) {
+export function googleDriveArtwork(authorized: readonly AuthorizedArtworkFolder[], read = authenticatedArtworkRead(), downloadTimeoutMs = 75_000) {
   const folders = new Map(authorized.map(folder => [folder.id, folder]));
   const checked = new Set<string>();
   const seen = new Map<string, Set<string>>();
@@ -168,41 +175,46 @@ export function googleDriveArtwork(authorized: readonly AuthorizedArtworkFolder[
       const scope = folder(folderId);
       checked.delete(folderId);
       seen.delete(folderId);
-      const info = await get(scope.id);
-      if (info.id !== scope.id || info.mimeType !== folderMime || info.driveId !== scope.driveId) {
-        throw new WorkerError('DRIVE_ARTWORK_UNAUTHORIZED_FOLDER', 'Drive folder identity or shared-drive scope does not match the configuration.');
-      }
-      const all = new Map<string, DriveArtworkFile>();
-      const tokens = new Set<string>();
-      let pageToken: string | undefined;
-      for (let page = 0; page < maxPages; page++) {
-        const body = record(await read(url('files', {
-          q: `'${scope.id}' in parents and trashed = false` + (includeContainers ? '' :
-            ` and mimeType != '${folderMime}' and mimeType != 'application/vnd.google-apps.shortcut'`),
-          fields: `nextPageToken,incompleteSearch,files(${fields})`, pageSize: '1000', includeItemsFromAllDrives: 'true',
-          ...(scope.driveId ? { corpora: 'drive', driveId: scope.driveId } : { corpora: 'user' }),
-          ...(pageToken ? { pageToken } : {}),
-        }), 'json'));
-        if (body.incompleteSearch !== undefined && body.incompleteSearch !== false || !Array.isArray(body.files)) return invalid();
-        for (const raw of body.files) {
-          const file = metadata(raw);
-          assertChild(file, file.id, scope, includeContainers);
-          const previous = all.get(file.id);
-          if (previous && !isDeepStrictEqual(previous, file)) {
-            throw new WorkerError('DRIVE_ARTWORK_FILE_CONFLICT', 'A repeated Drive file ID returned different metadata during listing.');
+      return artworkDeadline(120_000, new WorkerError('DRIVE_ARTWORK_LIST_TIMEOUT',
+        'Drive did not complete the folder inventory within its deadline.', true), async signal => {
+        const info = await get(scope.id);
+        signal.throwIfAborted();
+        if (info.id !== scope.id || info.mimeType !== folderMime || info.driveId !== scope.driveId) {
+          throw new WorkerError('DRIVE_ARTWORK_UNAUTHORIZED_FOLDER', 'Drive folder identity or shared-drive scope does not match the configuration.');
+        }
+        const all = new Map<string, DriveArtworkFile>();
+        const tokens = new Set<string>();
+        let pageToken: string | undefined;
+        for (let page = 0; page < maxPages; page++) {
+          const body = record(await read(url('files', {
+            q: `'${scope.id}' in parents and trashed = false` + (includeContainers ? '' :
+              ` and mimeType != '${folderMime}' and mimeType != 'application/vnd.google-apps.shortcut'`),
+            fields: `nextPageToken,incompleteSearch,files(${fields})`, pageSize: '1000', includeItemsFromAllDrives: 'true',
+            ...(scope.driveId ? { corpora: 'drive', driveId: scope.driveId } : { corpora: 'user' }),
+            ...(pageToken ? { pageToken } : {}),
+          }), 'json'));
+          signal.throwIfAborted();
+          if (body.incompleteSearch !== undefined && body.incompleteSearch !== false || !Array.isArray(body.files)) return invalid();
+          for (const raw of body.files) {
+            const file = metadata(raw);
+            assertChild(file, file.id, scope, includeContainers);
+            const previous = all.get(file.id);
+            if (previous && !isDeepStrictEqual(previous, file)) {
+              throw new WorkerError('DRIVE_ARTWORK_FILE_CONFLICT', 'A repeated Drive file ID returned different metadata during listing.');
+            }
+            if (!previous) all.set(file.id, file);
           }
-          if (!previous) all.set(file.id, file);
+          if (body.nextPageToken == null) {
+            checked.add(folderId);
+            seen.set(folderId, new Set(all.keys()));
+            return [...all.values()];
+          }
+          pageToken = text(body.nextPageToken);
+          if (tokens.has(pageToken)) return invalid();
+          tokens.add(pageToken);
         }
-        if (body.nextPageToken == null) {
-          checked.add(folderId);
-          seen.set(folderId, new Set(all.keys()));
-          return [...all.values()];
-        }
-        pageToken = text(body.nextPageToken);
-        if (tokens.has(pageToken)) return invalid();
-        tokens.add(pageToken);
-      }
-      throw new WorkerError('DRIVE_ARTWORK_PAGINATION_LIMIT', 'Drive artwork folder pagination did not complete.');
+        throw new WorkerError('DRIVE_ARTWORK_PAGINATION_LIMIT', 'Drive artwork folder pagination did not complete.');
+      });
     },
 
     async stat(folderId: string, id: string) {
@@ -218,25 +230,35 @@ export function googleDriveArtwork(authorized: readonly AuthorizedArtworkFolder[
       if (!file.canDownload || file.size === null || file.size <= 0 || file.size > maxArtworkBytes) {
         throw new WorkerError('DRIVE_ARTWORK_DOWNLOAD_BLOCKED', 'The file must be downloadable with a known size within the inspection limit.');
       }
-      const response = await read(url('files/' + file.id, { alt: 'media' }), 'stream');
-      if (!(response instanceof Readable)) return invalid();
-      const parts: Buffer[] = [];
-      let length = 0;
-      try {
-        for await (const part of response as AsyncIterable<Uint8Array>) {
-          if (!(part instanceof Uint8Array)) return invalid();
-          length += part.byteLength;
-          if (length > file.size) throw new Error('Size changed');
-          parts.push(Buffer.isBuffer(part) ? part : Buffer.from(part));
+      return retryArtworkRead(() => artworkDeadline(downloadTimeoutMs, new WorkerError('DRIVE_ARTWORK_DOWNLOAD_TIMEOUT',
+        'The artwork transfer exceeded its deadline.', true), async signal => {
+        const response = await read(url('files/' + file.id, { alt: 'media' }), 'stream');
+        if (!(response instanceof Readable)) return invalid();
+        if (signal.aborted) {
+          response.destroy();
+          signal.throwIfAborted();
         }
-      } catch {
-        response.destroy();
-        throw new WorkerError('DRIVE_ARTWORK_DOWNLOAD_INTERRUPTED', 'Drive artwork download did not finish with the expected byte count.');
-      }
-      if (length !== file.size) {
-        throw new WorkerError('DRIVE_ARTWORK_DOWNLOAD_INTERRUPTED', 'Drive artwork download did not finish with the expected byte count.');
-      }
-      return Buffer.concat(parts, length);
+        const cancel = () => response.destroy();
+        signal.addEventListener('abort', cancel, { once: true });
+        const parts: Buffer[] = [];
+        let length = 0;
+        try {
+          for await (const part of response as AsyncIterable<Uint8Array>) {
+            if (!(part instanceof Uint8Array)) return invalid();
+            length += part.byteLength;
+            if (length > file.size!) throw new WorkerError('DRIVE_ARTWORK_DOWNLOAD_SIZE_CHANGED', 'The artwork exceeded the expected byte count.');
+            parts.push(Buffer.isBuffer(part) ? part : Buffer.from(part));
+          }
+          if (length !== file.size) throw new WorkerError('DRIVE_ARTWORK_DOWNLOAD_INTERRUPTED', 'The artwork download ended early.', true);
+          return Buffer.concat(parts, length);
+        } catch (error) {
+          if (error instanceof WorkerError) throw error;
+          throw new WorkerError('DRIVE_ARTWORK_DOWNLOAD_INTERRUPTED', 'The artwork download was interrupted.', true);
+        } finally {
+          signal.removeEventListener('abort', cancel);
+          response.destroy();
+        }
+      }), 2);
     },
   };
 }

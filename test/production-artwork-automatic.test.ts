@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import sharp from 'sharp';
+import type { ArtworkProgress } from '../src/artwork-progress.js';
 import { ArtworkUploadJournal } from '../src/artwork-upload-journal.js';
 import type { DriveArtworkFile } from '../src/google-drive-artwork.js';
 import { destinationArtworkUpload, googleDriveArtworkWriter, verifyArtworkWriterAccess } from '../src/google-drive-artwork-upload.js';
@@ -100,8 +101,8 @@ function setup(path: string) {
     readQueue: (sku?: string) => runProductionCommand('production-artwork-source-queue', [], { 'artwork-sku': sku },
       { TEES4_ARTWORK_UPLOAD_JOURNAL: path }),
     downloads: () => downloads,
-    run: (live = false, readRows = async () => rows, knownOutput?: Parameters<typeof runAutomaticArtwork>[0]['knownOutput']) => runAutomaticArtwork({ config, readRows, drive, journal,
-      readiness: () => ({ snapshot, registry }), writer: live ? writer : undefined, knownOutput, clock: () => now }),
+    run: (live = false, readRows = async () => rows, knownOutput?: Parameters<typeof runAutomaticArtwork>[0]['knownOutput'], progress?: ArtworkProgress) => runAutomaticArtwork({ config, readRows, drive, journal,
+      readiness: () => ({ snapshot, registry }), writer: live ? writer : undefined, knownOutput, progress, clock: () => now }),
     advance() { now += 180_001; },
     reopen() { journal.close(); journal = new ArtworkUploadJournal(path); },
     close() { journal.close(); },
@@ -438,4 +439,37 @@ test('source discovery normalizes case and spacing but blocks competing normaliz
   f.files.delete('competing-file');
   f.config.approvedLinks.push(pin);
   assert.partialDeepStrictEqual((await f.run()).results, [{ status: 'READY' }]);
+}));
+
+
+test('a timed-out create and unavailable readback reconcile from the journal after reopening', async () => fixture(async f => {
+  const create = f.writer.create;
+  const list = f.drive.list;
+  let unavailable = false;
+  let stageEvents: Parameters<ArtworkProgress>[0][] = [];
+  f.drive.list = async folderId => {
+    if (folderId === folder.id && unavailable) throw new WorkerError('DRIVE_ARTWORK_LIST_TIMEOUT', 'Fixture readback timeout.');
+    return list(folderId);
+  };
+  f.writer.create = async (...args) => {
+    await create(...args);
+    unavailable = true;
+    throw new WorkerError('ARTWORK_UPLOAD_TIMEOUT_UNCERTAIN', 'Fixture lost create confirmation.');
+  };
+  const failed = await f.run(true, undefined, undefined, event => stageEvents.push(event));
+  assert.partialDeepStrictEqual(failed.results, [{ issue: 'DRIVE_ARTWORK_LIST_TIMEOUT' }]);
+  const order = stageEvents.filter(event => event.state === 'started').map(event => event.stage);
+  for (const name of ['SHEETS_ARTWORK_AND_CREDIT_READ', 'SOURCE_DISCOVERY', 'DRIVE_ORIGINAL_FOLDER_LIST', 'DRIVE_SOURCE_DOWNLOAD',
+    'GENERATE_ARTWORK', 'JOURNAL_RESERVED_ID_COMMIT', 'JOURNAL_UPLOAD_ATTEMPT_COMMIT', 'DRIVE_UPLOAD',
+    'DESTINATION_READBACK_VERIFICATION', 'JOURNAL_RUN_COMMIT']) assert.ok(order.includes(name), name);
+  assert.ok(order.indexOf('JOURNAL_UPLOAD_ATTEMPT_COMMIT') < order.indexOf('DRIVE_UPLOAD'));
+  assert.ok(stageEvents.some(event => event.state === 'failed' && event.stage === 'DRIVE_UPLOAD' &&
+    event.code === 'ARTWORK_UPLOAD_TIMEOUT_UNCERTAIN' && event.timestamp.endsWith('Z')));
+  unavailable = false;
+  f.reopen();
+  stageEvents = [];
+  assert.partialDeepStrictEqual((await f.run(true, undefined, undefined, event => stageEvents.push(event))).results,
+    [{ status: 'UPLOADED', driveFileId: 'generated-1' }]);
+  assert.deepEqual(f.sends, ['generated-1']);
+  assert.ok(stageEvents.some(event => event.stage === 'JOURNAL_VERIFIED_OUTPUT_COMMIT' && event.state === 'completed'));
 }));

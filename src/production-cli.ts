@@ -1,3 +1,5 @@
+import { artworkStages } from './artwork-progress.js';
+import { diagnostic } from './process-diagnostics.js';
 import { ArtworkUploadJournal } from './artwork-upload-journal.js';
 import { artworkReviewService } from './artwork-review-service.js';
 import { startArtworkReviewServer } from './artwork-review-server.js';
@@ -244,6 +246,7 @@ const priorElectricianOutput = {
 
 async function runArtworkOnly(values: Record<string, unknown>, env: NodeJS.ProcessEnv, clock: () => number,
   queuePath: string, workerPath: string) {
+  const stage = artworkStages(diagnostic);
   const config = readArtworkConfig(requiredText(values.config ?? env.TEES4_PRODUCTION_ARTWORK_CONFIG, 'Artwork configuration path'));
   const scope = config.automaticProduction;
   const upload = values.upload === true;
@@ -267,7 +270,7 @@ async function runArtworkOnly(values: Record<string, unknown>, env: NodeJS.Proce
         (env.GOOGLE_APPLICATION_CREDENTIALS && fileIdentity(credential) === fileIdentity(resolve(env.GOOGLE_APPLICATION_CREDENTIALS)))) {
       throw new WorkerError('ARTWORK_UPLOAD_CREDENTIAL_REQUIRED', 'Use a separate absolute credential file for the destination-only Drive writer.');
     }
-    if (scheduled) renewableWrite = renewableArtworkWrite(credential);
+    if (scheduled) renewableWrite = await stage('LOAD_DRIVE_UPLOADER_CREDENTIAL', () => renewableArtworkWrite(credential));
     if (upload) writer = googleDriveArtworkWriter(scope.sourceFolderId, scope.destination, credential, renewableWrite);
   }
   const shopifyConfig = shopifyReadConfig(env);
@@ -284,25 +287,25 @@ async function runArtworkOnly(values: Record<string, unknown>, env: NodeJS.Proce
     const journal = new ArtworkUploadJournal(separateJournalPath);
     try {
       const readRegistry = () => readProductionRegistry(workerPath, shopifyConfig.shopId);
-      const snapshot = await discoverProduction(queue, {
+      const snapshot = await stage('READ_ONLY_PRODUCTION_DISCOVERY', () => discoverProduction(queue, {
         shopId: shopifyConfig.shopId, shopify: new ShopifyReadonlyClient(shopifyConfig),
-        readSource: readConfiguredSource(values), readRegistry,
-      }, clock);
+        readSource: () => stage('SHEETS_DISCOVERY_READ', readConfiguredSource(values)), readRegistry,
+      }, clock, stage));
       if (snapshot.scan?.status !== 'complete') {
         const report = { status: 'BLOCKED', issue: snapshot.scan?.lastError ?? 'ARTWORK_SHOPIFY_SCAN_INCOMPLETE' };
-        journal.recordRun(clock(), report);
+        await stage('JOURNAL_RUN_COMMIT', () => journal.recordRun(clock(), report));
         return report;
       }
       const drive = googleDriveArtwork([{ id: scope.sourceFolderId, driveId: scope.destination.driveId }, scope.destination]);
       const verifySchedule = !upload && renewableWrite ? async () => {
-        await verifyArtworkWriterAccess(scope.destination, renewableWrite);
-        await drive.list(scope.sourceFolderId);
-        const priorUpload = await verifyExistingArtwork(drive, scope.destination, priorElectricianOutput);
+        await stage('VERIFY_DRIVE_UPLOADER_ACCESS', () => verifyArtworkWriterAccess(scope.destination, renewableWrite));
+        await stage('DRIVE_ORIGINAL_FOLDER_LIST', () => drive.list(scope.sourceFolderId));
+        const priorUpload = await stage('DESTINATION_READBACK_VERIFICATION', () => verifyExistingArtwork(drive, scope.destination, priorElectricianOutput));
         return { uploaderRefresh: 'VERIFIED', priorUpload };
       } : undefined;
       return await runAutomaticArtwork({ config, readRows: () => readMasterInputArtworkCreditRows(...configuredSourceHeaders(values)),
         readiness: () => ({ snapshot: queue.snapshot(), registry: readRegistry() }), drive,
-        journal, clock, writer, selected, knownOutput: scheduled ? priorElectricianOutput : undefined, verifySchedule });
+        journal, clock, writer, selected, knownOutput: scheduled ? priorElectricianOutput : undefined, verifySchedule, progress: diagnostic });
     } finally {
       journal.close();
     }

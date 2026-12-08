@@ -66,7 +66,10 @@ try {
     # Windows PowerShell can wrap native stderr in ErrorRecord objects. The CLI emits sanitized diagnostics.
     $ErrorActionPreference = 'Continue'
     $global:LASTEXITCODE = $null
-    & $artworkProfile.Node @arguments 2>&1 | Out-File -LiteralPath $log -Encoding utf8 -Append -ErrorAction Stop
+    & $artworkProfile.Node @arguments 2>&1 | ForEach-Object {
+        # Close the file after each record so a running task is visible even while Node is waiting on an API.
+        $_.ToString() | Out-File -LiteralPath $log -Encoding utf8 -Append -ErrorAction Stop
+    }
     $ErrorActionPreference = 'Stop'
     if ($null -eq $global:LASTEXITCODE) { throw $failure }
     $exitCode = $global:LASTEXITCODE

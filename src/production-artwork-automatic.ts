@@ -1,5 +1,9 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import type { RunBatchStage } from './batch-stages.js';
+import { artworkDeadline } from './artwork-network.js';
+import { artworkStages } from './artwork-progress.js';
+import type { ArtworkProgress } from './artwork-progress.js';
 import { conflictingDriveCredit } from './artwork-attribution.js';
 import type { ArtworkUploadClaim, ArtworkUploadJournal } from './artwork-upload-journal.js';
 import { resolveMasterInputArtworkCredit } from './master-input-artwork-credit.js';
@@ -108,8 +112,8 @@ export async function verifyExistingArtwork(drive: Drive, destination: FinishedA
 }
 
 async function deliver(options: { plan: UploadPlan; drive: Drive; bytes: Buffer; journal: ArtworkUploadJournal;
-  writer?: ArtworkCreateWriter | undefined; clock: () => number; assertCurrent: () => Promise<void>; knownOutput?: VerifiedArtwork | undefined }): Promise<Reconciliation> {
-  const { plan, drive, bytes, journal, writer, clock, assertCurrent, knownOutput } = options;
+  writer?: ArtworkCreateWriter | undefined; clock: () => number; assertCurrent: () => Promise<void>; knownOutput?: VerifiedArtwork | undefined; stage: RunBatchStage }): Promise<Reconciliation> {
+  const { plan, drive, bytes, journal, writer, clock, assertCurrent, knownOutput, stage } = options;
   const key = JSON.stringify([plan.destination.driveId, plan.destination.id, driveArtworkNameKey(plan.name)]);
   let claim = journal.read(key);
   const verifyClaim = (current: ArtworkUploadClaim | undefined) => {
@@ -120,45 +124,54 @@ async function deliver(options: { plan: UploadPlan; drive: Drive; bytes: Buffer;
     }
     return verifyDestination(drive, plan, knownOutput?.driveFileId ?? expectedId, !!(knownOutput || current?.verifiedId));
   };
-  const existing = await verifyClaim(claim);
+  const existing = await stage('DESTINATION_RECONCILIATION', () => verifyClaim(claim));
   if (existing) {
-    if (writer) journal.verify(key, plan.operationId, existing);
+    if (writer) await stage('JOURNAL_VERIFIED_OUTPUT_COMMIT', () => journal.verify(key, plan.operationId, existing));
     return { status: claim?.reservedId && !claim.verifiedId ? 'UPLOADED' : 'REUSED', driveFileId: existing };
   }
   if (!writer) return { status: 'READY' };
   if (claim && claim.retryAt > clock()) return { status: 'RETRY_WAIT', retryAt: claim.retryAt };
 
-  if (!claim) claim = journal.reserve(key, plan.operationId, await writer.reserveId());
-  await assertCurrent();
-  const reconciled = await verifyClaim(claim);
+  if (!claim) {
+    const reservedId = await stage('DRIVE_RESERVE_FILE_ID', () => writer.reserveId());
+    claim = await stage('JOURNAL_RESERVED_ID_COMMIT', () => journal.reserve(key, plan.operationId, reservedId));
+  }
+  await stage('RECHECK_SOURCE_AND_SHEET', assertCurrent);
+  const reconciled = await stage('DESTINATION_RECHECK', () => verifyClaim(claim));
   if (reconciled) {
-    journal.verify(key, plan.operationId, reconciled);
+    await stage('JOURNAL_VERIFIED_OUTPUT_COMMIT', () => journal.verify(key, plan.operationId, reconciled));
     return { status: claim.reservedId && !claim.verifiedId ? 'UPLOADED' : 'REUSED', driveFileId: reconciled };
   }
-  if (!claim.reservedId || !journal.beginAttempt(key, claim, clock())) return { status: 'RETRY_WAIT' };
+  const attempt = claim;
+  const reservedId = attempt.reservedId;
+  if (!reservedId || !await stage('JOURNAL_UPLOAD_ATTEMPT_COMMIT', () => journal.beginAttempt(key, attempt, clock()))) {
+    return { status: 'RETRY_WAIT' };
+  }
 
   let writeIssue: WorkerError | null = null;
   try {
-    await writer.create(claim.reservedId, plan, bytes);
+    await stage('DRIVE_UPLOAD', () => writer.create(reservedId, plan, bytes));
   } catch (error) {
     if (!(error instanceof WorkerError)) throw error;
     writeIssue = error;
   }
-  const created = await verifyClaim(claim);
+  const created = await stage('DESTINATION_READBACK_VERIFICATION', () => verifyClaim(claim));
   if (!created) {
     if (writeIssue) throw writeIssue;
     return stop('ARTWORK_UPLOAD_READBACK_PENDING', 'Drive has not returned the reserved file in a complete destination listing.');
   }
-  journal.verify(key, plan.operationId, created);
+  await stage('JOURNAL_VERIFIED_OUTPUT_COMMIT', () => journal.verify(key, plan.operationId, created));
   return { status: 'UPLOADED', driveFileId: created };
 }
 
 export async function runAutomaticArtwork(options: {
   config: ArtworkConfig; readRows: () => Promise<MasterInputArtworkRow[]>; readiness: () => Readiness; drive: Drive;
   journal: ArtworkUploadJournal; clock: () => number; writer?: ArtworkCreateWriter | undefined; selected?: string | undefined;
-  knownOutput?: VerifiedArtwork | undefined; verifySchedule?: (() => Promise<unknown>) | undefined;
+  knownOutput?: VerifiedArtwork | undefined; verifySchedule?: (() => Promise<unknown>) | undefined; progress?: ArtworkProgress | undefined;
 }) {
-  const { config, readRows, readiness, drive, journal, clock, writer, selected, knownOutput, verifySchedule } = options;
+  const { config, readRows, readiness, journal, clock, writer, selected, knownOutput, verifySchedule, progress } = options;
+  const phase = artworkStages(progress);
+  const drive = options.drive;
   const policy = config.automaticProduction;
   if (!policy || policy.filenameTemplate !== '{ArtworkSKU}-{Variation}.png') {
     return stop('ARTWORK_AUTOMATIC_CONFIGURATION', 'Configure the approved original and finished folders and the standard production filename.');
@@ -166,21 +179,24 @@ export async function runAutomaticArtwork(options: {
   const startedAt = clock();
   const report = { mode: writer ? 'drive_create_only' : 'dry_run', selectedArtworkSku: selected ?? null, startedAt, blockers: [] as Blocker[], results: [] as unknown[], scheduleVerification: null as unknown };
   try {
-    if (verifySchedule) report.scheduleVerification = await verifySchedule();
-    const rows = await readRows();
-    const { groups, blockers } = assignmentPlan(rows, readiness(), config, clock(), selected);
+    if (verifySchedule) report.scheduleVerification = await phase('VERIFY_SCHEDULED_ACCESS', verifySchedule);
+    const rows = await phase('SHEETS_ARTWORK_AND_CREDIT_READ', readRows);
+    const { groups, blockers } = await phase('SOURCE_DISCOVERY', (_signal, count) => {
+      const plan = assignmentPlan(rows, readiness(), config, clock(), selected);
+      count({ rows: rows.length, eligibleGroups: plan.groups.size, blockedRows: plan.blockers.length });
+      return plan;
+    });
     report.blockers = blockers;
     // One complete original inventory per cycle. Each approved source is independently rechecked around its download.
     let inventory: Promise<DriveArtworkFile[]> | undefined;
-    const list = () => inventory ??= drive.list(policy.sourceFolderId);
-    const sourceReader = { ...drive, list: (folderId: string) => folderId === policy.sourceFolderId ? list() : drive.list(folderId) };
+    const list = () => inventory ??= phase('DRIVE_ORIGINAL_FOLDER_LIST', () => drive.list(policy.sourceFolderId));
     const inspected = new Map<string, Promise<SourceInspection>>();
-    const inspect = (file: DriveArtworkFile) => {
+    const inspect = (file: DriveArtworkFile, reader: Drive) => {
       let pending = inspected.get(file.id);
       if (!pending) {
         const metadataDigest = mockupifyDigest(file);
         const saved = journal.sourceInspection(policy.sourceFolderId, file.id, metadataDigest);
-        pending = saved ? Promise.resolve(saved) : inspectSource(drive, policy.sourceFolderId, file).then(inspection => {
+        pending = saved ? Promise.resolve(saved) : inspectSource(reader, policy.sourceFolderId, file).then(inspection => {
           // Cache inspection evidence for the queue. Delivery independently checks the source bytes against its pin.
           if (inspection.sha256) journal.recordSourceInspection(policy.sourceFolderId, file.id, metadataDigest, inspection);
           return inspection;
@@ -202,6 +218,16 @@ export async function runAutomaticArtwork(options: {
     }
     for (const [key, group] of groups) {
       const { artworkSku, variation, assignments } = group;
+      const stage = artworkStages(progress, { artworkSku, variation });
+      const tracedDrive: Drive = {
+        ...drive,
+        list: (id, includeContainers) => id === policy.sourceFolderId ? list() :
+          stage('DRIVE_OUTPUT_FOLDER_LIST', () => drive.list(id, includeContainers)),
+        download: (id, file) => stage(id === policy.sourceFolderId ? 'DRIVE_SOURCE_DOWNLOAD' : 'DRIVE_OUTPUT_DOWNLOAD',
+          () => drive.download(id, file)),
+        stat: (id, fileId) => stage(id === policy.sourceFolderId ? 'DRIVE_SOURCE_METADATA' : 'DRIVE_OUTPUT_METADATA',
+          () => drive.stat(id, fileId)),
+      };
       const targets = assignments.map(({ row, productSku }) => ({ rowNumber: row.sourceRow, productSku }));
       const result = { artworkSku, variation, assignments: targets };
       const siblings = rows.filter(row => row.artworkSku === artworkSku);
@@ -219,7 +245,7 @@ export async function runAutomaticArtwork(options: {
       };
       const assessSource = async () => {
         const location = locateArtworkOriginal(artworkSku, siblings, await list(), pins[0] ?? stored?.pin);
-        const source = location.file ? await inspect(location.file) : null;
+        const source = location.file ? await inspect(location.file, tracedDrive) : null;
         const quality = artworkSourceQuality(source, variation);
         const unchanged = !location.file || !source?.sha256 || !location.file.version || !location.file.revisionId ||
           journal.observeSource(policy.sourceFolderId, artworkSku, fingerprint(location.file, source.sha256));
@@ -232,7 +258,7 @@ export async function runAutomaticArtwork(options: {
         let pin: ApprovedArtworkLink | undefined = pins[0];
         let proposedStandingPin = false;
         if (!pins.length) {
-          assessment = await assessSource();
+          assessment = await stage('LOCATE_AND_INSPECT_ORIGINAL', assessSource);
           const { file, source, exactReference, unchanged, issue } = assessment;
           if (issue) stop(issue, 'The discovered source requires manual review.');
           assertCredit();
@@ -265,11 +291,13 @@ export async function runAutomaticArtwork(options: {
           [...config.approvedLinks.filter(link => link !== configuredPins[0]), pin],
           attributions: [...config.attributions.filter(entry => entry.artworkSku !== artworkSku), verifiedCredit] };
         const first = targets[0]!;
-        const verified = await verifyLocalArtworkSource({ ...first, artworkSku, variation,
-          fileId: file.id, sourceName: file.name, attribution: verifiedCredit.value }, sourceConfig, sourceReader,
-        async () => rows.map(supervisedRow), clock, { verifyCredit: () => attribution.status === 'verified' });
+        const verified = await stage('VERIFY_SOURCE_APPROVAL', () => verifyLocalArtworkSource({ ...first, artworkSku, variation,
+          fileId: file.id, sourceName: file.name, attribution: verifiedCredit.value }, sourceConfig, tracedDrive,
+        async () => rows.map(supervisedRow), clock, { verifyCredit: () => attribution.status === 'verified' }));
         journal.observeSource(policy.sourceFolderId, artworkSku, fingerprint(file, pin.sha256));
-        const { bytes, ...png } = await resizeProductionArtwork(verified.originalBytes, variation, !!verified.upscaleApproval);
+        const { bytes, ...png } = await stage('GENERATE_ARTWORK', () =>
+          artworkDeadline(90_000, new WorkerError('ARTWORK_GENERATION_TIMEOUT', 'PNG generation exceeded its deadline.'),
+            () => resizeProductionArtwork(verified.originalBytes, variation, !!verified.upscaleApproval)));
         const evidence = { ...result, name: verified.name, source: verified.original,
           sourceApproval: visual ? 'visual' : pins.length ? 'manual' : authorization?.policy,
           attribution: verifiedCredit.value,
@@ -285,7 +313,7 @@ export async function runAutomaticArtwork(options: {
           outputSha256: png.sha256,
         });
         const assertCurrent = async () => {
-          const current = await readRows();
+          const current = await stage('SHEETS_PRE_UPLOAD_READ', readRows);
           const currentGroup = assignmentPlan(current, readiness(), config, clock(), selected).groups.get(key);
           if (!isDeepStrictEqual(currentGroup, group) || !isDeepStrictEqual(current.filter(row => row.artworkSku === artworkSku), siblings)) {
             stop('ARTWORK_ASSIGNMENTS_CHANGED', 'Master Input assignments or existing-product evidence changed before upload.');
@@ -294,13 +322,13 @@ export async function runAutomaticArtwork(options: {
             stop('ARTWORK_VISUAL_APPROVAL_CHANGED', 'The visual approval changed before delivery.');
           }
           if (!pins.length) {
-            const currentLocation = locateArtworkOriginal(artworkSku, siblings, await drive.list(policy.sourceFolderId), pin);
+            const currentLocation = locateArtworkOriginal(artworkSku, siblings, await stage('DRIVE_ORIGINAL_FOLDER_RELIST', () => drive.list(policy.sourceFolderId)), pin);
             if (currentLocation.issue || !currentLocation.exactReference || !isDeepStrictEqual(currentLocation.file, file) ||
                 current.some(row => row.artworkSku && row.artworkSku !== artworkSku && parseArtworkSourceNotes(row.notes).ids.includes(file.id))) {
               stop('ARTWORK_STANDING_SOURCE_CHANGED', 'The original or its sheet references changed before standing approval or delivery.');
             }
           }
-          const latest = await drive.stat(policy.sourceFolderId, file.id);
+          const latest = await tracedDrive.stat(policy.sourceFolderId, file.id);
           if (!isDeepStrictEqual(latest, file) || checkArtworkLink({ file: latest, artworkSku, sha256: null }, pin) ||
               conflictingDriveCredit(verifiedCredit.value, latest.attributions)) {
             stop('ARTWORK_REVISION_CHANGED', 'The approved source changed before upload.');
@@ -310,9 +338,9 @@ export async function runAutomaticArtwork(options: {
           await assertCurrent();
           journal.recordStandingSourceApproval(clock(), authorizationDigest, pin);
         }
-        journal.resolveSourceReview(clock(), policy.sourceFolderId, artworkSku, variation);
+        await stage('JOURNAL_SOURCE_REVIEW_RESOLUTION', () => journal.resolveSourceReview(clock(), policy.sourceFolderId, artworkSku, variation));
         try {
-          const delivery = await deliver({ plan, drive, bytes, journal, writer, clock, assertCurrent,
+          const delivery = await deliver({ plan, drive: tracedDrive, bytes, journal, writer, clock, assertCurrent, stage,
             knownOutput: knownOutput && driveArtworkNameKey(knownOutput.name) === driveArtworkNameKey(plan.name) ? knownOutput : undefined });
           report.results.push({ ...evidence, operationId: plan.operationId, ...delivery });
         } catch (error) {
@@ -322,17 +350,17 @@ export async function runAutomaticArtwork(options: {
       } catch (error) {
         if (!(error instanceof WorkerError)) throw error;
         let inspectionIssue: string | null = null;
-        try { assessment ??= await assessSource(); }
+        try { assessment ??= await stage('LOCATE_AND_INSPECT_ORIGINAL', assessSource); }
         catch (inspectionError) {
           if (!(inspectionError instanceof WorkerError)) throw inspectionError;
           inspectionIssue = inspectionError.code;
         }
         const findings = [...new Set([assessment?.issue, inspectionIssue, ...(assessment?.findings ?? [])].filter((issue): issue is string => !!issue && issue !== error.code))];
-        journal.recordSourceReview(clock(), { folderId: policy.sourceFolderId, ...result, issue: error.code, findings,
+        await stage('JOURNAL_SOURCE_REVIEW_COMMIT', () => journal.recordSourceReview(clock(), { folderId: policy.sourceFolderId, ...result, issue: error.code, findings,
           source: assessment?.source ? { ...assessment.source,
             reasons: assessment.candidates.find(candidate => candidate.fileId === assessment?.source?.fileId)?.reasons ?? [] } : null,
           candidates: assessment?.candidates ?? [],
-          targetWidth: artworkSourceQuality(null, variation).targetWidth, effectiveDpi: assessment?.quality.effectiveDpi ?? null });
+          targetWidth: artworkSourceQuality(null, variation).targetWidth, effectiveDpi: assessment?.quality.effectiveDpi ?? null }));
         report.results.push({ ...result, status: 'BLOCKED', issue: error.code, sourceReviewQueued: true });
       }
     }
@@ -341,6 +369,6 @@ export async function runAutomaticArtwork(options: {
     report.results.push({ status: 'BLOCKED', issue: error instanceof WorkerError ? error.code : 'ARTWORK_AUTOMATIC_FAILED' });
     throw error;
   } finally {
-    journal.recordRun(clock(), report);
+    await phase('JOURNAL_RUN_COMMIT', () => journal.recordRun(clock(), report));
   }
 }

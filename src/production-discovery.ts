@@ -1,3 +1,4 @@
+import type { RunBatchStage } from './batch-stages.js';
 import { emptyCoverage, observeCatalog } from './production-catalog.js';
 import type { ProductObservation, ReadProduct } from './production-catalog.js';
 import { candidateConfidence, indexProductionSources } from './production-matching.js';
@@ -328,7 +329,7 @@ function classifyAssignments(options: {
   return items;
 }
 
-export async function discoverProduction(queue: ProductionQueue, evidence: Evidence, clock = Date.now) {
+export async function discoverProduction(queue: ProductionQueue, evidence: Evidence, clock = Date.now, stage?: RunBatchStage) {
   const run = queue.begin(evidence.shopId);
   const coverage = emptyCoverage();
   try {
@@ -344,7 +345,7 @@ export async function discoverProduction(queue: ProductionQueue, evidence: Evide
     ]);
     const approvedIds = new Set(registry.bindings.filter(binding => binding.shopId === evidence.shopId && confirmed(binding))
       .map(binding => binding.productId));
-    const products = await observeCatalog(evidence.shopify, evidence.shopId, [...knownIds], approvedIds, coverage, clock);
+    const products = await observeCatalog(evidence.shopify, evidence.shopId, [...knownIds], approvedIds, coverage, clock, stage);
     const after = groupRows(await evidence.readSource());
     const digest = (value: typeof groups) => mockupifyDigest([...value].sort(([a], [b]) => (a ?? '').localeCompare(b ?? '')));
     if (digest(groups) !== digest(after)) {

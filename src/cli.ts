@@ -15,7 +15,7 @@ import { runElectricianBatch, runElectricianUpload } from './electrician-batch-c
 import { planMockupifyExport, simulatedMockupifyExports } from './mockupify.js';
 import { asWorkerError, WorkerError } from './model.js';
 import { emptyCoverage, scanCatalog } from './production-catalog.js';
-import { observeWorkerProcess, reportWorkerStage } from './process-diagnostics.js';
+import { diagnostic, observeWorkerProcess, reportWorkerStage } from './process-diagnostics.js';
 import { productionCommands, runProductionCommand } from './production-cli.js';
 import { bindingCommands, runBindingCommand } from './product-binding-cli.js';
 import { readProductionArtwork, simulatedSheets } from './sheets.js';
@@ -247,10 +247,23 @@ async function main(): Promise<void> {
     return;
   }
   if (Object.hasOwn(productionCommands, command)) {
+    if (command === 'production-artwork-run' && 'scheduled' in values && values.scheduled) {
+      // Keep this backstop armed until process exit, even if a provider leaves a socket alive after the result.
+      const budgetMs = 13 * 60_000;
+      diagnostic({ event: 'artwork_cycle', state: 'started', budgetMs });
+      setTimeout(() => {
+        diagnostic({ event: 'artwork_cycle', state: 'failed', code: 'ARTWORK_CYCLE_TIMEOUT', budgetMs });
+        process.exit(1);
+      }, budgetMs).unref();
+    }
     const result = await runProductionCommand(command, positionals, values);
     console.log(JSON.stringify(result, null, 2));
-    if (command === 'production-artwork-run' && 'scheduled' in values && values.scheduled &&
-        'status' in result && result.status === 'BLOCKED') process.exitCode = 1;
+    if (command === 'production-artwork-run' && 'scheduled' in values && values.scheduled) {
+      const blocked = 'status' in result && result.status === 'BLOCKED';
+      if (blocked) process.exitCode = 1;
+      const count = 'results' in result && Array.isArray(result.results) ? result.results.length : 0;
+      diagnostic({ event: 'artwork_cycle', state: blocked ? 'blocked' : 'completed', outputRecords: count });
+    }
     return;
   }
   if (Object.hasOwn(shopifyCommands, command)) {

@@ -1,4 +1,5 @@
 import { GoogleAuth } from 'google-auth-library';
+import { artworkDeadline, ArtworkReadRetry, artworkRetryAfter, googleArtworkAuthOptions, retryArtworkRead } from './artwork-network.js';
 import { integer, object, onlyKeys, requiredText } from './config.js';
 import { WorkerError } from './model.js';
 import { masterInput, parseArtworkSelection, productionArtworkFromRows } from './sheets.js';
@@ -62,26 +63,36 @@ export function parseSheetPolicy(input: unknown): SheetEligibilityPolicy {
 
 type ReadValues = (url: URL) => Promise<unknown>;
 
-function authenticatedReader(): ReadValues {
-  const auth = new GoogleAuth({ scopes: [sheetsReadOnlyScope] });
-  return async url => {
-    let client;
+export function authenticatedSheetsReader(
+  auth: Pick<GoogleAuth, 'getClient'> = new GoogleAuth({ scopes: [sheetsReadOnlyScope], clientOptions: googleArtworkAuthOptions }),
+  timeoutMs = 20_000, sleep?: (delay: number) => Promise<void>,
+): ReadValues {
+  return url => retryArtworkRead(async () => {
+    let stage = 'AUTH';
     try {
-      client = await auth.getClient();
-    } catch {
-      throw new WorkerError('GOOGLE_AUTH_UNAVAILABLE', 'Google Application Default Credentials could not be loaded.');
-    }
-    try {
-      const response = await client.request({ url: url.toString(), method: 'GET', timeout: 15_000 });
-      return response.data;
+      return await artworkDeadline(timeoutMs, new WorkerError('GOOGLE_SHEETS_TIMEOUT',
+        'Sheets authentication, headers, or response exceeded its deadline.', true), async signal => {
+        const client = await auth.getClient();
+        signal.throwIfAborted();
+        stage = 'READ';
+        const response = await client.request({ url: url.toString(), method: 'GET', timeout: timeoutMs, signal, retry: false });
+        return response.data;
+      });
     } catch (error) {
-      const status = (error as { response?: { status?: number } } | undefined)?.response?.status;
+      if (error instanceof WorkerError) throw error;
+      const response = (error as { response?: { status?: number; headers?: Headers } } | undefined)?.response;
+      const status = response?.status;
       if (status === 401 || status === 403 || status === 404) {
-        throw new WorkerError('GOOGLE_SHEETS_ACCESS', 'Sheets API access failed. Check the read-only scope, API enablement, spreadsheet sharing, and network access.');
+        throw new WorkerError('GOOGLE_SHEETS_ACCESS', 'Check Sheets scopes, spreadsheet sharing, and API enablement.');
+      }
+      if (status === undefined || status === 408 || status === 429 || status >= 500) {
+        throw new ArtworkReadRetry(stage === 'AUTH' ? 'GOOGLE_AUTH_UNAVAILABLE' : 'GOOGLE_SHEETS_TRANSIENT',
+          'Sheets could not complete the authenticated read. Check the Google connection.',
+          artworkRetryAfter(response?.headers?.get?.('Retry-After') ?? null));
       }
       throw new WorkerError('GOOGLE_SHEETS_READ', 'The Google Sheets values request failed.');
     }
-  };
+  }, 3, sleep);
 }
 
 async function readSheetRows(
@@ -110,7 +121,7 @@ async function readSheetRows(
   return rows.map((cells, offset) => ({ rowNumber: headerRow + offset + 1, cells }));
 }
 
-export function googleSheets(policy: SheetEligibilityPolicy, readValues = authenticatedReader()): GoogleSheetsAdapter {
+export function googleSheets(policy: SheetEligibilityPolicy, readValues = authenticatedSheetsReader()): GoogleSheetsAdapter {
   return {
     readRows(source) {
       const end = columnIndex(policy.eligibility.column) > columnIndex('K') ? policy.eligibility.column : 'K';
@@ -144,7 +155,7 @@ async function readMasterInputSkuCells(headerRow: number, readValues: ReadValues
   });
 }
 
-export async function readMasterInputSkuRows(headerRow: number, readValues = authenticatedReader()): Promise<MasterInputSkuRow[]> {
+export async function readMasterInputSkuRows(headerRow: number, readValues = authenticatedSheetsReader()): Promise<MasterInputSkuRow[]> {
   return (await readMasterInputSkuCells(headerRow, readValues, false)).map(({ row }) => row);
 }
 
@@ -152,13 +163,13 @@ export interface MasterInputProductionRow extends MasterInputSkuRow {
   completion: string | null;
 }
 
-export async function readMasterInputProductionRows(headerRow: number, readValues = authenticatedReader()): Promise<MasterInputProductionRow[]> {
+export async function readMasterInputProductionRows(headerRow: number, readValues = authenticatedSheetsReader()): Promise<MasterInputProductionRow[]> {
   const rows = await readMasterInputSkuCells(headerRow, readValues, true);
   return rows.map(({ row, completion }) => ({ ...row, completion: displayedText(completion) }));
 }
 
 export async function readMasterInputMockupifyRows(
-  headerRow: number, garmentHeader: string, readValues = authenticatedReader(),
+  headerRow: number, garmentHeader: string, readValues = authenticatedSheetsReader(),
 ): Promise<MockupifySourceRow[]> {
   const rows = await readSheetRows(masterInput, 'E', 'K', headerRow, [
     ['E', garmentHeader], ['F', mappedHeaders.F], ['H', mappedHeaders.H], ['K', mappedHeaders.K],
@@ -173,7 +184,7 @@ export async function readMasterInputMockupifyRows(
 }
 
 export async function readMasterInputSupervisedRows(
-  headerRow = 1, garmentHeader = 'Product', readValues = authenticatedReader(),
+  headerRow = 1, garmentHeader = 'Product', readValues = authenticatedSheetsReader(),
 ): Promise<SupervisedSourceRow[]> {
   return (await readMasterInputArtworkRows(headerRow, garmentHeader, readValues, false))
     .map(({ notes: _notes, ...row }) => row);
@@ -182,7 +193,7 @@ export async function readMasterInputSupervisedRows(
 export type ArtworkLedgerCredit = { artworkId: string | null; contributor: string | null; designer: string | null };
 export type MasterInputArtworkRow = SupervisedSourceRow & { notes: string | null; ledgerCredits?: ArtworkLedgerCredit[] };
 
-export async function readMasterInputArtworkCreditRows(headerRow = 1, garmentHeader = 'Product', readValues = authenticatedReader()) {
+export async function readMasterInputArtworkCreditRows(headerRow = 1, garmentHeader = 'Product', readValues = authenticatedSheetsReader()) {
   const [rows, ledger] = await Promise.all([
     readMasterInputArtworkRows(headerRow, garmentHeader, readValues),
     readSheetRows({ ...masterInput, tab: 'Artwork Production Ledger' }, 'A', 'G', 1,
@@ -201,7 +212,7 @@ export async function readMasterInputArtworkCreditRows(headerRow = 1, garmentHea
 }
 
 export async function readMasterInputArtworkRows(
-  headerRow = 1, garmentHeader = 'Product', readValues = authenticatedReader(), includeNotes = true,
+  headerRow = 1, garmentHeader = 'Product', readValues = authenticatedSheetsReader(), includeNotes = true,
 ): Promise<MasterInputArtworkRow[]> {
   const headers: [string, string | readonly string[]][] = Object.entries({
     ...mappedHeaders,
@@ -229,7 +240,7 @@ export interface MasterInputArtworkSourceRow extends MasterInputSkuRow {
   notes: string | null;
 }
 
-export async function readMasterInputArtworkSourceRows(headerRow = 1, readValues = authenticatedReader()): Promise<MasterInputArtworkSourceRow[]> {
+export async function readMasterInputArtworkSourceRows(headerRow = 1, readValues = authenticatedSheetsReader()): Promise<MasterInputArtworkSourceRow[]> {
   const rows = await readSheetRows(masterInput, 'A', 'P', headerRow, [
     ['A', ['Artwork Name(From Google Drive)', mappedHeaders.A]], ['C', mappedHeaders.C], ['D', mappedHeaders.D],
     ['H', mappedHeaders.H], ['K', mappedHeaders.K], ['P', 'Notes'],
@@ -251,7 +262,7 @@ export interface MasterInputMatchRow extends MasterInputSkuRow {
   completion: string | null;
 }
 
-export async function readMasterInputMatchRows(headerRow: number, readValues = authenticatedReader()): Promise<MasterInputMatchRow[]> {
+export async function readMasterInputMatchRows(headerRow: number, readValues = authenticatedSheetsReader()): Promise<MasterInputMatchRow[]> {
   const rows = await readSheetRows(masterInput, 'B', 'K', headerRow, [
     ['B', mappedHeaders.B], ['D', mappedHeaders.D], ['E', mappedHeaders.E], ['F', mappedHeaders.F],
     ['G', mappedHeaders.G], ['H', mappedHeaders.H], ['I', 'Tees-4 Completed'], ['K', mappedHeaders.K],
