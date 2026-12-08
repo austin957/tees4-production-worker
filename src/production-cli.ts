@@ -1,3 +1,4 @@
+import { readArtworkUploadHandoffs } from './production-artwork-handoff.js';
 import { planProductCreationAutomation } from './production-product-automation.js';
 import { artworkStages } from './artwork-progress.js';
 import { diagnostic } from './process-diagnostics.js';
@@ -468,7 +469,10 @@ export async function runProductionCommand(command: string, positionals: string[
       const snapshot = queue?.snapshot() ?? { scan: null, items: [], coverage: null, pending: [] };
       if (command === 'production-product-automation-plan') {
         const evidencePlan = await queuePlan(snapshot, queue, workerPath, { details: true }, env, clock);
-        return planProductCreationAutomation(evidencePlan);
+        const journalPath = env.TEES4_ARTWORK_UPLOAD_JOURNAL;
+        const handoffs = journalPath ? readArtworkUploadHandoffs(resolve(journalPath)) : [];
+        return { ...planProductCreationAutomation(evidencePlan, handoffs),
+          handoffJournal: journalPath ? 'read_only' : 'not_configured' };
       }
       if (command === 'production-queue-plan') return await queuePlan(snapshot, queue, workerPath, values, env, clock);
       if (prepare || command === 'production-preparation-status') {
