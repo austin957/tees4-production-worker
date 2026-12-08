@@ -71,9 +71,9 @@ function parseAutomaticProduction(value: unknown): AutomaticArtworkConfig | null
   const destination = { id: id(entry.destinationFolderId), driveId: id(entry.sharedDriveId) };
   if (sourceFolderId === destination.id) return invalid('Automatic production requires separate source and finished folders.');
   const filenameTemplate = requiredText(entry.filenameTemplate, 'Production filename template');
-  if (filenameTemplate.split('{ArtworkSKU}').length !== 2 || filenameTemplate.split('{Variation}').length !== 2 ||
+  if (filenameTemplate.split('{ArtworkSKU}').length !== 2 || !['{ArtworkSKU}.png', '{ArtworkSKU}-{Variation}.png'].includes(filenameTemplate) ||
       !/^[A-Za-z0-9][A-Za-z0-9._-]*\.png$/.test(filenameTemplate.replace('{ArtworkSKU}', 'sku').replace('{Variation}', 'Adult'))) {
-    return invalid('Use one {ArtworkSKU} and one {Variation} in a safe filename ending in .png.');
+    return invalid('Use the approved {ArtworkSKU}.png or legacy {ArtworkSKU}-{Variation}.png filename.');
   }
   const approval = entry.namingApproval == null ? null : object(entry.namingApproval, 'Production filename approval');
   if (approval) {
