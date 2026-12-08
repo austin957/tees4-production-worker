@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ArtworkUploadJournal } from '../src/artwork-upload-journal.js';
+import type { MasterInputArtworkRow } from '../src/google-sheets.js';
+import { validateRebaselineReferences } from '../src/production-artwork-source-rebaseline.js';
 
 test('source reconciliation is atomic, explicit, historically auditable and cannot replay stale approval', () => {
   const dir = mkdtempSync(join(tmpdir(), 'tees4-reconcile-'));
@@ -41,4 +43,28 @@ test('source reconciliation is atomic, explicit, historically auditable and cann
     assert.equal(audit[0]!.approved_by, 'Operator');
     db.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('shared original reconciliation requires exact references and matching verified designer on every sibling', () => {
+  const id = '1uTqqD3gvY24__DnCDQyRXSo63QVczXl4';
+  const note = `Drive file ID: ${id}; Original filename: 2.png`;
+  const make = (artworkSku: string, sourceRow: number, vendor = 'Designer One', notes: string | null = note):
+    MasterInputArtworkRow => ({
+      artworkSku, sourceRow, productSku: artworkSku + '-202', sheetArtworkName: '2.png',
+      title: 'Fixture Design', description: 'Fixture Designer', vendor,
+      garment: 'Adult Shirt', rawColors: 'Black', tags: null, completion: null, notes,
+      ledgerCredits: [{ artworkId: 'affiliate:submission', contributor: 'contributor', designer: vendor }],
+    });
+  const rows = [make('adult-sku', 198), make('youth-sku', 200)];
+  assert.deepEqual(
+    validateRebaselineReferences('adult-sku', id, '2.png', rows, [], []).sharedArtworkSkus,
+    ['adult-sku', 'youth-sku']
+  );
+  assert.throws(() => validateRebaselineReferences('adult-sku', id, '2.png',
+    [rows[0]!, make('youth-sku', 200, 'Different Designer')], [], []), /Shared original/);
+  assert.throws(() => validateRebaselineReferences('adult-sku', id, '2.png',
+    [rows[0]!, make('youth-sku', 200, 'Designer One', null)], [], []), /Each linked SKU/);
+  assert.throws(() => validateRebaselineReferences('adult-sku', id, '2.png',
+    [rows[0]!, make('youth-sku', 200, 'Designer One', 'Drive file ID: another-id; Original filename: 2.png')], [], []),
+    /Each linked SKU/);
 });
