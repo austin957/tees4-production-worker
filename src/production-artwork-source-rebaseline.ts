@@ -5,6 +5,7 @@ import { ArtworkUploadJournal } from './artwork-upload-journal.js';
 import { integer, requiredText } from './config.js';
 import { googleDriveArtwork } from './google-drive-artwork.js';
 import { readMasterInputArtworkCreditRows } from './google-sheets.js';
+import type { MasterInputArtworkRow } from './google-sheets.js';
 import { resolveMasterInputArtworkCredit } from './master-input-artwork-credit.js';
 import { WorkerError } from './model.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
@@ -16,7 +17,7 @@ import { parseArtworkSourceNotes } from './production-artwork-source.js';
 // file and filename, and all linked SKUs have identical verified designer credit.
 export function validateRebaselineReferences(
   sku: string, fileId: string, filename: string,
-  rows: Awaited<ReturnType<typeof readMasterInputArtworkCreditRows>>,
+  rows: readonly MasterInputArtworkRow[],
   records: ReturnType<typeof readArtworkConfig>['attributions'],
   driveCredits: readonly string[],
 ) {
