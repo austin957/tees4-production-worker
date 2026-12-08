@@ -13,6 +13,7 @@ export type StagingOutput = {
   artworkSku: string; variation: string; driveFileId: string;
   productionSha256: string; mockupifySha256: string; candidateBytes: number;
   status: string; candidatePath: string | null;
+  dimensions?: { width: number; height: number };
   standingApproval?: { policy: string; reviewRequired: boolean; providerWriteAuthorized: boolean };
 };
 export type StagingManifest = {
@@ -115,6 +116,15 @@ export function planMockupifyDispatchHandoffs(admission: Admission, manifests: S
         ? 'MOCKUP_ASSET_READY_FOR_WRITER_INTEGRATION' : 'HOLD',
       blockers,
       mockup: output ? { path: output.candidatePath, sha256: output.mockupifySha256, sizeBytes: output.candidateBytes } : null,
+      mockupAssetProof: blockers.length === 1 && blockers[0] === 'FRESH_PHASE_C_AND_UNATTENDED_WRITER_REQUIRED' &&
+        output?.status === 'MOCKUP_ASSET_METHOD_APPROVED' && output.dimensions && variation ? {
+          status: 'MOCKUP_ASSET_METHOD_APPROVED' as const,
+          policy: standingMockupPreviewPolicy.policy,
+          mockupSha256: output.mockupifySha256, productionSha256: output.productionSha256,
+          driveFileId: output.driveFileId, variation,
+          width: output.dimensions.width, height: output.dimensions.height,
+          bytes: output.candidateBytes,
+        } : null,
       correlation: identity && { correlationId: identity.correlationId, batchName: identity.batchName,
         designReference: identity.designReference },
       plannedOperations: ['create_batch', 'upload_design', 'start_export', 'verify_shopify_readback'],
