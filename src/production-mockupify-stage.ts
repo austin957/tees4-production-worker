@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { prepareMockupifyPreview } from './production-mockupify-preview.js';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -34,8 +35,9 @@ export function prepareMockupifyHandoffPng(original: Buffer, receipt: ArtworkUpl
 
 /**
  * Read-only Drive handoff and local derivative staging. No Mockupify or Shopify writes.
- * A PNG above the ceiling after lossless optimization requires separate lossy review;
- * this function never changes dimensions, pixels, alpha or production originals.
+ * After lossless attempts fail, a transparent resized/paletted preview may be staged
+ * ONLY for visual review. No preview candidate is authorized for a provider upload;
+ * production originals and source pixels remain unchanged in Google Drive.
  */
 export async function stageMockupifyHandoff(options: {
   sku: string; outputDirectory: string; handoffs: ArtworkUploadHandoff[];
@@ -67,7 +69,24 @@ export async function stageMockupifyHandoff(options: {
     if (!isDeepStrictEqual(before, after)) {
       throw new WorkerError('MOCKUPIFY_HANDOFF_SOURCE_CHANGED', 'Drive output metadata changed during download.');
     }
-    const result = prepareMockupifyHandoffPng(bytes, receipt);
+    const lossless = prepareMockupifyHandoffPng(bytes, receipt);
+    const preview = lossless.candidate ? null : await prepareMockupifyPreview(bytes);
+    const result = preview && preview.candidate ? {
+      ...lossless,
+      status: preview.status,
+      candidate: preview.candidate,
+      candidateSha256: preview.candidateSha256!,
+      candidateSize: preview.candidateSize!,
+      dimensions: preview.dimensions!,
+      pixelsIdentical: false,
+      mockupPreview: { paletteColors: preview.colors, resized: preview.resolutionChanged,
+        sourceDimensions: preview.sourceDimensions, attempts: preview.attempts },
+    } : {
+      ...lossless,
+      ...(preview ? { status: preview.status, mockupPreview: {
+        paletteColors: preview.colors, resized: preview.resolutionChanged,
+        sourceDimensions: preview.sourceDimensions, attempts: preview.attempts } } : {}),
+    };
     prepared.push({ variation: receipt.variation, fileName: sku + '-' + receipt.variation + '-mockupify.png',
       result, driveFileId: receipt.driveFileId });
   }
@@ -87,6 +106,7 @@ export async function stageMockupifyHandoff(options: {
       mockupifySha256: result.candidateSha256, candidateBytes: result.candidateSize,
       status: result.status, pixelSamplesPreserved: result.pixelsIdentical,
       dimensions: result.dimensions, candidatePath: path,
+      ...('mockupPreview' in result ? { mockupPreview: result.mockupPreview } : {}),
     });
   }
   const manifest = { schemaVersion: 1, mode: 'local_mockupify_staging',
