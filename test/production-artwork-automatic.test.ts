@@ -109,6 +109,34 @@ function setup(path: string) {
   };
 }
 
+test('Master Input inclusion authorizes an unambiguous original without a visual approval', async () => fixture(async f => {
+  f.config.approvedLinks.length = 0;
+  f.config.automaticProduction!.standingSourceApproval = {
+    policy: 'master-input-authorized-v1', effectiveAt: '2026-12-07T00:00:00.000Z',
+    approvedBy: 'Tees-4 owner', evidence: 'Design Input Master inclusion authorizes production',
+  };
+  const dry = await f.run();
+  assert.partialDeepStrictEqual(dry.results, [{ status: 'READY', sourceApproval: 'master-input-authorized-v1' }]);
+  assert.deepEqual(f.sends, []);
+  const live = await f.run(true);
+  assert.partialDeepStrictEqual(live.results, [{ status: 'UPLOADED', sourceApproval: 'master-input-authorized-v1' }]);
+  assert.deepEqual(f.sends, ['generated-1']);
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ status: 'REUSED' }]);
+  assert.deepEqual(f.sends, ['generated-1']);
+}));
+
+test('Master Input authorization rejects ambiguous originals without creating output', async () => fixture(async f => {
+  f.config.approvedLinks.length = 0;
+  f.config.automaticProduction!.standingSourceApproval = {
+    policy: 'master-input-authorized-v1', effectiveAt: '2026-12-07T00:00:00.000Z',
+    approvedBy: 'Tees-4 owner', evidence: 'Design Input Master inclusion authorizes production',
+  };
+  const original = f.files.get('fixture-original-id')!;
+  f.files.set('second-original', { ...original, file: { ...original.file, id: 'second-original' } });
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ status: 'BLOCKED', issue: 'ARTWORK_ORIGINAL_AMBIGUOUS' }]);
+  assert.deepEqual(f.sends, []);
+}));
+
 test('uses exact approved original and one Adult output for all pending assignments', async () => fixture(async f => {
   f.rows[0]!.notes = 'Drive file ID: fixture-original-id · Original filename: Original Artwork.png';
   const result = await f.run();
