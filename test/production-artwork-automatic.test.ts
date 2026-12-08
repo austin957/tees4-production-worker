@@ -305,6 +305,24 @@ test('blocks conflicting file identities, duplicate names and changed bytes', as
   assert.deepEqual(f.sends, ['generated-1']);
 }));
 
+test('transient checksum readback retries the same Drive file without another create', async () => fixture(async f => {
+  const originalDownload = f.drive.download;
+  let corruptedReadbacks = 0;
+  f.drive.download = async (folderId, file) => {
+    const bytes = await originalDownload(folderId, file);
+    if (folderId === folder.id && file.id === 'generated-1' && corruptedReadbacks++ === 0) {
+      return Buffer.alloc(bytes.length);
+    }
+    return bytes;
+  };
+  const result = await f.run(true);
+  assert.partialDeepStrictEqual(result.results, [{ status: 'UPLOADED', driveFileId: 'generated-1' }]);
+  assert.equal(corruptedReadbacks, 2);
+  assert.deepEqual(f.sends, ['generated-1']);
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ status: 'REUSED' }]);
+  assert.deepEqual(f.sends, ['generated-1']);
+}));
+
 test('adopts a manually created byte-identical output without sending a create', async () => fixture(async f => {
   const bytes = await (await import('../src/production-artwork-resize.js')).resizeProductionArtwork(sourceBytes, 'Adult', false);
   f.files.set('manual', { file: driveFile('manual', productionName, folder.id, bytes.bytes), bytes: bytes.bytes });
