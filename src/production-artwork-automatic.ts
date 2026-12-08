@@ -103,8 +103,22 @@ async function verifyDestination(drive: Drive, plan: FinishedArtwork, expectedId
   if (!isDeepStrictEqual(before, file)) stop('ARTWORK_DESTINATION_CHANGED', 'The destination file changed during verification.');
   const bytes = await drive.download(plan.destination.id, before);
   const after = await drive.stat(plan.destination.id, file.id);
-  if (!isDeepStrictEqual(before, after) || sha256(bytes) !== plan.outputSha256) {
-    stop('ARTWORK_DESTINATION_CHECKSUM', 'The destination file did not match the generated PNG checksum.');
+  if (!isDeepStrictEqual(before, after)) {
+    stop('ARTWORK_DESTINATION_CHECKSUM', 'The destination file changed during readback.');
+  }
+  if (sha256(bytes) !== plan.outputSha256) {
+    // A just-created Drive file can temporarily return inconsistent readback bytes.
+    // Recheck the SAME file, with unchanged metadata, before failing closed.
+    // Never retry the create as a response to a checksum discrepancy.
+    const beforeRetry = await drive.stat(plan.destination.id, file.id);
+    if (!isDeepStrictEqual(before, beforeRetry)) {
+      stop('ARTWORK_DESTINATION_CHECKSUM', 'The destination file changed before checksum retry.');
+    }
+    const retryBytes = await drive.download(plan.destination.id, beforeRetry);
+    const afterRetry = await drive.stat(plan.destination.id, file.id);
+    if (!isDeepStrictEqual(beforeRetry, afterRetry) || sha256(retryBytes) !== plan.outputSha256) {
+      stop('ARTWORK_DESTINATION_CHECKSUM', 'The destination file did not match the generated PNG checksum after a bounded readback retry.');
+    }
   }
   return file.id;
 }
