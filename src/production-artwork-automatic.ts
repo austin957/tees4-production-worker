@@ -263,7 +263,7 @@ export async function runAutomaticArtwork(options: {
           if (issue) stop(issue, 'The discovered source requires manual review.');
           assertCredit();
           if (authorization && authorizationDigest && file && source && credit && policy.namingApproval &&
-              config.attributions.some(record => record.artworkSku === artworkSku)) {
+              (authorization.policy === 'master-input-authorized-v1' || config.attributions.some(record => record.artworkSku === artworkSku))) {
             const candidate = standingSourcePin({ authorization, artworkSku, folderId: policy.sourceFolderId, now: clock(),
               file, source, exactReference, observedChange: !unchanged, credit: credit.value,
               referencedByAnotherSku: [...(explicitReferences.get(file.id) ?? [])].some(sku => sku !== artworkSku) ||
@@ -272,7 +272,9 @@ export async function runAutomaticArtwork(options: {
               stop('ARTWORK_STANDING_APPROVAL_CONFLICT', 'The prior standing approval requires manual review.');
             }
             if (candidate) {
-              if (!stored && !writer) stop('ARTWORK_STANDING_APPROVAL_ELIGIBLE', 'Dry run identified a candidate for the authorized policy.');
+              if (!stored && !writer && authorization.policy !== 'master-input-authorized-v1') {
+                stop('ARTWORK_STANDING_APPROVAL_ELIGIBLE', 'Dry run identified a candidate for the authorized policy.');
+              }
               pin = stored?.pin ?? candidate;
               proposedStandingPin = !stored;
             }
@@ -323,7 +325,8 @@ export async function runAutomaticArtwork(options: {
           }
           if (!pins.length) {
             const currentLocation = locateArtworkOriginal(artworkSku, siblings, await stage('DRIVE_ORIGINAL_FOLDER_RELIST', () => drive.list(policy.sourceFolderId)), pin);
-            if (currentLocation.issue || !currentLocation.exactReference || !isDeepStrictEqual(currentLocation.file, file) ||
+            if (currentLocation.issue || (authorization?.policy !== 'master-input-authorized-v1' && !currentLocation.exactReference) ||
+                !isDeepStrictEqual(currentLocation.file, file) ||
                 current.some(row => row.artworkSku && row.artworkSku !== artworkSku && parseArtworkSourceNotes(row.notes).ids.includes(file.id))) {
               stop('ARTWORK_STANDING_SOURCE_CHANGED', 'The original or its sheet references changed before standing approval or delivery.');
             }
@@ -334,7 +337,7 @@ export async function runAutomaticArtwork(options: {
             stop('ARTWORK_REVISION_CHANGED', 'The approved source changed before upload.');
           }
         };
-        if (proposedStandingPin && authorizationDigest) {
+        if (proposedStandingPin && authorizationDigest && writer) {
           await assertCurrent();
           journal.recordStandingSourceApproval(clock(), authorizationDigest, pin);
         }
