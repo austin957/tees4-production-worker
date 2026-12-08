@@ -1,3 +1,4 @@
+import { planMockupifyDispatchHandoffs, readMockupifyStagingManifest } from './production-mockupify-dispatch-plan.js';
 import { stageMockupifyHandoff } from './production-mockupify-stage.js';
 import { readArtworkUploadHandoffs } from './production-artwork-handoff.js';
 import { planProductCreationAutomation } from './production-product-automation.js';
@@ -51,6 +52,7 @@ export const productionCommands = {
   'production-next': {},
   'production-product-automation-plan': {},
   'production-mockupify-artwork-stage': { 'artwork-sku': { type: 'string' }, output: { type: 'string' } },
+  'production-mockupify-dispatch-plan': { manifest: { type: 'string', multiple: true } },
   'production-prepare': { config: { type: 'string' }, 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, evidence: { type: 'string' } },
   'production-artwork-run': { 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, config: { type: 'string' },
     'artwork-sku': { type: 'string' }, upload: { type: 'boolean' }, scheduled: { type: 'boolean' } },
@@ -481,6 +483,17 @@ export async function runProductionCommand(command: string, positionals: string[
         // MUST still require a fresh scan, duplicate checks, and Phase C evidence.
         const handoffs = readArtworkUploadHandoffs(journal);
         return await stageMockupifyHandoff({ sku, outputDirectory, handoffs, automatic: config.automaticProduction });
+      }
+      if (command === 'production-mockupify-dispatch-plan') {
+        const paths = values.manifest;
+        if (!Array.isArray(paths) || !paths.length || paths.length > 20) {
+          throw new WorkerError('MOCKUPIFY_DISPATCH_MANIFEST_REQUIRED', 'Supply one or more --manifest paths to approved local mockup staging reports.');
+        }
+        const manifests = paths.map(path => readMockupifyStagingManifest(requiredText(path, 'Mockup staging manifest')));
+        const evidencePlan = await queuePlan(snapshot, queue, workerPath, { details: true }, env, clock);
+        const journalPath = resolve(requiredText(env.TEES4_ARTWORK_UPLOAD_JOURNAL, 'Verified artwork upload journal'));
+        const handoffs = readArtworkUploadHandoffs(journalPath);
+        return planMockupifyDispatchHandoffs(planProductCreationAutomation(evidencePlan, handoffs), manifests);
       }
       if (command === 'production-product-automation-plan') {
         const evidencePlan = await queuePlan(snapshot, queue, workerPath, { details: true }, env, clock);
