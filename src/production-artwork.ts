@@ -272,7 +272,7 @@ export async function verifyLocalArtworkSource(request: LocalArtworkRequest, con
   const naming = mixed ? { filenameTemplate: '{ArtworkSKU}-{Variation}.png' } : automatic;
   const name = naming && productionArtworkName(naming, artworkSku, variation);
   if ((!mixed && (folder.role !== 'original' || folder.id !== automatic?.sourceFolderId)) ||
-      !name || name !== `${artworkSku}-${variation}.png`) {
+      !name || (name !== `${artworkSku}-${variation}.png` && name !== `${artworkSku}.png`)) {
     throw new WorkerError('ARTWORK_CONFIGURATION', 'Use an authorized mixed folder or the automatic original folder with the standard local filename.');
   }
   const sharedSkus = new Set(filePins.map(link => link.artworkSku));
