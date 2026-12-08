@@ -254,6 +254,20 @@ test('blocks unknown artwork, changed attribution, and unapproved enlargement', 
   assert.deepEqual(f.sends, []);
 }));
 
+test('excludes five historical test designs by Artwork SKU even when their rows move', async () => fixture(async f => {
+  const testSkus = ['9412568726', '1872146404', '8951008594', '2476119646', '6389032815'];
+  const testRows = testSkus.map((artworkSku, index) =>
+    sheetRow(100 + index, 'test-product-' + index, { artworkSku }));
+  f.rows.push(...testRows);
+  f.snapshot.items.push(...testRows.map(queueItem));
+  const result = await f.run(true);
+  assert.deepEqual(result.blockers.filter(item => item.issue === 'PROTECTED_TEST_ARTWORK_SKU')
+    .map(item => item.artworkSku), testSkus);
+  assert.equal(result.results.length, 1);
+  assert.partialDeepStrictEqual(result.results, [{ artworkSku: 'fixture-Art', status: 'UPLOADED' }]);
+  assert.deepEqual(f.sends, ['generated-1']);
+}));
+
 test('protects rows 2–11, the pilot SKU after a row move, and completed products before sizing', async () => fixture(async f => {
   const protectedRows = [
     ...Array.from({ length: 10 }, (_, offset) => sheetRow(offset + 2, 'test-' + offset, { garment: 'Youth Shirt' })),
