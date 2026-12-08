@@ -35,6 +35,7 @@ export function enrichMockupifyCatalogHandoffs(handoff: Handoff, rows: Supervise
     const numeric = requestedColors.some(color => /^\d+$/u.test(color));
     if (numeric) blockers.push('SUPPLIER_COLOR_CODE_MAPPING_REQUIRED');
     const selected = requestedColors.map(name => {
+      if (/^\d+$/u.test(name)) return null; // Supplier code is not a Mockupify color name.
       const found = template?.colors.filter(color => color.name === name) ?? [];
       if (found.length !== 1) {
         blockers.push('MOCKUPIFY_COLOR_NOT_UNIQUE_OR_UNAVAILABLE');
@@ -55,6 +56,8 @@ export function enrichMockupifyCatalogHandoffs(handoff: Handoff, rows: Supervise
       productSku: item.productSku, artworkSku: item.artworkSku,
       garment: row?.garment ?? null, sourceRow: row?.sourceRow ?? null,
       template: template ? { id: template.id, title: template.title, type: template.type } : null,
+      requestedSupplierCodes: requestedColors.filter(color => /^\d+$/u.test(color)),
+      colorChoices: template ? template.colors.map(color => ({ id: color.id, name: color.name })) : [],
       colors: selected, catalogVariantCount: selected.reduce((total, color) => total + color.sizes.length, 0),
       mockup: item.mockup, mockupAssetProof: item.mockupAssetProof,
       correlation: item.correlation,
@@ -63,9 +66,21 @@ export function enrichMockupifyCatalogHandoffs(handoff: Handoff, rows: Supervise
       externalWrites: 0,
     };
   });
+  const mappingNeeds = new Map<string, { garment: string; templateId: number; code: string; productSkus: string[]; choices: { id: number; name: string }[] }>();
+  for (const item of results) {
+    if (!item.template || !item.garment) continue;
+    for (const code of item.requestedSupplierCodes) {
+      const key = item.template.id + '\\u0000' + code;
+      const existing = mappingNeeds.get(key);
+      if (existing) { if (item.productSku && !existing.productSkus.includes(item.productSku)) existing.productSkus.push(item.productSku); }
+      else mappingNeeds.set(key, { garment: item.garment, templateId: item.template.id, code,
+        productSkus: item.productSku ? [item.productSku] : [], choices: item.colorChoices });
+    }
+  }
   return {
     schemaVersion: 1, mode: 'read_only', executionAuthorized: false,
     stage: 'mockupify_catalog_enrichment',
+    supplierColorMappingRequired: [...mappingNeeds.values()],
     mappingFingerprint: approved.approval.fingerprint,
     digest: mockupifyDigest(results),
     summary: {
