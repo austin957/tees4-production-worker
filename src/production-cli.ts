@@ -1,3 +1,4 @@
+import { readVerifiedSupplierColors } from './production-supplier-color-mapping.js';
 import { enrichMockupifyCatalogHandoffs } from './production-mockupify-catalog-enrichment.js';
 import { nextProductionMockupifyOperation } from './production-mockupify-operation-sequencer.js';
 import { mockupifyCorrelation } from './mockupify-preparation.js';
@@ -66,7 +67,7 @@ export const productionCommands = {
   'production-product-automation-plan': {},
   'production-mockupify-artwork-stage': { 'artwork-sku': { type: 'string' }, output: { type: 'string' } },
   'production-mockupify-dispatch-plan': { manifest: { type: 'string', multiple: true } },
-  'production-mockupify-catalog-plan': { manifest: { type: 'string', multiple: true } },
+  'production-mockupify-catalog-plan': { manifest: { type: 'string', multiple: true }, 'color-mappings': { type: 'string' } },
   'production-mockupify-batch-register': { plan: { type: 'string' }, png: { type: 'string' }, register: { type: 'boolean' } },
   'production-mockupify-workflow-status': { 'product-sku': { type: 'string' } },
   'production-prepare': { config: { type: 'string' }, 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, evidence: { type: 'string' } },
@@ -562,7 +563,10 @@ export async function runProductionCommand(command: string, positionals: string[
           readMasterInputSupervisedRows(),
           mockupifyReadOnly(env).listProducts(),
         ]);
-        return enrichMockupifyCatalogHandoffs(dispatch, sourceRows, templates);
+        const verifiedColors = values['color-mappings']
+          ? readVerifiedSupplierColors(requiredText(values['color-mappings'], 'Verified supplier color mappings'))
+          : new Map();
+        return enrichMockupifyCatalogHandoffs(dispatch, sourceRows, templates, verifiedColors);
       }
       if (command === 'production-product-automation-plan') {
         const evidencePlan = await queuePlan(snapshot, queue, workerPath, { details: true }, env, clock);
