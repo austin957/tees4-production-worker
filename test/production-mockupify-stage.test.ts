@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { crc32, deflateSync } from 'node:zlib';
-import { prepareMockupifyHandoffPng } from '../src/production-mockupify-stage.js';
+import { prepareMockupifyHandoffPng, stageMockupifyHandoff } from '../src/production-mockupify-stage.js';
 import type { ArtworkUploadHandoff } from '../src/production-artwork-handoff.js';
 
 const sha = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
@@ -64,4 +67,35 @@ test('never stage mismatched Drive bytes', () => {
   assert.throws(() => prepareMockupifyHandoffPng(bytes, {
     ...receipt(bytes), outputSha256: 'f'.repeat(64),
   }), { code: 'MOCKUPIFY_HANDOFF_CHECKSUM' });
+});
+
+test('local PNG staging remains possible without a Shopify scan but never grants writer authorization', async () => {
+  const bytes = png(10, 10);
+  const root = await mkdtemp(join(tmpdir(), 'tees4-handoff-'));
+  const dest = join(root, 'stage');
+  const file = {
+    id: 'file-one', name: '123.png', mimeType: 'image/png', parents: ['finished-folder'],
+    driveId: null, size: bytes.length, version: '1', revisionId: 'revision-one',
+    modifiedTime: '2026-12-08T00:00:00Z', owners: [], canDownload: true,
+    artworkSkus: ['123'], artworkRoles: ['production'], artworkVariations: ['Adult'],
+    attributions: [], reportedDimensions: { width: 10, height: 10 },
+  };
+  const drive = {
+    list: async () => [file], stat: async () => file, download: async () => bytes,
+  } as unknown as NonNullable<Parameters<typeof stageMockupifyHandoff>[0]['drive']>;
+  try {
+    const result = await stageMockupifyHandoff({
+      sku: '123', outputDirectory: dest, handoffs: [receipt(bytes)],
+      automatic: { sourceFolderId: 'original-folder', destination: { id: 'finished-folder', driveId: null },
+        filenameTemplate: '{ArtworkSKU}.png', namingApproval: null }, drive,
+    });
+    assert.equal(result.executionAuthorized, false);
+    assert.equal(result.outputs.length, 1);
+    assert.equal(result.outputs[0]?.status, 'LOSSLESS_MOCKUPIFY_READY');
+    assert.equal((await readFile(result.outputs[0]!.candidatePath!)).equals(bytes), true);
+    const savedManifest = JSON.parse(await readFile(join(dest, 'mockupify-artwork-staging.json'), 'utf8'));
+    assert.equal(savedManifest.executionAuthorized, false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
