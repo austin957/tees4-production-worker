@@ -127,11 +127,21 @@ export function standingSourcePin(options: {
   const { authorization, artworkSku, folderId, now, file, source, exactReference, observedChange, credit, referencedByAnotherSku } = options;
   const createdAt = Date.parse(file.createdTime ?? '');
   const effectiveAt = Date.parse(authorization.effectiveAt);
-  if (!exactReference || observedChange || referencedByAnotherSku || !source.image || !source.sha256 || source.issue ||
-      !file.version || !file.revisionId || !Number.isFinite(createdAt) || createdAt < effectiveAt || createdAt > now ||
-      file.artworkSkus.length !== 1 || file.artworkSkus[0] !== artworkSku ||
-      file.artworkRoles.length !== 1 || file.artworkRoles[0] !== 'original' ||
-      file.attributions.length !== 1 || file.attributions[0] !== credit) return null;
+  const masterInputAuthorized = authorization.policy === 'master-input-authorized-v1';
+  // The owner authorizes production by placing a row in Master Input. Source identity is
+  // still independently established from the sheet and the exact Drive revision.
+  // Legacy standing approval continues to require a newly created, explicitly tagged file.
+  if (observedChange || !source.image || !source.sha256 || source.issue ||
+      !file.version || !file.revisionId ||
+      (masterInputAuthorized
+        ? (referencedByAnotherSku || file.artworkSkus.some(sku => sku !== artworkSku) ||
+          file.artworkRoles.some(role => role !== 'original') ||
+          (file.attributions.length > 0 && (file.attributions.length !== 1 || file.attributions[0] !== credit)))
+        : (!exactReference || referencedByAnotherSku || !Number.isFinite(createdAt) ||
+          createdAt < effectiveAt || createdAt > now ||
+          file.artworkSkus.length !== 1 || file.artworkSkus[0] !== artworkSku ||
+          file.artworkRoles.length !== 1 || file.artworkRoles[0] !== 'original' ||
+          file.attributions.length !== 1 || file.attributions[0] !== credit))) return null;
   return { folderId, artworkSku, fileId: file.id, slot: 'original', version: file.version, revisionId: file.revisionId,
     sha256: source.sha256, approvedBy: authorization.approvedBy, evidence: authorization.evidence, ownerEmail: null } satisfies ApprovedArtworkLink;
 }
