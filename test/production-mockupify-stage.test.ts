@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import { crc32, deflateSync } from 'node:zlib';
 import { prepareMockupifyHandoffPng, stageMockupifyHandoff } from '../src/production-mockupify-stage.js';
 import { prepareMockupifyPreview } from '../src/production-mockupify-preview.js';
+import { standingMockupPreviewDecision, standingMockupPreviewPolicy } from '../src/production-mockupify-standing-policy.js';
 import type { ArtworkUploadHandoff } from '../src/production-artwork-handoff.js';
 
 const sha = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
@@ -134,11 +135,32 @@ test('staging manifest marks separate preview as review-only and preserves print
         filenameTemplate: '{ArtworkSKU}.png', namingApproval: null }, drive,
     });
     assert.equal(result.executionAuthorized, false);
-    assert.equal(result.outputs[0]?.status, 'AWAITING_MOCKUP_VISUAL_REVIEW');
+    assert.equal(result.outputs[0]?.status, 'MOCKUP_ASSET_METHOD_APPROVED');
+    assert.equal(result.outputs[0]?.standingApproval?.reviewRequired, false);
+    assert.equal(result.outputs[0]?.standingApproval?.providerWriteAuthorized, false);
     assert.equal(result.outputs[0]?.productionSha256, sha(bytes));
     assert.equal(result.outputs[0]?.pixelSamplesPreserved, false);
     assert.ok((await readFile(result.outputs[0]!.candidatePath!)).length <= 1_500_000);
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('owner standing authorization is narrowly scoped to valid verified mockup previews', () => {
+  assert.equal(standingMockupPreviewPolicy.policy, 'mockup-only-resize-palette-v1');
+  const input = { status: 'AWAITING_MOCKUP_VISUAL_REVIEW',
+    candidateSha256: 'a'.repeat(64), candidateSize: 1_032_452,
+    paletteColors: 256, width: 1800,
+    transparencyVerified: true, sourceVerified: true };
+  assert.deepEqual(standingMockupPreviewDecision(input), {
+    status: 'MOCKUP_ASSET_METHOD_APPROVED', policy: standingMockupPreviewPolicy.policy,
+    reviewRequired: false, providerWriteAuthorized: false,
+  });
+  for (const change of [
+    { candidateSize: 1_500_001 }, { paletteColors: 512 }, { width: 2500 },
+    { transparencyVerified: false }, { sourceVerified: false },
+    { candidateSha256: 'bad' }, { status: 'MOCKUPIFY_PREVIEW_TOO_LARGE' },
+  ]) {
+    assert.equal(standingMockupPreviewDecision({ ...input, ...change }).reviewRequired, true);
   }
 });
