@@ -1,3 +1,4 @@
+import { parseVerifiedSupplierColors } from '../src/production-supplier-color-mapping.js';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { enrichMockupifyCatalogHandoffs } from '../src/production-mockupify-catalog-enrichment.js';
@@ -63,4 +64,42 @@ test('supplier-code report deduplicates by template and code without guessing co
   assert.deepEqual(code50?.productSkus, ['123-202', '456-202']);
   assert.deepEqual(code50?.choices.map(value => value.name), ['Black', 'White']);
   assert.ok(report.results.every(value => !value.blockers.includes('MOCKUPIFY_COLOR_NOT_UNIQUE_OR_UNAVAILABLE')));
+});
+
+test('verified supplier color codes resolve live Mockupify variants with original leading zeroes', () => {
+  const verified = parseVerifiedSupplierColors({ schemaVersion: 1, entries: [
+    { templateId: 10679, code: '50', mockupifyColorName: 'Black', approvedBy: 'Owner',
+      evidence: 'Independently verified supplier style 202 color reference' },
+    { templateId: 10679, code: '01', mockupifyColorName: 'White', approvedBy: 'Owner',
+      evidence: 'Independently verified supplier style 202 color reference' },
+  ] });
+  const result = enrichMockupifyCatalogHandoffs(handoff, [
+    { ...source[0]!, rawColors: '50,01' },
+  ], catalog, verified);
+  assert.equal(result.summary.mapped, 1);
+  assert.equal(result.results[0]?.catalogVariantCount, 4);
+  assert.deepEqual(result.results[0]?.colors.map(color => color.name), ['Black','White']);
+  assert.equal(result.supplierColorMappingRequired.length, 0);
+});
+
+test('supplier mapping file rejects duplicate, unapproved, or unverified entries', () => {
+  const record = { templateId: 10679, code: '50', mockupifyColorName: 'Black',
+    approvedBy: 'Owner', evidence: 'Verified against supplier' };
+  assert.throws(() => parseVerifiedSupplierColors({ schemaVersion: 1, entries: [
+    record, record,
+  ] }), { code: 'SUPPLIER_COLOR_MAPPING_DUPLICATE' });
+  assert.throws(() => parseVerifiedSupplierColors({ schemaVersion: 1, entries: [
+    { ...record, code: '1' },
+  ] }), { code: 'SUPPLIER_COLOR_MAPPING_CODE' });
+  assert.throws(() => parseVerifiedSupplierColors({ schemaVersion: 1, entries: [
+    { ...record, approvedBy: '' },
+  ] }));
+  const verified = parseVerifiedSupplierColors({ schemaVersion: 1, entries: [
+    { ...record, mockupifyColorName: 'Invisible' },
+  ] });
+  const result = enrichMockupifyCatalogHandoffs(handoff, [
+    { ...source[0]!, rawColors: '50' },
+  ], catalog, verified);
+  assert.equal(result.summary.blocked, 1);
+  assert.ok(result.results[0]?.blockers.includes('MOCKUPIFY_COLOR_NOT_UNIQUE_OR_UNAVAILABLE'));
 });
