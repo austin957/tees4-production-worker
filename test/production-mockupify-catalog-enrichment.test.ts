@@ -1,3 +1,4 @@
+import { parsePilotRetailApproval, verifyCatalogRetailPrices } from '../src/production-retail-price-approval.js';
 import { parseVerifiedSupplierColors } from '../src/production-supplier-color-mapping.js';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
@@ -102,4 +103,36 @@ test('supplier mapping file rejects duplicate, unapproved, or unverified entries
   ], catalog, verified);
   assert.equal(result.summary.blocked, 1);
   assert.ok(result.results[0]?.blockers.includes('MOCKUPIFY_COLOR_NOT_UNIQUE_OR_UNAVAILABLE'));
+});
+
+test('owner-approved prices are exact, scoped and do not authorize exports', () => {
+  const approvals = parsePilotRetailApproval({ schemaVersion: 1,
+    approval: { source: 'owner_chat_2026-12-08', scope: 'exact_four_product_skus_only',
+      evidence: 'Owner explicitly approved Adult Long Sleeve $21.99, Youth T-Shirt $17.99, Youth Sweatshirt $29.99 and Adult Sweatshirt $33.99 on December 8, 2026. No product export permission.' },
+    prices: [
+      { productSku: '7216454957-202LS', price: '21.99' },
+      { productSku: '2874528761-235', price: '17.99' },
+      { productSku: '2874528761-320Y', price: '29.99' },
+      { productSku: '7216454957-320', price: '33.99' },
+    ] });
+  assert.equal(approvals.size, 4);
+  assert.equal(verifyCatalogRetailPrices('2874528761-235', [{ catalogPrice: '17.99' }], approvals).status, 'RETAIL_VERIFIED');
+  assert.equal(verifyCatalogRetailPrices('2874528761-235', [{ catalogPrice: '17.98' }], approvals).status, 'RETAIL_CATALOG_PRICE_MISMATCH');
+  assert.equal(verifyCatalogRetailPrices('7216454957-213', [{ catalogPrice: '17.99' }], approvals).status, 'NO_RETAIL_APPROVAL');
+});
+
+test('catalog handoff becomes retail-approved only if every color matches approval', () => {
+  const verified = parseVerifiedSupplierColors({ schemaVersion: 1, entries: [
+    { templateId: 10679, code: '50', mockupifyColorName: 'Black', approvedBy: 'Owner',
+      evidence: 'Supplier style crosswalk verified' },
+  ] });
+  const approval = new Map([['123-202','11.00']]);
+  const ready = enrichMockupifyCatalogHandoffs(handoff, [{ ...source[0]!, rawColors: '50' }], catalog, verified, approval);
+  assert.equal(ready.results[0]?.status, 'RETAIL_APPROVED_AWAITING_PHASE_C');
+  assert.equal(ready.summary.retailApproved, 1);
+  assert.equal(ready.executionAuthorized, false);
+  const mismatch = enrichMockupifyCatalogHandoffs(handoff, [{ ...source[0]!, rawColors: '50' }],
+    catalog, verified, new Map([['123-202','12.99']]));
+  assert.ok(mismatch.results[0]?.blockers.includes('RETAIL_CATALOG_PRICE_MISMATCH'));
+  assert.equal(mismatch.summary.retailApproved, 0);
 });
