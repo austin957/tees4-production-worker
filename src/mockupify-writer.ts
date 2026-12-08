@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { batchStages, withoutBatchStages } from './batch-stages.js';
 import type { RunBatchStage } from './batch-stages.js';
 import { isIndexedArtworkPng } from './artwork-png.js';
-import { assertProductionMockupPreview } from './production-mockupify-upload-policy.js';
+import { assertCurrentMockupHandoff, assertProductionMockupPreview } from './production-mockupify-upload-policy.js';
 import { inspectMockupifyShopifyDuplicates, verifyElectricianExportSource } from './mockupify-export-preflight.js';
 import { assertElectricianBatchPlan, assertElectricianPilotReviewOnly, electricianExportSelections, electricianPilot } from './electrician-mockupify-pilot.js';
 import { WorkerError } from './model.js';
@@ -580,6 +580,7 @@ export class SupervisedMockupifyWriter {
     }
     assertProductionRowPlan(plan);
     assertProductionMockupPreview(plan, png);
+    assertCurrentMockupHandoff(plan, this.options.env.TEES4_ARTWORK_UPLOAD_JOURNAL);
     if (!this.options.store.hasVerifiedMockupifyDurability()) {
       stop('MOCKUPIFY_DURABLE_STORAGE_REQUIRED', 'Verify durable SQLite journal and backup recovery before production registration.');
     }
@@ -731,6 +732,7 @@ export class SupervisedMockupifyWriter {
       await stage('UPLOAD_ARTWORK_BYTES', () => {
         if (plan.productionRow?.mockupAsset) {
           assertProductionMockupPreview(plan, bytes ?? Buffer.alloc(0));
+          assertCurrentMockupHandoff(plan, this.options.env.TEES4_ARTWORK_UPLOAD_JOURNAL);
         } else if (electricianUpload || starsObservation) {
           assertMockupifyPng(bytes ?? Buffer.alloc(0), plan.correlation.preparedArtworkSha256);
         } else {
