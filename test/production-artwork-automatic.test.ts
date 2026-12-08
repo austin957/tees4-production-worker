@@ -163,7 +163,7 @@ test('shared original blocks mismatched designer credit without an upload', asyn
   f.snapshot.items.splice(0, f.snapshot.items.length, ...f.rows.map(queueItem));
   const result = await f.run(true);
   assert.deepEqual(result.results.map((entry: any) => entry.issue),
-    ['ARTWORK_SOURCE_APPROVAL_REQUIRED', 'ARTWORK_SOURCE_APPROVAL_REQUIRED']);
+    ['ARTWORK_SOURCE_APPROVAL_REQUIRED', 'ARTWORK_ATTRIBUTION_MISMATCH']);
   assert.deepEqual(f.sends, []);
 }));
 
