@@ -43,12 +43,14 @@ export function readMockupifyStagingManifest(path: string): StagingManifest {
         seen.has(output.variation) || !hexDigest.test(output.productionSha256) ||
         !hexDigest.test(output.mockupifySha256) ||
         typeof output.driveFileId !== 'string' || !output.driveFileId.trim() ||
-        !Number.isSafeInteger(output.candidateBytes) || output.candidateBytes < 8 ||
-        output.candidateBytes > mockupifyDesignPngMaxBytes) {
+        !Number.isSafeInteger(output.candidateBytes) || output.candidateBytes < 8) {
       throw new WorkerError('MOCKUPIFY_DISPATCH_MANIFEST_INVALID', 'Staged artwork identity, variation, source or size is invalid.');
     }
     seen.add(output.variation);
     if (output.status !== 'MOCKUP_ASSET_METHOD_APPROVED' && output.status !== 'LOSSLESS_MOCKUPIFY_READY') continue;
+    if (output.candidateBytes > mockupifyDesignPngMaxBytes) {
+      throw new WorkerError('MOCKUPIFY_DISPATCH_SIZE', 'Approved mockup asset exceeds Mockupify upload limit.');
+    }
     if (output.status === 'MOCKUP_ASSET_METHOD_APPROVED' &&
         (parsed.standingMethodApproval !== standingMockupPreviewPolicy.policy ||
          output.standingApproval?.policy !== standingMockupPreviewPolicy.policy ||
