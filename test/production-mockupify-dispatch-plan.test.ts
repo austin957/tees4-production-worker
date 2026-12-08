@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { planMockupifyDispatchHandoffs } from '../src/production-mockupify-dispatch-plan.js';
+import type { StagingManifest } from '../src/production-mockupify-dispatch-plan.js';
 import { planProductCreationAutomation } from '../src/production-product-automation.js';
 import { mockupifyCorrelation } from '../src/mockupify-preparation.js';
 import { masterInput } from '../src/sheets.js';
@@ -31,7 +32,7 @@ const output = {
   standingApproval: { policy: standingMockupPreviewPolicy.policy, reviewRequired: false,
     providerWriteAuthorized: false },
 };
-const manifest = { schemaVersion: 1, mode: 'local_mockupify_staging',
+const manifest: StagingManifest = { schemaVersion: 1, mode: 'local_mockupify_staging',
   executionAuthorized: false, artworkSku: '123',
   standingMethodApproval: standingMockupPreviewPolicy.policy, outputs: [output] };
 
