@@ -12,6 +12,41 @@ import { readArtworkConfig } from './production-artwork-config.js';
 import { assertSheetReference, inspectSource, locateArtworkOriginal } from './production-artwork-intake.js';
 import { parseArtworkSourceNotes } from './production-artwork-source.js';
 
+// Shared originals are permitted only when every linked SKU explicitly identifies the same
+// file and filename, and all linked SKUs have identical verified designer credit.
+export function validateRebaselineReferences(
+  sku: string, fileId: string, filename: string,
+  rows: Awaited<ReturnType<typeof readMasterInputArtworkCreditRows>>,
+  records: ReturnType<typeof readArtworkConfig>['attributions'],
+  driveCredits: readonly string[],
+) {
+  const linked = rows.filter(row => row.artworkSku && parseArtworkSourceNotes(row.notes).ids.includes(fileId));
+  const skus = [...new Set(linked.map(row => row.artworkSku!))];
+  const own = rows.filter(row => row.artworkSku === sku);
+  if (!own.length || !skus.includes(sku)) {
+    throw new WorkerError('ARTWORK_RECONCILE_REFERENCES', 'Target SKU has no explicit source reference.');
+  }
+  const ownerCredit = resolveMasterInputArtworkCredit(sku, rows, records, driveCredits);
+  if (ownerCredit.status !== 'verified' || !ownerCredit.attribution) {
+    throw new WorkerError('ARTWORK_RECONCILE_ATTRIBUTION', 'Target designer attribution is not verified.');
+  }
+  for (const linkedSku of skus) {
+    const siblings = rows.filter(row => row.artworkSku === linkedSku);
+    if (!siblings.every(row => {
+      const refs = parseArtworkSourceNotes(row.notes);
+      return !refs.invalidReference && refs.ids.length === 1 && refs.ids[0] === fileId &&
+        refs.filenames.length === 1 && refs.filenames[0] === filename;
+    })) {
+      throw new WorkerError('ARTWORK_RECONCILE_REFERENCES', 'Each linked SKU must consistently reference the exact Drive file and filename.');
+    }
+    const credit = resolveMasterInputArtworkCredit(linkedSku, rows, records, driveCredits);
+    if (credit.status !== 'verified' || credit.attribution?.value !== ownerCredit.attribution.value) {
+      throw new WorkerError('ARTWORK_RECONCILE_SHARED_ATTRIBUTION', 'Shared original has incomplete or conflicting designer attribution.');
+    }
+  }
+  return { sharedArtworkSkus: skus, credit: ownerCredit.attribution };
+}
+
 // An operator-only, per-SKU source reapproval. Never called by a scheduled artwork cycle.
 export async function reconcileObservedArtworkSource(values: Record<string, unknown>, env: NodeJS.ProcessEnv,
   clock = Date.now, readRows = readMasterInputArtworkCreditRows, createDrive = googleDriveArtwork) {
@@ -55,19 +90,7 @@ export async function reconcileObservedArtworkSource(values: Record<string, unkn
     }
     const file = found.file;
     assertSheetReference(siblings, file);
-    const explicitlyReferenced = siblings.every(row => {
-      const refs = parseArtworkSourceNotes(row.notes);
-      return !refs.invalidReference && refs.ids.length === 1 && refs.ids[0] === file.id &&
-        refs.filenames.length === 1 && refs.filenames[0] === file.name;
-    });
-    if (!explicitlyReferenced || rows.some(row => row.artworkSku !== sku &&
-        parseArtworkSourceNotes(row.notes).ids.includes(file.id))) {
-      throw new WorkerError('ARTWORK_RECONCILE_REFERENCES', 'All rows must explicitly agree, and shared-file reconciliation needs individual review.');
-    }
-    const credit = resolveMasterInputArtworkCredit(sku, rows, config.attributions, file.attributions);
-    if (credit.status !== 'verified' || !credit.attribution) {
-      throw new WorkerError('ARTWORK_RECONCILE_ATTRIBUTION', 'Designer attribution is not verified.');
-    }
+    const references = validateRebaselineReferences(sku, file.id, file.name, rows, config.attributions, file.attributions);
     const source = await inspectSource(drive, folderId, file);
     if (source.issue || !source.sha256 || !source.image || !file.version || !file.revisionId) {
       throw new WorkerError('ARTWORK_RECONCILE_SOURCE', 'Original image is not completely verified.');
@@ -76,12 +99,13 @@ export async function reconcileObservedArtworkSource(values: Record<string, unkn
     if (previous === current) {
       throw new WorkerError('ARTWORK_RECONCILE_UNCHANGED', 'Source already matches historical observation.');
     }
-    const sheetDigest = mockupifyDigest(siblings);
+    const sheetDigest = mockupifyDigest(rows.filter(row => references.sharedArtworkSkus.includes(row.artworkSku ?? '')));
     const preview = { mode: approve ? 'approved_source_reconciliation' : 'read_only_preview',
       artworkSku: sku, folderId, previousFingerprint: previous, currentFingerprint: current,
       fileId: file.id, filename: file.name, version: file.version, revisionId: file.revisionId,
       sha256: source.sha256, width: source.image.width, height: source.image.height,
-      sheetRows: siblings.map(row => row.sourceRow), sheetDigest, designer: credit.attribution.value,
+      sheetRows: siblings.map(row => row.sourceRow), sharedArtworkSkus: references.sharedArtworkSkus,
+      sheetDigest, designer: references.credit.value,
       mayUpload: false };
     if (!approve) return preview;
     const expected = requiredText(values['expected-current-fingerprint'], 'Expected current fingerprint');
@@ -92,13 +116,16 @@ export async function reconcileObservedArtworkSource(values: Record<string, unkn
     }
     const [freshRows, freshFiles] = await Promise.all([read(), drive.list(folderId)]);
     const freshSiblings = freshRows.filter(row => row.artworkSku === sku);
+    const freshSharedRows = freshRows.filter(row => references.sharedArtworkSkus.includes(row.artworkSku ?? ''));
+    const originalSharedRows = rows.filter(row => references.sharedArtworkSkus.includes(row.artworkSku ?? ''));
     const updated = freshFiles.find(entry => entry.id === file.id);
-    if (!isDeepStrictEqual(freshSiblings, siblings) || !updated ||
+    if (!isDeepStrictEqual(freshSiblings, siblings) || !isDeepStrictEqual(freshSharedRows, originalSharedRows) || !updated ||
         !isDeepStrictEqual([updated.id, updated.version, updated.revisionId, updated.name],
           [file.id, file.version, file.revisionId, file.name]) ||
         freshFiles.filter(entry => entry.name === file.name).length !== 1) {
       throw new WorkerError('ARTWORK_RECONCILE_DRIFT', 'Master Input or Drive metadata changed during approval.');
     }
+    validateRebaselineReferences(sku, file.id, file.name, freshRows, config.attributions, updated.attributions);
     const freshSource = await inspectSource(drive, folderId, updated);
     if (freshSource.issue || freshSource.sha256 !== source.sha256) {
       throw new WorkerError('ARTWORK_RECONCILE_DRIFT', 'Source bytes changed during approval.');
