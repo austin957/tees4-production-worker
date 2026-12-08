@@ -94,6 +94,27 @@ Pause prevents future starts. A current run may finish. Uninstall removes both t
 
 Run one artwork writer per destination and keep the same journal. Task Scheduler skips overlapping starts and the runner also holds a Windows mutex across dry and live runs. The journal records reserved Drive IDs before file creation. If a create is interrupted, the worker checks Drive before retrying with that same ID. Conflicting, changed, or missing verified files are held for review. The previously uploaded Adult PNG is pinned to its known ID and checksum for this schedule.
 
+## Master Input authorizes production (owner policy)
+
+Owner instruction: a design entered in the Design Input Master is already approved for production. The worker must not require a second visual approval for an original it can independently verify. This policy is **not** a blanket permission to accept an arbitrary Drive file.
+
+Configure the existing private `TEES4_PRODUCTION_ARTWORK_CONFIG` JSON with the following value under `automaticProduction` **only after deploying and testing the new code**:
+
+```json
+"standingSourceApproval": {
+  "policy": "master-input-authorized-v1",
+  "effectiveAt": "2026-12-07T00:00:00.000Z",
+  "approvedBy": "Tees-4 owner",
+  "evidence": "Owner authorized production by Design Input Master inclusion in ChatGPT, December 7, 2026"
+}
+```
+
+This records the owner's approval policy for sheet-included designs; the timestamp is an audit marker, **not** a restriction on existing originals. The older `new-exact-originals-v1` policy remains available and unchanged.
+
+The production worker still requires an eligible, uncompleted Master Input assignment, complete Shopify read-only evidence, a unique source match in the authorized Original Artwork folder, agreement with sheet references, independently verified designer attribution, a stable Drive revision, and a valid PNG with adequate pixels for the relevant size. Ambiguous files, changed sources, mismatched designer credits, unsupported formats, missing originals, and enlargement requirements stay blocked. It preserves the permanent naming convention, journal claims, the exact existing file IDs and checksums, and protected rows. Shopify and Mockupify writes remain disabled.
+
+Existing manual and visual approvals continue to take precedence. The new policy will not be active on PRINTHOST merely because this code is merged; activation requires updating the **existing private config**, a fresh dry run, and re-enabling the live task after verification. Do not paste credentials or the full private config into a chat.
+
 ## Review discovered sources
 
 When the scheduled worker encounters an eligible assignment without a verified source, it matches files in Original Artwork using the Artwork SKU, the column A artwork name, and exact Drive references in column P Notes. Exact Drive IDs, filenames, SKU metadata, and SKU tokens in filenames are evidence. Competing matches stay in review, even when one has stronger evidence. Missing files, changed revisions and bytes, unsupported PNGs, and insufficient pixels are recorded for review.
