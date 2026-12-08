@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import { ArtworkUploadJournal } from '../src/artwork-upload-journal.js';
 import type { MasterInputArtworkRow } from '../src/google-sheets.js';
 import { validateRebaselineReferences } from '../src/production-artwork-source-rebaseline.js';
+import { parseArtworkSourceNotes } from '../src/production-artwork-source.js';
 
 test('source reconciliation is atomic, explicit, historically auditable and cannot replay stale approval', () => {
   const dir = mkdtempSync(join(tmpdir(), 'tees4-reconcile-'));
@@ -48,6 +49,9 @@ test('source reconciliation is atomic, explicit, historically auditable and cann
 test('shared original reconciliation requires exact references and matching verified designer on every sibling', () => {
   const id = '1uTqqD3gvY24__DnCDQyRXSo63QVczXl4';
   const note = `Drive file ID: ${id}; Original filename: 2.png`;
+  assert.deepEqual(parseArtworkSourceNotes(note).ids, [id]);
+  assert.deepEqual(parseArtworkSourceNotes(note).filenames, ['2.png']);
+  assert.equal(parseArtworkSourceNotes(note).invalidReference, false);
   const make = (artworkSku: string, sourceRow: number, vendor = 'Designer One', notes: string | null = note):
     MasterInputArtworkRow => ({
       artworkSku, sourceRow, productSku: artworkSku + '-202', sheetArtworkName: '2.png',
