@@ -65,6 +65,6 @@ test('shared original reconciliation requires exact references and matching veri
   assert.throws(() => validateRebaselineReferences('adult-sku', id, '2.png',
     [rows[0]!, make('youth-sku', 200, 'Designer One', null)], [], []), /Each linked SKU/);
   assert.throws(() => validateRebaselineReferences('adult-sku', id, '2.png',
-    [rows[0]!, make('youth-sku', 200, 'Designer One', 'Drive file ID: another-id; Original filename: 2.png')], [], []),
+    [rows[0]!, make('adult-sku', 199, 'Designer One', 'Drive file ID: another-id; Original filename: 2.png'), rows[1]!], [], []),
     /Each linked SKU/);
 });
