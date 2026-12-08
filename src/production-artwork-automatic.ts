@@ -202,6 +202,19 @@ export async function runAutomaticArtwork(options: {
         groups.delete(key);
       }
     }
+    // Do not create a SKU-only duplicate beside a legacy size-suffixed output.
+    // Existing Drive file IDs and upload journal claims are never renamed or rewritten.
+    const finishedFiles = policy.filenameTemplate === '{ArtworkSKU}.png' && groups.size ?
+      await phase('DRIVE_LEGACY_OUTPUT_LIST', () => drive.list(policy.destination.id, true)) : [];
+    for (const [key, group] of groups) {
+      const legacyNames = ['Adult', 'Youth', 'Toddler', 'Infant'].map(size =>
+        driveArtworkNameKey(`${group.artworkSku}-${size}.png`));
+      if (finishedFiles.some(file => legacyNames.includes(driveArtworkNameKey(file.name)))) {
+        for (const assignment of group.assignments) blockers.push({ rowNumber: assignment.row.sourceRow,
+          productSku: assignment.productSku, artworkSku: group.artworkSku, issue: 'ARTWORK_LEGACY_OUTPUT_REVIEW_REQUIRED' });
+        groups.delete(key);
+      }
+    }
     // One complete original inventory per cycle. Each approved source is independently rechecked around its download.
     let inventory: Promise<DriveArtworkFile[]> | undefined;
     const list = () => inventory ??= phase('DRIVE_ORIGINAL_FOLDER_LIST', () => drive.list(policy.sourceFolderId));
