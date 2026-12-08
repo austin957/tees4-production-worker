@@ -19,8 +19,9 @@ of the requested artwork SKU, so multiple garments reuse a single candidate per 
 
 Safeguards:
 
-- Requires a current, complete Shopify catalog scan and an existing duplicate-safe
-  `ARTWORK_HANDOFF_REVIEW` assignment in the production queue.
+- Local artwork staging does **not** require a current Shopify catalog scan. A scan
+  gates product writes, not the safe act of creating a local, checksum-verified
+  Mockupify image candidate. The existing verified upload receipt is required.
 - Reads the latest success for an artwork variation from the upload journal; a later
   blocked run invalidates an older successful handoff.
 - Lists the explicitly configured finished Drive folder; checks the original file
