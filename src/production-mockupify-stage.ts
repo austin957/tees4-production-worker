@@ -12,6 +12,12 @@ import type { AutomaticArtworkConfig } from './production-artwork-config.js';
 
 const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const validSku = (value: string) => /^[A-Za-z0-9_-]+$/u.test(value);
+type PreviewResult = Awaited<ReturnType<typeof prepareMockupifyPreview>>;
+type StagedResult = Omit<ReturnType<typeof prepareMockupifyHandoffPng>, 'status'> & {
+  status: string;
+  mockupPreview?: { paletteColors: PreviewResult['colors']; resized: PreviewResult['resolutionChanged'];
+    sourceDimensions: PreviewResult['sourceDimensions']; attempts: PreviewResult['attempts'] };
+};
 type Drive = ReturnType<typeof googleDriveArtwork>;
 
 export function prepareMockupifyHandoffPng(original: Buffer, receipt: ArtworkUploadHandoff) {
@@ -51,7 +57,7 @@ export async function stageMockupifyHandoff(options: {
   if (variationSet.size !== matching.length) throw new WorkerError('MOCKUPIFY_HANDOFF_CONFLICT', 'Multiple upload receipts exist for one SKU and variation.');
   const drive = options.drive ?? googleDriveArtwork([automatic.destination]);
   const files = await drive.list(automatic.destination.id);
-  const prepared: { variation: string; fileName: string; result: ReturnType<typeof prepareMockupifyHandoffPng>; driveFileId: string }[] = [];
+  const prepared: { variation: string; fileName: string; result: StagedResult; driveFileId: string }[] = [];
   for (const receipt of matching) {
     const expectedName = automatic.filenameTemplate === '{ArtworkSKU}.png' ?
       sku + '.png' : sku + '-' + receipt.variation + '.png';
