@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { batchStages, withoutBatchStages } from './batch-stages.js';
 import type { RunBatchStage } from './batch-stages.js';
 import { isIndexedArtworkPng } from './artwork-png.js';
+import { assertProductionMockupPreview } from './production-mockupify-upload-policy.js';
 import { inspectMockupifyShopifyDuplicates, verifyElectricianExportSource } from './mockupify-export-preflight.js';
 import { assertElectricianBatchPlan, assertElectricianPilotReviewOnly, electricianExportSelections, electricianPilot } from './electrician-mockupify-pilot.js';
 import { WorkerError } from './model.js';
@@ -34,11 +35,22 @@ import { maxSkuBulkVariants } from './shopify-sku-write-adapter.js';
 import { masterInput } from './sheets.js';
 import type { Store } from './store.js';
 
-function assertWriterArtwork(png: Uint8Array, sha256: string, source: { productSku: string | null; artworkSku: string | null }) {
+function assertWriterArtwork(png: Uint8Array, sha256: string,
+  source: { productSku: string | null; artworkSku: string | null },
+  productionPlan?: SupervisedMockupifyPlan) {
   assertMockupifyPng(png, sha256);
-  if (isIndexedArtworkPng(png) && (sha256 !== mockupifyPilot.pngSha256 || source.productSku !== mockupifyPilot.productSku ||
-      source.artworkSku !== mockupifyPilot.artworkSku)) {
-    throw new WorkerError('MOCKUPIFY_LOSSY_DISPATCH_UNSUPPORTED', 'The existing live writer has no authorized dispatch path for new lossy approvals.');
+  if (!isIndexedArtworkPng(png)) return;
+  if (productionPlan?.productionRow?.mockupAsset) {
+    if (productionPlan.source.productSku !== source.productSku ||
+        productionPlan.source.artworkSku !== source.artworkSku) {
+      throw new WorkerError('MOCKUPIFY_MOCKUP_ASSET_PROVENANCE', 'The approved mockup belongs to a different product or artwork.');
+    }
+    assertProductionMockupPreview(productionPlan, png);
+    return;
+  }
+  if (sha256 !== mockupifyPilot.pngSha256 || source.productSku !== mockupifyPilot.productSku ||
+      source.artworkSku !== mockupifyPilot.artworkSku) {
+    throw new WorkerError('MOCKUPIFY_LOSSY_DISPATCH_UNSUPPORTED', 'An indexed design requires its exact reviewed mockup-only provenance and production-row preflight.');
   }
 }
 
@@ -679,7 +691,7 @@ export class SupervisedMockupifyWriter {
     if (operation === 'upload_design') {
       await stage('UPLOAD_ARTWORK_BYTES', () => {
         if (electricianUpload || starsObservation) assertMockupifyPng(bytes ?? Buffer.alloc(0), plan.correlation.preparedArtworkSha256);
-        else assertWriterArtwork(bytes ?? Buffer.alloc(0), plan.correlation.preparedArtworkSha256, plan.source);
+        else assertWriterArtwork(bytes ?? Buffer.alloc(0), plan.correlation.preparedArtworkSha256, plan.source, plan);
       });
     }
     if (starsPreflight) await stage('ARTWORK_INITIAL', () => starsPreflight.verifyArtwork(plan));
