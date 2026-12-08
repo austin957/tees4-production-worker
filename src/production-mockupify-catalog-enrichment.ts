@@ -1,3 +1,5 @@
+import { supplierColorKey } from './production-supplier-color-mapping.js';
+import type { VerifiedSupplierColors } from './production-supplier-color-mapping.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
 import type { SupervisedSourceRow } from './mockupify-writer-model.js';
 import { readApprovedMockupifyConfig } from './mockupify-preparation.js';
@@ -13,7 +15,8 @@ type Catalog = Awaited<ReturnType<ReturnType<typeof mockupifyReadOnly>['listProd
  * current Mockupify catalog. Supplier numeric color codes are never guessed.
  * This is NOT retail-price or product-export authorization.
  */
-export function enrichMockupifyCatalogHandoffs(handoff: Handoff, rows: SupervisedSourceRow[], catalog: Catalog) {
+export function enrichMockupifyCatalogHandoffs(handoff: Handoff, rows: SupervisedSourceRow[], catalog: Catalog,
+  verifiedSupplierColors: VerifiedSupplierColors = new Map()) {
   const approved = readApprovedMockupifyConfig();
   const products = handoff.items.filter(item =>
     item.decision === 'MOCKUP_ASSET_READY_FOR_WRITER_INTEGRATION' && item.productSku && item.artworkSku);
@@ -32,11 +35,15 @@ export function enrichMockupifyCatalogHandoffs(handoff: Handoff, rows: Supervise
     const requestedColors = row?.rawColors?.split(',').map(color => color.trim()) ?? [];
     if (!requestedColors.length || requestedColors.some(color => !color) ||
         new Set(requestedColors).size !== requestedColors.length) blockers.push('MASTER_INPUT_COLOR_SELECTION_INVALID');
-    const numeric = requestedColors.some(color => /^\d+$/u.test(color));
-    if (numeric) blockers.push('SUPPLIER_COLOR_CODE_MAPPING_REQUIRED');
     const selected = requestedColors.map(name => {
-      if (/^\d+$/u.test(name)) return null; // Supplier code is not a Mockupify color name.
-      const found = template?.colors.filter(color => color.name === name) ?? [];
+      const numeric = /^\d+$/u.test(name);
+      const verified = numeric && template ? verifiedSupplierColors.get(supplierColorKey(template.id, name)) : undefined;
+      if (numeric && !verified) {
+        blockers.push('SUPPLIER_COLOR_CODE_MAPPING_REQUIRED');
+        return null;
+      }
+      const resolvedName = verified?.mockupifyColorName ?? name;
+      const found = template?.colors.filter(color => color.name === resolvedName) ?? [];
       if (found.length !== 1) {
         blockers.push('MOCKUPIFY_COLOR_NOT_UNIQUE_OR_UNAVAILABLE');
         return null;
@@ -46,7 +53,9 @@ export function enrichMockupifyCatalogHandoffs(handoff: Handoff, rows: Supervise
           color.sizes.some(size => !size.trim()) ||
           !/^\d+(?:\.\d{1,2})?$/u.test(color.price)) blockers.push('MOCKUPIFY_COLOR_CATALOG_INVALID');
       return { name: color.name, mockupifyColorId: color.id, sizes: color.sizes,
-        catalogPrice: color.price, evidence: 'Mockupify authenticated live template catalog' };
+        catalogPrice: color.price, evidence: verified
+          ? `Mockupify live catalog; supplier code ${name} independently reviewed by ${verified.approvedBy}: ${verified.evidence}`
+          : 'Mockupify authenticated live template catalog' };
     }).filter((value): value is NonNullable<typeof value> => value !== null);
     // Live Mockupify catalog prices are distinct from verified Tees-4 retail prices.
     // A complete catalog mapping can proceed to pricing/Phase C verification,
@@ -70,7 +79,8 @@ export function enrichMockupifyCatalogHandoffs(handoff: Handoff, rows: Supervise
   for (const item of results) {
     if (!item.template || !item.garment) continue;
     for (const code of item.requestedSupplierCodes) {
-      const key = item.template.id + ':' + code;
+      const key = supplierColorKey(item.template.id, code);
+      if (verifiedSupplierColors.has(key)) continue;
       const existing = mappingNeeds.get(key);
       if (existing) { if (item.productSku && !existing.productSkus.includes(item.productSku)) existing.productSkus.push(item.productSku); }
       else mappingNeeds.set(key, { garment: item.garment, templateId: item.template.id, code,
