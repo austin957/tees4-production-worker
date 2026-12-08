@@ -9,7 +9,7 @@ import { lstatSync, mkdirSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import type { RunBatchStage } from './batch-stages.js';
 import { integer, requiredText, settings } from './config.js';
-import { readMasterInputArtworkCreditRows, readMasterInputSupervisedRows } from './google-sheets.js';
+import { authenticatedSheetsReader, readMasterInputArtworkCreditRows, readMasterInputSupervisedRows } from './google-sheets.js';
 import { asWorkerError, WorkerError } from './model.js';
 import { googleDriveArtwork } from './google-drive-artwork.js';
 import { previewIncomingArtwork } from './incoming-artwork.js';
@@ -287,9 +287,12 @@ async function runArtworkOnly(values: Record<string, unknown>, env: NodeJS.Proce
     const journal = new ArtworkUploadJournal(separateJournalPath);
     try {
       const readRegistry = () => readProductionRegistry(workerPath, shopifyConfig.shopId);
+      const readSheets = authenticatedSheetsReader();
+      const sourceHeaders = configuredSourceHeaders(values);
       const snapshot = await stage('READ_ONLY_PRODUCTION_DISCOVERY', () => discoverProduction(queue, {
         shopId: shopifyConfig.shopId, shopify: new ShopifyReadonlyClient(shopifyConfig),
-        readSource: () => stage('SHEETS_DISCOVERY_READ', readConfiguredSource(values)), readRegistry,
+        readSource: () => stage('SHEETS_DISCOVERY_READ', () => readMasterInputSupervisedRows(...sourceHeaders, readSheets)),
+        readRegistry,
       }, clock, stage));
       if (snapshot.scan?.status !== 'complete') {
         const report = { status: 'BLOCKED', issue: snapshot.scan?.lastError ?? 'ARTWORK_SHOPIFY_SCAN_INCOMPLETE' };
@@ -303,7 +306,7 @@ async function runArtworkOnly(values: Record<string, unknown>, env: NodeJS.Proce
         const priorUpload = await stage('DESTINATION_READBACK_VERIFICATION', () => verifyExistingArtwork(drive, scope.destination, priorElectricianOutput));
         return { uploaderRefresh: 'VERIFIED', priorUpload };
       } : undefined;
-      return await runAutomaticArtwork({ config, readRows: () => readMasterInputArtworkCreditRows(...configuredSourceHeaders(values)),
+      return await runAutomaticArtwork({ config, readRows: () => readMasterInputArtworkCreditRows(...sourceHeaders, readSheets),
         readiness: () => ({ snapshot: queue.snapshot(), registry: readRegistry() }), drive,
         journal, clock, writer, selected, knownOutput: scheduled ? priorElectricianOutput : undefined, verifySchedule, progress: diagnostic });
     } finally {
