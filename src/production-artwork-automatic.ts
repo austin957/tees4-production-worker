@@ -173,7 +173,7 @@ export async function runAutomaticArtwork(options: {
   const phase = artworkStages(progress);
   const drive = options.drive;
   const policy = config.automaticProduction;
-  if (!policy || policy.filenameTemplate !== '{ArtworkSKU}-{Variation}.png') {
+  if (!policy || policy.filenameTemplate !== '{ArtworkSKU}.png' && policy.filenameTemplate !== '{ArtworkSKU}-{Variation}.png') {
     return stop('ARTWORK_AUTOMATIC_CONFIGURATION', 'Configure the approved original and finished folders and the standard production filename.');
   }
   const startedAt = clock();
@@ -187,6 +187,21 @@ export async function runAutomaticArtwork(options: {
       return plan;
     });
     report.blockers = blockers;
+    // One SKU-only filename cannot represent multiple size-specific PNG bytes.
+    // Hold every conflicting variation before any upload claim or Drive create.
+    const variationsBySku = new Map<string, Set<ArtworkVariation>>();
+    for (const group of groups.values()) {
+      const sizes = variationsBySku.get(group.artworkSku) ?? new Set<ArtworkVariation>();
+      sizes.add(group.variation);
+      variationsBySku.set(group.artworkSku, sizes);
+    }
+    for (const [key, group] of groups) {
+      if (policy.filenameTemplate === '{ArtworkSKU}.png' && (variationsBySku.get(group.artworkSku)?.size ?? 0) > 1) {
+        for (const assignment of group.assignments) blockers.push({ rowNumber: assignment.row.sourceRow,
+          productSku: assignment.productSku, artworkSku: group.artworkSku, issue: 'ARTWORK_FILENAME_VARIATION_COLLISION' });
+        groups.delete(key);
+      }
+    }
     // One complete original inventory per cycle. Each approved source is independently rechecked around its download.
     let inventory: Promise<DriveArtworkFile[]> | undefined;
     const list = () => inventory ??= phase('DRIVE_ORIGINAL_FOLDER_LIST', () => drive.list(policy.sourceFolderId));
