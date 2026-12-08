@@ -1,3 +1,4 @@
+import type { ArtworkUploadHandoff } from './production-artwork-handoff.js';
 /**
  * Phase 1 of product-creation automation: convert the evidence-rich production
  * queue planner into deterministic, fail-closed work-item admissions.
@@ -10,6 +11,7 @@ type Candidate = {
   artworkSku: string | null;
   status: string;
   queueState: string;
+  artwork?: { variation?: string | null };
   source: { kind: string } | null;
   blockers: string[];
   shopify: {
@@ -49,18 +51,31 @@ function reason(item: Candidate): string | null {
   return null;
 }
 
-export function planProductCreationAutomation(plan: QueuePlan) {
+export function planProductCreationAutomation(plan: QueuePlan, handoffs: ArtworkUploadHandoff[] = []) {
+  const verified = new Map(handoffs.map(item => [item.artworkSku + '\u0000' + item.variation, item]));
   const safeScan = plan.scan?.status === 'complete' && plan.coverage?.complete === true &&
     plan.discoveryIssue === null && plan.registry === 'read' && plan.diagnostics.length === 0 &&
     Array.isArray(plan.results) && !plan.truncated;
   const items = (plan.results ?? []).map(item => {
     const hold = safeScan ? reason(item) : 'INCOMPLETE_PRODUCTION_EVIDENCE';
+    const handoff = item.artwork?.variation && item.artworkSku ?
+      verified.get(item.artworkSku + '\u0000' + item.artwork.variation) : undefined;
+    // A verified Drive upload is only a staging lead: source revisions, garment mappings,
+    // compression size, Phase C inputs and Mockupify dispatch still need fresh verification.
+    const stagingLead = hold === 'ARTWORK_DISCOVERY_REQUIRED' && !!handoff &&
+      item.shopify.assessment === 'NO_MATCH_IN_COMPLETE_SCAN' &&
+      !item.shopify.productId && !item.shopify.bindingId &&
+      !item.shopify.potentialDuplicate && !item.shopify.candidates.length &&
+      !item.shopify.observations.length && !item.claims.sku.length && !item.claims.mockupify.length;
     return {
       productSku: item.productSku,
       artworkSku: item.artworkSku,
-      decision: hold ? 'HOLD' : 'READY_TO_PREPARE',
-      reason: hold,
-      nextStep: hold ? 'Preserve current record and resolve the hold.' :
+      decision: stagingLead ? 'ARTWORK_HANDOFF_REVIEW' : hold ? 'HOLD' : 'READY_TO_PREPARE',
+      reason: stagingLead ? 'VERIFIED_DRIVE_OUTPUT_REQUIRES_FRESH_PHASE_C' : hold,
+      ...(stagingLead && handoff ? { handoff } : {}),
+      nextStep: stagingLead ?
+        'Read back the exact Drive file and original revision, verify the PNG fits Mockupify, then prepare Phase C evidence.' :
+        hold ? 'Preserve current record and resolve the hold.' :
         'Create a fresh read-only Phase C packet and revalidate all evidence before any writer admission.',
     };
   });
@@ -83,7 +98,8 @@ export function planProductCreationAutomation(plan: QueuePlan) {
     scanVerified: safeScan,
     summary: {
       readyToPrepare: items.filter(x => x.decision === 'READY_TO_PREPARE').length,
-      held: items.filter(x => x.decision === 'HOLD').length,
+      artworkHandoffsToReview: items.filter(x => x.decision === 'ARTWORK_HANDOFF_REVIEW').length,
+      held: items.filter(x => x.decision !== 'READY_TO_PREPARE').length,
     },
     items,
   };
