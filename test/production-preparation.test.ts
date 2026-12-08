@@ -754,3 +754,78 @@ test('Phase C keeps canonical company credit, rechecks sibling Vendor drift, and
   await assert.rejects(run(), { code: 'MOCKUPIFY_PNG_READ' });
   assert.deepEqual(api.posts, []);
 });
+
+test('four staged assignments use normal read-only Phase C and retain discovery and duplicate gates', async t => {
+  const { api, evidence, state, discover, queuePath, workerPath, queue } = fixture(t);
+  const { kittensPhaseCAssignments } = await import('../src/production-phase-c-artwork-evidence.js');
+  const { mockupifyDigest } = await import('../src/mockupify-writer-model.js');
+  const { readPilotRetailApproval } = await import('../src/production-retail-price-approval.js');
+  const approvals = readPilotRetailApproval();
+  api.rows = [...kittensPhaseCAssignments].map(([productSku, scope], index) => ({
+    ...api.rows[0]!, productSku, artworkSku: scope.artworkSku, garment: scope.garment,
+    sheetArtworkName: 'Fixture Kittens', title: 'Fixture garment ' + index, description: 'Designed by Fixture Designer',
+    sourceRow: index + 50, rawColors: '01',
+  }));
+  const planEvidence = new Map<string, Awaited<ReturnType<NonNullable<Parameters<typeof prepareProduction>[1]['readStaged']>>>>();
+  for (const [index, row] of api.rows.entries()) {
+    const productSku = row.productSku!;
+    const scope = kittensPhaseCAssignments.get(productSku as Parameters<typeof kittensPhaseCAssignments.get>[0])!;
+    const templateId = evidence.approved.config.mappings.find(mapping => mapping.garment === row.garment)!.templateId;
+    const price = approvals.get(productSku)!;
+    const color = { id: 900 + index, name: 'Fixture color ' + index, price,
+      sizes: Array.from({ length: 18 }, (_, size) => 'Fixture size ' + size) };
+    api.catalog.find(template => template.id === templateId)!.colors = [color];
+    const sha256 = createHash('sha256').update(png).digest('hex');
+    planEvidence.set(productSku, {
+      artworkSku: scope.artworkSku, sheetArtworkName: row.sheetArtworkName!, designerAttribution: 'Fixture Designer',
+      artwork: null, expectedShopifyTitle: null, approvedRetailPrice: price,
+      supplierColors: [{ brand: 'Tultex', style: productSku.split('-')[1], code: '01', name: color.name,
+        mockupifyColorId: color.id, evidence: 'Fixture supplier crosswalk' }],
+      stagedMockup: { scope: 'mockup_only', policy: 'mockup-only-resize-palette-v1', executionAuthorized: false,
+        png, variation: scope.variation, sourceDigest: mockupifyDigest([masterInput, [row]]),
+        preparedPath: '/fixture.png', preparedSha256: sha256, originalSha256: sha256, originalRef: 'drive:fixture@revision:verified',
+        realizedSource: { folderId: 'fixture-folder', revisionId: 'verified' },
+        provenance: { designId: 'fixture', designer: 'Fixture Designer', productionDriveFileId: 'fixture-production',
+          productionSha256: sha256, mockupifySha256: sha256, originalDriveFileId: 'fixture', originalSha256: sha256 },
+      },
+    });
+  }
+  await discover();
+  const snapshot = queue.snapshot();
+  const sources = queue.readSourceObservations(snapshot.items.flatMap(item => item.source ? [item.source.digest] : []));
+  const report = await planProductionQueue({ snapshot, sources, registry: state.registry, artworkScan: null, config: null,
+    preparation: planEvidence, approved: evidence.approved, reviews: [], diagnostics: [], now: state.now }, { details: true });
+  assert.equal(report.results?.filter(item => item.status === 'READY_FOR_PHASE_C').length, 4);
+  const before = [readFileSync(queuePath), readFileSync(workerPath)];
+  const reads: string[] = [];
+  const prepare = (productSku: string) => prepareProduction(productSku, { ...evidence, inputs: new Map(),
+    readStaged: async sku => { reads.push(sku); return planEvidence.get(sku)!; },
+  }, () => state.now);
+  const reports = [];
+  for (const [productSku, price] of approvals) {
+    const result = await prepare(productSku);
+    reports.push(result);
+    assert.equal(result.state, 'AWAITING_OWNER_REVIEW');
+    assert.equal(result.executionAuthorized, false);
+    assert.equal(result.plan.artwork.mockupOnlyApproval?.scope, 'mockup_only');
+    assert.equal(result.plan.artwork.lossyApproval, undefined);
+    assert.ok(result.plan.expectedShopify.variants.every(variant => variant.price === price));
+  }
+  assert.equal(reports.reduce((sum, result) => sum + result.plan.expectedShopify.variants.length, 0), 72);
+  assert.equal(reads.length, 8);
+  assert.deepEqual([readFileSync(queuePath), readFileSync(workerPath)], before);
+  assert.deepEqual(api.posts, []);
+
+  const sku = [...approvals.keys()][0]!;
+  state.now += maxDiscoveryAgeMs;
+  await assert.rejects(prepare(sku), { code: 'PREPARATION_SCAN_STALE' });
+  assert.equal(reads.length, 8);
+  state.now = initialTime;
+  state.products = [{
+    id: productGid, title: 'Fixture existing product', handle: 'fixture-existing-product', vendor: 'Fixture vendor',
+    status: 'ACTIVE', tags: [], productType: '', createdAt: '2026-01-01', updatedAt: '2026-01-01',
+    publishedAt: null, options: [], variants: [{ id: 'gid://shopify/ProductVariant/123', sku, selectedOptions: [] }],
+  }];
+  await assert.rejects(prepare(sku), { code: 'PREPARATION_SHOPIFY_DUPLICATE' });
+  assert.deepEqual(api.posts, []);
+});

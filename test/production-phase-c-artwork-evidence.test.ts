@@ -67,3 +67,78 @@ test('production asset cannot be relabeled as the other garment variation', () =
   assert.equal(result.status, 'HOLD');
   assert.ok(result.blockers.includes('MOCKUP_STAGING_VARIATION_NOT_UNIQUE'));
 });
+
+import sharp from 'sharp';
+import { resolveStagedPhaseCColors, verifyStagedPhaseCArtwork } from '../src/production-phase-c-artwork-evidence.js';
+import type { MasterInputArtworkRow } from '../src/google-sheets.js';
+import type { DriveArtworkFile } from '../src/google-drive-artwork.js';
+import type { ArtworkConfig } from '../src/production-artwork-config.js';
+import { standingMockupPreviewPolicy } from '../src/production-mockupify-standing-policy.js';
+
+test('mockup-only evidence verifies the shared original revision, bytes, variation and authoritative attribution', async () => {
+  const png = await sharp({ create: { width: 1800, height: 1800, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } } })
+    .withMetadata({ density: 300 }).png({ palette: true }).toBuffer();
+  const sourceBytes = Buffer.from('fixture original bytes');
+  const original = { fileId: 'fixture-original-source', revisionId: 'revision-1', filename: '2.png', artworkName: 'Fixture Kittens',
+    designer: 'Fixture Designer', sha256: sha(sourceBytes) };
+  const rows: MasterInputArtworkRow[] = [
+    { sourceRow: 50, productSku: '7216454957-202LS', artworkSku: '7216454957', garment: 'Adult LongSleeve Shirt',
+      sheetArtworkName: original.artworkName, title: 'Fixture long sleeve', description: 'Designed by Fixture Designer',
+      vendor: 'Fixture vendor', rawColors: '01', tags: null, completion: null, notes: 'Drive file ID: ' + original.fileId },
+    { sourceRow: 51, productSku: '2874528761-235', artworkSku: '2874528761', garment: 'Youth Shirt',
+      sheetArtworkName: original.artworkName, title: 'Fixture youth tee', description: null,
+      vendor: 'Fixture vendor', rawColors: '01', tags: null, completion: null, notes: 'Drive file ID: ' + original.fileId,
+      ledgerCredits: [{ artworkId: 'fixture-design', contributor: null, designer: original.designer }] },
+  ];
+  const { notes: _notes, ...row } = rows[0]!;
+  const file: DriveArtworkFile = {
+    id: original.fileId, name: original.filename, mimeType: 'image/png', parents: ['fixture-folder'], driveId: null,
+    version: '1', revisionId: original.revisionId, size: sourceBytes.length, modifiedTime: null, owners: [], canDownload: true,
+    artworkSkus: ['2874528761', '7216454957'], artworkRoles: ['original'], artworkVariations: [],
+    attributions: [original.designer], reportedDimensions: null,
+  };
+  const config: ArtworkConfig = {
+    folders: [{ id: 'fixture-folder', driveId: null, role: 'original', variation: null, slots: ['original'], classificationRules: [] }],
+    garmentVariations: new Map([['Adult LongSleeve Shirt', 'Adult'], ['Youth Shirt', 'Youth']]),
+    approvedLinks: [], attributions: [], automaticProduction: null,
+  };
+  const policy = standingMockupPreviewPolicy.policy;
+  const asset = { artworkSku: row.artworkSku!, variation: 'Adult' as const, productionSha256: sha('fixture production'), mockupSha256: sha(png) };
+  const manifest: StagingManifest = { artworkSku: asset.artworkSku, schemaVersion: 1, mode: 'local_mockupify_staging',
+    standingMethodApproval: policy, executionAuthorized: false, outputs: [{
+      artworkSku: asset.artworkSku, variation: 'Adult', productionSha256: asset.productionSha256, mockupifySha256: asset.mockupSha256,
+      driveFileId: 'fixture-finished', candidateBytes: png.length, candidatePath: '/fixture.png',
+      status: 'MOCKUP_ASSET_METHOD_APPROVED', dimensions: { width: 1800, height: 1800 },
+      standingApproval: { policy, reviewRequired: false, providerWriteAuthorized: false },
+    }] };
+  const options = { row, rows, config, manifests: [manifest], readCandidate: () => png, createDrive: () => ({
+    list: async () => [file], stat: async () => file, download: async () => sourceBytes,
+  }) };
+  const verify = (overrides: Partial<typeof options> = {}) => verifyStagedPhaseCArtwork({ ...options, ...overrides }, original, [asset]);
+  const evidence = await verify();
+  assert.equal(evidence.scope, 'mockup_only');
+  assert.equal(evidence.executionAuthorized, false);
+  assert.equal(evidence.preparedSha256, sha(png));
+  const alteredPng = Buffer.from(png);
+  alteredPng[alteredPng.length - 1] = alteredPng[alteredPng.length - 1]! ^ 1;
+  await assert.rejects(verify({ readCandidate: () => alteredPng }), { code: 'MOCKUPIFY_PNG_EVIDENCE_MISMATCH' });
+  config.garmentVariations.set(row.garment!, 'Youth');
+  await assert.rejects(verify(), { code: 'PHASE_C_MOCKUP_VARIATION_MISMATCH' });
+  config.garmentVariations.set(row.garment!, 'Adult');
+  file.revisionId = 'revision-2';
+  await assert.rejects(verify(), { code: 'ARTWORK_APPROVED_REVISION_MISMATCH' });
+  file.revisionId = original.revisionId;
+  rows[1]!.ledgerCredits![0]!.designer = 'Conflicting Designer';
+  await assert.rejects(verify(), { code: 'PHASE_C_SHARED_ATTRIBUTION_CONFLICT' });
+  rows[1]!.ledgerCredits![0]!.designer = original.designer;
+  rows[1]!.notes = 'Drive file ID: fixture-other-source';
+  await assert.rejects(verify(), { code: 'PHASE_C_SHARED_ORIGINAL_CONFLICT' });
+});
+
+test('one unavailable selected supplier color holds the whole product', () => {
+  const row = { rawColors: '01, 02' } as Parameters<typeof resolveStagedPhaseCColors>[0];
+  const catalog = [{ id: 10, library: false, colors: [{ id: 20, name: 'Fixture red', price: '17.99', sizes: ['Small'] }] }];
+  const mappings = new Map([['10:01', { templateId: 10, code: '01', mockupifyColorName: 'Fixture red', approvedBy: 'Fixture', evidence: 'Fixture' }],
+    ['10:02', { templateId: 10, code: '02', mockupifyColorName: 'Fixture blue', approvedBy: 'Fixture', evidence: 'Fixture' }]]);
+  assert.throws(() => resolveStagedPhaseCColors(row, 10, catalog, mappings), { code: 'SUPPLIER_COLOR_UNAVAILABLE' });
+});

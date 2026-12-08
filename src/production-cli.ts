@@ -1,4 +1,6 @@
-import { readPilotRetailApproval } from './production-retail-price-approval.js';
+import { kittensPhaseCAssignments, resolveStagedPhaseCColors, verifyStagedPhaseCArtwork } from './production-phase-c-artwork-evidence.js';
+import type { SupervisedSourceRow } from './mockupify-writer-model.js';
+import { readPilotRetailApproval, verifyCatalogRetailPrices } from './production-retail-price-approval.js';
 import { readVerifiedSupplierColors } from './production-supplier-color-mapping.js';
 import { enrichMockupifyCatalogHandoffs } from './production-mockupify-catalog-enrichment.js';
 import { nextProductionMockupifyOperation } from './production-mockupify-operation-sequencer.js';
@@ -46,11 +48,15 @@ import { discoverProduction, pendingProductionItems } from './production-discove
 import type { ProductionItem } from './production-discovery.js';
 import { exportAssessments } from './production-matching.js';
 import { readPreparationEvidence } from './production-preparation-input.js';
-import { preparationDetailLimit, preparationStatus, prepareProduction } from './production-preparation.js';
+import { discoveryIssue, preparationEligibility, preparationDetailLimit, preparationStatus, prepareProduction } from './production-preparation.js';
 import { fileIdentity, ProductionQueue } from './production-queue.js';
 import { readProductionRegistry } from './production-registry.js';
 import { assertExportWindow, ProductionWriteDeferred, protectedUntil } from './production-schedule.js';
 import { ShopifyReadonlyClient, shopifyReadConfig } from './shopify-readonly.js';
+
+const stagedPhaseCOptions = {
+  manifest: { type: 'string', multiple: true }, 'color-mappings': { type: 'string' }, 'retail-approvals': { type: 'string' },
+} as const;
 
 export const productionCommands = {
   'production-incoming-artwork-preview': {},
@@ -60,7 +66,7 @@ export const productionCommands = {
   'production-candidates': {
     assessment: { type: 'string' }, sku: { type: 'string' }, limit: { type: 'string' }, duplicates: { type: 'boolean' },
   },
-  'production-queue-plan': { sku: { type: 'string' }, 'artwork-sku': { type: 'string' }, status: { type: 'string' },
+  'production-queue-plan': { ...stagedPhaseCOptions, sku: { type: 'string' }, 'artwork-sku': { type: 'string' }, status: { type: 'string' },
     blocker: { type: 'string' }, limit: { type: 'string' }, details: { type: 'boolean' }, json: { type: 'boolean' },
     evidence: { type: 'string' }, 'artwork-output': { type: 'string' }, 'artwork-inventory': { type: 'string' }, config: { type: 'string' },
     review: { type: 'string', multiple: true }, 'header-row': { type: 'string' }, 'garment-header': { type: 'string' } },
@@ -71,7 +77,7 @@ export const productionCommands = {
   'production-mockupify-catalog-plan': { manifest: { type: 'string', multiple: true }, 'color-mappings': { type: 'string' }, 'retail-approvals': { type: 'string' } },
   'production-mockupify-batch-register': { plan: { type: 'string' }, png: { type: 'string' }, register: { type: 'boolean' } },
   'production-mockupify-workflow-status': { 'product-sku': { type: 'string' } },
-  'production-prepare': { config: { type: 'string' }, 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, evidence: { type: 'string' } },
+  'production-prepare': { ...stagedPhaseCOptions, config: { type: 'string' }, 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, evidence: { type: 'string' } },
   'production-artwork-run': { 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, config: { type: 'string' },
     'artwork-sku': { type: 'string' }, upload: { type: 'boolean' }, scheduled: { type: 'boolean' } },
   'production-artwork-discover': { 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, config: { type: 'string' }, evidence: { type: 'string' }, output: { type: 'string' }, limit: { type: 'string' } },
@@ -112,7 +118,7 @@ export const productionCommands = {
     config: { type: 'string' }, 'header-row': { type: 'string' }, 'garment-header': { type: 'string' } },
   'production-artwork-lossy-status': { report: { type: 'string' }, config: { type: 'string' },
     'header-row': { type: 'string' }, 'garment-header': { type: 'string' } },
-  'production-preparation-status': { config: { type: 'string' }, evidence: { type: 'string' }, limit: { type: 'string' }, sku: { type: 'string' } },
+  'production-preparation-status': { ...stagedPhaseCOptions, 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, config: { type: 'string' }, evidence: { type: 'string' }, limit: { type: 'string' }, sku: { type: 'string' } },
 } as const;
 
 type Snapshot = ReturnType<ProductionQueue['snapshot']>;
@@ -356,6 +362,70 @@ async function runArtworkOnly(values: Record<string, unknown>, env: NodeJS.Proce
   }
 }
 
+function stagedPhaseCReader(values: Record<string, unknown>, env: NodeJS.ProcessEnv,
+  approved = readApprovedMockupifyConfig()) {
+  if (values.manifest === undefined) return undefined;
+  const paths = values.manifest;
+  if (!Array.isArray(paths) || !paths.length || paths.length > 4) {
+    throw new WorkerError('MOCKUPIFY_DISPATCH_MANIFEST_REQUIRED', 'Supply the existing local mockup staging manifests.');
+  }
+  const config = readArtworkConfig(requiredText(values.config ?? env.TEES4_PRODUCTION_ARTWORK_CONFIG, 'Reviewed artwork configuration'));
+  const colorPath = requiredText(values['color-mappings'], 'Existing verified supplier-color crosswalk');
+  const retail = readPilotRetailApproval(values['retail-approvals'] === undefined ? undefined :
+    requiredText(values['retail-approvals'], 'Pilot retail approval path'));
+  const headerRow = values['header-row'] === undefined ? 1 :
+    integer(Number(values['header-row']), 'Header row', 1, 1_000_000);
+  const garmentHeader = requiredText(values['garment-header'] ?? 'Product', 'Garment header');
+  return async (productSku: string, row: SupervisedSourceRow) => {
+    const mapping = approved.config.mappings.find(entry => entry.garment === row.garment);
+    if (!mapping || !productSku.startsWith(row.artworkSku + '-')) {
+      throw new WorkerError('PREPARATION_GARMENT_UNMAPPED', 'The exact pilot garment needs an approved template and source SKU.');
+    }
+    const catalog = await mockupifyReadOnly(env).listProducts();
+    const colors = resolveStagedPhaseCColors(row, mapping.templateId, catalog, readVerifiedSupplierColors(colorPath));
+    const price = verifyCatalogRetailPrices(productSku, colors.map(({ color }) => ({ catalogPrice: color.price })), retail);
+    if (price.status !== 'RETAIL_VERIFIED') {
+      throw new WorkerError(price.status, 'The complete selected catalog must match an existing exact pilot retail approval.');
+    }
+    const stagedMockup = await verifyStagedPhaseCArtwork({
+      row, rows: await readMasterInputArtworkCreditRows(headerRow, garmentHeader), config,
+      manifests: paths.map(path => readMockupifyStagingManifest(requiredText(path, 'Mockup staging manifest'))),
+      createDrive: googleDriveArtwork,
+    });
+    return {
+      artworkSku: row.artworkSku!,
+      sheetArtworkName: row.sheetArtworkName!, designerAttribution: stagedMockup.provenance.designer,
+      artwork: null, stagedMockup, approvedRetailPrice: price.expected!,
+      stagedCatalogDigest: mockupifyDigest(colors.map(({ color }) => color)),
+      supplierColors: colors.map(({ code, color, mapping: reviewed }) => ({
+        brand: 'Tultex', style: productSku.slice(row.artworkSku!.length + 1), code,
+        name: color.name, mockupifyColorId: color.id, evidence: `${reviewed.approvedBy}: ${reviewed.evidence}`,
+      })),
+      expectedShopifyTitle: null,
+    };
+  };
+}
+
+async function collectStagedPhaseC(snapshot: Snapshot, registry: ReturnType<typeof readProductionRegistry>,
+  sources: ReturnType<ProductionQueue['readSourceObservations']>, values: Record<string, unknown>,
+  env: NodeJS.ProcessEnv, now: number, inputs: ReturnType<typeof readPreparationEvidence>,
+  approved = readApprovedMockupifyConfig()) {
+  const issues = new Map<string, string>();
+  if (values.manifest === undefined || discoveryIssue(snapshot, now)) return issues;
+  const read = stagedPhaseCReader(values, env, approved)!;
+  for (const item of snapshot.items) {
+    const sku = item.productSku;
+    if (!sku || (values.sku && values.sku !== sku) || (values['artwork-sku'] && values['artwork-sku'] !== item.artworkSku) ||
+        ![...kittensPhaseCAssignments.values()].some(candidate => candidate.artworkSku === item.artworkSku) || inputs.has(sku)) continue;
+    const rows = item.source && sources.get(item.source.digest);
+    if (!rows || rows.length !== 1 ||
+        preparationEligibility(item, snapshot, registry, undefined, approved, now).reason !== 'PREPARATION_ARTWORK_REQUIRED') continue;
+    try { inputs.set(sku, await read(sku, rows[0]!)); }
+    catch (error) { issues.set(sku, asWorkerError(error).code); }
+  }
+  return issues;
+}
+
 async function queuePlan(snapshot: Snapshot, queue: ProductionQueue | undefined, workerPath: string,
   values: Record<string, unknown>, env: NodeJS.ProcessEnv, clock: () => number) {
   const diagnostics: { input: string; code: string }[] = [];
@@ -391,8 +461,10 @@ async function queuePlan(snapshot: Snapshot, queue: ProductionQueue | undefined,
       googleDriveArtwork, digest => queue?.readSourceObservations([digest]).get(digest)));
     if (review) reviews.push(review);
   }
-  const result = await planProductionQueue({ snapshot, sources, registry, config, artworkScan, artworkInventory: inventory,
-    preparation: preparation ?? new Map(), approved: readApprovedMockupifyConfig(), reviews, diagnostics, now }, values);
+  const inputs = preparation ?? new Map();
+  const stagedIssues = registry ? await collectStagedPhaseC(snapshot, registry, sources, values, env, now, inputs) : undefined;
+  const result = await planProductionQueue({ snapshot, sources, registry, config, artworkScan, artworkInventory: inventory, stagedIssues,
+    preparation: inputs, approved: readApprovedMockupifyConfig(), reviews, diagnostics, now }, values);
   if ((queue && mockupifyDigest(snapshot) !== mockupifyDigest(queue.snapshot())) ||
       (registry && mockupifyDigest(registry) !== mockupifyDigest(await readRegistry()))) {
     throw new WorkerError('PRODUCTION_QUEUE_PLAN_CHANGED', 'The queue or production registry changed during assessment. Run the planner again.');
@@ -604,6 +676,7 @@ export async function runProductionCommand(command: string, positionals: string[
           return await prepareProduction(productSku, {
             shopId: config.shopId, shopify: new ShopifyReadonlyClient(config), mockupify: () => mockupifyReadOnly(env),
             readSource, readRegistry: () => readProductionRegistry(workerPath, config.shopId, true),
+            ...(values.manifest !== undefined ? { readStaged: stagedPhaseCReader(values, env, approved)! } : {}),
             readLossyApproval: path => runLocalLossyArtwork('production-artwork-lossy-status', { ...values, report: path },
               env, batchStage ? () => batchStage('ARTWORK_SHEETS', readSource) : readSource, clock, artworkDrive,
               digest => queue.readSourceObservations([digest]).get(digest)),
@@ -617,7 +690,9 @@ export async function runProductionCommand(command: string, positionals: string[
         const sources = queue?.readSourceObservations(snapshot.items.flatMap(item => item.source?.kind === 'live' ?
           [item.source.digest] : [])) ?? new Map();
         const sku = values.sku === undefined ? undefined : requiredText(values.sku, 'Exact Product SKU');
-        return preparationStatus(snapshot, registry, inputs, approved, clock(), sources, preparationDetailLimit(values.limit), sku, attributions);
+        const now = clock();
+        const stagedIssues = await collectStagedPhaseC(snapshot, registry, sources, values, env, now, inputs, approved);
+        return preparationStatus(snapshot, registry, inputs, approved, now, sources, preparationDetailLimit(values.limit), sku, attributions, stagedIssues);
       }
       if (command === 'production-coverage') {
         return { mode: 'read_only', executionAuthorized: false, scan: snapshot.scan, coverage: snapshot.coverage,

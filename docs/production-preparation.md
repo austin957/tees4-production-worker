@@ -151,3 +151,53 @@ The [Phase D artwork workflow](production-artwork.md) verifies reviewed Drive fi
 - Use an approved Google identity with read-only access limited to the authorized files or shared drives. Verify the file ID, revision or version, owner or shared-drive location, expected file type, and authorized download before accepting bytes.
 - Verify the downloaded original against an independently recorded checksum, verify the prepared PNG against its own checksum and size limit, and check the file version again after transfer. Hold files pending review when access changes or the version, digest, or authorship cannot be confirmed.
 - Record the source file ID, revision, hashes, attribution evidence, and owner verification in the review packet. Keep import provenance separate from product binding and dispatch approval.
+
+## Christmas Kittens with existing staged mockups
+
+The four December 8 pilot Product SKUs can use their existing approved
+Adult and Youth mockup staging manifests directly. Keep the exact PNGs,
+reviewed artwork configuration, and verified supplier-color crosswalk where
+they are. Use the existing worker and discovery databases and a complete
+Shopify discovery snapshot less than 24 hours old. The commands below open
+those databases read-only. The artwork scheduler can continue using its
+existing configuration and upload journal.
+
+```powershell
+$Evidence = @(
+  '--config', 'C:\path\reviewed-artwork-config.json',
+  '--manifest', 'C:\path\adult\mockupify-artwork-staging.json',
+  '--manifest', 'C:\path\youth\mockupify-artwork-staging.json',
+  '--color-mappings', 'C:\path\verified-supplier-colors.json'
+)
+node.exe .\dist\src\cli.js production-queue-plan --details @Evidence
+$Pilot = '7216454957-202LS', '2874528761-235', '2874528761-320Y', '7216454957-320'
+foreach ($Sku in $Pilot) {
+  node.exe .\dist\src\cli.js production-prepare $Sku @Evidence
+  if ($LASTEXITCODE -ne 0) { Write-Warning "Phase C is held for $Sku. See the blocker above." }
+}
+```
+
+The default retail evidence is the [existing four-SKU approval](../config/production-retail-approved-2026-12-08.json).
+Every selected supplier color must still resolve through the verified crosswalk
+to a unique exact color in the approved live template, with its sizes and
+approved price. An unavailable color holds the complete product. The two
+remaining pilot products are outside the retail approval and remain held.
+
+The bridge matches current Master Input rows to the shared original and
+checks both Artwork SKU groups for conflicting Notes and designer records.
+Keep the current Drive ID references in Notes and the reviewed attribution in
+the artwork ledger, existing config, or exact designer credit in the sheet.
+The Drive adapter rereads the approved original's head revision and bytes.
+The local candidate must match the reviewed derivative hash, exact variation,
+indexed palette, dimensions and DPI. Phase C reports this proof as
+`artwork.mockupOnlyApproval`. General indexed artwork still requires its
+normal lossy approval receipt. This path records neither an upload receipt
+nor an export approval.
+
+A successful preparation is `AWAITING_OWNER_REVIEW` with
+`executionAuthorized: false` and the independently checked variant matrix.
+Four successful preparations should total 72 variants. Report held SKUs
+individually with their actual blocker. Stale discovery, duplicates, a
+changed Drive revision, an unverified attribution, and missing local files
+each remain actionable holds. Shopify title and other output metadata still
+need independent review before any separately authorized dispatch.
