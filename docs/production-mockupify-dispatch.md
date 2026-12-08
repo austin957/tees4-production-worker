@@ -156,3 +156,27 @@ Successfully verified pairs resolve the actual live color ID, sizes
 and catalog price, while unresolved pairs appear in a consolidated
 `supplierColorMappingRequired` array. The resulting plan is still
 read-only and does not authorize retail pricing, batch creation or export.
+
+## December 8 owner-approved retail prices — Phase C prerequisite
+
+The following exact SKUs and prices were explicitly approved by the owner
+on December 8, 2026: `7216454957-202LS` $21.99, `2874528761-235`
+$17.99, `2874528761-320Y` $29.99, and `7216454957-320` $33.99.
+The scope is **price approval only**, not approval to create batches or
+publish/export Shopify products. The canonical approval record is
+`config/production-retail-approved-2026-12-08.json`.
+
+Add `--retail-approvals config/production-retail-approved-2026-12-08.json`
+to `production-mockupify-catalog-plan` together with the existing
+`--color-mappings` and `--manifest` options. The planner compares every
+selected live Mockupify catalog color price against the exact SKU price
+and marks fully reconciled products `RETAIL_APPROVED_AWAITING_PHASE_C`.
+Unapproved SKUs or changed prices remain blocked from Phase C advancement.
+
+The next step is **not** to export. Phase C still requires the complete
+current source and designer-attribution evidence, original artwork identity
+and approved compact PNG evidence, independently verified Shopify duplicate
+scan, unique Mockupify batch/design/export observations, and its preparation
+record. Existing `production-prepare` cannot be substituted by the
+catalog plan. The two unresolved colors remain held for their complete
+product assignments.
