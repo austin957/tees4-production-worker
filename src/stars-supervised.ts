@@ -100,6 +100,20 @@ export function assertProductionRowPlan(plan: SupervisedMockupifyPlan) {
   const mapping = readApprovedMockupifyConfig();
   const identity = mockupifyCorrelation(masterInput.spreadsheetId, correlation.productSku);
   const variants = review.product.variants;
+  const mockupAsset = row?.mockupAsset;
+  if (mockupAsset && (mockupAsset.variation !== row?.variation ||
+      mockupAsset.mockupSha256 !== artwork.preparedSha256 ||
+      mockupAsset.mockupSha256 !== correlation.preparedArtworkSha256 ||
+      mockupAsset.policy !== 'mockup-only-resize-palette-v1' ||
+      mockupAsset.status !== 'MOCKUP_ASSET_METHOD_APPROVED' ||
+      !sha(mockupAsset.productionSha256) ||
+      !Number.isSafeInteger(mockupAsset.bytes) || mockupAsset.bytes < 8 ||
+      mockupAsset.bytes > 1_500_000 ||
+      !Number.isSafeInteger(mockupAsset.width) || mockupAsset.width < 1 || mockupAsset.width > 1800 ||
+      !Number.isSafeInteger(mockupAsset.height) || mockupAsset.height < 1 ||
+      !mockupAsset.driveFileId.trim())) {
+    throw new WorkerError('PRODUCTION_ROW_MOCKUP_POLICY', 'The mockup-only file proof must match exact prepared artwork and standing owner policy.');
+  }
   const pairs = catalogColors.flatMap(color => color.sizes.map(Size => mockupifyDigest({ Color: color.name, Size }))).sort();
   if (!row || plan.stars || plan.electricianBatch || starsAssignments.some(item => item.productSku === correlation.productSku) ||
       ![row.phaseCPlanDigest, row.artworkApprovalDigest, row.exportEvidenceDigest, row.preparationEvidenceDigest].every(sha) ||
