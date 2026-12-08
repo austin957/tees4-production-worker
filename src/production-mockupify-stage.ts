@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { prepareMockupifyPreview } from './production-mockupify-preview.js';
+import { standingMockupPreviewDecision, standingMockupPreviewPolicy } from './production-mockupify-standing-policy.js';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -106,17 +107,27 @@ export async function stageMockupifyHandoff(options: {
       const saved = await readFile(path);
       assertMockupifyPng(saved, result.candidateSha256);
     }
+    const policyDecision = result.status === 'AWAITING_MOCKUP_VISUAL_REVIEW' &&
+      result.candidate && result.mockupPreview ?
+      standingMockupPreviewDecision({
+        status: result.status, candidateSha256: result.candidateSha256,
+        candidateSize: result.candidateSize, paletteColors: result.mockupPreview.paletteColors,
+        width: result.dimensions.width, transparencyVerified: true, sourceVerified: true,
+      }) : null;
     outputs.push({
       artworkSku: sku, variation, driveFileId,
       productionSha256: result.originalSha256, productionBytes: result.originalSize,
       mockupifySha256: result.candidateSha256, candidateBytes: result.candidateSize,
-      status: result.status, pixelSamplesPreserved: result.pixelsIdentical,
+      status: policyDecision?.status ?? result.status,
+      ...(policyDecision ? { standingApproval: policyDecision } : {}),
+      pixelSamplesPreserved: result.pixelsIdentical,
       dimensions: result.dimensions, candidatePath: path,
       ...('mockupPreview' in result ? { mockupPreview: result.mockupPreview } : {}),
     });
   }
   const manifest = { schemaVersion: 1, mode: 'local_mockupify_staging',
-    executionAuthorized: false, artworkSku: sku, limitBytes: mockupifyDesignPngMaxBytes, outputs };
+    executionAuthorized: false, artworkSku: sku, limitBytes: mockupifyDesignPngMaxBytes,
+    standingMethodApproval: standingMockupPreviewPolicy.policy, outputs };
   await writeFile(join(outputDirectory, 'mockupify-artwork-staging.json'), JSON.stringify(manifest, null, 2),
     { flag: 'wx', mode: 0o600 });
   return manifest;
