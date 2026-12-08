@@ -251,7 +251,7 @@ async function runArtworkOnly(values: Record<string, unknown>, env: NodeJS.Proce
   const scope = config.automaticProduction;
   const upload = values.upload === true;
   const scheduled = values.scheduled === true;
-  if (!scope || scope.filenameTemplate !== '{ArtworkSKU}-{Variation}.png') {
+  if (!scope || scope.filenameTemplate !== '{ArtworkSKU}.png') {
     throw new WorkerError('ARTWORK_AUTOMATIC_CONFIGURATION', 'Use the authorized Tees-4 original and finished artwork folders and approved filenames.');
   }
   if (scheduled && (env.TEES4_PIPELINE_UNATTENDED_ENABLED !== 'false' || values['artwork-sku'] !== undefined ||
