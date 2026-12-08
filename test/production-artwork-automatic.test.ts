@@ -192,6 +192,33 @@ test('uses exact approved original and one Adult output for all pending assignme
   assert.deepEqual(f.sends, []);
 }));
 
+test('SKU-only names hold two sizes for the same Artwork SKU before any upload', async () => fixture(async f => {
+  f.rows[1]!.garment = 'Youth Shirt';
+  f.snapshot.items[1] = queueItem(f.rows[1]!);
+  const dry = await f.run();
+  assert.equal(dry.results.length, 0);
+  assert.equal(dry.blockers.filter(item => item.issue === 'ARTWORK_FILENAME_VARIATION_COLLISION').length, 2);
+  const live = await f.run(true);
+  assert.equal(live.results.length, 0);
+  assert.equal(live.blockers.filter(item => item.issue === 'ARTWORK_FILENAME_VARIATION_COLLISION').length, 2);
+  assert.deepEqual(f.sends, []);
+}));
+
+test('historical size-suffixed file remains readable and is not renamed', async () => fixture(async f => {
+  const png = await (await import('../src/production-artwork-resize.js')).resizeProductionArtwork(sourceBytes, 'Adult', false);
+  const oldName = 'fixture-Art-Adult.png';
+  const historic = { artworkSku: 'fixture-Art', variation: 'Adult' as const, name: oldName,
+    driveFileId: 'historical-file', outputSha256: png.sha256 };
+  f.files.set(historic.driveFileId, {
+    file: driveFile(historic.driveFileId, oldName, folder.id, png.bytes), bytes: png.bytes,
+  });
+  assert.equal((await verifyExistingArtwork(f.drive, folder, historic)).status, 'REUSED');
+  const result = await f.run();
+  assert.partialDeepStrictEqual(result.results, [{ name: productionName, status: 'READY' }]);
+  assert.equal(f.files.get(historic.driveFileId)?.file.name, oldName);
+  assert.deepEqual(f.sends, []);
+}));
+
 test('rejects conflicting sheet references, competing originals, and revision/checksum drift', async () => fixture(async f => {
   const original = f.files.get('fixture-original-id')!;
   f.rows[1]!.notes = 'Drive file ID: competing-file-id';
