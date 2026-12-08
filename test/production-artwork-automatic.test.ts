@@ -24,8 +24,8 @@ const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex
 const sourceBytes = await sharp({ create: { width: 3300, height: 120, channels: 4, background: '#bc6542aa' } }).png().toBuffer();
 const folder = { id: 'finished-folder', driveId: 'shared-drive' };
 const time = Date.UTC(2026, 11, 6, 19);
-const filenameTemplate = '{ArtworkSKU}-{Variation}.png';
-const productionName = 'fixture-Art-Adult.png';
+const filenameTemplate = '{ArtworkSKU}.png';
+const productionName = 'fixture-Art.png';
 
 function sheetRow(sourceRow: number, productSku: string, overrides: Partial<MasterInputArtworkRow> = {}): MasterInputArtworkRow {
   return { sourceRow, productSku, artworkSku: 'fixture-Art', sheetArtworkName: 'Original Artwork', title: 'Fixture Design',
