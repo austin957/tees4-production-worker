@@ -46,3 +46,21 @@ test('missing source assignment and modified template are held before any produc
   assert.equal(result.summary.blocked, 1);
   assert.ok(result.results[0]?.blockers.includes('MOCKUPIFY_TEMPLATE_CATALOG_MISMATCH'));
 });
+
+test('supplier-code report deduplicates by template and code without guessing color names', () => {
+  const one = { ...handoff, items: [
+    ...handoff.items,
+    { ...handoff.items[0]!, productSku: '456-202' },
+  ] } as Handoff;
+  const rows = [
+    { ...source[0]!, rawColors: '50,00' },
+    { ...source[0]!, productSku: '456-202', sourceRow: 3, rawColors: '50' },
+  ];
+  const report = enrichMockupifyCatalogHandoffs(one, rows, catalog);
+  assert.equal(report.summary.blocked, 2);
+  assert.equal(report.supplierColorMappingRequired.length, 2);
+  const code50 = report.supplierColorMappingRequired.find(value => value.code === '50');
+  assert.deepEqual(code50?.productSkus, ['123-202', '456-202']);
+  assert.deepEqual(code50?.choices.map(value => value.name), ['Black', 'White']);
+  assert.ok(report.results.every(value => !value.blockers.includes('MOCKUPIFY_COLOR_NOT_UNIQUE_OR_UNAVAILABLE')));
+});
