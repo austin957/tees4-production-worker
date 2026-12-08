@@ -65,7 +65,11 @@ Phase C packet has been produced. The existing production writer still gates
 remote writes behind separate operation approvals and provider-specific
 readback, as well as safety intervals and duplicate checks.
 
-The design upload operation now revalidates the exact standing-approved
+Both local registration and the eventual design upload must re-read the latest
+successful receipt from the protected `TEES4_ARTWORK_UPLOAD_JOURNAL` to
+verify the exact finished Drive file ID and production SHA-256. A superseded,
+failed or altered handoff is held instead of uploading an old mockup.
+The design upload operation also revalidates the exact standing-approved
 palette source proof at the moment of upload (not only at registration).
 The export stage remains disabled for unattended use until its supervised
 readback and Hextom constraints have been connected and tested.
