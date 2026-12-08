@@ -3,7 +3,7 @@ import { diagnostic } from './process-diagnostics.js';
 import { ArtworkUploadJournal } from './artwork-upload-journal.js';
 import { artworkReviewService } from './artwork-review-service.js';
 import { startArtworkReviewServer } from './artwork-review-server.js';
-import { googleDriveArtworkWriter, renewableArtworkWrite, verifyArtworkWriterAccess } from './google-drive-artwork-upload.js';
+import { assertWorkloadGoogleCredential, googleDriveArtworkWriter, renewableArtworkWrite, verifyArtworkWriterAccess } from './google-drive-artwork-upload.js';
 import { runAutomaticArtwork, verifyExistingArtwork } from './production-artwork-automatic.js';
 import { lstatSync, mkdirSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
@@ -272,6 +272,15 @@ async function runArtworkOnly(values: Record<string, unknown>, env: NodeJS.Proce
     }
     if (scheduled) renewableWrite = await stage('LOAD_DRIVE_UPLOADER_CREDENTIAL', () => renewableArtworkWrite(credential));
     if (upload) writer = googleDriveArtworkWriter(scope.sourceFolderId, scope.destination, credential, renewableWrite);
+  }
+  if (scheduled && env.TEES4_ARTWORK_AUTH_MODE === 'workload') {
+    const readerCredential = env.GOOGLE_APPLICATION_CREDENTIALS;
+    const writerCredential = env.TEES4_ARTWORK_DRIVE_WRITER_CREDENTIALS;
+    if (!readerCredential || !writerCredential) {
+      throw new WorkerError('ARTWORK_WORKLOAD_CREDENTIAL_REQUIRED', 'Separate reader and writer workload credentials are required.');
+    }
+    assertWorkloadGoogleCredential(readerCredential, 'reader');
+    assertWorkloadGoogleCredential(writerCredential, 'uploader');
   }
   const shopifyConfig = shopifyReadConfig(env);
   const selected = values['artwork-sku'] === undefined ? undefined : requiredText(values['artwork-sku'], 'Exact Artwork SKU');
