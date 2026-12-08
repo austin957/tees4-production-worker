@@ -25,7 +25,7 @@ export type ApprovedArtworkLink = {
 };
 export type ArtworkAttribution = { artworkSku: string; value: string; evidence: string; sheetVendor?: string };
 type Review = { approvedBy: string; evidence: string };
-export type StandingSourceApproval = Review & { policy: 'new-exact-originals-v1'; effectiveAt: string };
+export type StandingSourceApproval = Review & { policy: 'new-exact-originals-v1' | 'master-input-authorized-v1'; effectiveAt: string };
 export interface AutomaticArtworkConfig {
   sourceFolderId: string;
   destination: AuthorizedArtworkFolder;
@@ -85,11 +85,11 @@ function parseAutomaticProduction(value: unknown): AutomaticArtworkConfig | null
     const policy = object(entry.standingSourceApproval, 'Standing source approval');
     onlyKeys(policy, ['policy', 'effectiveAt', 'approvedBy', 'evidence'], 'Standing source approval');
     const effectiveAt = requiredText(policy.effectiveAt, 'Standing approval effective time');
-    if (policy.policy !== 'new-exact-originals-v1' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(effectiveAt) ||
+    if (!['new-exact-originals-v1', 'master-input-authorized-v1'].includes(String(policy.policy)) || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(effectiveAt) ||
         !Number.isFinite(Date.parse(effectiveAt)) || new Date(effectiveAt).toISOString() !== effectiveAt) {
       return invalid('Record the exact standing approval policy and its UTC effective time in ISO 8601 format with milliseconds.');
     }
-    standingSourceApproval = { policy: 'new-exact-originals-v1', effectiveAt,
+    standingSourceApproval = { policy: policy.policy as StandingSourceApproval['policy'], effectiveAt,
       approvedBy: requiredText(policy.approvedBy, 'Standing approval owner'), evidence: requiredText(policy.evidence, 'Owner authorization reference') };
   }
   return { sourceFolderId, destination, filenameTemplate, ...(standingSourceApproval ? { standingSourceApproval } : {}), namingApproval: approval && {
