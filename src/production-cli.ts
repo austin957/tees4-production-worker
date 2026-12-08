@@ -1,3 +1,4 @@
+import { stageMockupifyHandoff } from './production-mockupify-stage.js';
 import { readArtworkUploadHandoffs } from './production-artwork-handoff.js';
 import { planProductCreationAutomation } from './production-product-automation.js';
 import { artworkStages } from './artwork-progress.js';
@@ -49,6 +50,7 @@ export const productionCommands = {
     review: { type: 'string', multiple: true }, 'header-row': { type: 'string' }, 'garment-header': { type: 'string' } },
   'production-next': {},
   'production-product-automation-plan': {},
+  'production-mockupify-artwork-stage': { 'artwork-sku': { type: 'string' }, output: { type: 'string' } },
   'production-prepare': { config: { type: 'string' }, 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, evidence: { type: 'string' } },
   'production-artwork-run': { 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, config: { type: 'string' },
     'artwork-sku': { type: 'string' }, upload: { type: 'boolean' }, scheduled: { type: 'boolean' } },
@@ -467,6 +469,21 @@ export async function runProductionCommand(command: string, positionals: string[
         return await runArtworkCommand(command, values, env, queue, clock, googleDriveArtwork, readConfiguredSource(values));
       }
       const snapshot = queue?.snapshot() ?? { scan: null, items: [], coverage: null, pending: [] };
+      if (command === 'production-mockupify-artwork-stage') {
+        const sku = requiredText(values['artwork-sku'], 'Exact Artwork SKU');
+        const outputDirectory = resolve(requiredText(values.output, 'New local staging directory'));
+        const journal = resolve(requiredText(env.TEES4_ARTWORK_UPLOAD_JOURNAL, 'Existing verified artwork upload journal'));
+        const config = readArtworkConfig(requiredText(values.config ?? env.TEES4_PRODUCTION_ARTWORK_CONFIG, 'Artwork config'));
+        if (!config.automaticProduction) throw new WorkerError('MOCKUPIFY_HANDOFF_CONFIG', 'Enable the reviewed artwork source and destination configuration.');
+        const evidencePlan = await queuePlan(snapshot, queue, workerPath, { details: true }, env, clock);
+        const handoffs = readArtworkUploadHandoffs(journal);
+        const admissible = planProductCreationAutomation(evidencePlan, handoffs);
+        if (!admissible.scanVerified || !admissible.items.some(item =>
+          item.artworkSku === sku && item.decision === 'ARTWORK_HANDOFF_REVIEW')) {
+          throw new WorkerError('MOCKUPIFY_HANDOFF_QUEUE_BLOCKED', 'No current, duplicate-safe production assignment admits this artwork for staging.');
+        }
+        return await stageMockupifyHandoff({ sku, outputDirectory, handoffs, automatic: config.automaticProduction });
+      }
       if (command === 'production-product-automation-plan') {
         const evidencePlan = await queuePlan(snapshot, queue, workerPath, { details: true }, env, clock);
         const journalPath = env.TEES4_ARTWORK_UPLOAD_JOURNAL;
