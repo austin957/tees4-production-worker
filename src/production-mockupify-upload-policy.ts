@@ -2,6 +2,8 @@ import { inspectLossyPalettePng, isIndexedArtworkPng } from './artwork-png.js';
 import { assertMockupifyPng, mockupifyDesignPngMaxBytes } from './mockupify-preparation.js';
 import { standingMockupPreviewPolicy } from './production-mockupify-standing-policy.js';
 import { WorkerError } from './model.js';
+import { readArtworkUploadHandoffs } from './production-artwork-handoff.js';
+import { isAbsolute } from 'node:path';
 import type { SupervisedMockupifyPlan } from './mockupify-writer-model.js';
 
 /**
@@ -31,4 +33,26 @@ export function assertProductionMockupPreview(plan: SupervisedMockupifyPlan, png
   if (checked.width !== evidence.width || checked.height !== evidence.height) throw invalid();
   return { verified: true as const, policy: standingMockupPreviewPolicy.policy,
     writeAuthorized: false as const, productionFileUnchanged: true as const };
+}
+
+/**
+ * Re-check the *latest* verified finished-artwork receipt before general
+ * Mockupify registration/upload. A superseded or blocked upload must not
+ * accidentally authorize an old visual asset.
+ */
+export function assertCurrentMockupHandoff(plan: SupervisedMockupifyPlan, journalPath: string | undefined) {
+  const asset = plan.productionRow?.mockupAsset;
+  if (!asset || !journalPath || !isAbsolute(journalPath)) {
+    throw new WorkerError('MOCKUPIFY_HANDOFF_JOURNAL_REQUIRED',
+      'Supply the current protected artwork upload journal for this mockup-only production row.');
+  }
+  const matches = readArtworkUploadHandoffs(journalPath).filter(item =>
+    item.artworkSku === plan.correlation.artworkSku && item.variation === asset.variation);
+  if (matches.length !== 1 || matches[0]!.driveFileId !== asset.driveFileId ||
+      matches[0]!.outputSha256 !== asset.productionSha256) {
+    throw new WorkerError('MOCKUPIFY_HANDOFF_SUPERSEDED',
+      'The standing-approved mockup preview is not pinned to the latest successful production upload.');
+  }
+  return { verified: true as const, currentProductionSha256: asset.productionSha256,
+    mockupSha256: asset.mockupSha256 };
 }
