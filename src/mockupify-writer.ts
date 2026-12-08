@@ -587,7 +587,7 @@ export class SupervisedMockupifyWriter {
     await this.verifyShop(plan);
     await this.verifyCatalog(plan);
     await this.confirmNewBatch(plan);
-    const duplicate = await inspectMockupifyShopifyDuplicates(plan, null, this.options.shopify, this.clock);
+    const duplicate = await inspectMockupifyShopifyDuplicates(plan, null, this.options.shopify, this.clock, withoutBatchStages);
     if (!duplicate.coverage.complete || duplicate.candidateCount) {
       stop('SHOPIFY_EXPORT_DUPLICATE_CANDIDATES', 'Fresh complete Shopify scan without product candidates is required to register a production-row batch.');
     }
