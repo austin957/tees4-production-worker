@@ -1,3 +1,4 @@
+import { planProductCreationAutomation } from './production-product-automation.js';
 import { artworkStages } from './artwork-progress.js';
 import { diagnostic } from './process-diagnostics.js';
 import { ArtworkUploadJournal } from './artwork-upload-journal.js';
@@ -46,6 +47,7 @@ export const productionCommands = {
     evidence: { type: 'string' }, 'artwork-output': { type: 'string' }, 'artwork-inventory': { type: 'string' }, config: { type: 'string' },
     review: { type: 'string', multiple: true }, 'header-row': { type: 'string' }, 'garment-header': { type: 'string' } },
   'production-next': {},
+  'production-product-automation-plan': {},
   'production-prepare': { config: { type: 'string' }, 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, evidence: { type: 'string' } },
   'production-artwork-run': { 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, config: { type: 'string' },
     'artwork-sku': { type: 'string' }, upload: { type: 'boolean' }, scheduled: { type: 'boolean' } },
@@ -464,6 +466,10 @@ export async function runProductionCommand(command: string, positionals: string[
         return await runArtworkCommand(command, values, env, queue, clock, googleDriveArtwork, readConfiguredSource(values));
       }
       const snapshot = queue?.snapshot() ?? { scan: null, items: [], coverage: null, pending: [] };
+      if (command === 'production-product-automation-plan') {
+        const evidencePlan = await queuePlan(snapshot, queue, workerPath, { details: true }, env, clock);
+        return planProductCreationAutomation(evidencePlan);
+      }
       if (command === 'production-queue-plan') return await queuePlan(snapshot, queue, workerPath, values, env, clock);
       if (prepare || command === 'production-preparation-status') {
         const evidencePath = values.evidence === undefined ? env.TEES4_PRODUCTION_PREPARATION_EVIDENCE :
