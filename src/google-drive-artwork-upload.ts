@@ -68,6 +68,20 @@ function authenticatedRequest(getHeaders: (url: URL) => Promise<HeadersInit>): D
 
 const driveWriterScope = 'https://www.googleapis.com/auth/drive';
 
+// The scheduled workload-only mode must never silently fall back to a human
+// authorized_user refresh token or a user-backed impersonation credential.
+export function assertWorkloadGoogleCredential(path: string, role: 'reader' | 'uploader') {
+  let credential: unknown;
+  try { credential = JSON.parse(readFileSync(path, 'utf8')); }
+  catch { throw new WorkerError('ARTWORK_WORKLOAD_CREDENTIAL_INVALID', `Cannot read the ${role} workload credential.`); }
+  if (!credential || typeof credential !== 'object' || Array.isArray(credential) ||
+      !['service_account', 'external_account'].includes((credential as { type?: string }).type ?? '')) {
+    throw new WorkerError('ARTWORK_WORKLOAD_CREDENTIAL_REQUIRED',
+      `The ${role} must use a service account or Workload Identity Federation, not a human OAuth credential.`);
+  }
+}
+
+
 export function renewableArtworkWrite(keyFilename: string): DriveWrite {
   try {
     const credential = JSON.parse(readFileSync(keyFilename, 'utf8'));
