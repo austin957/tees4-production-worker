@@ -37,11 +37,21 @@ Safeguards:
   128, then 64 colors; preserve aspect ratio and never upscale. It must
   fit below 1,500,000 bytes, retain alpha transparency, and pass PNG integrity
   and checksum checks. Only the temporary mockup asset is resized/quantized.
-- A successful palette preview is `AWAITING_MOCKUP_VISUAL_REVIEW`, with
-  `pixelSamplesPreserved: false`, a local PNG path, and review metadata;
-  `executionAuthorized` remains false. The preview requires a visual check
-  for typography, fine lines, gradients and alpha edges before any use in
-  Mockupify. Do not treat it as print artwork or a blanket export approval.
+- The Tees-4 owner visually reviewed two actual palette previews on December 8,
+  2026 and gave **standing approval of the mockup-only resizing METHOD**.
+  The versioned approval lives in `src/production-mockupify-standing-policy.ts`,
+  with both reviewed source/output SHA-256 pairs and fixed settings.
+- A candidate meeting that reviewed policy receives `MOCKUP_ASSET_METHOD_APPROVED`
+  and `standingApproval.reviewRequired: false`. Future designs using this exact
+  bounded method do **not** require the same visual method approval each time.
+  Invalid provenance, dimensions, palette, file size, checksum or transparency
+  remains blocked and needs review. Policy changes require renewed approval.
+- This standing approval is **not authorization to upload to Mockupify, create a
+  Shopify product, or publish**. The manifest and every policy decision retain
+  `executionAuthorized: false` and `providerWriteAuthorized: false`. The
+  product dispatcher must separately enforce current source/variant mapping,
+  duplicate checks, operation journals, write windows and export readback.
+  Mockup-only previews must never replace full-resolution print files.
 - If even the bounded palette preview cannot fit the ceiling, record
   `MOCKUPIFY_PREVIEW_TOO_LARGE` and leave provider writes disabled.
 - The staging manifest has `executionAuthorized: false`. Product metadata,
