@@ -1,3 +1,4 @@
+import { verifyCatalogRetailPrices } from './production-retail-price-approval.js';
 import { supplierColorKey } from './production-supplier-color-mapping.js';
 import type { VerifiedSupplierColors } from './production-supplier-color-mapping.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
@@ -16,7 +17,7 @@ type Catalog = Awaited<ReturnType<ReturnType<typeof mockupifyReadOnly>['listProd
  * This is NOT retail-price or product-export authorization.
  */
 export function enrichMockupifyCatalogHandoffs(handoff: Handoff, rows: SupervisedSourceRow[], catalog: Catalog,
-  verifiedSupplierColors: VerifiedSupplierColors = new Map()) {
+  verifiedSupplierColors: VerifiedSupplierColors = new Map(), retailApprovals: ReadonlyMap<string, string> = new Map()) {
   const approved = readApprovedMockupifyConfig();
   const products = handoff.items.filter(item =>
     item.decision === 'MOCKUP_ASSET_READY_FOR_WRITER_INTEGRATION' && item.productSku && item.artworkSku);
@@ -61,17 +62,22 @@ export function enrichMockupifyCatalogHandoffs(handoff: Handoff, rows: Supervise
     // A complete catalog mapping can proceed to pricing/Phase C verification,
     // but cannot authorize batch/upload/export operations by itself.
     const unique = [...new Set(blockers)];
+    const retail = verifyCatalogRetailPrices(item.productSku!, selected, retailApprovals);
     return {
       productSku: item.productSku, artworkSku: item.artworkSku,
       garment: row?.garment ?? null, sourceRow: row?.sourceRow ?? null,
       template: template ? { id: template.id, title: template.title, type: template.type } : null,
       requestedSupplierCodes: requestedColors.filter(color => /^\d+$/u.test(color)),
       colorChoices: template ? template.colors.map(color => ({ id: color.id, name: color.name })) : [],
-      colors: selected, catalogVariantCount: selected.reduce((total, color) => total + color.sizes.length, 0),
+      colors: selected, retailPriceVerification: retail, catalogVariantCount: selected.reduce((total, color) => total + color.sizes.length, 0),
       mockup: item.mockup, mockupAssetProof: item.mockupAssetProof,
       correlation: item.correlation,
-      status: unique.length ? 'HOLD_CATALOG_REVIEW' as const : 'CATALOG_RESOLVED_AWAITING_RETAIL_AND_PHASE_C' as const,
-      blockers: unique.length ? unique : ['RETAIL_PRICING_POLICY_REQUIRED', 'FRESH_PHASE_C_VERIFICATION_REQUIRED'],
+      status: unique.length ? 'HOLD_CATALOG_REVIEW' as const : retail.status === 'RETAIL_VERIFIED' ?
+        'RETAIL_APPROVED_AWAITING_PHASE_C' as const : 'CATALOG_RESOLVED_AWAITING_RETAIL_AND_PHASE_C' as const,
+      blockers: unique.length ? unique : retail.status === 'RETAIL_VERIFIED' ?
+        ['FRESH_PHASE_C_VERIFICATION_REQUIRED'] :
+        [retail.status === 'RETAIL_CATALOG_PRICE_MISMATCH' ? 'RETAIL_CATALOG_PRICE_MISMATCH' : 'RETAIL_PRICING_POLICY_REQUIRED',
+          'FRESH_PHASE_C_VERIFICATION_REQUIRED'],
       externalWrites: 0,
     };
   });
@@ -94,7 +100,8 @@ export function enrichMockupifyCatalogHandoffs(handoff: Handoff, rows: Supervise
     mappingFingerprint: approved.approval.fingerprint,
     digest: mockupifyDigest(results),
     summary: {
-      mapped: results.filter(item => item.status === 'CATALOG_RESOLVED_AWAITING_RETAIL_AND_PHASE_C').length,
+      mapped: results.filter(item => item.status !== 'HOLD_CATALOG_REVIEW').length,
+      retailApproved: results.filter(item => item.status === 'RETAIL_APPROVED_AWAITING_PHASE_C').length,
       blocked: results.filter(item => item.status === 'HOLD_CATALOG_REVIEW').length,
     }, results,
   };
