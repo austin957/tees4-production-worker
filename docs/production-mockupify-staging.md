@@ -32,9 +32,18 @@ Safeguards:
   be at most 1,500,000 bytes.
 - Writes any accepted candidate in a new private local staging directory with a
   digest-bearing manifest. Does not overwrite production artwork.
-- If lossless optimization cannot reach the ceiling, records
-  `LOSSY_REVIEW_REQUIRED`; it does not publish an automatically degraded image or
-  approve its use. A separate, reviewed palette/appearance process is required.
+- If lossless optimization cannot reach the ceiling, generate a separate transparent
+  palette PNG preview, trying dimensions from 1800px through 800px with 256,
+  128, then 64 colors; preserve aspect ratio and never upscale. It must
+  fit below 1,500,000 bytes, retain alpha transparency, and pass PNG integrity
+  and checksum checks. Only the temporary mockup asset is resized/quantized.
+- A successful palette preview is `AWAITING_MOCKUP_VISUAL_REVIEW`, with
+  `pixelSamplesPreserved: false`, a local PNG path, and review metadata;
+  `executionAuthorized` remains false. The preview requires a visual check
+  for typography, fine lines, gradients and alpha edges before any use in
+  Mockupify. Do not treat it as print artwork or a blanket export approval.
+- If even the bounded palette preview cannot fit the ceiling, record
+  `MOCKUPIFY_PREVIEW_TOO_LARGE` and leave provider writes disabled.
 - The staging manifest has `executionAuthorized: false`. Product metadata,
   template/color selections, fresh source pin, Shopify duplicate checks, Mockupify
   isolated batch and export authorization remain downstream requirements.
