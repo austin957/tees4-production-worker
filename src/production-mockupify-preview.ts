@@ -21,7 +21,7 @@ export async function prepareMockupifyPreview(source: Buffer) {
   }
   const sourceMetadata = await sharp(source, { limitInputPixels: maxPixels, failOn: 'warning' }).metadata();
   const transparent = sourceMetadata.hasAlpha &&
-    (await sharp(source, { limitInputPixels: maxPixels }).stats()).channels[3]?.min < 255;
+    ((await sharp(source, { limitInputPixels: maxPixels }).stats()).channels[3]?.min ?? 255) < 255;
   const attempts: { width: number; height: number; colors: number; sizeBytes: number }[] = [];
   for (const requestedWidth of widths) {
     const width = Math.min(original.width, requestedWidth);
@@ -46,7 +46,7 @@ export async function prepareMockupifyPreview(source: Buffer) {
           (transparent && !meta.hasAlpha)) {
         throw new WorkerError('MOCKUPIFY_PREVIEW_VERIFICATION', 'Preview changed unexpectedly or lost transparency.');
       }
-      if (transparent && (await sharp(bytes, { limitInputPixels: maxPixels }).stats()).channels[3]?.min >= 255) {
+      if (transparent && ((await sharp(bytes, { limitInputPixels: maxPixels }).stats()).channels[3]?.min ?? 255) >= 255) {
         throw new WorkerError('MOCKUPIFY_PREVIEW_TRANSPARENCY', 'Preview lost the original transparent pixels.');
       }
       assertMockupifyPng(bytes, sha256(bytes));
