@@ -87,6 +87,21 @@ export class ArtworkUploadJournal {
         fingerprint TEXT NOT NULL,
         PRIMARY KEY (folder_id, artwork_sku)
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS artwork_source_reconciliations (
+        id INTEGER PRIMARY KEY,
+        recorded_at INTEGER NOT NULL,
+        folder_id TEXT NOT NULL,
+        artwork_sku TEXT NOT NULL,
+        previous_fingerprint TEXT NOT NULL,
+        approved_fingerprint TEXT NOT NULL,
+        file_id TEXT NOT NULL,
+        file_version TEXT NOT NULL,
+        revision_id TEXT NOT NULL,
+        sha256 TEXT NOT NULL,
+        approved_by TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        sheet_digest TEXT NOT NULL
+      ) STRICT;
       CREATE TABLE IF NOT EXISTS artwork_standing_source_approvals (
         folder_id TEXT NOT NULL,
         artwork_sku TEXT NOT NULL,
@@ -166,6 +181,38 @@ export class ArtworkUploadJournal {
     const first = this.db.prepare(`SELECT fingerprint FROM artwork_source_observations WHERE folder_id = ? AND artwork_sku = ?`)
       .get(folderId, artworkSku);
     return first?.fingerprint === fingerprint;
+  }
+
+  sourceFingerprint(folderId: string, artworkSku: string): string | null {
+    if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'artwork_source_observations'").get()) return null;
+    const row = this.db.prepare('SELECT fingerprint FROM artwork_source_observations WHERE folder_id = ? AND artwork_sku = ?')
+      .get(folderId, artworkSku) as { fingerprint: string } | undefined;
+    return row?.fingerprint ?? null;
+  }
+
+  reconcileSourceFingerprint(record: {
+    now: number; folderId: string; artworkSku: string; previous: string; current: string;
+    fileId: string; version: string; revisionId: string; sha256: string;
+    approvedBy: string; reason: string; sheetDigest: string;
+  }) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const changed = this.db.prepare('UPDATE artwork_source_observations SET fingerprint = ? WHERE folder_id = ? AND artwork_sku = ? AND fingerprint = ?')
+        .run(record.current, record.folderId, record.artworkSku, record.previous);
+      if (changed.changes !== 1 || record.previous === record.current) {
+        throw new WorkerError('ARTWORK_RECONCILE_OBSERVATION_CHANGED', 'The historical observation changed; do not override it.');
+      }
+      this.db.prepare(`INSERT INTO artwork_source_reconciliations
+        (recorded_at, folder_id, artwork_sku, previous_fingerprint, approved_fingerprint, file_id,
+          file_version, revision_id, sha256, approved_by, reason, sheet_digest)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(record.now, record.folderId, record.artworkSku, record.previous, record.current, record.fileId,
+          record.version, record.revisionId, record.sha256, record.approvedBy, record.reason, record.sheetDigest);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   standingSourceApproval(folderId: string, artworkSku: string) {
