@@ -125,6 +125,48 @@ test('Master Input inclusion authorizes an unambiguous original without a visual
   assert.deepEqual(f.sends, ['generated-1']);
 }));
 
+test('Master Input authorization accepts exact shared Adult and Youth originals with matching designer credit', async () => fixture(async f => {
+  f.config.approvedLinks.length = 0;
+  f.config.automaticProduction!.standingSourceApproval = {
+    policy: 'master-input-authorized-v1', effectiveAt: '2026-12-07T00:00:00.000Z',
+    approvedBy: 'Tees-4 owner', evidence: 'Design Input Master inclusion authorizes production',
+  };
+  f.rows[1]!.artworkSku = 'fixture-Youth';
+  f.rows[1]!.garment = 'Youth Shirt';
+  f.config.attributions.push({ artworkSku: 'fixture-Youth', value: 'Fixture Designer', evidence: 'Fixture credit' });
+  for (const row of f.rows) row.notes = 'Drive file ID: fixture-original-id · Original filename: Original Artwork.png';
+  f.snapshot.items.splice(0, f.snapshot.items.length, ...f.rows.map(queueItem));
+  const preview = await f.run();
+  assert.deepEqual(preview.results.map((result: any) => [result.artworkSku, result.status, result.sourceApproval]),
+    [['fixture-Art', 'READY', 'master-input-authorized-v1'], ['fixture-Youth', 'READY', 'master-input-authorized-v1']]);
+  assert.deepEqual(f.sends, []);
+  const uploaded = await f.run(true);
+  assert.deepEqual(uploaded.results.map((result: any) => result.status), ['UPLOADED', 'UPLOADED']);
+  assert.equal(f.sends.length, 2);
+  f.reopen();
+  const reused = await f.run(true);
+  assert.deepEqual(reused.results.map((result: any) => result.status), ['REUSED', 'REUSED']);
+  assert.equal(f.sends.length, 2);
+}));
+
+test('shared original blocks mismatched designer credit without an upload', async () => fixture(async f => {
+  f.config.approvedLinks.length = 0;
+  f.config.automaticProduction!.standingSourceApproval = {
+    policy: 'master-input-authorized-v1', effectiveAt: '2026-12-07T00:00:00.000Z',
+    approvedBy: 'Tees-4 owner', evidence: 'Design Input Master inclusion authorizes production',
+  };
+  f.rows[1]!.artworkSku = 'fixture-Youth';
+  f.rows[1]!.garment = 'Youth Shirt';
+  f.rows[1]!.vendor = 'Other Designer';
+  f.config.attributions.push({ artworkSku: 'fixture-Youth', value: 'Other Designer', evidence: 'Fixture credit' });
+  for (const row of f.rows) row.notes = 'Drive file ID: fixture-original-id · Original filename: Original Artwork.png';
+  f.snapshot.items.splice(0, f.snapshot.items.length, ...f.rows.map(queueItem));
+  const result = await f.run(true);
+  assert.deepEqual(result.results.map((entry: any) => entry.issue),
+    ['ARTWORK_SOURCE_APPROVAL_REQUIRED', 'ARTWORK_SOURCE_APPROVAL_REQUIRED']);
+  assert.deepEqual(f.sends, []);
+}));
+
 test('Master Input authorization rejects ambiguous originals without creating output', async () => fixture(async f => {
   f.config.approvedLinks.length = 0;
   f.config.automaticProduction!.standingSourceApproval = {
