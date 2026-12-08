@@ -152,6 +152,47 @@ The [Phase D artwork workflow](production-artwork.md) verifies reviewed Drive fi
 - Verify the downloaded original against an independently recorded checksum, verify the prepared PNG against its own checksum and size limit, and check the file version again after transfer. Hold files pending review when access changes or the version, digest, or authorship cannot be confirmed.
 - Record the source file ID, revision, hashes, attribution evidence, and owner verification in the review packet. Keep import provenance separate from product binding and dispatch approval.
 
+## Recover an interrupted discovery on PRINTHOST
+
+Run recovery from the original Windows worker host with the existing Phase C
+`TEES4_PRODUCTION_QUEUE_DATABASE` and `TEES4_DATABASE` values. Verify these
+point to the queue reporting the interrupted run and the existing worker
+registry. Keep the artwork scheduler registration and settings as they are.
+Use the updated checkout with `npm.cmd ci` and `npm.cmd run build` completed.
+Writable opens upgrade the queue schema in place. Older worker builds cannot
+open the upgraded queue. If another installation, including the artwork
+scheduler, uses that exact queue file, coordinate its code update before
+migrating the shared queue.
+
+Inspect the discovery first. For legacy run 41, confirm the original
+discovery and any custom discovery worker on the same queue have exited.
+The recovery command checks live Windows Node command lines and refuses
+recovery if it detects a discovery-capable worker or cannot verify process state.
+
+```powershell
+node.exe .\dist\src\cli.js production-coverage
+node.exe .\dist\src\cli.js production-recover-discovery --run 41 --legacy
+if ($LASTEXITCODE -ne 0) { throw 'Discovery recovery was refused. Review the reported blocker.' }
+node.exe .\dist\src\cli.js production-discover --summary
+if ($LASTEXITCODE -ne 0) { throw 'Fresh read-only Shopify discovery failed.' }
+$Coverage = node.exe .\dist\src\cli.js production-coverage | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or $Coverage.scan.run -le 41 -or $Coverage.scan.status -ne 'complete' -or $Coverage.coverage.complete -ne $true) {
+  throw 'A new complete discovery with verified Shopify coverage is required.'
+}
+```
+
+Recovery records the abandoned run as `failed` with
+`PRODUCTION_SCAN_INTERRUPTED`. Its catalog coverage is unavailable. Prior
+complete catalog evidence, observed source rows, and stored assignments
+remain in the queue. A fresh scan must read and reconcile the current catalog
+before normal duplicate and coverage checks can pass.
+
+For newer runs, supply the exact run number and omit `--legacy`. Recovery
+requires an expired heartbeat lease and verified absence of the recorded PID
+on its owner host. A reused PID still blocks recovery. If recovery reports an
+active worker, wait for it to exit and recheck. If its state cannot be
+verified, inspect it on the owner host before retrying.
+
 ## Christmas Kittens with existing staged mockups
 
 The four December 8 pilot Product SKUs can use their existing approved
@@ -176,6 +217,10 @@ foreach ($Sku in $Pilot) {
   if ($LASTEXITCODE -ne 0) { Write-Warning "Phase C is held for $Sku. See the blocker above." }
 }
 ```
+
+To prepare only the final product after recovering run 41 and verifying fresh
+coverage, run `node.exe .\dist\src\cli.js production-prepare 7216454957-320 @Evidence`
+with the same `$Evidence` above.
 
 The default retail evidence is the [existing four-SKU approval](../config/production-retail-approved-2026-12-08.json).
 Every selected supplier color must still resolve through the verified crosswalk

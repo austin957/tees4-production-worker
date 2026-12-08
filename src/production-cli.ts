@@ -60,6 +60,7 @@ const stagedPhaseCOptions = {
 
 export const productionCommands = {
   'production-incoming-artwork-preview': {},
+  'production-recover-discovery': { run: { type: 'string' }, legacy: { type: 'boolean' } },
   'production-discover': { 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, summary: { type: 'boolean' } },
   'production-status': { summary: { type: 'boolean' } },
   'production-coverage': {},
@@ -552,6 +553,15 @@ export async function runProductionCommand(command: string, positionals: string[
   const path = separateQueuePath(configuredPath, workerPath);
   if (command === 'production-artwork-run') return runArtworkOnly(values, env, clock, path, workerPath);
   const queueIdentity = fileIdentity(path);
+  if (command === 'production-recover-discovery') {
+    const run = integer(typeof values.run === 'string' && /^\d+$/u.test(values.run) ? Number(values.run) : NaN,
+      'Discovery run', 1, Number.MAX_SAFE_INTEGER);
+    if (!queueIdentity) throw new WorkerError('PRODUCTION_QUEUE_FILE', 'Recovery requires an existing production queue.');
+    const legacy = values.legacy === true;
+    const queue = new ProductionQueue(path, false, legacy ? run : undefined);
+    try { return queue.recoverAbandoned(run, clock(), legacy); }
+    finally { queue.close(); }
+  }
   if (!discover) {
     const queue = queueIdentity ? new ProductionQueue(path, true) : undefined;
     try {

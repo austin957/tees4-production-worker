@@ -44,6 +44,7 @@ const help = `Tees-4 Production Worker
   production-incoming-artwork-preview  # read-only exact Drive-file matching for new sources
   production-artwork-run [--config <file>] [--artwork-sku <sku>] [--upload] [--scheduled]
   production-mockupify-artwork-stage --artwork-sku <sku> --output <new-directory> # verified local PNGs, no provider writes
+  production-recover-discovery --run <number> [--legacy]
   production-discover [--header-row <number>] [--garment-header <name>] [--summary]
   production-status [--summary]
   production-coverage

@@ -16,6 +16,7 @@ import { mockupifyCorrelation, readApprovedMockupifyConfig } from '../src/mockup
 import type { ReadArtworkSourceHistory } from '../src/production-artwork-cli.js';
 import { mockupifyReadOnly } from '../src/mockupify-readonly.js';
 import { WorkerError } from '../src/model.js';
+import { emptyCoverage } from '../src/production-catalog.js';
 import { runProductionCommand } from '../src/production-cli.js';
 import { readLatestArtworkReport, readQueueArtworkReview, runArtworkCommand, runLocalArtworkApproval, runLocalArtworkReview, runLocalLossyArtwork } from '../src/production-artwork-cli.js';
 import { discoverProduction } from '../src/production-discovery.js';
@@ -412,15 +413,18 @@ test('a permanent Shopify recovery claim blocks preparation and status is offlin
   assert.deepEqual(api.requests, []);
 });
 
-test('rejects a new journal record or superseding scan while a plan is being assembled', async t => {
+test('rejects a new journal record or newly started scan while a plan is being assembled', async t => {
   const { api, queue, state, discover, prepare, evidence } = fixture(t);
   await discover();
   let reads = 0;
+  let interruptedRun: number | undefined;
   const changed = async () => {
-    if (++reads === 2) queue.begin(shop.id);
+    if (++reads === 2) interruptedRun = queue.begin(shop.id, state.now);
     return evidence.readSource();
   };
   await assert.rejects(prepare({ readSource: changed }), { code: 'PREPARATION_SCAN_INCOMPLETE' });
+  assert.ok(interruptedRun);
+  queue.fail(interruptedRun, new WorkerError('SHOPIFY_PAGINATION', 'Fixture incomplete scan'), state.now, emptyCoverage());
   await discover();
   const changedRegistry = () => {
     const result = evidence.readRegistry();
