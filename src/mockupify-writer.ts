@@ -566,6 +566,45 @@ export class SupervisedMockupifyWriter {
     }
   }
 
+  /**
+   * General production-row registration, before any Mockupify POST.
+   *
+   * A local standing mockup approval is only an artwork-method approval.
+   * Every product still needs a complete, fresh Phase C plan, Shopify/Mockupify
+   * duplicate checks, exact shop identity and durable journal storage.
+   */
+  async registerProductionRow(plan: SupervisedMockupifyPlan, png: Uint8Array): Promise<MockupifyJournal> {
+    if (this.mode !== 'production' || this.options.store.readOnly ||
+        plan.mode !== 'production' || !plan.productionRow?.mockupAsset) {
+      stop('PRODUCTION_ROLLOUT_DISABLED', 'General production registration requires a reviewed production-row plan and writable durable journal.');
+    }
+    assertProductionRowPlan(plan);
+    assertProductionMockupPreview(plan, png);
+    if (!this.options.store.hasVerifiedMockupifyDurability()) {
+      stop('MOCKUPIFY_DURABLE_STORAGE_REQUIRED', 'Verify durable SQLite journal and backup recovery before production registration.');
+    }
+    await this.verifyPlanSource(plan);
+    await this.verifyShop(plan);
+    await this.verifyCatalog(plan);
+    await this.confirmNewBatch(plan);
+    const duplicate = await inspectMockupifyShopifyDuplicates(plan, null, this.options.shopify, this.clock);
+    if (!duplicate.coverage.complete || duplicate.candidateCount) {
+      stop('SHOPIFY_EXPORT_DUPLICATE_CANDIDATES', 'Fresh complete Shopify scan without product candidates is required to register a production-row batch.');
+    }
+    const designs = await this.reads.listDesigns();
+    const exports = await this.reads.listExports();
+    if (designs.some(design => design.designReference === plan.correlation.designReference ||
+        design.batchName === plan.correlation.batchName) ||
+        exports.some(entry => entry.batch?.name === plan.correlation.batchName ||
+          entry.status === 'generating_images' || entry.status === 'exporting')) {
+      stop('MOCKUPIFY_RECONCILIATION_REQUIRED', 'Resolve existing or active Mockupify design/export operations before registering.');
+    }
+    // Recheck the physical Master Input row before the local durable journal
+    // reservation. No external writes, even when registration succeeds.
+    await this.verifyPlanSource(plan);
+    return this.options.store.registerMockupifyPlan(plan);
+  }
+
   async dispatchElectricianBatch(plan: SupervisedMockupifyPlan, approval: MockupifyApproval): Promise<MockupifyJournal> {
     if (this.mode === 'dry_run' || this.mode !== plan.mode || !this.options.electricianBatchPreflight) {
       stop('MOCKUPIFY_ELECTRICIAN_PREFLIGHT_REQUIRED', 'Use the dedicated electrician batch workflow with a fresh execution preflight.');
