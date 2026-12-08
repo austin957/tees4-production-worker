@@ -52,6 +52,7 @@ try {
     $failure = 'ARTWORK_SCHEDULE_SECRET'
     $secret = [PSCredential]::new('shopify-read', $artworkProfile.ShopifySecret)
     $env:TEES4_SHOPIFY_CLIENT_SECRET = $secret.GetNetworkCredential().Password
+    $env:TEES4_ARTWORK_AUTH_MODE = [string]$artworkProfile.Environment['TEES4_ARTWORK_AUTH_MODE']
     $env:TEES4_PIPELINE_UNATTENDED_ENABLED = 'false'
     $env:TEES4_ARTWORK_DRIVE_UPLOAD_ENABLED = 'false'
 
