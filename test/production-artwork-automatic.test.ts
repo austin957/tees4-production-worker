@@ -214,7 +214,8 @@ test('historical size-suffixed file remains readable and is not renamed', async 
   });
   assert.equal((await verifyExistingArtwork(f.drive, folder, historic)).status, 'REUSED');
   const result = await f.run();
-  assert.partialDeepStrictEqual(result.results, [{ name: productionName, status: 'READY' }]);
+  assert.equal(result.results.length, 0);
+  assert.equal(result.blockers.filter(item => item.issue === 'ARTWORK_LEGACY_OUTPUT_REVIEW_REQUIRED').length, 2);
   assert.equal(f.files.get(historic.driveFileId)?.file.name, oldName);
   assert.deepEqual(f.sends, []);
 }));
