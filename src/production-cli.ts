@@ -1,3 +1,4 @@
+import { enrichMockupifyCatalogHandoffs } from './production-mockupify-catalog-enrichment.js';
 import { nextProductionMockupifyOperation } from './production-mockupify-operation-sequencer.js';
 import { mockupifyCorrelation } from './mockupify-preparation.js';
 import { masterInput } from './sheets.js';
@@ -65,6 +66,7 @@ export const productionCommands = {
   'production-product-automation-plan': {},
   'production-mockupify-artwork-stage': { 'artwork-sku': { type: 'string' }, output: { type: 'string' } },
   'production-mockupify-dispatch-plan': { manifest: { type: 'string', multiple: true } },
+  'production-mockupify-catalog-plan': { manifest: { type: 'string', multiple: true } },
   'production-mockupify-batch-register': { plan: { type: 'string' }, png: { type: 'string' }, register: { type: 'boolean' } },
   'production-mockupify-workflow-status': { 'product-sku': { type: 'string' } },
   'production-prepare': { config: { type: 'string' }, 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, evidence: { type: 'string' } },
@@ -545,7 +547,7 @@ export async function runProductionCommand(command: string, positionals: string[
             executionAuthorized: false };
         } finally { store.close(); }
       }
-      if (command === 'production-mockupify-dispatch-plan') {
+      if (command === 'production-mockupify-dispatch-plan' || command === 'production-mockupify-catalog-plan') {
         const paths = values.manifest;
         if (!Array.isArray(paths) || !paths.length || paths.length > 20) {
           throw new WorkerError('MOCKUPIFY_DISPATCH_MANIFEST_REQUIRED', 'Supply one or more --manifest paths to approved local mockup staging reports.');
@@ -554,7 +556,13 @@ export async function runProductionCommand(command: string, positionals: string[
         const evidencePlan = await queuePlan(snapshot, queue, workerPath, { details: true }, env, clock);
         const journalPath = resolve(requiredText(env.TEES4_ARTWORK_UPLOAD_JOURNAL, 'Verified artwork upload journal'));
         const handoffs = readArtworkUploadHandoffs(journalPath);
-        return planMockupifyDispatchHandoffs(planProductCreationAutomation(evidencePlan, handoffs), manifests);
+        const dispatch = planMockupifyDispatchHandoffs(planProductCreationAutomation(evidencePlan, handoffs), manifests);
+        if (command === 'production-mockupify-dispatch-plan') return dispatch;
+        const [sourceRows, templates] = await Promise.all([
+          readMasterInputSupervisedRows(),
+          mockupifyReadOnly(env).listProducts(),
+        ]);
+        return enrichMockupifyCatalogHandoffs(dispatch, sourceRows, templates);
       }
       if (command === 'production-product-automation-plan') {
         const evidencePlan = await queuePlan(snapshot, queue, workerPath, { details: true }, env, clock);
