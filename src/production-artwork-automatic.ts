@@ -237,6 +237,26 @@ export async function runAutomaticArtwork(options: {
       const reviewed = sourcePin && journal.withVisualUpscale(sourcePin, variation);
       const pins = configuredPins.length > 1 ? configuredPins : reviewed ? [reviewed] : [];
       const stored = journal.standingSourceApproval(policy.sourceFolderId, artworkSku);
+      // A source can legitimately serve separate Adult and Youth Artwork SKUs. Treat
+      // another SKU's explicit Notes reference as authorized only when every row
+      // for that SKU identifies the same Drive ID and filename, and the verified
+      // designer credit agrees. An implicit, incomplete, or conflicting reference
+      // still requires individual source review.
+      const sharedSourceHasConflict = (file: DriveArtworkFile) => {
+        const linked = [...(explicitReferences.get(file.id) ?? [])].filter(sku => sku !== artworkSku);
+        const ownerCredit = resolveMasterInputArtworkCredit(artworkSku, rows, config.attributions, file.attributions);
+        return linked.some(sku => {
+          const otherRows = rows.filter(row => row.artworkSku === sku);
+          const otherCredit = resolveMasterInputArtworkCredit(sku, rows, config.attributions, file.attributions);
+          return ownerCredit.status !== 'verified' || otherCredit.status !== 'verified' ||
+            ownerCredit.attribution?.value !== otherCredit.attribution?.value ||
+            !otherRows.length || otherRows.some(row => {
+              const refs = parseArtworkSourceNotes(row.notes);
+              return refs.invalidReference || refs.ids.length !== 1 || refs.ids[0] !== file.id ||
+                refs.filenames.length !== 1 || refs.filenames[0] !== file.name;
+            });
+        });
+      };
       const initialCredit = resolveMasterInputArtworkCredit(artworkSku, rows, config.attributions);
       const credit = initialCredit.attribution;
       const assertCredit = () => {
@@ -266,8 +286,9 @@ export async function runAutomaticArtwork(options: {
               (authorization.policy === 'master-input-authorized-v1' || config.attributions.some(record => record.artworkSku === artworkSku))) {
             const candidate = standingSourcePin({ authorization, artworkSku, folderId: policy.sourceFolderId, now: clock(),
               file, source, exactReference, observedChange: !unchanged, credit: credit.value,
-              referencedByAnotherSku: [...(explicitReferences.get(file.id) ?? [])].some(sku => sku !== artworkSku) ||
-                config.approvedLinks.some(link => link.fileId === file.id && link.folderId === policy.sourceFolderId && link.artworkSku !== artworkSku) });
+              referencedByAnotherSku: sharedSourceHasConflict(file) ||
+                config.approvedLinks.some(link => link.fileId === file.id && link.folderId === policy.sourceFolderId && link.artworkSku !== artworkSku &&
+                  !(explicitReferences.get(file.id)?.has(link.artworkSku))) });
             if (stored && (stored.authorization !== authorizationDigest || !isDeepStrictEqual(stored.pin, candidate))) {
               stop('ARTWORK_STANDING_APPROVAL_CONFLICT', 'The prior standing approval requires manual review.');
             }
