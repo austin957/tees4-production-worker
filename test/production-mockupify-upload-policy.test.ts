@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import sharp from 'sharp';
-import { assertProductionMockupPreview } from '../src/production-mockupify-upload-policy.js';
+import { assertCurrentMockupHandoff, assertProductionMockupPreview } from '../src/production-mockupify-upload-policy.js';
 import { standingMockupPreviewPolicy } from '../src/production-mockupify-standing-policy.js';
 import type { SupervisedMockupifyPlan } from '../src/mockupify-writer-model.js';
 
@@ -54,4 +54,12 @@ test('standing approval cannot authorize changed artwork, wrong variation or mis
   delete missing.productionRow!.mockupAsset;
   assert.throws(() => assertProductionMockupPreview(missing, png),
     { code: 'MOCKUPIFY_MOCKUP_ASSET_PROVENANCE' });
+});
+
+test('standing mockup approval never replaces a current upload-journal source pin', async () => {
+  const { plan } = await fixture();
+  assert.throws(() => assertCurrentMockupHandoff(plan, undefined),
+    { code: 'MOCKUPIFY_HANDOFF_JOURNAL_REQUIRED' });
+  assert.throws(() => assertCurrentMockupHandoff(plan, 'relative/journal.sqlite'),
+    { code: 'MOCKUPIFY_HANDOFF_JOURNAL_REQUIRED' });
 });
