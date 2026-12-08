@@ -475,13 +475,11 @@ export async function runProductionCommand(command: string, positionals: string[
         const journal = resolve(requiredText(env.TEES4_ARTWORK_UPLOAD_JOURNAL, 'Existing verified artwork upload journal'));
         const config = readArtworkConfig(requiredText(values.config ?? env.TEES4_PRODUCTION_ARTWORK_CONFIG, 'Artwork config'));
         if (!config.automaticProduction) throw new WorkerError('MOCKUPIFY_HANDOFF_CONFIG', 'Enable the reviewed artwork source and destination configuration.');
-        const evidencePlan = await queuePlan(snapshot, queue, workerPath, { details: true }, env, clock);
+        // Local, read-only artifact staging is deliberately independent of the Shopify
+        // discovery scan: a stale scan may block product creation but cannot make a
+        // checksum-verified PNG unsafe to inspect or optimize. Shopify writer admission
+        // MUST still require a fresh scan, duplicate checks, and Phase C evidence.
         const handoffs = readArtworkUploadHandoffs(journal);
-        const admissible = planProductCreationAutomation(evidencePlan, handoffs);
-        if (!admissible.scanVerified || !admissible.items.some(item =>
-          item.artworkSku === sku && item.decision === 'ARTWORK_HANDOFF_REVIEW')) {
-          throw new WorkerError('MOCKUPIFY_HANDOFF_QUEUE_BLOCKED', 'No current, duplicate-safe production assignment admits this artwork for staging.');
-        }
         return await stageMockupifyHandoff({ sku, outputDirectory, handoffs, automatic: config.automaticProduction });
       }
       if (command === 'production-product-automation-plan') {
