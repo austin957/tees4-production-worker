@@ -495,7 +495,10 @@ test('standing authorization holds backlog and implicit references', async () =>
 }));
 
 
-test('the artwork worker consumes a visual pin for every eligible size, while a larger output needs its own grant', async () => fixture(async f => {
+test('the legacy size-suffixed policy keeps independent visual grants for every size', async () => fixture(async f => {
+  // Existing approved legacy jobs remain compatible; SKU-only jobs instead block multi-size collisions.
+  f.config.automaticProduction!.filenameTemplate = '{ArtworkSKU}-{Variation}.png';
+  f.config.automaticProduction!.namingApproval!.filenameTemplate = '{ArtworkSKU}-{Variation}.png';
   const pin = f.config.approvedLinks.pop()!;
   const original = f.files.get(pin.fileId)!;
   const smaller = await sharp(sourceBytes).resize({ width: 3000 }).png().toBuffer();
