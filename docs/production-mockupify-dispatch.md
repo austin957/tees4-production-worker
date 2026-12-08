@@ -95,3 +95,26 @@ Possible stages:
 The sequencer is **read-only** and never treats a standing image approval as
 permission to export. A first controlled live product still requires separate
 approval and the remaining general-production write preflight.
+
+## Fast path: reuse Mockupify catalog instead of manually entering product options
+
+`production-mockupify-catalog-plan` accepts the same local `--manifest`
+arguments as the dispatch planner. It reads the current Master Input assignments
+once and the authenticated Mockupify `/api/products/` catalog once. For each
+otherwise eligible Product SKU it resolves the approved garment template,
+exactly matching named colors, Mockupify color IDs, available sizes and catalog
+prices. It reports the variant count and source-pinned approved mockup.
+
+```powershell
+node dist/src/cli.js production-mockupify-catalog-plan `
+  --manifest "C:\path\adult\mockupify-artwork-staging.json" `
+  --manifest "C:\path\youth\mockupify-artwork-staging.json"
+```
+
+This is strictly **read-only**. It does not create a product or silently
+treat Mockupify catalog prices as Tees-4 retail prices.
+If Master Input uses supplier two-digit numeric color codes rather than the
+exact Mockupify color names, the planner holds
+`SUPPLIER_COLOR_CODE_MAPPING_REQUIRED` rather than guessing a color ID.
+The current retail-pricing policy and fresh Phase C verification remain the
+next prerequisites before production export.
