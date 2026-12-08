@@ -154,7 +154,11 @@ export interface SupervisedMockupifyPlan {
     { namedColors?: { name: string; mockupifyColorId: number }[] };
   stars?: { phaseCPlanDigest: string; artworkApprovalDigest: string; exportEvidenceDigest: string; variation: string; namedColorEvidenceDigest?: string; ownerRetailReview?: true };
   productionRow?: { phaseCPlanDigest: string; artworkApprovalDigest: string; exportEvidenceDigest: string;
-    preparationEvidenceDigest: string; variation: string };
+    preparationEvidenceDigest: string; variation: string; mockupAsset?: {
+      status: 'MOCKUP_ASSET_METHOD_APPROVED'; policy: 'mockup-only-resize-palette-v1';
+      mockupSha256: string; productionSha256: string; driveFileId: string;
+      variation: string; width: number; height: number; bytes: number;
+    } };
   electricianBatch?: { phaseCPlanDigest: string; connectionObservedAt: number };
   source: SupervisedSourceRow;
   sourceEvidence?: string;
