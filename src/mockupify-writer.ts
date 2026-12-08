@@ -729,8 +729,13 @@ export class SupervisedMockupifyWriter {
     const bytes = png && Buffer.from(png);
     if (operation === 'upload_design') {
       await stage('UPLOAD_ARTWORK_BYTES', () => {
-        if (electricianUpload || starsObservation) assertMockupifyPng(bytes ?? Buffer.alloc(0), plan.correlation.preparedArtworkSha256);
-        else assertWriterArtwork(bytes ?? Buffer.alloc(0), plan.correlation.preparedArtworkSha256, plan.source, plan);
+        if (plan.productionRow?.mockupAsset) {
+          assertProductionMockupPreview(plan, bytes ?? Buffer.alloc(0));
+        } else if (electricianUpload || starsObservation) {
+          assertMockupifyPng(bytes ?? Buffer.alloc(0), plan.correlation.preparedArtworkSha256);
+        } else {
+          assertWriterArtwork(bytes ?? Buffer.alloc(0), plan.correlation.preparedArtworkSha256, plan.source, plan);
+        }
       });
     }
     if (starsPreflight) await stage('ARTWORK_INITIAL', () => starsPreflight.verifyArtwork(plan));
