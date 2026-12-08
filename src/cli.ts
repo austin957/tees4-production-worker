@@ -1,3 +1,4 @@
+import { artworkCycleOutcome } from './artwork-cycle-status.js';
 import { parseArgs } from 'node:util';
 import { writeSync } from 'node:fs';
 import { batchStages, isBatchStageTimeout } from './batch-stages.js';
@@ -261,16 +262,16 @@ async function main(): Promise<void> {
     const result = await runProductionCommand(command, positionals, values);
     console.log(JSON.stringify(result, null, 2));
     if (command === 'production-artwork-run') {
-      const records = 'results' in result && Array.isArray(result.results) ? result.results : [];
-      const blocked = ('status' in result && result.status === 'BLOCKED') ||
-        records.some(record => record !== null && typeof record === 'object' &&
-          'status' in record && record.status === 'BLOCKED') ||
-        ('blockers' in result && Array.isArray(result.blockers) && result.blockers.length > 0);
-      // Live and scheduled runs must fail at the OS boundary when any artwork fails.
-      // An exit code of zero previously masked a checksum mismatch as a successful upload.
-      if (blocked) process.exitCode = 1;
-      if ('scheduled' in values && values.scheduled) {
-        diagnostic({ event: 'artwork_cycle', state: blocked ? 'blocked' : 'completed', outputRecords: records.length });
+      const scheduled = 'scheduled' in values && values.scheduled === true;
+      const outcome = artworkCycleOutcome(result, scheduled);
+      // An explicit single-SKU run still fails for every blocked item. During scheduled
+      // backlog processing, expected source/protection holds remain visible but do not
+      // stop unrelated approved artwork. Any unknown or upload failure still fails.
+      if (outcome.failed) process.exitCode = 1;
+      if (scheduled) {
+        diagnostic({ event: 'artwork_cycle', state: outcome.failed ? 'blocked' :
+          outcome.held ? 'completed_with_holds' : 'completed',
+          outputRecords: outcome.records, heldRecords: outcome.held });
       }
     }
     return;
