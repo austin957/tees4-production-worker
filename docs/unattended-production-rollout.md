@@ -247,44 +247,79 @@ The live Mockupify review must return exactly one installed, non-library
 `10681` Hoodie / Unisex Hoodie. The authenticated list and detail endpoints
 both use the OpenAPI `Product` schema, which exposes `id`, `title`, `type`,
 `library` and `colors`. The verified detail response for `10681` contained
-those five fields. `standingMetadata` is computed by the worker and requires
-an explicitly empty description and unique declared tags including `adjust`.
-When the fields are absent, the command reports `descriptionState: unavailable`
-and the blockers without issuing a digest. Leave the saved draft disabled.
+those five fields. The direct `standingMetadata` digest requires an
+explicitly empty description and unique declared tags including `adjust`.
+When those fields are absent, the command reports the gaps and the
+independent `catalogDigest` for use in the reusable evidence record below.
+Leave the saved draft disabled.
 [Authenticated API schema](https://mockupify.io/api/schema/) ·
 [Template detail](https://mockupify.io/api/products/10681/)
 
-### Proposed standing evidence for Hoodie 10681
+### Install reusable standing evidence for Hoodie 10681
 
-A read-only review of the authenticated Mockupify edit page confirmed the
-description is empty and its exact tags are `readytobuy`, `Adult`, `hoodie`,
-`320` and `adjust`. Finished export `20216` links batch `6156`, design
-`70333` and template `10681` to Shopify product
-`gid://shopify/Product/10504471642403`. The design sends four additional
-tags. The independently verified Shopify output had the union of those
-four tags and the five template tags, the design title followed by
-`Hoodie`, and the design description including designer credit.
+The owner approved the following template evidence for shop
+`gid://shopify/Shop/76973965603` and the `Adult Sweatshirt` mapping.
+The authenticated Mockupify edit page showed an empty description and
+the exact tags `readytobuy`, `Adult`, `hoodie`, `320`, and `adjust`.
+Finished export `20216` links batch `6156`, design `70333`, and template
+`10681` to Shopify product `gid://shopify/Product/10504471642403`.
+The worker verifies that linkage again and uses the original independent
+Shopify snapshot in the existing journal. It checks the exact union of
+template and uploaded design tags, the design title followed by
+`Hoodie`, the design description including the designer credit, and zero
+live or staged channel publications.
 [Template settings](https://mockupify.io/dashboard/products/10681/edit/) ·
 [Verified pilot output](christmas-kittens-pilot-execution.md#reconcile-the-existing-adult-hoodie-export)
 
-The proposed alternative is one owner-approved metadata record per installed
-template. Scope the first record to shop `gid://shopify/Shop/76973965603`,
-template `10681` and its `Adult Sweatshirt` mapping. Pin the observed
-description and tags, the title projection, the exact finished export and
-Shopify product IDs, and the review time and expiry. Bind its digest to the
-existing standing grant and record the evidence source in the journal.
-Refresh the dashboard evidence on grant renewal or a template setting change.
-The ordinary cycle still checks the live catalog identity, chosen colors,
-sizes and approved price. Explicit provider fields that disagree with the
-record, stale evidence, a changed template, or an unexpected Shopify readback
-hold the row. Existing artwork, duplicate, Hextom, publication and operation
-authorization checks continue to apply.
+On PRINTHOST fast-forward the existing PR #19 checkout to the reviewed
+commit and run `npm.cmd run build` with Node 24. Keep the existing disabled
+Festive draft, observation and SQLite journal. The following creates only
+the new evidence file and prints the current installed catalog fingerprint:
 
-This approach would reuse the template review across eligible designs. It
-requires owner approval and a separately implemented evidence path before
-the worker can accept it. The pilot output verifies the projection but
-the pilot's approval applies to its own product. A manually constructed
-digest cannot satisfy the current live metadata gate.
+```powershell
+.\scripts\setup-festive-phase-c-policy.ps1 -Mode Evidence
+$Review = Join-Path $env:LOCALAPPDATA 'Tees4-Production-Worker\phase-c-isolated-discovery'
+$Evidence = Join-Path $Review 'hoodie-10681-template-evidence-v1.json'
+$env:TEES4_DATABASE = Join-Path $Review 'registration-worker.sqlite'
+node.exe .\dist\src\cli.js mockupify-template-review 10681
+```
+
+The version 1 file contains the approved template facts and reference
+IDs. Enter the authenticated output's `catalogDigest`, the actual
+standing grant's `approvedAt` as `grantApprovedAt`, and the actual
+dashboard observation time and owner review identity, authorization
+reference, review time and expiry. Times are Unix milliseconds. Capture
+the dashboard settings at or after the grant approval time, with review
+at or after that observation. Set the evidence expiry within seven days
+of the observation and at or before grant expiry. The owner must review
+the exact live catalog fingerprint along with the dashboard settings.
+No approval, timestamp or digest is filled by the draft command.
+
+Validate the completed file with the authenticated readers and existing
+journal:
+
+```powershell
+node.exe .\dist\src\cli.js production-mockupify-template-evidence $Evidence
+```
+
+In the existing disabled Festive v2 policy, set template `10681`'s
+`metadataEvidence` to the absolute `$Evidence` path and
+`metadataDigest` to the verified command's output. Retain the separately
+approved Festive retail and the independent shop observation. Keep
+`enabled: false`. Run the existing `-Mode Assess` command below.
+
+A provider response with missing description or tags can use the reviewed
+record. Explicit contradictory or malformed values, a changed catalog
+fingerprint, invalid reference, unapproved mapping, or expired record
+blocks the cycle. If dashboard-only settings change, withdraw and refresh
+the record since the API cannot independently detect omitted fields.
+Refresh and reapprove the record on standing grant renewal. A refresh
+under the same otherwise unchanged grant preserves its journal ownership
+and admission count. A changed projection cannot rewrite a finalized
+journal plan. The worker records the evidence digest and source when it
+records provider review. Color, price, size, artwork, duplicate, SKU,
+Hextom and publication checks remain in force. The helper uses a temporary
+enabled copy exclusively for non-executing assessment.
 
 Use the existing reviewed `TEES4_PRODUCTION_ARTWORK_CONFIG` with the
 authorized original and finished folders, `Adult Sweatshirt` mapped to
@@ -315,8 +350,8 @@ After the actual grant and independent evidence are in place, run:
 ```
 
 The helper checks the deployed parser, observation, artwork configuration
-and color crosswalk, then compares the approved metadata digest with a
-fresh provider read. The runner requires `enabled: true` even for reading.
+and color crosswalk, then validates the approved reusable evidence against fresh provider reads
+and the reference journal, or compares the direct authenticated metadata digest. The runner requires `enabled: true` even for reading.
 The helper therefore sets it only in a temporary copy, sets
 `TEES4_PHASE_C_POLICY_FILE` for that call, and runs the argument preview and
 candidate assessment without `--execute`. It scopes the assessment to

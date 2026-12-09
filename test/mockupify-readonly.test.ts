@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { runMockupifyCommand } from '../src/mockupify-cli.js';
+import { templateCatalogDigest } from '../src/production-template-evidence.js';
 import { reviewedTemplateMetadata } from '../src/production-admission-policy.js';
 import { mockupifyDigest } from '../src/mockupify-writer-model.js';
 import { mockupifyReadOnly } from '../src/mockupify-readonly.js';
@@ -51,13 +52,13 @@ test('template review reports only the exact declaration using the read-only cat
   const noDescriptionOrTags = ['TEMPLATE_DESCRIPTION_NOT_VERIFIED_EMPTY', 'TEMPLATE_TAGS_NOT_VERIFIED'];
   const installed = { ...target, description: '', tags: ['adjust', ...declaredTags] };
   assert.deepEqual(await runMockupifyCommand(name, ['10681'], read([product, { ...target, tags: declaredTags }])), {
-    mode: 'read_only', templateId: 10681, matchCount: 1,
+    mode: 'read_only', templateId: 10681, matchCount: 1, catalogDigest: templateCatalogDigest(target),
     template: { id: 10681, title: 'Hoodie', type: 'Unisex Hoodie', library: false },
     providerFields: ['colors', 'id', 'library', 'tags', 'title', 'type'], declaredTags,
     descriptionState: 'unavailable', standingMetadataBlockers: noDescriptionOrTags,
   });
   assert.deepEqual(await runMockupifyCommand(name, ['10681'], read([target])), {
-    mode: 'read_only', templateId: 10681, matchCount: 1,
+    mode: 'read_only', templateId: 10681, matchCount: 1, catalogDigest: templateCatalogDigest(target),
     template: { id: 10681, title: 'Hoodie', type: 'Unisex Hoodie', library: false },
     providerFields: ['colors', 'id', 'library', 'title', 'type'], declaredTags: null,
     descriptionState: 'unavailable', standingMetadataBlockers: noDescriptionOrTags,

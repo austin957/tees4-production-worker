@@ -29,14 +29,16 @@ export function parseAdmissionPolicy(value: unknown, now: number) {
   }
   const templates = row.templates.map(value => {
     const rule = object(value, 'Reviewed template');
-    onlyKeys(rule, ['id', 'garment', 'price', 'metadataDigest'], 'Reviewed template');
+    onlyKeys(rule, ['id', 'garment', 'price', 'metadataDigest', 'metadataEvidence'], 'Reviewed template');
     const price = requiredText(rule.price, 'Approved retail price');
     const metadataDigest = requiredText(rule.metadataDigest, 'Reviewed template metadata digest');
     if (!/^(?:0|[1-9]\d{0,6})\.\d{2}$/u.test(price) || price === '0.00' ||
         !/^[a-f0-9]{64}$/u.test(metadataDigest)) {
       admissionHold('PHASE_C_POLICY_INVALID', 'Supply a positive approved price and reviewed template metadata digest.');
     }
-    return { id: integer(rule.id, 'Mockupify template ID', 1, Number.MAX_SAFE_INTEGER),
+    const metadataEvidence = rule.metadataEvidence === undefined ? undefined : requiredText(rule.metadataEvidence, 'Template evidence path');
+    if (metadataEvidence && !isAbsolute(metadataEvidence)) admissionHold('PHASE_C_POLICY_INVALID', 'Use an absolute template evidence path.');
+    return { ...(metadataEvidence ? { metadataEvidence } : {}), id: integer(rule.id, 'Mockupify template ID', 1, Number.MAX_SAFE_INTEGER),
       garment: requiredText(rule.garment, 'Exact Master Input garment'), price, metadataDigest };
   });
   if (new Set(templates.map(template => template.garment)).size !== templates.length ||
@@ -47,7 +49,9 @@ export function parseAdmissionPolicy(value: unknown, now: number) {
     owner: requiredText(row.owner, 'Approving owner'), evidence: requiredText(row.evidence, 'Authorization reference'),
     maxProducts: integer(row.maxProducts, 'Total newly admitted products for this policy', 1, 3), templates };
   // Renewal keeps the admission count and existing journals under the same grant.
-  return { ...grant, approvedAt, expiresAt, observation, digest: mockupifyDigest(grant) };
+  const quotaScope = templates.map(({ metadataEvidence, metadataDigest, ...rule }) => metadataEvidence ?
+    { ...rule, metadataSource: 'reviewed_evidence' } : { ...rule, metadataDigest });
+  return { ...grant, approvedAt, expiresAt, observation, digest: mockupifyDigest({ ...grant, templates: quotaScope }) };
 }
 
 export type AdmissionPolicy = ReturnType<typeof parseAdmissionPolicy>;

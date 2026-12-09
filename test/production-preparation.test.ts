@@ -1,3 +1,4 @@
+import { readTemplateEvidence, templateCatalogDigest, verifyTemplateReference } from '../src/production-template-evidence.js';
 import { diagnoseRegisteredMockupifySource } from '../src/mockupify-source-diagnostic.js';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -783,6 +784,7 @@ test('four staged assignments bridge Phase C to supervised creation with duplica
     ...api.rows[0]!, productSku, artworkSku: scope.artworkSku, garment: scope.garment,
     sheetArtworkName: 'Fixture Kittens', title: 'Fixture garment ' + index, description: 'Designed by Fixture Designer',
     sourceRow: index + 50, rawColors: '01',
+    ...(productSku === tagApproval.productSku ? { tags: 'Holidays, Christmas, Cats, Animals & Pets' } : {}),
   }));
   const previews = new Map(await Promise.all(['Adult', 'Youth'].map(async (variation, index) => {
     const bytes = await sharp({ create: { width: 1800, height: 1800, channels: 4,
@@ -1011,7 +1013,7 @@ test('four staged assignments bridge Phase C to supervised creation with duplica
     const liveInput = { ...planEvidence.get(sku)!, stagedCatalogDigest: mockupifyDigest(plan.catalogColors) };
     const asset = async (currentPlan: typeof plan) => verifyRegisteredMockup(currentPlan, liveInput, journalPath);
     const descriptionHtml = '<p>' + plan.review.design.description + '</p>';
-    const title = plan.source.title + ' Verified Template Title';
+    const title = plan.source.title + ' Hoodie';
     const providerReview = {
       registeredPlanDigest: planDigest, by: 'Fixture reviewer', evidence: 'Independent fixture output',
       observedAt: api.now, templateId: plan.correlation.mockupifyTemplateId, colorIds: plan.correlation.mockupifyColorIds,
@@ -1211,6 +1213,24 @@ test('four staged assignments bridge Phase C to supervised creation with duplica
       assert.ok(sourceProduct.variants.every(variant => variant.price === '33.99'));
       assert.deepEqual(verified.skuHandoff?.variants.map(variant => variant.variantId).sort(),
         sourceProduct.variants.map(variant => variant.id).sort());
+      const templateFile = join(root, 'fixture-template-evidence.json');
+      const template = api.catalog.find(entry => entry.id === tagApproval.templateId)!;
+      writeFileSync(templateFile, JSON.stringify({
+        schemaVersion: 1, shopId: shop.id, shopDomain: shop.domain, templateId: template.id,
+        garment: plan.source.garment, title: template.title, type: template.type, description: '',
+        tags: ['320', 'Adult', 'hoodie', 'readytobuy', 'adjust'], catalogDigest: templateCatalogDigest(template),
+        titleProjection: 'design_title_then_template_title', grantApprovedAt: api.now - 300,
+        dashboard: { observedAt: api.now - 200, reference: 'Fixture installed template' },
+        review: { by: 'Fixture owner', evidence: 'Fixture approved record', reviewedAt: api.now - 100, expiresAt: api.now + 60_000 },
+        reference: { productSku: sku, batchId: held.batchId, designId: held.designId, exportId: held.exportId, productGid },
+      }));
+      const reference = readTemplateEvidence(templateFile, api.now);
+      const referenceProvider = evidence.mockupify();
+      await verifyTemplateReference(reference, store, referenceProvider);
+      await assert.rejects(verifyTemplateReference({ ...reference, tags: ['adjust', 'unrelated'] }, store, referenceProvider),
+        { code: 'PHASE_C_TEMPLATE_EVIDENCE_INVALID' });
+      await assert.rejects(verifyTemplateReference({ ...reference, reference: { ...reference.reference, exportId: 1 } }, store, referenceProvider),
+        { code: 'PHASE_C_TEMPLATE_EVIDENCE_INVALID' });
       assert.deepEqual(api.posts, ['/api/batches/', '/api/designs/', '/api/exports/']);
     } finally { store.productionPipeline.release(lock); }
   } finally { store.close(); }

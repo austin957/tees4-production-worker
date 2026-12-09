@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Draft', 'Assess')]
+    [ValidateSet('Draft', 'Evidence', 'Assess')]
     [string]$Mode = 'Draft',
     [string]$ArtworkConfig = $env:TEES4_PRODUCTION_ARTWORK_CONFIG,
     [string]$ColorMappings = $env:TEES4_PHASE_C_COLOR_MAPPINGS
@@ -32,6 +32,32 @@ function Write-NewJson([string]$Path, $Value) {
     $Bytes = [Text.Encoding]::UTF8.GetBytes(($Value | ConvertTo-Json -Depth 12) + [Environment]::NewLine)
     $File = [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
     try { $File.Write($Bytes, 0, $Bytes.Length) } finally { $File.Dispose() }
+}
+
+if ($Mode -eq 'Evidence') {
+    $TemplateEvidence = Join-Path $Review 'hoodie-10681-template-evidence-v1.json'
+    Write-NewJson $TemplateEvidence ([ordered]@{
+        schemaVersion = 1
+        shopId = $ShopId
+        shopDomain = $ShopDomain
+        templateId = 10681
+        garment = 'Adult Sweatshirt'
+        title = 'Hoodie'
+        type = 'Unisex Hoodie'
+        description = ''
+        tags = @('readytobuy', 'Adult', 'hoodie', '320', 'adjust')
+        titleProjection = 'design_title_then_template_title'
+        catalogDigest = $null
+        grantApprovedAt = $null
+        dashboard = [ordered]@{ observedAt = $null; reference = 'https://mockupify.io/dashboard/products/10681/edit/' }
+        review = [ordered]@{ by = $null; evidence = $null; reviewedAt = $null; expiresAt = $null }
+        reference = [ordered]@{
+            productSku = '7216454957-320'; exportId = 20216; batchId = 6156; designId = 70333
+            productGid = 'gid://shopify/Product/10504471642403'
+        }
+    })
+    Write-Output $TemplateEvidence
+    return
 }
 
 if ($Mode -eq 'Draft') {
@@ -127,17 +153,25 @@ console.log(JSON.stringify(draft));
     if ($LASTEXITCODE -ne 0) { throw 'Local policy or evidence validation failed. The policy remains disabled.' }
 
     $Draft = $ValidatedDraft | ConvertFrom-Json
-    $Template = & node.exe '.\dist\src\cli.js' mockupify-template-review 10681 | ConvertFrom-Json
-    if ($LASTEXITCODE -ne 0 -or $Template.matchCount -ne 1 -or $Template.template.title -cne 'Hoodie' -or
-        $Template.template.type -cne 'Unisex Hoodie' -or $Template.template.library -ne $false) {
-        throw 'The authenticated catalog did not confirm exactly one installed Hoodie template 10681.'
-    }
-    if (-not $Template.standingMetadata.digest) {
-        $Blockers = $Template.standingMetadataBlockers -join ', '
-        throw "Mockupify standing metadata is unverified ($Blockers). Keep the policy disabled and review the Hoodie standing evidence proposal."
-    }
-    if ($Template.standingMetadata.digest -cne $Draft.templates[0].metadataDigest) {
-        throw 'Current Mockupify standing metadata differs from the owner-reviewed digest.'
+    if ($Draft.templates[0].metadataEvidence) {
+        $Verified = & node.exe '.\dist\src\cli.js' production-mockupify-template-evidence $Draft.templates[0].metadataEvidence | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0 -or $Verified.templateId -ne 10681 -or
+            $Verified.metadataDigest -cne $Draft.templates[0].metadataDigest) {
+            throw 'The approved reusable template evidence did not verify. The policy remains disabled.'
+        }
+    } else {
+        $Template = & node.exe '.\dist\src\cli.js' mockupify-template-review 10681 | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0 -or $Template.matchCount -ne 1 -or $Template.template.title -cne 'Hoodie' -or
+            $Template.template.type -cne 'Unisex Hoodie' -or $Template.template.library -ne $false) {
+            throw 'The authenticated catalog did not confirm exactly one installed Hoodie template 10681.'
+        }
+        if (-not $Template.standingMetadata.digest) {
+            $Blockers = $Template.standingMetadataBlockers -join ', '
+            throw "Mockupify standing metadata is unverified ($Blockers). Keep the policy disabled and review the Hoodie standing evidence proposal."
+        }
+        if ($Template.standingMetadata.digest -cne $Draft.templates[0].metadataDigest) {
+            throw 'Current Mockupify standing metadata differs from the owner-reviewed digest.'
+        }
     }
     if ($Draft.enabled -ne $false) { throw 'The stored policy must remain disabled.' }
 

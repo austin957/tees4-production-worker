@@ -1,3 +1,4 @@
+import { templateCatalogDigest } from './production-template-evidence.js';
 import { inspectStandingTemplateMetadata } from './production-admission-policy.js';
 import { statSync } from 'node:fs';
 import { integer, object, onlyKeys, readJson, requiredText } from './config.js';
@@ -52,6 +53,7 @@ export async function runMockupifyCommand(command: Exclude<keyof typeof mockupif
       const { template, ...metadata } = inspectStandingTemplateMetadata(
         await client.listProductsForExportReview(templateId), templateId);
       return { mode: 'read_only', templateId, ...metadata,
+        ...(template && !template.library ? { catalogDigest: templateCatalogDigest(template) } : {}),
         template: template ? { id: template.id, title: template.title, type: template.type, library: template.library } : null };
     }
     case 'mockupify-exports': return client.listExports();
