@@ -67,6 +67,8 @@ const help = `Tees-4 Production Worker
   production-artwork-source-queue [--artwork-sku <sku>] [--limit <count>]
   production-artwork-source-rebaseline --artwork-sku <sku> [--config <file>] # read-only live verification by default
     [--approve --expected-current-fingerprint <sha256> --approved-by <operator> --reason <rationale>]
+  production-artwork-standing-version-reconcile --file-id <id> [--config <file>]
+    [--approve --review-digest <sha256> --approved-by <operator> --reason <rationale>]
   production-artwork-source-reconcile --folder-id <id> [--config <file>] [--artwork-sku <sku>]... [--header-row <number>]
   production-artwork-diagnose --folder-id <id> [--config <file>] [--sample-limit <count>] [--list-files]
   production-artwork-inventory --output <inventory-directory> [--config <file>] [--artwork-sku <sku>]

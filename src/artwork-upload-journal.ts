@@ -1,3 +1,8 @@
+import { isDeepStrictEqual } from 'node:util';
+import { isKittensStandingVersion, kittensStandingVersion, standingVersionFingerprint } from './artwork-standing-version.js';
+import type { StandingSourceRecord, StandingVersionTransition } from './artwork-standing-version.js';
+import { mockupifyDigest } from './mockupify-writer-model.js';
+import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { WorkerError } from './model.js';
 import type { ApprovedArtworkLink, ArtworkVariation } from './production-artwork-config.js';
@@ -34,9 +39,14 @@ export interface ArtworkUploadClaim {
 export class ArtworkUploadJournal {
   private readonly db: DatabaseSync;
 
-  constructor(path: string, readOnly = false) {
-    this.db = new DatabaseSync(path, { timeout: 5000, readOnly });
+  constructor(path: string, readOnly = false, existingOnly = false) {
+    const file = existingOnly ? pathToFileURL(path).href + (readOnly ? '?mode=ro' : '?mode=rw') : path;
+    this.db = new DatabaseSync(file, { timeout: 5000, readOnly });
     if (readOnly) return;
+    if (existingOnly) {
+      this.db.exec('PRAGMA synchronous = FULL');
+      return;
+    }
     this.db.exec(`
       PRAGMA synchronous = FULL;
       CREATE TABLE IF NOT EXISTS artwork_upload_claims (
@@ -215,18 +225,82 @@ export class ArtworkUploadJournal {
     }
   }
 
-  standingSourceApproval(folderId: string, artworkSku: string) {
+  standingSourceRecords(fileId: string): StandingSourceRecord[] {
+    if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'artwork_standing_source_approvals'").get()) return [];
+    return this.db.prepare(`SELECT folder_id, artwork_sku, authorization, pin, approved_at FROM artwork_standing_source_approvals
+      WHERE json_extract(pin, '$.fileId') = ? ORDER BY artwork_sku, folder_id`).all(fileId).map(row => {
+      const pin = JSON.parse(row.pin as string) as ApprovedArtworkLink;
+      if (row.artwork_sku !== pin.artworkSku || row.folder_id !== pin.folderId) {
+        throw new WorkerError('ARTWORK_STANDING_VERSION_AUDIT_CONFLICT', 'A standing record disagrees with its journal identity.');
+      }
+      return { authorization: row.authorization as string, pin, approvedAt: Number(row.approved_at) };
+    });
+  }
+
+  standingVersionTransition(folderId: string, fileId: string) {
+    if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'artwork_standing_version_transitions'").get()) return undefined;
+    const row = this.db.prepare('SELECT receipt FROM artwork_standing_version_transitions WHERE folder_id = ? AND file_id = ?')
+      .get(folderId, fileId);
+    return row && JSON.parse(row.receipt as string) as StandingVersionTransition;
+  }
+
+  standingSourceApproval(folderId: string, artworkSku: string):
+    { authorization: string; pin: ApprovedArtworkLink; versionTransition?: StandingVersionTransition } | undefined {
     const row = this.db.prepare(`SELECT authorization, pin FROM artwork_standing_source_approvals WHERE folder_id = ? AND artwork_sku = ?`)
       .get(folderId, artworkSku) as { authorization: string; pin: string } | undefined;
-    return row && { authorization: row.authorization, pin: JSON.parse(row.pin) as ApprovedArtworkLink };
+    const { fileId, artworkSkus } = kittensStandingVersion;
+    const transition = artworkSkus.some(sku => sku === artworkSku) && this.standingVersionTransition(folderId, fileId);
+    const pin = row && (JSON.parse(row.pin) as ApprovedArtworkLink);
+    if (!transition) return row && pin ? { authorization: row.authorization, pin } : undefined;
+    const { reviewDigest, approvedAt: _at, approvedBy: _by, reason: _reason, ...evidence } = transition;
+    if (!row || !pin || evidence.folderId !== folderId || !isKittensStandingVersion(evidence) ||
+        mockupifyDigest(evidence) !== reviewDigest || !isDeepStrictEqual(evidence.originals, this.standingSourceRecords(fileId))) {
+      throw new WorkerError('ARTWORK_STANDING_VERSION_AUDIT_CONFLICT', 'The version transition no longer agrees with the original standing records.');
+    }
+    return { authorization: row.authorization, pin: { ...pin, version: transition.toVersion }, versionTransition: transition };
+  }
+
+  recordStandingVersionTransition(transition: StandingVersionTransition) {
+    const { reviewDigest, approvedAt, approvedBy, reason, ...evidence } = transition;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (!isKittensStandingVersion(evidence) || approvedBy.trim().length < 3 || reason.trim().length < 12 ||
+          !Number.isSafeInteger(approvedAt) || approvedAt <= 0 || mockupifyDigest(evidence) !== reviewDigest ||
+          !isDeepStrictEqual(evidence.originals, this.standingSourceRecords(evidence.fileId)) ||
+          this.standingVersionTransition(evidence.folderId, evidence.fileId) ||
+          evidence.originals.some(({ pin }) => this.visualSourcePin(evidence.folderId, pin.artworkSku))) {
+        throw new WorkerError('ARTWORK_STANDING_VERSION_APPROVAL_CHANGED', 'The reviewed standing records changed or the transition already exists.');
+      }
+      const old = standingVersionFingerprint(evidence.fileId, evidence.fromVersion, evidence.revisionId, evidence.sha256);
+      const current = standingVersionFingerprint(evidence.fileId, evidence.toVersion, evidence.revisionId, evidence.sha256);
+      for (const { pin } of evidence.originals) {
+        const before = this.sourceFingerprint(pin.folderId, pin.artworkSku);
+        if (before !== null && before !== old && before !== current) {
+          throw new WorkerError('ARTWORK_STANDING_VERSION_OBSERVATION_CONFLICT', 'A linked SKU has a conflicting source observation.');
+        }
+        this.db.prepare(`INSERT INTO artwork_source_observations VALUES (?, ?, ?)
+          ON CONFLICT(folder_id, artwork_sku) DO UPDATE SET fingerprint = excluded.fingerprint`)
+          .run(pin.folderId, pin.artworkSku, current);
+      }
+      this.db.exec(`CREATE TABLE IF NOT EXISTS artwork_standing_version_transitions (
+        folder_id TEXT NOT NULL, file_id TEXT NOT NULL, receipt TEXT NOT NULL, PRIMARY KEY (folder_id, file_id)
+      ) STRICT`);
+      this.db.prepare('INSERT INTO artwork_standing_version_transitions VALUES (?, ?, ?)')
+        .run(evidence.folderId, evidence.fileId, JSON.stringify(transition));
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   recordStandingSourceApproval(now: number, authorization: string, pin: ApprovedArtworkLink) {
     const encoded = JSON.stringify(pin);
     this.db.prepare(`INSERT INTO artwork_standing_source_approvals VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`)
       .run(pin.folderId, pin.artworkSku, authorization, encoded, now);
-    const current = this.standingSourceApproval(pin.folderId, pin.artworkSku);
-    if (current?.authorization !== authorization || JSON.stringify(current.pin) !== encoded) {
+    const current = this.db.prepare('SELECT authorization, pin FROM artwork_standing_source_approvals WHERE folder_id = ? AND artwork_sku = ?')
+      .get(pin.folderId, pin.artworkSku);
+    if (current?.authorization !== authorization || current.pin !== encoded) {
       throw new WorkerError('ARTWORK_STANDING_APPROVAL_CONFLICT', 'A different source or policy already holds a standing approval.');
     }
   }

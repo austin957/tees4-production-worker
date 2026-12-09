@@ -1,8 +1,11 @@
+import { kittensStandingVersion, standingVersionFingerprint } from './artwork-standing-version.js';
+import type { StandingVersionEvidence } from './artwork-standing-version.js';
 import { isDeepStrictEqual } from 'node:util';
 import { resolve } from 'node:path';
 import { lstatSync } from 'node:fs';
 import { ArtworkUploadJournal } from './artwork-upload-journal.js';
 import { integer, requiredText } from './config.js';
+import type { DriveArtworkFile } from './google-drive-artwork.js';
 import { googleDriveArtwork } from './google-drive-artwork.js';
 import { readMasterInputArtworkCreditRows } from './google-sheets.js';
 import type { MasterInputArtworkRow } from './google-sheets.js';
@@ -135,5 +138,116 @@ export async function reconcileObservedArtworkSource(values: Record<string, unkn
       fileId: file.id, version: file.version, revisionId: file.revisionId, sha256: source.sha256,
       approvedBy, reason, sheetDigest });
     return preview;
+  } finally { journal.close(); }
+}
+
+export function validateKittensStandingReferences(file: DriveArtworkFile, rows: readonly MasterInputArtworkRow[],
+  records: ReturnType<typeof readArtworkConfig>['attributions']) {
+  const { fileId, filename, artworkSkus, designer } = kittensStandingVersion;
+  const shared = validateRebaselineReferences(artworkSkus[0], fileId, filename, rows, records, file.attributions);
+  if (file.id !== fileId || file.name !== filename || shared.credit.value !== designer ||
+      !isDeepStrictEqual(shared.sharedArtworkSkus.toSorted(), [...artworkSkus]) ||
+      rows.some(row => !row.artworkSku && parseArtworkSourceNotes(row.notes).ids.includes(fileId))) {
+    throw new WorkerError('ARTWORK_STANDING_VERSION_SHARED_SCOPE', 'Only the reviewed Adult and Youth Artwork SKUs with the verified designer are accepted.');
+  }
+  return shared;
+}
+
+// This operator command advances only the explicitly reviewed shared 4 → 6 metadata change.
+export async function reconcileStandingArtworkVersion(values: Record<string, unknown>, env: NodeJS.ProcessEnv,
+  clock = Date.now, readRows: (header: number, garmentHeader: string) => Promise<MasterInputArtworkRow[]> = readMasterInputArtworkCreditRows,
+  createDrive = googleDriveArtwork, inspectOriginal = inspectSource) {
+  const { fileId, filename, artworkSkus, designer, revisionId, sha256, fromVersion, toVersion } = kittensStandingVersion;
+  const approve = values.approve === true;
+  if (values['file-id'] !== fileId || (!approve && ['review-digest', 'approved-by', 'reason'].some(key => values[key] !== undefined))) {
+    throw new WorkerError('ARTWORK_STANDING_VERSION_SCOPE', 'Use the exact shared-original file ID and supply approval arguments only with --approve.');
+  }
+  const configPath = requiredText(values.config ?? env.TEES4_PRODUCTION_ARTWORK_CONFIG, 'Reviewed artwork config');
+  const config = readArtworkConfig(configPath);
+  const policy = config.automaticProduction;
+  const folder = config.folders.find(entry => entry.id === policy?.sourceFolderId && entry.slots.includes('original'));
+  const authorization = policy?.standingSourceApproval;
+  if (!folder?.driveId || authorization?.policy !== 'master-input-authorized-v1' || folder.driveId !== policy?.destination.driveId) {
+    throw new WorkerError('ARTWORK_STANDING_VERSION_POLICY', 'Require the existing authorized original folder and standing policy.');
+  }
+  const folderId = folder.id;
+  const journalPath = resolve(requiredText(env.TEES4_ARTWORK_UPLOAD_JOURNAL, 'Existing artwork upload journal path'));
+  if (!lstatSync(journalPath, { throwIfNoEntry: false })?.isFile()) {
+    throw new WorkerError('ARTWORK_RECONCILE_JOURNAL', 'Existing artwork upload journal is required.');
+  }
+  const journal = new ArtworkUploadJournal(journalPath, true);
+  try {
+    const originalApprovals = journal.standingSourceRecords(fileId);
+    const authorizationDigest = mockupifyDigest(authorization);
+    if (originalApprovals.length !== artworkSkus.length || originalApprovals.some(({ authorization: recorded, pin }, index) =>
+        recorded !== authorizationDigest || pin.artworkSku !== artworkSkus[index] || pin.folderId !== folderId ||
+        pin.fileId !== fileId || pin.slot !== 'original' || pin.version !== fromVersion ||
+        pin.revisionId !== revisionId || pin.sha256 !== sha256 || pin.approvedBy !== authorization.approvedBy ||
+        pin.evidence !== authorization.evidence)) {
+      throw new WorkerError('ARTWORK_STANDING_VERSION_APPROVAL_REQUIRED', 'Both exact version-4 standing approvals must exist under the current policy.');
+    }
+    if (config.approvedLinks.some(pin => pin.slot === 'original' && (pin.fileId === fileId ||
+          artworkSkus.some(sku => sku === pin.artworkSku))) ||
+        artworkSkus.some(sku => journal.visualSourcePin(folderId, sku))) {
+      throw new WorkerError('ARTWORK_STANDING_VERSION_PIN_CONFLICT', 'Resolve any manual or visual source approvals before changing standing evidence.');
+    }
+    if (journal.standingVersionTransition(folderId, fileId)) {
+      throw new WorkerError('ARTWORK_STANDING_VERSION_ALREADY_RECONCILED', 'This version transition is already recorded.');
+    }
+    const previousFingerprint = standingVersionFingerprint(fileId, fromVersion, revisionId, sha256);
+    const currentFingerprint = standingVersionFingerprint(fileId, toVersion, revisionId, sha256);
+    if (artworkSkus.some(sku => {
+      const observed = journal.sourceFingerprint(folderId, sku);
+      return observed !== null && observed !== previousFingerprint && observed !== currentFingerprint;
+    })) {
+      throw new WorkerError('ARTWORK_STANDING_VERSION_OBSERVATION_CONFLICT', 'A linked SKU has a conflicting source observation.');
+    }
+    const header = values['header-row'] === undefined ? 1 : integer(Number(values['header-row']), 'Header row', 1, 1_000_000);
+    const garmentHeader = requiredText(values['garment-header'] ?? 'Product', 'Garment header');
+    const drive = createDrive([{ id: folderId, driveId: folder.driveId }]);
+    const inspect = async (): Promise<StandingVersionEvidence> => {
+      const [rows, files] = await Promise.all([readRows(header, garmentHeader), drive.list(folderId)]);
+      const matching = files.filter(file => file.id === fileId || file.name === filename);
+      const file = matching[0];
+      if (matching.length !== 1 || !file || file.id !== fileId || file.name !== filename ||
+          !isDeepStrictEqual(file.parents, [folderId]) || file.driveId !== folder.driveId ||
+          file.revisionId !== revisionId || file.version !== toVersion) {
+        throw new WorkerError('ARTWORK_STANDING_VERSION_SOURCE_MISMATCH', 'The authorized Drive file, head revision or target version does not match.');
+      }
+      const shared = validateKittensStandingReferences(file, rows, config.attributions);
+      for (const { pin } of originalApprovals) {
+        const current = locateArtworkOriginal(pin.artworkSku, rows.filter(row => row.artworkSku === pin.artworkSku), files,
+          { ...pin, version: toVersion });
+        if (current.issue || current.file?.id !== fileId || current.candidates.length !== 1) {
+          throw new WorkerError('ARTWORK_STANDING_VERSION_CANDIDATE_CONFLICT', 'The exact source must pass the existing artwork identity and folder checks.');
+        }
+      }
+      const source = await inspectOriginal(drive, folderId, file);
+      if (source.issue || source.sha256 !== sha256 || source.image?.width !== 4000 || source.image.height !== 4000) {
+        throw new WorkerError('ARTWORK_STANDING_VERSION_BYTES_MISMATCH', 'Require a freshly inspected 4000 × 4000 PNG with the exact approved SHA-256.');
+      }
+      return { folderId, driveId: folder.driveId, fileId, filename, revisionId, sha256, fromVersion, toVersion, designer,
+        width: source.image.width, height: source.image.height, originals: originalApprovals,
+        sheetDigest: mockupifyDigest(rows.filter(row => shared.sharedArtworkSkus.includes(row.artworkSku ?? ''))) };
+    };
+    const evidence = await inspect();
+    const reviewDigest = mockupifyDigest(evidence);
+    const report = { evidence, reviewDigest, artworkSkus, executionAuthorized: false, mayUpload: false };
+    if (!approve) return { ...report, mode: 'read_only_preview' };
+    const supplied = requiredText(values['review-digest'], 'Exact reviewed transition digest');
+    const approvedBy = requiredText(values['approved-by'], 'Approving operator');
+    const reason = requiredText(values.reason, 'Reconciliation rationale');
+    if (supplied !== reviewDigest || approvedBy.length < 3 || reason.length < 12) {
+      throw new WorkerError('ARTWORK_STANDING_VERSION_OPERATOR_APPROVAL', 'Supply the exact preview digest, operator name and rationale.');
+    }
+    if (mockupifyDigest(await inspect()) !== reviewDigest || !isDeepStrictEqual(config, readArtworkConfig(configPath))) {
+      throw new WorkerError('ARTWORK_STANDING_VERSION_DRIFT', 'Drive, Master Input or the approved configuration changed during reconciliation.');
+    }
+    const approval = { approvedAt: clock(), approvedBy, reason };
+    const writable = new ArtworkUploadJournal(journalPath, false, true);
+    try {
+      writable.recordStandingVersionTransition({ ...evidence, reviewDigest, ...approval });
+    } finally { writable.close(); }
+    return { ...report, mode: 'standing_version_reconciled', approval };
   } finally { journal.close(); }
 }

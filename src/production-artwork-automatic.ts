@@ -1,3 +1,4 @@
+import { validateKittensStandingReferences } from './production-artwork-source-rebaseline.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { RunBatchStage } from './batch-stages.js';
@@ -281,13 +282,23 @@ export async function runAutomaticArtwork(options: {
       const sourcePin = configuredPins[0] ?? visual;
       const reviewed = sourcePin && journal.withVisualUpscale(sourcePin, variation);
       const pins = configuredPins.length > 1 ? configuredPins : reviewed ? [reviewed] : [];
-      const stored = journal.standingSourceApproval(policy.sourceFolderId, artworkSku);
+      let stored: ReturnType<ArtworkUploadJournal['standingSourceApproval']>;
       // A source can legitimately serve separate Adult and Youth Artwork SKUs. Treat
       // another SKU's explicit Notes reference as authorized only when every row
       // for that SKU identifies the same Drive ID and filename, and the verified
       // designer credit agrees. An implicit, incomplete, or conflicting reference
       // still requires individual source review.
       const sharedSourceHasConflict = (file: DriveArtworkFile, currentRows: MasterInputArtworkRow[] = rows) => {
+        const transition = stored?.versionTransition;
+        if (transition) {
+          try {
+            validateKittensStandingReferences(file, currentRows, config.attributions);
+            return transition.driveId !== file.driveId || !isDeepStrictEqual(file.parents, [transition.folderId]);
+          } catch (error) {
+            if (!(error instanceof WorkerError)) throw error;
+            return true;
+          }
+        }
         const linked = [...new Set(currentRows.filter(row => row.artworkSku && row.artworkSku !== artworkSku &&
           parseArtworkSourceNotes(row.notes).ids.includes(file.id)).map(row => row.artworkSku!))];
         const ownerCredit = resolveMasterInputArtworkCredit(artworkSku, currentRows, config.attributions, file.attributions);
@@ -321,6 +332,7 @@ export async function runAutomaticArtwork(options: {
       };
       let assessment: Awaited<ReturnType<typeof assessSource>> | undefined;
       try {
+        if (!pins.length) stored = journal.standingSourceApproval(policy.sourceFolderId, artworkSku);
         let pin: ApprovedArtworkLink | undefined = pins[0];
         let proposedStandingPin = false;
         if (!pins.length) {
@@ -369,6 +381,10 @@ export async function runAutomaticArtwork(options: {
             () => resizeProductionArtwork(verified.originalBytes, variation, !!verified.upscaleApproval)));
         const evidence = { ...result, name: verified.name, source: verified.original,
           sourceApproval: visual ? 'visual' : pins.length ? 'manual' : authorization?.policy,
+          ...(stored?.versionTransition && !pins.length ? { sourceVersionTransition: {
+            fromVersion: stored.versionTransition.fromVersion, toVersion: stored.versionTransition.toVersion,
+            reviewDigest: stored.versionTransition.reviewDigest,
+          } } : {}),
           attribution: verifiedCredit.value,
           attributionEvidence: verifiedCredit.evidence, namingApproval: policy.namingApproval,
           upscaleApproval: png.upscaled ? verified.upscaleApproval : null, output: { ...png, sizeBytes: bytes.length } };
@@ -391,6 +407,9 @@ export async function runAutomaticArtwork(options: {
             stop('ARTWORK_VISUAL_APPROVAL_CHANGED', 'The visual approval changed before delivery.');
           }
           if (!pins.length) {
+            if (stored?.versionTransition && !isDeepStrictEqual(stored, journal.standingSourceApproval(policy.sourceFolderId, artworkSku))) {
+              stop('ARTWORK_STANDING_VERSION_AUDIT_CONFLICT', 'The standing version transition changed before delivery.');
+            }
             const currentLocation = locateArtworkOriginal(artworkSku, siblings, await stage('DRIVE_ORIGINAL_FOLDER_RELIST', () => drive.list(policy.sourceFolderId)), pin);
             if (currentLocation.issue || (authorization?.policy !== 'master-input-authorized-v1' && !currentLocation.exactReference) ||
                 !isDeepStrictEqual(currentLocation.file, file) ||

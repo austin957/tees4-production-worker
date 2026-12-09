@@ -39,7 +39,7 @@ import { googleDriveArtwork } from './google-drive-artwork.js';
 import { previewIncomingArtwork } from './incoming-artwork.js';
 import { configuredArtworkOutput, proposeArtworkDriveVersion, readCurrentArtworkInventory, readLatestArtworkReport, readQueueArtworkReview, runArtworkCommand, runArtworkInventory, runLocalArtworkApproval, runLocalArtworkOptimization, runLocalArtworkReview, runLocalLossyArtwork } from './production-artwork-cli.js';
 import { runArtworkSourceReconcile } from './production-artwork-source.js';
-import { reconcileObservedArtworkSource } from './production-artwork-source-rebaseline.js';
+import { reconcileObservedArtworkSource, reconcileStandingArtworkVersion } from './production-artwork-source-rebaseline.js';
 import { runArtworkDiagnostic } from './production-artwork-diagnostic.js';
 import { readArtworkConfig } from './production-artwork-config.js';
 import { planProductionQueue } from './production-queue-plan.js';
@@ -96,6 +96,9 @@ export const productionCommands = {
     'header-row': { type: 'string' }, 'garment-header': { type: 'string' },
     approve: { type: 'boolean' }, 'expected-current-fingerprint': { type: 'string' },
     'approved-by': { type: 'string' }, reason: { type: 'string' } },
+  'production-artwork-standing-version-reconcile': { 'file-id': { type: 'string' }, config: { type: 'string' },
+    'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, approve: { type: 'boolean' },
+    'review-digest': { type: 'string' }, 'approved-by': { type: 'string' }, reason: { type: 'string' } },
   'production-artwork-source-reconcile': { config: { type: 'string' }, 'folder-id': { type: 'string' },
     'artwork-sku': { type: 'string', multiple: true }, 'header-row': { type: 'string' } },
   'production-artwork-diagnose': { config: { type: 'string' }, 'folder-id': { type: 'string' }, 'sample-limit': { type: 'string' }, 'list-files': { type: 'boolean' } },
@@ -558,6 +561,7 @@ export async function runProductionCommand(command: string, positionals: string[
   }
   if (command === 'production-artwork-source-reconcile') return runArtworkSourceReconcile(values, env);
   if (command === 'production-artwork-source-rebaseline') return reconcileObservedArtworkSource(values, env, clock);
+  if (command === 'production-artwork-standing-version-reconcile') return reconcileStandingArtworkVersion(values, env, clock);
   if (command === 'production-artwork-review') {
     return runLocalArtworkReview(values, env, readConfiguredSource(values), clock);
   }
