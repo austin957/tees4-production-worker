@@ -1,0 +1,84 @@
+import { isAbsolute } from 'node:path';
+import { integer, object, onlyKeys, requiredText } from './config.js';
+import { WorkerError } from './model.js';
+import { mockupifyDigest, standingRegistrationScope } from './mockupify-writer-model.js';
+import type { SupervisedMockupifyPlan, SupervisedSourceRow } from './mockupify-writer-model.js';
+import { isRegistrationPilotSku } from './production-mockupify-registration.js';
+import { masterInput } from './sheets.js';
+import { shopifyGid } from './shopify-readonly.js';
+import { starsRow15 } from './stars-supervised.js';
+
+type Reader = ReturnType<typeof import('./mockupify-readonly.js').mockupifyReadOnly>;
+
+export function admissionHold(code: string, message: string): never {
+  throw new WorkerError(code, message);
+}
+
+export function parseAdmissionPolicy(value: unknown, now: number) {
+  const row = object(value, 'Owner standing admission policy');
+  onlyKeys(row, ['schemaVersion', 'enabled', 'owner', 'evidence', 'shopId', 'shopDomain', 'spreadsheetId',
+    'observation', 'approvedAt', 'expiresAt', 'maxProducts', 'templates'], 'Owner standing admission policy');
+  const approvedAt = integer(row.approvedAt, 'Policy approval time', 1, now);
+  const expiresAt = integer(row.expiresAt, 'Policy expiration', now + 1, approvedAt + 7 * 86_400_000);
+  const shopDomain = requiredText(row.shopDomain, 'Connected Shopify domain');
+  const observation = requiredText(row.observation, 'Independent shop observation path');
+  if (row.schemaVersion !== 2 || row.enabled !== true || row.spreadsheetId !== masterInput.spreadsheetId ||
+      !/^[a-z0-9-]+\.myshopify\.com$/u.test(shopDomain) || !isAbsolute(observation) ||
+      !Array.isArray(row.templates) || !row.templates.length || row.templates.length > 5) {
+    admissionHold('PHASE_C_POLICY_INVALID', 'Enable a bounded standing policy for the exact shop, Master Input spreadsheet, and reviewed templates.');
+  }
+  const templates = row.templates.map(value => {
+    const rule = object(value, 'Reviewed template');
+    onlyKeys(rule, ['id', 'garment', 'price', 'metadataDigest'], 'Reviewed template');
+    const price = requiredText(rule.price, 'Approved retail price');
+    const metadataDigest = requiredText(rule.metadataDigest, 'Reviewed template metadata digest');
+    if (!/^(?:0|[1-9]\d{0,6})\.\d{2}$/u.test(price) || price === '0.00' ||
+        !/^[a-f0-9]{64}$/u.test(metadataDigest)) {
+      admissionHold('PHASE_C_POLICY_INVALID', 'Supply a positive approved price and reviewed template metadata digest.');
+    }
+    return { id: integer(rule.id, 'Mockupify template ID', 1, Number.MAX_SAFE_INTEGER),
+      garment: requiredText(rule.garment, 'Exact Master Input garment'), price, metadataDigest };
+  });
+  if (new Set(templates.map(template => template.garment)).size !== templates.length ||
+      new Set(templates.map(template => template.id)).size !== templates.length) {
+    admissionHold('PHASE_C_POLICY_INVALID', 'Standing template assignments must be unique.');
+  }
+  const grant = { shopId: shopifyGid(row.shopId, 'Shop'), shopDomain, spreadsheetId: masterInput.spreadsheetId,
+    owner: requiredText(row.owner, 'Approving owner'), evidence: requiredText(row.evidence, 'Authorization reference'),
+    maxProducts: integer(row.maxProducts, 'Total newly admitted products for this policy', 1, 3), templates };
+  // Renewal keeps the admission count and existing journals under the same grant.
+  return { ...grant, approvedAt, expiresAt, observation, digest: mockupifyDigest(grant) };
+}
+
+export type AdmissionPolicy = ReturnType<typeof parseAdmissionPolicy>;
+
+export function admissionTemplate(policy: AdmissionPolicy, source: SupervisedSourceRow) {
+  const { productSku, artworkSku } = source;
+  if (source.sourceRow < 12 || source.sourceRow === starsRow15.row || source.completion !== null ||
+      !productSku || !artworkSku || isRegistrationPilotSku(productSku) || productSku === starsRow15.productSku ||
+      !/^[A-Za-z0-9_-]+$/u.test(productSku) || !/^[A-Za-z0-9_-]+$/u.test(artworkSku) ||
+      !productSku.startsWith(artworkSku + '-') || !source.title?.trim() || !source.description?.trim() ||
+      !source.vendor?.trim() || !source.sheetArtworkName?.trim()) return undefined;
+  return policy.templates.find(template => template.garment === source.garment);
+}
+
+export function assertStandingAdmissionPlan(policy: AdmissionPolicy, plan: SupervisedMockupifyPlan) {
+  const template = admissionTemplate(policy, plan.source);
+  if (!template || plan.productionRow?.registrationScope !== standingRegistrationScope ||
+      plan.productionRow.standingPolicyDigest !== policy.digest || template.id !== plan.correlation.mockupifyTemplateId ||
+      plan.review.shop.id !== policy.shopId || plan.review.shop.domain !== policy.shopDomain ||
+      !plan.catalogColors.length || plan.catalogColors.some(color => color.price !== template.price)) {
+    admissionHold('PHASE_C_POLICY_PLAN_MISMATCH', 'The current standing grant must cover the exact registered source, shop, template, and prices.');
+  }
+}
+
+export function reviewedTemplateMetadata(result: Awaited<ReturnType<Reader['listProductsForExportReview']>>, id: number) {
+  const template = result.catalog.find(entry => entry.id === id);
+  const fields = result.templateFields;
+  if (!template || template.library || !fields || fields.description !== '' || !fields.tags?.includes('adjust') ||
+      new Set(fields.tags).size !== fields.tags.length) {
+    admissionHold('PHASE_C_TEMPLATE_METADATA_UNVERIFIED', 'Standing projection requires one installed template, a verified empty description, and known unique tags including adjust.');
+  }
+  const metadata = { id, title: template.title, type: template.type, description: fields.description, tags: [...fields.tags].sort() };
+  return { ...metadata, digest: mockupifyDigest(metadata) };
+}

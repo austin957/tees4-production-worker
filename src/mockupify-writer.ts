@@ -23,7 +23,7 @@ import {
 import { assertMockupifyPng, mockupifyCorrelation, parseMockupifyPreparationInput, prepareMockupifyExport, readApprovedMockupifyConfig } from './mockupify-preparation.js';
 import {
   assertMockupifyOperationReview, assertMockupifyOperationScope, electricianExportRiskAcceptance, hasUploadedDescriptionReview, mockupifyDigest, mockupifyInitialSku,
-  mockupifyRequestDigest, phaseCRegistrationScope, supervisedBatch, unclaimedMockupifyJournal, usesRow15DispatchHold, unresolvedMockupifyReview,
+  mockupifyRequestDigest, phaseCRegistrationScope, requiresPhaseCReview, standingRegistrationScope, supervisedBatch, unclaimedMockupifyJournal, usesRow15DispatchHold, unresolvedMockupifyReview,
 } from './mockupify-writer-model.js';
 import type {
   ElectricianExportPilot, MockupifyApproval, MockupifyClaim, MockupifyExportReviewInput, MockupifyJournal, MockupifyOperation, MockupifyPost,
@@ -123,7 +123,8 @@ function assertReview(source: SupervisedSourceRow, review: MockupifyReviewInput,
     !design.search_tags.split(',').some(tag => tag.trim() === 'adjust') && /^-?\d{1,8}(?:\.\d{1,2})?$/.test(design.extra_price);
   const validDescription = review.expectedInitialDescription ? hasUploadedDescriptionReview(review) :
     pending && product.descriptionHtml === null ||
-    typeof product.descriptionHtml === 'string' && product.descriptionHtml.includes(review.designerAttribution);
+    typeof product.descriptionHtml === 'string' && (product.descriptionHtml.includes(review.designerAttribution) ||
+      matchesInitialDescription(product.descriptionHtml, design.description));
   const variants = product.variants;
   const validVariants = pending && variants === null || Array.isArray(variants) && variants.length > 0 &&
     variants.every(variant => (variant.price === null ? ownerRetailReview : /^\d+(?:\.\d{1,2})?$/.test(variant.price)) &&
@@ -340,6 +341,7 @@ export class SupervisedMockupifyWriter {
     batchStage?: RunBatchStage;
     guardDispatch?: (() => void) | undefined;
     authorizeProductionRow?: () => void;
+    authorizeStandingPlan?: (plan: SupervisedMockupifyPlan) => void;
     phaseCSupervised?: boolean;
     starsPreflight?: { observation: StarsProviderObservation; verifyArtwork: (plan: SupervisedMockupifyPlan) => Promise<unknown> };
   }) {
@@ -498,7 +500,7 @@ export class SupervisedMockupifyWriter {
 
   private async verifyPlanSource(plan: SupervisedMockupifyPlan, readSource?: () => Promise<SupervisedSourceRow[]>) {
     const { correlation, source } = plan;
-    readSource ??= plan.productionRow?.registrationScope === phaseCRegistrationScope ? this.options.readSource : undefined;
+    readSource ??= requiresPhaseCReview(plan) ? this.options.readSource : undefined;
     if (correlation.spreadsheetId !== masterInput.spreadsheetId ||
       !isDeepStrictEqual(await this.verifySource({ ...correlation, garment: source.garment }, readSource), source)) {
       stop('MOCKUPIFY_SOURCE_CHANGED', 'The physical Master Input row or exact metadata changed after approval.');
@@ -608,8 +610,10 @@ export class SupervisedMockupifyWriter {
     }
     if (!approval) stop('MOCKUPIFY_REGISTRATION_APPROVAL_REQUIRED', 'Supply separate owner approval for the exact local registration plan.');
     const reviewed = registrationApproval(approval, plan);
-    const phaseC = plan.productionRow.registrationScope === phaseCRegistrationScope;
-    if (isRegistrationPilotSku(plan.correlation.productSku) !== phaseC || (phaseC && !revalidatePhaseC)) {
+    const phaseC = requiresPhaseCReview(plan);
+    const standing = plan.productionRow.registrationScope === standingRegistrationScope;
+    if (standing) this.authorizeStandingPlan(plan);
+    if (isRegistrationPilotSku(plan.correlation.productSku) !== (phaseC && !standing) || (phaseC && !revalidatePhaseC)) {
       stop('PHASE_C_REGISTRATION_SCOPE', 'Revalidate the exact pilot plan through the current Phase C registration preview.');
     }
     const stage = this.options.batchStage ?? withoutBatchStages;
@@ -644,10 +648,18 @@ export class SupervisedMockupifyWriter {
     // reservation. No external writes, even when registration succeeds.
     await stage('REGISTRATION_SOURCE_FINAL', () => this.verifyPlanSource(plan, phaseC ? this.options.readSource : undefined));
     return stage('REGISTRATION_JOURNAL_COMMIT', () => {
+      if (standing) this.authorizeStandingPlan(plan);
       assertCurrentMockupHandoff(plan, this.options.env.TEES4_ARTWORK_UPLOAD_JOURNAL);
       const now = this.clock();
       return this.options.store.registerMockupifyPlan(plan, phaseC ? now : undefined, { ...reviewed, at: now });
     });
+  }
+
+  private authorizeStandingPlan(plan: SupervisedMockupifyPlan) {
+    if (!this.options.authorizeStandingPlan) {
+      stop('PRODUCTION_ROLLOUT_DISABLED', 'Use the bounded standing-policy cycle for this plan.');
+    }
+    this.options.authorizeStandingPlan(plan);
   }
 
   private async verifyPhaseCOperationReview(id: string, evidence: unknown,
@@ -695,6 +707,7 @@ export class SupervisedMockupifyWriter {
     this.options.guardDispatch?.();
     const { plan, attestation, revision } = await this.verifyPhaseCOperationReview(id, evidence, verifyArtwork);
     this.options.guardDispatch?.();
+    if (plan.productionRow?.registrationScope === standingRegistrationScope) this.authorizeStandingPlan(plan);
     return this.options.store.finalizeMockupifyPlan(plan, this.clock(), revision, attestation);
   }
 
@@ -751,10 +764,11 @@ export class SupervisedMockupifyWriter {
     };
     if (plan.stars) assertStarsPlan(plan);
     if (plan.productionRow) {
-      if (plan.productionRow.registrationScope === phaseCRegistrationScope && !this.options.phaseCSupervised) {
+      if (requiresPhaseCReview(plan) && !this.options.phaseCSupervised) {
         stop('PRODUCTION_ROLLOUT_DISABLED', 'Use the exact-SKU supervised Phase C command.');
       }
       assertProductionRowPlan(plan);
+      if (plan.productionRow.registrationScope === standingRegistrationScope) this.authorizeStandingPlan(plan);
       if (!previewOnly && this.mode === 'production') {
         if (!this.options.authorizeProductionRow) stop('PRODUCTION_ROLLOUT_DISABLED', 'Use the reviewed production rollout command.');
         this.options.authorizeProductionRow();
@@ -921,6 +935,7 @@ export class SupervisedMockupifyWriter {
     const checkClaim = () => {
       this.options.guardDispatch?.();
       if (plan.productionRow && this.mode === 'production') this.options.authorizeProductionRow!();
+      if (plan.productionRow?.registrationScope === standingRegistrationScope) this.authorizeStandingPlan(plan);
       checkWindow();
       checkElectricianPlan();
       assertApproval(reviewedApproval, operation, preview.approvalDigest, this.clock());
@@ -936,6 +951,7 @@ export class SupervisedMockupifyWriter {
       await stage('DURABILITY_FINAL', checkDurability);
       this.options.guardDispatch?.();
       if (plan.productionRow && this.mode === 'production') this.options.authorizeProductionRow!();
+      if (plan.productionRow?.registrationScope === standingRegistrationScope) this.authorizeStandingPlan(plan);
       checkWindow();
       checkElectricianPlan();
       assertApproval(reviewedApproval, operation, preview.approvalDigest, this.clock());

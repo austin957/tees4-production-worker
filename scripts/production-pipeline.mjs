@@ -6,7 +6,7 @@ import { authenticatedCompletionValues, completeMasterInputRow } from '../dist/s
 import { mockupifyCorrelation } from '../dist/src/mockupify-preparation.js';
 import { mockupifyReadOnly } from '../dist/src/mockupify-readonly.js';
 import { recoveryEvidence } from '../dist/src/mockupify-writer-cli.js';
-import { mockupifyDigest, phaseCRegistrationScope } from '../dist/src/mockupify-writer-model.js';
+import { mockupifyDigest, requiresPhaseCReview } from '../dist/src/mockupify-writer-model.js';
 import { SupervisedMockupifyWriter } from '../dist/src/mockupify-writer.js';
 import { separateQueuePath } from '../dist/src/production-cli.js';
 import { eligiblePipelineRow, nextPipelineOperation, runPipelineRows } from '../dist/src/production-pipeline.js';
@@ -164,7 +164,7 @@ async function advance(store, lock, entry, ticket, context, execute) {
   }
   if (journal.plan.sourceEvidence !== row.sourceDigest || journal.plan.review.shop.id !== context.shopId) return save({}, 'PIPELINE_SOURCE_CHANGED');
   const stages = journalStages(journal);
-  if (journal.plan.productionRow?.registrationScope === phaseCRegistrationScope) {
+  if (requiresPhaseCReview(journal.plan)) {
     return save(stages, 'PHASE_C_EXACT_SKU_SUPERVISION_REQUIRED');
   }
   save(stages);
@@ -288,7 +288,7 @@ async function main() {
         ...(verified.skuStage === 'held' ? { issue: 'PIPELINE_SHOPIFY_STAGE_UNVERIFIED' } :
           !verified.baseReadbackRecorded ? { issue: 'PIPELINE_BASE_SKU_READBACK_REQUIRED' } : {}),
         hextomVerified: verified.hextomVerified, columnI: verified.source.completion,
-        ...(journal.plan.productionRow?.registrationScope === phaseCRegistrationScope
+        ...(requiresPhaseCReview(journal.plan)
           ? { downstream: { teeinblue: 'UNVERIFIED', flashTransfers: 'UNVERIFIED' }, rowCompletionAuthorized: false } : {}) };
     }
     if (command === 'prices') {

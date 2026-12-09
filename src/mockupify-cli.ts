@@ -1,3 +1,4 @@
+import { reviewedTemplateMetadata } from './production-admission-policy.js';
 import { statSync } from 'node:fs';
 import { integer, object, onlyKeys, readJson, requiredText } from './config.js';
 import { readMasterInputMockupifyRows } from './google-sheets.js';
@@ -51,7 +52,10 @@ export async function runMockupifyCommand(command: Exclude<keyof typeof mockupif
       const { catalog, templateFields } = await client.listProductsForExportReview(templateId);
       const templates = catalog.filter(template => template.id === templateId);
       const template = templates.length === 1 ? templates[0]! : null;
-      return { mode: 'read_only', templateId, matchCount: templates.length,
+      const standingMetadata = template && !template.library && templateFields?.description === '' &&
+        templateFields.tags?.includes('adjust') && new Set(templateFields.tags).size === templateFields.tags.length
+        ? reviewedTemplateMetadata({ catalog, templateFields }, templateId) : undefined;
+      return { ...(standingMetadata ? { standingMetadata } : {}), mode: 'read_only', templateId, matchCount: templates.length,
         template: template ? { id: template.id, title: template.title, type: template.type, library: template.library } : null,
         providerFields: templateFields?.fields ?? [], declaredTags: templateFields?.tags ?? null };
     }

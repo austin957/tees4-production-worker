@@ -1,12 +1,13 @@
 import { lstatSync, realpathSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { isMockupifyDesignText } from './mockupify-design-upload.js';
 import { inspectArtworkPng } from './artwork-png.js';
 import { object, onlyKeys, requiredText } from './config.js';
 import { WorkerError } from './model.js';
 import { mockupifyDigest, unresolvedMockupifyReview } from './mockupify-writer-model.js';
 import type { ProductionRegistrationApproval, SupervisedMockupifyPlan } from './mockupify-writer-model.js';
 import { assertCurrentMockupHandoff, assertProductionMockupPreview } from './production-mockupify-upload-policy.js';
-import { phaseCRegistrationScope } from './mockupify-writer-model.js';
+import { phaseCRegistrationScope, standingRegistrationScope } from './mockupify-writer-model.js';
 import { kittensPhaseCAssignments } from './production-phase-c-artwork-evidence.js';
 import { prepareProduction } from './production-preparation.js';
 import type { PreparationEvidence } from './production-preparation-input.js';
@@ -22,8 +23,8 @@ export function isRegistrationPilotSku(sku: string) {
 }
 
 export async function previewPhaseCRegistration(productSku: string, evidence: Parameters<typeof prepareProduction>[1],
-  journalPath: string | undefined, clock = Date.now) {
-  if (!isRegistrationPilotSku(productSku)) {
+  journalPath: string | undefined, clock = Date.now, standing?: { digest: string; price: string }) {
+  if (isRegistrationPilotSku(productSku) === !!standing) {
     throw new WorkerError('PHASE_C_REGISTRATION_SKU', 'Supply an exact Product SKU from the four-product Christmas Kittens registration pilot.');
   }
   if (!evidence.readStaged) {
@@ -44,9 +45,10 @@ export async function previewPhaseCRegistration(productSku: string, evidence: Pa
   const phaseC = packet.plan;
   const { source, sourceDigest, expectedShopify, mappings, colors } = phaseC;
   const { mockupOnlyApproval, originalRef, originalSha256, preparedSha256, designerAttribution } = phaseC.artwork;
-  const scope = [...kittensPhaseCAssignments].find(([sku]) => sku === productSku)?.[1];
+  const scope = standing && staged ? { artworkSku: source.artworkSku, garment: source.garment, variation: staged.variation } :
+    [...kittensPhaseCAssignments].find(([sku]) => sku === productSku)?.[1];
   const variants = expectedShopify.variants;
-  const price = readPilotRetailApproval().get(productSku);
+  const price = standing?.price ?? readPilotRetailApproval().get(productSku);
   if (!scope || !staged || !mockupOnlyApproval || !packet.coverage.complete ||
       source.sourceRow < 12 || source.sourceRow === 15 || source.productSku !== productSku ||
       source.artworkSku !== scope.artworkSku || source.garment !== scope.garment || staged.variation !== scope.variation ||
@@ -55,15 +57,22 @@ export async function previewPhaseCRegistration(productSku: string, evidence: Pa
       staged.provenance.originalSha256 !== originalSha256 || staged.provenance.mockupifySha256 !== preparedSha256 ||
       originalRef !== `drive:${staged.provenance.originalDriveFileId}@revision:${staged.realizedSource.revisionId}` ||
       staged.provenance.designer !== designerAttribution ||
-      variants.length !== pilotVariants.get(productSku) || !price || variants.some(variant => variant.price !== price)) {
+      (!standing && variants.length !== pilotVariants.get(productSku)) || !price || variants.some(variant => variant.price !== price)) {
     throw new WorkerError('PHASE_C_REGISTRATION_SCOPE', 'The verified row, artwork provenance, exact pilot variant count or approved retail does not match.');
   }
   const { width, height } = inspectArtworkPng(staged.png, { staticOnly: true, expectedDpi: 300 });
-  if (width !== 1800 || height !== 1800) {
+  if (!standing && (width !== 1800 || height !== 1800)) {
     throw new WorkerError('PHASE_C_MOCKUP_DIMENSIONS', 'Require the exact reviewed 1800 × 1800 mockup PNG.');
   }
   const tags = [...new Set((source.tags ?? '').split(',').map(tag => tag.trim()).filter(tag => tag && tag !== 'adjust'))];
-  const description = requiredText(source.description, 'Master Input design description');
+  const description = standing ? source.description : requiredText(source.description, 'Master Input design description');
+  if (!isMockupifyDesignText(description) || !description.trim() || /\p{Cc}/u.test(description.replace(/[\r\n\t]/g, ''))) {
+    throw new WorkerError('PHASE_C_DESCRIPTION_REQUIRED', 'Use a complete provider-compatible Master Input description.');
+  }
+  const designDescription = description.includes(designerAttribution) ? description : description + '\n\nDesigned by ' + designerAttribution;
+  if (!isMockupifyDesignText(designDescription)) {
+    throw new WorkerError('PHASE_C_DESCRIPTION_REQUIRED', 'The provider description must fit without truncating designer attribution.');
+  }
   const catalogColors = colors.map(color => ({ id: color.mockupifyColorId, name: color.name, price: color.price, sizes: color.sizes }));
   const plan: SupervisedMockupifyPlan = {
     mode: 'production',
@@ -75,7 +84,8 @@ export async function previewPhaseCRegistration(productSku: string, evidence: Pa
       namedColors: colors.map(({ name, mockupifyColorId }) => ({ name, mockupifyColorId })),
     },
     productionRow: {
-      registrationScope: phaseCRegistrationScope,
+      registrationScope: standing ? standingRegistrationScope : phaseCRegistrationScope,
+      ...(standing ? { standingPolicyDigest: standing.digest } : {}),
       phaseCPlanDigest: packet.planDigest,
       artworkApprovalDigest: mockupifyDigest({ originalRef, originalSha256, preparedSha256, mockupOnlyApproval }),
       exportEvidenceDigest: mockupifyDigest({ catalog: phaseC.catalogEvidenceDigest, shop: expectedShopify.shopId, discoveryRun: packet.discoveryRun }),
@@ -85,6 +95,7 @@ export async function previewPhaseCRegistration(productSku: string, evidence: Pa
         status: 'MOCKUP_ASSET_METHOD_APPROVED', policy: mockupOnlyApproval.policy, variation: scope.variation,
         mockupSha256: preparedSha256, productionSha256: staged.provenance.productionSha256,
         driveFileId: staged.provenance.productionDriveFileId, width, height, bytes: staged.png.length,
+        ...(standing ? { originalVersion: staged.realizedSource.version } : {}),
       },
     },
     artwork: { originalRef, originalSha256, preparedSha256 },
@@ -95,7 +106,7 @@ export async function previewPhaseCRegistration(productSku: string, evidence: Pa
       designerAttribution,
       design: {
         title: requiredText(source.title, 'Master Input design title'),
-        description: description.includes(designerAttribution) ? description : description + '\n\nDesigned by ' + designerAttribution,
+        description: designDescription,
         vendor: expectedShopify.vendor, extra_title: '', extra_price: '0.00', search_tags: tags.join(', '),
       },
       shop: { id: expectedShopify.shopId, domain: expectedShopify.domain, connectionEvidence: '' },

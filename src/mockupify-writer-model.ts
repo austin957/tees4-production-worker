@@ -135,7 +135,7 @@ export function assertMockupifyOperationReview(journal: MockupifyJournal, operat
 
 export function assertMockupifyOperationScope(journal: MockupifyJournal, operation: MockupifyOperation, pilot?: ElectricianExportPilot): void {
   const { plan } = journal;
-  if (plan.productionRow?.registrationScope === phaseCRegistrationScope &&
+  if (requiresPhaseCReview(plan) &&
       (journal.registrationState !== 'finalized' || !journal.phaseCOperationReview)) {
     throw new WorkerError('MOCKUPIFY_PENDING_REVIEW', 'Record independent Shopify output and provider review for this Phase C journal first.');
   }
@@ -153,6 +153,12 @@ export interface StarsProviderObservation {
 }
 
 export const phaseCRegistrationScope = 'christmas-kittens-phase-c-v1';
+export const standingRegistrationScope = 'master-input-standing-phase-c-v1';
+
+export function requiresPhaseCReview(plan: SupervisedMockupifyPlan) {
+  const scope = plan.productionRow?.registrationScope;
+  return scope === phaseCRegistrationScope || scope === standingRegistrationScope;
+}
 export type ProductionRegistrationApproval = {
   scope: 'local_registration_only'; planDigest: string; approvedBy: string; evidence: string;
 };
@@ -164,10 +170,10 @@ export interface SupervisedMockupifyPlan {
     { namedColors?: { name: string; mockupifyColorId: number }[] };
   stars?: { phaseCPlanDigest: string; artworkApprovalDigest: string; exportEvidenceDigest: string; variation: string; namedColorEvidenceDigest?: string; ownerRetailReview?: true };
   productionRow?: { phaseCPlanDigest: string; artworkApprovalDigest: string; exportEvidenceDigest: string;
-    preparationEvidenceDigest: string; variation: string; registrationScope?: typeof phaseCRegistrationScope; mockupAsset?: {
+    preparationEvidenceDigest: string; variation: string; registrationScope?: typeof phaseCRegistrationScope | typeof standingRegistrationScope; standingPolicyDigest?: string; mockupAsset?: {
       status: 'MOCKUP_ASSET_METHOD_APPROVED'; policy: 'mockup-only-resize-palette-v1';
       mockupSha256: string; productionSha256: string; driveFileId: string;
-      variation: string; width: number; height: number; bytes: number;
+      variation: string; width: number; height: number; bytes: number; originalVersion?: string;
     } };
   electricianBatch?: { phaseCPlanDigest: string; connectionObservedAt: number };
   source: SupervisedSourceRow;

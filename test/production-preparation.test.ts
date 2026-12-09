@@ -1250,3 +1250,140 @@ test('registration output and databases are fenced to the isolated review direct
   assert.throws(() => writeRegistrationPreview(path, env, plan), { code: 'EEXIST' });
   assert.throws(() => writeRegistrationPreview(join(root, 'outside.json'), env, plan), { code: 'PHASE_C_ISOLATED_PATH' });
 });
+
+test('a new Master Input SKU admits under a standing grant and never resends an interrupted batch create', async t => {
+  const { parseAdmissionPolicy, assertStandingAdmissionPlan } = await import('../src/production-admission-policy.js');
+  const { advanceAuthorizedPhaseC } = await import('../src/production-mockupify-authorized-cycle.js');
+  const { mockupifyDigest, standingRegistrationScope } = await import('../src/mockupify-writer-model.js');
+  const { api, evidence, state, discover, workerPath, root } = fixture(t, shop);
+  const source = { ...api.rows[0]!, productSku: '1234567890-320', artworkSku: '1234567890',
+    sourceRow: 31, title: 'New fixture design', garment: 'Adult Sweatshirt' };
+  api.rows = [source];
+  await discover();
+  const png = await sharp({ create: { width: 900, height: 600, channels: 4, background: '#ff660080' } })
+    .withMetadata({ density: 300 }).png({ palette: true }).toBuffer();
+  const sha = createHash('sha256').update(png).digest('hex');
+  const preparedPath = join(root, 'standing.png');
+  writeFileSync(preparedPath, png);
+  const journalPath = join(root, 'standing-artwork.sqlite');
+  using receipts = new DatabaseSync(journalPath);
+  receipts.exec('CREATE TABLE artwork_runs (id INTEGER PRIMARY KEY, recorded_at INTEGER, report TEXT)');
+  receipts.prepare('INSERT INTO artwork_runs(recorded_at, report) VALUES (?, ?)').run(state.now, JSON.stringify({ results: [
+    { artworkSku: source.artworkSku, variation: 'Adult', status: 'REUSED', driveFileId: 'fixture-production',
+      source: { sha256: sha }, output: { sha256: sha, sizeBytes: png.length } },
+  ] }));
+  const price = '5.00';
+  api.catalog.find(entry => entry.id === 10681)!.colors = [{ id: 959, name: 'Black', price, sizes: ['M'] }];
+  source.rawColors = '50';
+  await discover();
+  const policy = parseAdmissionPolicy({ schemaVersion: 2, enabled: true, owner: 'Fixture owner', evidence: 'Standing authorization',
+    shopId: shop.id, shopDomain: shop.domain, spreadsheetId: masterInput.spreadsheetId, observation: join(root, 'hold.json'),
+    approvedAt: state.now - 1000, expiresAt: state.now + 3 * 3600_000, maxProducts: 1,
+    templates: [{ id: 10681, garment: source.garment, price, metadataDigest: '1'.repeat(64) }] }, state.now);
+  const preview = () => previewPhaseCRegistration(source.productSku, { ...evidence, inputs: new Map(), readStaged: async () => ({
+    artworkSku: source.artworkSku, sheetArtworkName: source.sheetArtworkName!, designerAttribution: 'Fixture Designer',
+    artwork: null, expectedShopifyTitle: null, approvedRetailPrice: price,
+    supplierColors: [{ brand: 'Tultex', style: '320', code: '50', name: 'Black',
+      mockupifyColorId: 959, evidence: 'Fixture supplier crosswalk' }],
+    stagedMockup: { scope: 'mockup_only', policy: 'mockup-only-resize-palette-v1', executionAuthorized: false,
+      png, variation: 'Adult', sourceDigest: mockupifyDigest([masterInput, [source]]), preparedPath,
+      preparedSha256: sha, originalSha256: sha, originalRef: 'drive:fixture@revision:verified',
+      realizedSource: { folderId: 'fixture-folder', revisionId: 'verified', version: '1' },
+      provenance: { designId: 'fixture', designer: 'Fixture Designer', productionDriveFileId: 'fixture-production',
+        productionSha256: sha, mockupifySha256: sha, originalDriveFileId: 'fixture', originalSha256: sha } },
+  }) }, journalPath, () => state.now, { digest: policy.digest, price });
+  const { plan, planDigest } = await preview();
+  assert.equal(plan.productionRow?.registrationScope, standingRegistrationScope);
+  t.mock.method(globalThis, 'fetch', async (url: URL, init: RequestInit) => {
+    const headers = new Headers(init.headers);
+    headers.set('authorization', 'Bearer mockupify-simulation');
+    return api.fetch(new URL(url.pathname + url.search, 'https://mockupify.invalid'), { ...init, headers });
+  });
+  const store = new Store(workerPath, { existing: true });
+  try {
+    await store.verifyMockupifyDurability(root);
+    const lock = store.productionPipeline.acquire();
+    try {
+      const guard = () => store.productionPipeline.guard(lock);
+      let publishedProduct: ProductRead | undefined;
+      let baseVerified = false;
+      api.exportTemplate = { id: 10681, title: 'Hoodie' };
+      const writer = (observation?: Parameters<Parameters<typeof advanceAuthorizedPhaseC>[1]['writer']>[0], standing = true) =>
+        new SupervisedMockupifyWriter({ store, env: { ...mockupifyEnv, TEES4_ARTWORK_UPLOAD_JOURNAL: journalPath },
+          mode: 'production', phaseCSupervised: true, guardDispatch: guard, authorizeProductionRow: guard,
+          ...(standing ? { authorizeStandingPlan: (candidate: typeof plan) => { guard(); assertStandingAdmissionPlan(policy, candidate); } } : {}),
+          batchStage: withoutBatchStages, shopify: { ...evidence.shopify,
+            productForExport: async () => publishedProduct!, verifyExportPublicationAccess: async () => {} },
+          readSource: evidence.readSource, clock: () => state.now, exportMarginMinutes: 60,
+          ...(observation ? { starsPreflight: { observation, verifyArtwork: async () => png } } : {}),
+        });
+      const id = plan.correlation.correlationId;
+      const approval = { scope: 'local_registration_only' as const, planDigest, approvedBy: policy.owner, evidence: policy.evidence };
+      await assert.rejects(writer(undefined, false).registerProductionRow(plan, png, approval, async () => plan),
+        { code: 'PRODUCTION_ROLLOUT_DISABLED' });
+      const pending = await writer().registerProductionRow(plan, png, approval, async () => (await preview()).plan);
+      assert.equal(pending.registrationState, 'pending_review');
+      const descriptionHtml = '<p>' + plan.review.design.description + '</p>';
+      const journal = await writer().finalizePhaseCOperationReview(id, {
+        registeredPlanDigest: planDigest, by: policy.owner, evidence: policy.evidence,
+        observedAt: state.now, templateId: 10681, colorIds: [959], livePublications: 0, stagedPublications: 0,
+        remainsUnpublishedUntilReview: true,
+        review: { ...plan.review, shop: { ...plan.review.shop, connectionEvidence: 'Fixture account' },
+          product: { ...plan.review.product, title: source.title + ' Hoodie', descriptionHtml },
+          initialDescriptionEvidence: 'Fixture description', exclusiveBatchControlEvidence: 'Fixture batch control',
+          publicationSafety: { evidence: 'Fixture provider hold', startsAt: state.now, endsAt: state.now + 180 * 60_000, minimumMinutes: 60 } },
+      }, async () => png);
+      assert.deepEqual(api.posts, []);
+      api.expectedDesign = journal.plan.review.design;
+      api.expectedPng = png;
+      const execute = () => advanceAuthorizedPhaseC(store.getMockupifyJournal(id), {
+        execute: true, policy: { ...policy, pilot: { productSku: 'pilot', productGid, exportId: 1 },
+          targets: [{ productSku: source.productSku, planDigest: mockupifyDigest(journal.plan), observation: policy.observation }] },
+        guard, clock: () => state.now, verifyPilot: async () => {}, writer, verifyArtwork: async () => png,
+        exportMarginMinutes: 60,
+        verifyCompletion: async () => ({ baseVerified, hextomVerified: false }),
+        automaticSku: { verifyAuthority: () => {}, advance: async () => {
+          baseVerified = true;
+          return { status: 'AWAITING_HEXTOM' };
+        } },
+        readObservation: () => {
+          const current = store.getMockupifyJournal(id);
+          return { correlationId: id, shopId: shop.id, shopDomain: shop.domain,
+            batchId: current.batchId, designId: current.designId, observedAt: state.now, connectionEvidence: 'Fixture account',
+            exclusiveBatchControlEvidence: 'Fixture lock',
+            publication: { verifiedAt: state.now, evidence: 'Fixture zero publications', livePublications: 0, stagedPublications: 0 },
+            hextom: { verifiedAt: state.now, holdUntil: state.now + 180 * 60_000,
+              evidence: 'Fixture Hextom hold', verifiedBy: policy.owner, paused: true, noPendingWork: true, noInFlightWork: true } };
+        },
+      });
+      api.afterPost = async () => { throw new Error('Fixture lost batch response after create'); };
+      assert.equal((await execute()).issue, 'PIPELINE_RECONCILE_REQUIRED');
+      assert.equal(store.getMockupifyJournal(id).claims.create_batch?.state, 'uncertain');
+      assert.equal((await execute()).issue, 'PIPELINE_RECONCILE_REQUIRED');
+      assert.equal((await execute()).issue, 'PIPELINE_RECONCILE_REQUIRED');
+      assert.deepEqual(api.posts, ['/api/batches/']);
+      delete api.afterPost;
+      const claim = store.getMockupifyJournal(id).claims.create_batch!;
+      await writer().reconcile(id, { operation: 'create_batch', remoteId: api.nextBatchId, requestDigest: claim.requestDigest,
+        by: policy.owner, evidence: 'Fixture exact remote batch', dispatcherStoppedEvidence: 'Fixture request ended' });
+      assert.equal((await execute()).state, 'advanced');
+      assert.equal((await execute()).state, 'advanced');
+      api.finish([959]);
+      publishedProduct = {
+        id: productGid, title: journal.plan.review.product.title!, descriptionHtml, vendor: source.vendor!,
+        status: 'ACTIVE', handle: 'fixture-standing', productType: 'Tank Top', tags: journal.plan.review.product.tags,
+        publishedAt: null, hasSalesChannelPublication: false, createdAt: new Date(state.now).toISOString(),
+        updatedAt: new Date(state.now).toISOString(), options: [
+          { id: 'gid://shopify/ProductOption/1', name: 'Color', position: 1, values: ['Black'] },
+          { id: 'gid://shopify/ProductOption/2', name: 'Size', position: 2, values: ['M'] },
+        ],
+        variants: [{ id: 'gid://shopify/ProductVariant/999', sku: api.designId + '-Black-M', price,
+          selectedOptions: [{ name: 'Color', value: 'Black' }, { name: 'Size', value: 'M' }] }],
+      };
+      assert.equal((await execute()).state, 'created');
+      assert.equal(store.getMockupifyJournal(id).skuHandoff?.assignment.productId, productGid);
+      for (let index = 0; index < 3; index++) assert.equal((await execute()).state, 'waiting_hextom');
+      assert.deepEqual(api.posts, ['/api/batches/', '/api/designs/', '/api/exports/']);
+    } finally { store.productionPipeline.release(lock); }
+  } finally { store.close(); }
+});

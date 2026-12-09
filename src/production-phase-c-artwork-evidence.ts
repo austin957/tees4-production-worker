@@ -268,7 +268,10 @@ export async function verifyStagedPhaseCArtwork(options: {
     provenance: reconciliation.proof, png,
   };
 }
-export type VerifiedStagedPhaseCArtwork = Awaited<ReturnType<typeof verifyStagedPhaseCArtwork>>;
+export type VerifiedStagedPhaseCArtwork = Omit<Awaited<ReturnType<typeof verifyStagedPhaseCArtwork>>, 'variation' | 'realizedSource'> & {
+  variation: PhaseCArtworkEvidence['variation'];
+  realizedSource: { folderId: string; revisionId: string | null; version?: string };
+};
 
 export function resolveStagedPhaseCColors(row: SupervisedSourceRow, templateId: number, catalog: readonly {
   id: number; library: boolean; colors: { id: number; name: string; price: string; sizes: string[] }[];

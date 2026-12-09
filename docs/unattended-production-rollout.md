@@ -13,8 +13,8 @@ unverified. Preserve the existing journal and product.
 |---|---|---|
 | Master Input discovery | Existing read-only queue for eligible rows and blockers | Apply the live identity, source, and duplicate checks to every new candidate |
 | Drive discovery, print PNG, and verified receipt | Existing independent artwork workflow with approval, pinned source version and create-only recovery | Reuse verified receipts; automate intake only for eligible, unambiguous sources under separately authorized artwork rules |
-| Mockupify admission | Reviewed Phase C can prepare and register exact pilot assignments | General registration and deterministic provider review for new eligible rows remain incomplete |
-| Batch, design, export, and Shopify readback | Live pilot verified; exact-target policy can advance existing finalized follow-up journals | Verify a new supervised target and fresh provider observations; reconcile uncertain claims before any further operation |
+| Mockupify admission | Standing Phase C can prepare and register newly eligible rows under an approved template policy | Verify one new live target with current independent provider evidence |
+| Batch, design, export, and Shopify readback | Live pilot verified; both policy versions advance finalized journals | Verify a new supervised target and fresh provider observations; reconcile uncertain claims before any further operation |
 | Binding and SKU update | Pilot used the supervised binding and SKU path. The exact-target cycle can now reuse the verified export handoff and existing automatic SKU claim and writer | Configure the dedicated writer's approved installation and a continuous independently verified shop hold before export |
 | Hextom | Read-only verification with exact final SKUs, preserved handoff metadata and zero publications | Verify the pilot and establish operational hold and release evidence; the scheduled time and local JSON alone are insufficient |
 | TeeInBlue, Flash Transfers, and Column I | The Phase C policy cycle displays a downstream hold after Shopify verification; no live downstream path is wired into this cycle | Settle applicability for each downstream stage and verify durable provider receipts before authorizing a Column I write in this flow |
@@ -95,3 +95,77 @@ SKU write stays on its existing supervised reconciliation path.
 
 The scheduler and standing policies were not activated as part of this code
 change. No new live product or downstream receipt was observed.
+
+## Standing admission for new rows
+
+Policy schema version 2 is the opt-in route for new Master Input rows. Use
+the existing isolated product journal, artwork handoff journal, and discovery
+queue. A fresh successful complete Shopify scan is required for each new
+admission. The cycle prioritizes its existing journal and advances one
+product at a time. Protected rows and the Christmas Kittens pilot are
+excluded. A row with an existing or ambiguous operation remains held.
+
+The owner policy file uses this schema. Replace the placeholders with
+approved values from the same shop. Keep it outside Git.
+
+```json
+{
+  "schemaVersion": 2,
+  "enabled": false,
+  "owner": "<approving owner>",
+  "evidence": "<standing grant reference>",
+  "shopId": "<authorized Shopify Shop GID>",
+  "shopDomain": "<authorized myshopify.com domain>",
+  "spreadsheetId": "<Master Input spreadsheet ID>",
+  "observation": "<absolute path to the independent shop observation>",
+  "approvedAt": 0,
+  "expiresAt": 0,
+  "maxProducts": 1,
+  "templates": [
+    { "id": 10681, "garment": "Adult Sweatshirt", "price": "<approved retail>", "metadataDigest": "<reviewed SHA-256>" }
+  ]
+}
+```
+
+Times are Unix milliseconds and the grant lasts no more than seven days.
+The 1–3 product limit counts journaled admissions across restarts and
+renewals of an otherwise unchanged grant. Use
+`npm.cmd run worker -- mockupify-template-review 10681` and review
+`standingMetadata` before approving an exact template digest. A template
+needs a provider-returned empty description and unique verified tags
+including `adjust`. Unknown provider metadata, price mismatches, or an
+ambiguous source are holds, including when catalog prices happen to match a
+different product.
+
+The standing observation uses the supervised evidence fields `shopId`,
+`shopDomain`, `observedAt`, `connectionEvidence`,
+`exclusiveBatchControlEvidence`, `publication`, and `hextom`. Confirm the
+reserved batch namespace is under exclusive control. The worker derives
+the batch and design IDs from the journal and verifies membership through
+the provider. The underlying independent observation supplies the account,
+zero-publication behavior, and Hextom hold. A local policy never fabricates
+those facts. Keep the existing SKU-writer authorization and shop hold files
+configured separately.
+
+Before activation, use the following in the existing authenticated product
+worker session after a read-only discovery scan.
+
+```powershell
+$env:TEES4_PIPELINE_UNATTENDED_ENABLED = 'false'
+$env:TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED = 'false'
+$env:TEES4_PHASE_C_GENERAL_ADMISSION = 'true'
+node.exe .\scripts\production-worker-cycle.mjs --phase-c
+```
+
+For the later authorized execution, use the configured artwork scope and
+supplier-color crosswalk and leave the per-row manifests unset. Artwork
+delivery uses the existing source authorization, protected create-only
+Drive credential and upload flag. A verified existing PNG can be reused.
+The generated indexed mockup pins its source revision, source version,
+production receipt, and candidate checksum in the journal.
+
+After preparation and registration, runs continue from the durable journal
+through batch, design, export, disputed-write reconciliation, SKU handoff,
+and Hextom readback. The existing status command shows attempted rows and
+their latest issue. Required downstream provider receipts are still held.
+This route has no Column I mutation or publication operation.

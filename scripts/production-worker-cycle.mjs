@@ -55,12 +55,13 @@ if (!phaseC && requestedLive && (!process.env.TEES4_PIPELINE_ROLLOUT_FILE ||
 function phaseCArguments() {
   const policy = process.env.TEES4_PHASE_C_POLICY_FILE;
   if (!policy || !isAbsolute(policy) || requestedLive && !active) throw new Error('CYCLE_PHASE_C_POLICY_REQUIRED');
-  const args = [workerScript, 'production-mockupify-authorized-cycle', '--policy', policy];
+  const admit = process.env.TEES4_PHASE_C_GENERAL_ADMISSION === 'true';
+  const args = [workerScript, 'production-mockupify-authorized-cycle', '--policy', policy, ...(admit ? ['--admit'] : [])];
   if (!requestedLive) return args;
   const colors = process.env.TEES4_PHASE_C_COLOR_MAPPINGS;
   const manifests = JSON.parse(process.env.TEES4_PHASE_C_MANIFESTS ?? '[]');
   if (!artworkConfig || !isAbsolute(artworkConfig) || !colors || !isAbsolute(colors) ||
-      !Array.isArray(manifests) || !manifests.length || manifests.length > 4 ||
+      !Array.isArray(manifests) || (admit ? manifests.length !== 0 : manifests.length < 1 || manifests.length > 4) ||
       manifests.some(manifest => typeof manifest !== 'string' || !isAbsolute(manifest)) ||
       Number(process.env.TEES4_MOCKUPIFY_EXPORT_MARGIN_MINUTES) < 60 ||
       !Number.isSafeInteger(Number(process.env.TEES4_MOCKUPIFY_EXPORT_MARGIN_MINUTES))) {

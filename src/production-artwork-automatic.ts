@@ -192,6 +192,7 @@ async function deliver(options: { plan: UploadPlan; drive: Drive; bytes: Buffer;
 export async function runAutomaticArtwork(options: {
   config: ArtworkConfig; readRows: () => Promise<MasterInputArtworkRow[]>; readiness: () => Readiness; drive: Drive;
   journal: ArtworkUploadJournal; clock: () => number; writer?: ArtworkCreateWriter | undefined; selected?: string | undefined;
+  selectedVariation?: ArtworkVariation;
   knownOutput?: VerifiedArtwork | undefined; verifySchedule?: (() => Promise<unknown>) | undefined; progress?: ArtworkProgress | undefined;
 }) {
   const { config, readRows, readiness, journal, clock, writer, selected, knownOutput, verifySchedule, progress } = options;
@@ -271,6 +272,7 @@ export async function runAutomaticArtwork(options: {
     }
     for (const [key, group] of groups) {
       const { artworkSku, variation, assignments } = group;
+      if (options.selectedVariation && options.selectedVariation !== variation) continue;
       const stage = artworkStages(progress, { artworkSku, variation });
       const tracedDrive: Drive = {
         ...drive,

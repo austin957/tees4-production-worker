@@ -4,7 +4,7 @@ import { standingMockupPreviewPolicy } from './production-mockupify-standing-pol
 import { WorkerError } from './model.js';
 import { readArtworkUploadHandoffs } from './production-artwork-handoff.js';
 import { isAbsolute } from 'node:path';
-import { phaseCRegistrationScope } from './mockupify-writer-model.js';
+import { requiresPhaseCReview } from './mockupify-writer-model.js';
 import type { SupervisedMockupifyPlan } from './mockupify-writer-model.js';
 
 /**
@@ -51,7 +51,7 @@ export function assertCurrentMockupHandoff(plan: SupervisedMockupifyPlan, journa
     item.artworkSku === plan.correlation.artworkSku && item.variation === asset.variation);
   if (matches.length !== 1 || matches[0]!.driveFileId !== asset.driveFileId ||
       matches[0]!.outputSha256 !== asset.productionSha256 ||
-      (plan.productionRow?.registrationScope === phaseCRegistrationScope && matches[0]!.sourceSha256 !== plan.artwork.originalSha256)) {
+      (requiresPhaseCReview(plan) && matches[0]!.sourceSha256 !== plan.artwork.originalSha256)) {
     throw new WorkerError('MOCKUPIFY_HANDOFF_SUPERSEDED',
       'The standing-approved mockup preview is not pinned to the latest successful production upload.');
   }

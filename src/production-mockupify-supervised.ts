@@ -2,7 +2,7 @@ import type { SupervisedSourceRow } from './mockupify-writer-model.js';
 import { integer, object, onlyKeys, requiredText } from './config.js';
 import { matchesInitialDescription } from './mockupify-description.js';
 import { parseMockupifyReview } from './mockupify-pilot.js';
-import { mockupifyDigest, phaseCRegistrationScope } from './mockupify-writer-model.js';
+import { mockupifyDigest, requiresPhaseCReview, standingRegistrationScope } from './mockupify-writer-model.js';
 import type { MockupifyJournal, SupervisedMockupifyPlan } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
 import { isRegistrationPilotSku } from './production-mockupify-registration.js';
@@ -11,8 +11,8 @@ import type { PreparationEvidence } from './production-preparation-input.js';
 import { assertProductionRowPlan } from './stars-supervised.js';
 
 export function assertSupervisedPhaseC(plan: SupervisedMockupifyPlan) {
-  if (plan.mode !== 'production' || plan.productionRow?.registrationScope !== phaseCRegistrationScope ||
-      !isRegistrationPilotSku(plan.correlation.productSku) || plan.source.sourceRow < 12 || plan.source.sourceRow === 15) {
+  if (plan.mode !== 'production' || !requiresPhaseCReview(plan) ||
+      (isRegistrationPilotSku(plan.correlation.productSku) === (plan.productionRow?.registrationScope === standingRegistrationScope)) || plan.source.sourceRow < 12 || plan.source.sourceRow === 15) {
     throw new WorkerError('PHASE_C_REGISTRATION_SCOPE', 'Use a registered, unprotected Phase C pilot assignment.');
   }
 }
