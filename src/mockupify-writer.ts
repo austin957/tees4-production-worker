@@ -566,6 +566,7 @@ export class SupervisedMockupifyWriter {
   private async confirmNewBatch(plan: SupervisedMockupifyPlan, stage = withoutBatchStages): Promise<void> {
     if ((await stage('FINAL_BATCH_COLLISION', this.reads.listBatches)).some(batch => batch.name === plan.correlation.batchName) ||
       (await stage('FINAL_DESIGN_COLLISION', () => this.reads.listDesigns())).some(design => design.designReference === plan.correlation.designReference ||
+        design.batchName === plan.correlation.batchName ||
         !!supervisedBatch(plan) && design.title === plan.review.design.title && !this.isAcknowledgedStarsSiblingDesign(plan, design))) {
       stop('MOCKUPIFY_RECONCILIATION_REQUIRED', 'The correlation is already visible in Mockupify.');
     }

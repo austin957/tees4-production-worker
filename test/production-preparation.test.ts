@@ -1082,6 +1082,28 @@ test('four staged assignments bridge Phase C to supervised creation with duplica
       state.products = [{ ...sourceProduct, variants: [{ ...sourceProduct.variants[0]!, sku }] }];
       await assert.rejects(operationPreview('create_batch'), { code: 'SHOPIFY_EXPORT_DUPLICATE_CANDIDATES' });
       state.products = [];
+      const historicalDesign = {
+        id: 541, title: 'Historical fixture design', batch: null, batch_name: null, created: new Date(api.now).toISOString(),
+      };
+      const designList = (design: unknown) => (path: string) => path === '/api/designs/' ?
+        Response.json({ results: [design], count: 1, next: null }) : undefined;
+      api.responseOverride = designList(historicalDesign);
+      const beforeBatchPreview = store.inspectMockupifyJournal(id);
+      const batchPreview = await operationPreview('create_batch');
+      assert.deepEqual(batchPreview.request, {
+        operation: 'create_batch', path: '/api/batches/', json: { name: plan.correlation.batchName },
+      });
+      for (const collision of [
+        { design_id: plan.correlation.designReference },
+        { title: plan.review.design.title, batch_name: undefined },
+        { batch_name: plan.correlation.batchName },
+      ]) {
+        api.responseOverride = designList({ ...historicalDesign, ...collision });
+        await assert.rejects(operationPreview('create_batch'), { code: 'MOCKUPIFY_RECONCILIATION_REQUIRED' });
+      }
+      assert.deepEqual(store.inspectMockupifyJournal(id), beforeBatchPreview);
+      assert.deepEqual(api.posts, []);
+      delete api.responseOverride;
       const dispatch = async (operation: 'create_batch' | 'upload_design' | 'start_export') => {
         const active = supervised();
         const candidate = await operationPreview(operation);

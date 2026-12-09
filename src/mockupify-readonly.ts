@@ -12,7 +12,7 @@ interface Batch { id: number; name: string; designsCount: number }
 interface ProductRef { id: number; title: string }
 interface Color { id: number; name: string; price: string; sizes: string[] }
 interface Product extends ProductRef { type: string; library: boolean; colors: Color[] }
-interface Design extends ProductRef { batchId: number | null; batchName: string; designReference: string | null; created: string }
+interface Design extends ProductRef { batchId: number | null; batchName: string | null; designReference: string | null; created: string }
 interface ExportSummary {
   id: number;
   status: 'generating_images' | 'exporting' | 'finished' | 'failed';
@@ -93,7 +93,8 @@ function parseDesign(value: unknown): Design {
   return {
     ...parseRef(raw, 'design'),
     batchId: raw.batch == null ? null : integer(raw.batch, 'design.batch'),
-    batchName: string(raw.batch_name, 'design.batch_name'),
+    // The live list can return designs without a batch name. Preserve any other identifiers.
+    batchName: raw.batch_name == null ? null : string(raw.batch_name, 'design.batch_name'),
     designReference: raw.design_id == null ? null : string(raw.design_id, 'design.design_id'),
     created: timestamp(raw.created, 'design.created'),
   };

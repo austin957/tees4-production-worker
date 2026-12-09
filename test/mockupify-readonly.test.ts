@@ -71,6 +71,39 @@ test('Mockupify paginates over HTTPS and preserves a design batch filter', async
   ]);
 });
 
+test('Mockupify keeps designs with null or omitted batch fields and preserves available collision identifiers', async () => {
+  const client = mockupifyReadOnly(env, async () => page([
+    { ...design, batch: null, batch_name: null },
+    { id: 5, title: 'Historical design', created },
+    { ...design, id: 6, batch_name: undefined },
+    { ...design, id: 7 },
+  ]));
+  assert.deepEqual(await client.listDesigns(), [
+    { id: 2, title: design.title, batchId: null, batchName: null, designReference: design.design_id, created },
+    { id: 5, title: 'Historical design', batchId: null, batchName: null, designReference: null, created },
+    { id: 6, title: design.title, batchId: 1, batchName: null, designReference: design.design_id, created },
+    { id: 7, title: design.title, batchId: 1, batchName: batch.name, designReference: design.design_id, created },
+  ]);
+});
+
+test('Mockupify rejects non-string batch names and malformed design identity fields', async () => {
+  for (const [fields, field] of [
+    [{ batch_name: 3 }, 'batch_name'],
+    [{ batch_name: {} }, 'batch_name'],
+    [{ batch: '1' }, 'batch'],
+    [{ id: null }, 'id'],
+    [{ title: null }, 'title'],
+    [{ design_id: 123 }, 'design_id'],
+    [{ created: null }, 'created'],
+  ] as const) {
+    const client = mockupifyReadOnly(env, async () => page([{ ...design, ...fields }]));
+    await assert.rejects(client.listDesigns(), {
+      code: 'MOCKUPIFY_INVALID_RESPONSE',
+      message: `Unexpected Mockupify response for design.${field}.`,
+    });
+  }
+});
+
 test('Mockupify rejects unsafe, cyclic or altered pagination links before a second request', async () => {
   for (const next of [
     'https://foreign.example/api/designs/?page=2&page_size=500&batch=1',
