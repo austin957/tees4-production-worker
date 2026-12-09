@@ -14,10 +14,11 @@ test('scheduled discovery keeps protected and unchanged-ineligible artwork held 
       { status: 'READY' },
       { status: 'BLOCKED', issue: 'ARTWORK_ORIGINAL_NOT_FOUND' },
       { status: 'BLOCKED', issue: 'ARTWORK_SOURCE_CHANGED_SINCE_DISCOVERY' },
+      { status: 'BLOCKED', issue: 'ARTWORK_APPROVED_REVISION_MISMATCH' },
     ],
   };
-  assert.deepEqual(artworkCycleOutcome(report, true), { failed: false, held: 5, records: 3 });
-  assert.deepEqual(artworkCycleOutcome(report, false), { failed: true, held: 0, records: 3 });
+  assert.deepEqual(artworkCycleOutcome(report, true), { failed: false, held: 6, records: 4 });
+  assert.deepEqual(artworkCycleOutcome(report, false), { failed: true, held: 0, records: 4 });
 });
 
 test('scheduled upload failures and unknown blockers always fail', () => {
