@@ -208,6 +208,93 @@ headers, or the tracking record conflict, review the blocker before
 archiving. The worker never removes source rows or contacts the deferred
 services.
 
+## Set up the disabled Festive standing policy on PRINTHOST
+
+From the reviewed checkout, as the existing worker account, confirm that
+`%LOCALAPPDATA%\Tees4-Production-Worker\phase-c-isolated-discovery` is the
+existing access-controlled review directory. Use the prepared Node 24
+build and the existing reader credentials. Create the two local JSON
+files without overwriting any existing evidence:
+
+```powershell
+.\scripts\setup-festive-phase-c-policy.ps1 -Mode Draft
+node.exe .\dist\src\cli.js mockupify-template-review 10681
+```
+
+The script creates `festive-phase-c-admission-v2.json` with `enabled: false`
+and `festive-phase-c-shop-observation.json` in that directory. It fills the
+verified shop GID `gid://shopify/Shop/76973965603`, domain
+`64c645.myshopify.com`, and Design Input Master spreadsheet ID
+`1UxdIY03ICu5t2G0fEo0nor6-giAEF4xdMuNEvYN_JMM`. It scopes the draft to
+one admission and template `10681` for `Adult Sweatshirt`. The
+`production-mockupify-standing-policy.ts` module covers the separately
+approved image-preparation method. The admission parser is
+`src/production-admission-policy.ts`.
+
+Fill the null values only from the following actual records. Keep
+`enabled: false` in the stored policy and save both files as UTF-8 without
+a BOM.
+
+| File | Evidence to enter |
+| --- | --- |
+| Admission policy | Owner's name and documented standing authorization reference. Enter its actual `approvedAt` and `expiresAt` as Unix milliseconds. Approval must be at or before now and expiry in the future, at most seven days from approval. |
+| Policy template entry | The Festive standing retail approved by the owner as a decimal string and the owner-reviewed `standingMetadata.digest` from a current authenticated template review. `33.99` was observed for the candidate colors. Prior pilot pricing approval does not authorize Festive. All selected live colors must match the approved price. |
+| Shop observation | Exact shop identity, actual `observedAt` in Unix milliseconds, and independent evidence references for the Mockupify account connection and exclusive control of the batch namespace. |
+| Observation `publication` | Actual `verifiedAt` and independent evidence for zero live and zero staged publications on the export route. Enter both publication counts as numeric zero only when verified. |
+| Observation `hextom` | Actual `verifiedAt` and `holdUntil`, reviewer and evidence reference. Set `paused`, `noPendingWork`, and `noInFlightWork` to true only after independently verifying each fact. Observations must be current within 30 minutes, with more than 60 minutes left in the hold for this preflight. |
+
+The live Mockupify review must return exactly one installed, non-library
+`10681` Hoodie / Unisex Hoodie with an explicitly empty template description
+and unique declared tags including `adjust`. If the API still omits these
+fields, it will return no `standingMetadata`. Leave the draft disabled.
+Do not substitute a pilot tag approval, source digest, or manually
+constructed digest.
+
+Use the existing reviewed `TEES4_PRODUCTION_ARTWORK_CONFIG` with the
+authorized original and finished folders, `Adult Sweatshirt` mapped to
+`Adult`, and an approved original source. Use the existing
+`TEES4_PHASE_C_COLOR_MAPPINGS` v1 crosswalk with independent, approved entries
+for template `10681` and exact string codes `11` and `00`. The existing
+artwork handoff SQLite file must contain the verified Adult production
+receipt and original file ID, Drive version, revision and SHA-256 for
+`7447331645`. The three isolated SQLite paths are the same as in
+[the pilot checks](#read-only-pilot-and-policy-checks).
+
+If the isolated discovery scan is stale, refresh that queue using provider
+reads. This refresh writes only the local discovery SQLite file.
+
+```powershell
+$Review = Join-Path $env:LOCALAPPDATA 'Tees4-Production-Worker\phase-c-isolated-discovery'
+$env:TEES4_DATABASE = Join-Path $Review 'registration-worker.sqlite'
+$env:TEES4_PRODUCTION_QUEUE_DATABASE = Join-Path $Review 'christmas-kittens-queue.sqlite'
+node.exe .\dist\src\cli.js production-discover --summary
+```
+
+After the actual grant and independent evidence are in place, run:
+
+```powershell
+.\scripts\setup-festive-phase-c-policy.ps1 -Mode Assess `
+    -ArtworkConfig $env:TEES4_PRODUCTION_ARTWORK_CONFIG `
+    -ColorMappings $env:TEES4_PHASE_C_COLOR_MAPPINGS
+```
+
+The helper checks the deployed parser, observation, artwork configuration
+and color crosswalk, then compares the approved metadata digest with a
+fresh provider read. The runner requires `enabled: true` even for reading.
+The helper therefore sets it only in a temporary copy, sets
+`TEES4_PHASE_C_POLICY_FILE` for that call, and runs the argument preview and
+candidate assessment without `--execute`. It scopes the assessment to
+`7447331645-320` and removes the copy and setting afterward. The stored
+policy stays disabled. The helper leaves unattended, completion, and
+artwork upload flags false and never touches the scheduler. If PowerShell
+is forcibly stopped, remove any leftover `festive-phase-c-preview-*.json`
+from the protected directory before another session.
+
+Read the resulting candidate `issue`, `variantCount`, and `planDigest`.
+Require 18 exact verified variants and a non-null plan digest before
+reviewing any activation. A successful assessment itself authorizes no
+production writes.
+
 ## Review one exact standing candidate
 
 The non-executing v2 cycle can be scoped to one SKU. From the existing
