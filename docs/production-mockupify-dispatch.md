@@ -382,3 +382,100 @@ scan, unique Mockupify batch/design/export observations, and its preparation
 record. Existing `production-prepare` cannot be substituted by the
 catalog plan. The two unresolved colors remain held for their complete
 product assignments.
+
+## Policy-gated follow-up cycles
+
+The first Adult Hoodie remains a supervised product. Use the
+[first-product procedure](#supervise-the-first-shopify-product) and the
+existing [SKU procedure](sku-processing.md#supervised-handoff-from-a-verified-mockupify-export).
+Before updating the isolated review checkout, inspect the tasks and Node
+processes on PRINTHOST. Leave task registrations and the staging checkout
+alone. Wait for any process using the isolated directory to finish before
+building there.
+
+```powershell
+Get-ScheduledTask -TaskName 'Tees4 Production Artwork','Tees4 Production Artwork - Dry Run' |
+    Select-Object TaskName, State, @{Name='Enabled';Expression={$_.Settings.Enabled}}
+Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" | Select-Object ProcessId, CreationDate
+git -C 'C:\Users\austi\tees4-phase-c-review' status --short
+```
+
+Use the earlier isolated checkout and SQLite durability commands. Keep
+untracked config and journal files in place. Retain the existing handoff
+and drive evidence. The preview must show SKU `7216454957-320`, template
+`10681`, 18 variants, and `33.99` retail. Reconcile it to one unpublished
+Shopify Product GID, confirm the initial SKUs, then complete the separately
+authorized SKU path and verify Hextom. The limited follow-up policy requires
+the same pilot to remain unpublished during that rollout.
+
+The new cycle accepts an owner-authored JSON policy version 1, stored
+outside Git in a file writable only by authorized operators. The policy
+expires within seven days. Use actual recorded evidence and identifiers.
+
+| Field | Value |
+|---|---|
+| `schemaVersion`, `enabled` | `1` and `true` for an approved policy |
+| `owner`, `evidence` | Approver and explicit limited-automation approval reference |
+| `shopId` | Exact Shopify shop GID |
+| `approvedAt`, `expiresAt` | Unix milliseconds, with the expiry at most seven days after approval |
+| `pilot` | Object with `productSku: "7216454957-320"`, verified numeric `exportId`, and exact Shopify `productGid` |
+| `targets` | Up to three distinct follow-up SKUs from the existing Christmas Kittens pilot. Each entry has `productSku`, `planDigest` of the **finalized** journal plan, and the absolute `observation` path |
+
+Obtain each finalized plan digest from
+`production-mockupify-workflow-status --product-sku <sku>`. For dispatch, the
+observation file has the same independent provider observations as the
+supervised operation. Refresh it when batch or design IDs change. Supply
+fresh zero-publication and Hextom evidence for export. The provider adapters
+have no verified interface for observing all of those facts automatically.
+Missing, stale, or contradictory observations hold the row. Existing
+artwork and mockup approvals carry forward through the normal byte and
+source checks.
+
+Run the policy cycle without writes after review and before any scheduling.
+Use the same `$Cli` and isolated database environment from the earlier
+procedure.
+
+```powershell
+$Policy = Read-Host 'Full path to the owner Phase C policy JSON'
+node.exe $Cli production-mockupify-authorized-cycle --policy $Policy
+if ($LASTEXITCODE -ne 0) { throw 'Policy or isolated connection preflight failed.' }
+```
+
+For a future approved 15-minute task, use the existing worker cycle script
+with explicit `--phase-c --execute` in the isolated product runner
+environment. Before any approval, use `--phase-c --dry-run` to inspect the
+arguments. Required environment entries for an approved invocation are
+`TEES4_PHASE_C_POLICY_FILE`, `TEES4_PHASE_C_COLOR_MAPPINGS`,
+`TEES4_PRODUCTION_ARTWORK_CONFIG`, `TEES4_PHASE_C_MANIFESTS` (a JSON array
+of absolute staging-manifest paths), and
+`TEES4_MOCKUPIFY_EXPORT_MARGIN_MINUTES` (at least 60). Remote dispatch
+also requires `TEES4_PIPELINE_UNATTENDED_ENABLED=true` after separate
+owner approval. Configure the product task to ignore overlapping runs and
+preserve the shared SQLite dispatcher lock. Leave the artwork task alone.
+
+Each run advances at most one operation per authorized SKU under the
+existing lock. A durable claim prevents repeats. Export reconciliation
+runs in subsequent cycles, and an ambiguous batch or design stays on the
+existing operator recovery path. A completed handoff is reused. Pending
+SKU work, Hextom, and the Master Input completion update remain on their
+respective authorization paths. The cycle reports a record as completed
+only after verifying the downstream evidence and observing the recorded
+completion in the sheet. Remove or expire the policy to prevent new
+dispatches. An already sent request must still be reconciled.
+
+### Implementation audit
+
+| Stage | Connection | Gate retained |
+|---|---|---|
+| Sheet eligibility and duplicate discovery | Existing queue and fresh source/catalog checks | Exact physical row and complete Shopify coverage |
+| Original, production PNG, and staged mockup | Existing approved Drive identity and receipt readers | Exact revision, digest, dimensions, attribution, and current handoff |
+| Phase C and provider review | Existing isolated registration and supervised review | Exact plan, template, variants, retail, and independent output evidence |
+| Batch, upload, and export | Policy cycle uses the supervised writer and durable claims | Prior verified pilot, current observations, duplicate checks, export window, and revocable scope |
+| Shopify verification | Existing Mockupify linkage and stable Shopify readback | Exact Product and Variant GIDs, unpublished status, metadata, prices, and initial SKUs |
+| SKU handoff, Hextom, and completion | Existing journals and completion verifier | Separate SKU/completion authorization and final exact SKU readback |
+
+The limited policy handles the already-reviewed Christmas Kittens follow-up
+rows. Automatic admission of arbitrary new Master Input designs still
+requires a validated provider-evidence source and an approved general
+rollout. Keep unattended execution disabled until the supervised product,
+SKU handoff, policy, and final scheduler configuration are approved.

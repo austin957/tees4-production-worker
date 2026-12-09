@@ -93,3 +93,19 @@ test('scheduler cannot accidentally include the first five test data rows', () =
   assert.equal(accepted.status, 0, accepted.stderr);
   assert.match(accepted.stdout, /"12"/);
 });
+
+test('Phase C scheduling is an explicit separate route and still requires activation and evidence', () => {
+  const env = { TEES4_PHASE_C_POLICY_FILE: resolve('policy.json'),
+    TEES4_PHASE_C_COLOR_MAPPINGS: resolve('colors.json'),
+    TEES4_PHASE_C_MANIFESTS: JSON.stringify([resolve('artwork-staging.json')]),
+    TEES4_PRODUCTION_ARTWORK_CONFIG: resolve('artwork-config.json'), TEES4_MOCKUPIFY_EXPORT_MARGIN_MINUTES: '60' };
+  const denied = cycle(['--phase-c', '--execute', '--dry-run'], env);
+  assert.notEqual(denied.status, 0);
+  assert.match(denied.stderr, /CYCLE_PHASE_C_POLICY_REQUIRED/);
+  const preview = cycle(['--phase-c', '--dry-run'], { ...env, TEES4_PIPELINE_UNATTENDED_ENABLED: 'true' });
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.deepEqual(JSON.parse(preview.stdout).argv, ['production-mockupify-authorized-cycle', '--policy', env.TEES4_PHASE_C_POLICY_FILE]);
+  const liveArgs = cycle(['--phase-c', '--execute', '--dry-run'], { ...env, TEES4_PIPELINE_UNATTENDED_ENABLED: 'true' });
+  assert.equal(liveArgs.status, 0, liveArgs.stderr);
+  assert.match(liveArgs.stdout, /production-mockupify-authorized-cycle.*--execute.*--manifest/);
+});

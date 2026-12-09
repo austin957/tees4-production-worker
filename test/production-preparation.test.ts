@@ -844,7 +844,7 @@ test('four staged assignments bridge Phase C to supervised creation with duplica
   const addHandoffs = (results: unknown[]) => receipt.prepare('INSERT INTO artwork_runs(recorded_at, report) VALUES (?, ?)')
     .run(state.now, JSON.stringify({ results }));
   addHandoffs(handoffs);
-  const sku = [...approvals.keys()][0]!;
+  const sku = '7216454957-320';
   const stagedReads = { ...evidence, inputs: new Map(), readStaged: async (productSku: string) => planEvidence.get(productSku)! };
   const bridge = (productSku = sku) => previewPhaseCRegistration(productSku, stagedReads, journalPath, () => state.now);
   const registeredPreviews = await Promise.all([...approvals.keys()].map(bridge));
@@ -863,10 +863,11 @@ test('four staged assignments bridge Phase C to supervised creation with duplica
   art.variation = 'Youth';
   await assert.rejects(bridge(), { code: 'PHASE_C_REGISTRATION_SCOPE' });
   art.variation = 'Adult';
-  const changedRow = { ...api.rows[0]! };
-  api.rows[0]!.sourceRow++;
+  const rowIndex = api.rows.findIndex(row => row.productSku === sku);
+  const changedRow = { ...api.rows[rowIndex]! };
+  api.rows[rowIndex]!.sourceRow++;
   await assert.rejects(bridge(), { code: 'PREPARATION_SOURCE_CHANGED' });
-  api.rows[0] = changedRow;
+  api.rows[rowIndex] = changedRow;
   const sha = art.preparedSha256;
   art.preparedSha256 = '0'.repeat(64);
   await assert.rejects(bridge(), { code: 'MOCKUPIFY_PNG_EVIDENCE_MISMATCH' });
@@ -878,13 +879,13 @@ test('four staged assignments bridge Phase C to supervised creation with duplica
   await assert.rejects(bridge(), { code: 'PHASE_C_MOCKUP_DIMENSIONS' });
   art.png = originalPng;
   art.provenance.mockupifySha256 = art.preparedSha256 = sha;
-  const color = api.catalog.find(template => template.id === 10683)!.colors[0]!;
+  const color = api.catalog.find(template => template.id === 10681)!.colors[0]!;
   color.sizes.pop();
   await assert.rejects(bridge(), { code: 'PHASE_C_REGISTRATION_SCOPE' });
-  color.sizes.push('Fixture size 23');
+  color.sizes.push('Fixture size 17');
   color.price = '0.01';
   await assert.rejects(bridge(), { code: 'RETAIL_CATALOG_PRICE_MISMATCH' });
-  color.price = '21.99';
+  color.price = '33.99';
   await assert.rejects(previewPhaseCRegistration(sku, stagedReads, undefined, () => state.now),
     { code: 'MOCKUPIFY_HANDOFF_JOURNAL_REQUIRED' });
   addHandoffs([{ artworkSku: '7216454957', variation: 'Adult', status: 'BLOCKED' }]);
@@ -896,13 +897,13 @@ test('four staged assignments bridge Phase C to supervised creation with duplica
   await assert.rejects(previewPhaseCRegistration(sku, { ...stagedReads, readQueue: () => ({ ...snapshot, coverage: null }) },
     journalPath, () => state.now), { code: 'PREPARATION_SCAN_INCOMPLETE' });
 
-  const { plan, planDigest } = registeredPreviews[0]!;
+  const { plan, planDigest } = registeredPreviews.find(result => result.productSku === sku)!;
   assert.throws(() => assertProductionRowPlan(plan), { code: 'MOCKUPIFY_PENDING_REVIEW' });
   const damaged = structuredClone(plan);
   damaged.correlation.sourceRow++;
   assert.throws(() => assertProductionRowPlan(damaged, true), { code: 'PRODUCTION_ROW_SCOPE' });
   damaged.correlation.sourceRow--;
-  damaged.correlation.mockupifyTemplateId = 10681;
+  damaged.correlation.mockupifyTemplateId = 10683;
   assert.throws(() => assertProductionRowPlan(damaged, true), { code: 'PRODUCTION_ROW_SCOPE' });
   damaged.correlation.mockupifyTemplateId = plan.correlation.mockupifyTemplateId;
   damaged.colors[0]!.mockupifyColorId++;
@@ -1087,7 +1088,10 @@ test('four staged assignments bridge Phase C to supervised creation with duplica
       assert.equal(verified.claims.start_export?.state, 'recovered');
       assert.equal(verified.skuHandoff?.assignment.productId, productGid);
       assert.equal(verified.skuHandoff?.assignment.productSku, sku);
-      assert.equal(verified.skuHandoff?.variants.length, 24);
+      assert.equal(verified.skuHandoff?.variants.length, 18);
+      assert.ok(sourceProduct.variants.every(variant => variant.price === '33.99'));
+      assert.deepEqual(verified.skuHandoff?.variants.map(variant => variant.variantId).sort(),
+        sourceProduct.variants.map(variant => variant.id).sort());
       assert.deepEqual(api.posts, ['/api/batches/', '/api/designs/', '/api/exports/']);
     } finally { store.productionPipeline.release(lock); }
   } finally { store.close(); }

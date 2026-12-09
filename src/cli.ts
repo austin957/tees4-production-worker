@@ -59,6 +59,7 @@ const help = `Tees-4 Production Worker
   production-mockupify-registration-preview <product-sku> --manifest <file> --color-mappings <file> --config <file> [--output <new-plan.json>]
   production-mockupify-batch-register --plan <file> --png <file> [--register --approval <owner-approval.json>]
     [--manifest <file> --color-mappings <file> --config <file>]
+  production-mockupify-authorized-cycle --policy <absolute-file> [--execute --manifest <file> --color-mappings <file> --config <file>]
   production-mockupify-supervised-review <product-sku> --review <file> --manifest <file> --color-mappings <file> --config <file>
   production-mockupify-supervised-step <product-sku> --operation <operation> --observation <file>
     --manifest <file> --color-mappings <file> --config <file> [--execute --approval <file>]

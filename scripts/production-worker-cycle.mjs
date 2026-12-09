@@ -27,7 +27,8 @@ if (!Number.isSafeInteger(limit) || limit < 1 || limit > 25) {
   throw new Error('CYCLE_ROW_LIMIT_INVALID');
 }
 const requestedLive = process.argv.includes('--execute');
-const allowedArgs = new Set(['--execute', '--dry-run']);
+const phaseC = process.argv.includes('--phase-c');
+const allowedArgs = new Set(['--execute', '--dry-run', '--phase-c']);
 if (process.argv.slice(2).some(arg => !allowedArgs.has(arg))) throw new Error('CYCLE_USAGE');
 const dryRun = process.argv.includes('--dry-run');
 const active = process.env.TEES4_PIPELINE_UNATTENDED_ENABLED === 'true';
@@ -43,15 +44,33 @@ if (artworkSku && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(artworkSku)) {
   throw new Error('CYCLE_ARTWORK_SKU_INVALID');
 }
 
-if (requestedLive && (!active || !tickets || !isAbsolute(tickets))) {
+if (!phaseC && requestedLive && (!active || !tickets || !isAbsolute(tickets))) {
   throw new Error('CYCLE_EXECUTION_POLICY_REQUIRED');
 }
-if (requestedLive && (!process.env.TEES4_PIPELINE_ROLLOUT_FILE ||
+if (!phaseC && requestedLive && (!process.env.TEES4_PIPELINE_ROLLOUT_FILE ||
     !process.env.TEES4_MOCKUPIFY_EXPORT_MARGIN_MINUTES)) {
   throw new Error('CYCLE_ROLLOUT_OR_WINDOW_CONFIG_REQUIRED');
 }
 
-const steps = [
+function phaseCArguments() {
+  const policy = process.env.TEES4_PHASE_C_POLICY_FILE;
+  if (!policy || !isAbsolute(policy) || requestedLive && !active) throw new Error('CYCLE_PHASE_C_POLICY_REQUIRED');
+  const args = [workerScript, 'production-mockupify-authorized-cycle', '--policy', policy];
+  if (!requestedLive) return args;
+  const colors = process.env.TEES4_PHASE_C_COLOR_MAPPINGS;
+  const manifests = JSON.parse(process.env.TEES4_PHASE_C_MANIFESTS ?? '[]');
+  if (!artworkConfig || !isAbsolute(artworkConfig) || !colors || !isAbsolute(colors) ||
+      !Array.isArray(manifests) || !manifests.length || manifests.length > 4 ||
+      manifests.some(manifest => typeof manifest !== 'string' || !isAbsolute(manifest)) ||
+      Number(process.env.TEES4_MOCKUPIFY_EXPORT_MARGIN_MINUTES) < 60 ||
+      !Number.isSafeInteger(Number(process.env.TEES4_MOCKUPIFY_EXPORT_MARGIN_MINUTES))) {
+    throw new Error('CYCLE_PHASE_C_EVIDENCE_AND_MARGIN_REQUIRED');
+  }
+  return [...args, '--execute', '--config', artworkConfig, '--color-mappings', colors,
+    ...manifests.flatMap(manifest => ['--manifest', manifest])];
+}
+
+const steps = phaseC ? [phaseCArguments()] : [
   [workerScript, 'production-discover', '--summary'],
   ...(inventoryEnabled ? [[workerScript, 'production-artwork-inventory', '--config', artworkConfig, '--output', artworkOutput,
     ...(artworkSku ? ['--artwork-sku', artworkSku] : [])]] : []),
@@ -69,7 +88,9 @@ async function run(args) {
     const child = spawn(process.execPath, [script, ...argv], {
       cwd: root, env: process.env, stdio: 'inherit', windowsHide: true,
     });
-    const timeout = setTimeout(() => child.kill(), 10 * 60_000);
+    // Phase C owns stage deadlines and durable reconciliation. Let it release
+    // its lock cleanly rather than killing a catalog read or journal commit.
+    const timeout = phaseC ? undefined : setTimeout(() => child.kill(), 10 * 60_000);
     child.once('error', error => { clearTimeout(timeout); fail(error); });
     child.once('exit', (code, signal) => {
       clearTimeout(timeout);

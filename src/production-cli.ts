@@ -1,3 +1,5 @@
+import { advanceAuthorizedPhaseC, parseAuthorizedCyclePolicy } from './production-mockupify-authorized-cycle.js';
+import { verifyPipelineCompletion } from './production-pipeline-verification.js';
 import { assertSupervisedPhaseC, verifyRegisteredMockup } from './production-mockupify-supervised.js';
 import { mockupifyOperation, readApproval, recoveryEvidence } from './mockupify-writer-cli.js';
 import { parseStarsObservation } from './stars-supervised.js';
@@ -37,7 +39,7 @@ import { lstatSync, mkdirSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import type { RunBatchStage } from './batch-stages.js';
 import { integer, requiredText, settings } from './config.js';
-import { authenticatedSheetsReader, readMasterInputArtworkCreditRows, readMasterInputSupervisedRows } from './google-sheets.js';
+import { authenticatedSheetsReader, readMasterInputArtworkCreditRows, readMasterInputProductionRows, readMasterInputSupervisedRows } from './google-sheets.js';
 import { asWorkerError, WorkerError } from './model.js';
 import { googleDriveArtwork } from './google-drive-artwork.js';
 import { previewIncomingArtwork } from './incoming-artwork.js';
@@ -88,6 +90,7 @@ export const productionCommands = {
   'production-mockupify-registration-preview': { ...phaseCOptions, output: { type: 'string' } },
   'production-mockupify-batch-register': { ...phaseCOptions, plan: { type: 'string' }, png: { type: 'string' },
     register: { type: 'boolean' }, approval: { type: 'string' } },
+  'production-mockupify-authorized-cycle': { ...phaseCOptions, execute: { type: 'boolean' }, policy: { type: 'string' } },
   'production-mockupify-supervised-review': { ...phaseCOptions, review: { type: 'string' } },
   'production-mockupify-supervised-step': { ...phaseCOptions, operation: { type: 'string' }, observation: { type: 'string' },
     execute: { type: 'boolean' }, approval: { type: 'string' } },
@@ -579,6 +582,92 @@ async function supervisedPhaseC(command: string, sku: string, values: Record<str
   } finally { store.close(); }
 }
 
+async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath: string, workerPath: string,
+  env: NodeJS.ProcessEnv, clock: () => number) {
+  const execute = values.execute === true;
+  if (execute && env.TEES4_PIPELINE_UNATTENDED_ENABLED !== 'true') {
+    throw new WorkerError('PHASE_C_AUTOMATION_DISABLED', 'Enable the product runner separately after a verified supervised pilot.');
+  }
+  const policyPath = requiredText(values.policy, 'Owner Phase C automation policy path');
+  if (!isAbsolute(policyPath)) throw new WorkerError('PHASE_C_POLICY_INVALID', 'Use an absolute owner policy path.');
+  const loadPolicy = () => parseAuthorizedCyclePolicy(readJson(policyPath, 'Owner Phase C automation policy'), clock());
+  const policy = loadPolicy();
+  const policyDigest = mockupifyDigest(policy);
+  const journalPath = isolatedRegistrationPaths(queuePath, workerPath, env);
+  const readSource = readConfiguredSource(values);
+  const readStaged = stagedPhaseCReader(values, env);
+  const { exportMarginMinutes } = settings(env);
+  const shopify = new ShopifyReadonlyClient(shopifyExportReadConfig(env));
+  const store = new Store(workerPath, { existing: true, readOnly: !execute });
+  const id = (sku: string) => mockupifyCorrelation(masterInput.spreadsheetId, sku).correlationId;
+  let lock: string | undefined;
+  try {
+    if (execute) lock = store.productionPipeline.acquire();
+    const guard = () => {
+      if (lock) store.productionPipeline.guard(lock);
+      if (mockupifyDigest(loadPolicy()) !== policyDigest) {
+        throw new WorkerError('PHASE_C_POLICY_CHANGED', 'The owner authorization changed during the cycle.');
+      }
+    };
+    const verify = (sku: string) => verifyPipelineCompletion(store, id(sku), {
+      shopId: policy.shopId, shopify, readExport: exportId => mockupifyReadOnly(env).getExport(exportId),
+      readMasterInput: () => readMasterInputProductionRows(configuredSourceHeaders(values)[0]),
+      readPublicationProduct: gid => shopify.productForExport(gid),
+    });
+    const results = [];
+    for (const target of policy.targets) {
+      const sku = target.productSku;
+      try {
+        const journal = store.getMockupifyJournal(id(sku));
+        assertSupervisedPhaseC(journal.plan);
+        const verifyArtwork = async (plan: SupervisedMockupifyPlan) => {
+          if (!readStaged) throw new WorkerError('MOCKUPIFY_DISPATCH_MANIFEST_REQUIRED', 'Supply the verified Phase C staging evidence.');
+          return verifyRegisteredMockup(plan, await readStaged(sku, plan.source), journalPath);
+        };
+        const writer: Parameters<typeof advanceAuthorizedPhaseC>[1]['writer'] = observation =>
+          new SupervisedMockupifyWriter({ store, env, clock, readSource, shopify, phaseCSupervised: true,
+            mode: 'production', guardDispatch: guard, authorizeProductionRow: guard,
+            ...(exportMarginMinutes === undefined ? {} : { exportMarginMinutes }),
+            ...(observation ? { starsPreflight: { observation, verifyArtwork } } : {}),
+          });
+        results.push(await advanceAuthorizedPhaseC(journal, {
+          execute, policy, guard, writer, clock,
+          ...(exportMarginMinutes === undefined ? {} : { exportMarginMinutes }),
+          readObservation: () => parseStarsObservation(readJson(target.observation, 'Current independent provider observation')),
+          verifyArtwork: () => verifyArtwork(journal.plan),
+          verifyPilot: async () => {
+            const pilot = store.getMockupifyJournal(id(policy.pilot.productSku));
+            assertSupervisedPhaseC(pilot.plan);
+            if (!pilot.phaseCOperationReview || pilot.registrationState !== 'finalized' ||
+                !pilot.claims.start_export || pilot.exportStatus !== 'validated_for_binding_review') {
+              throw new WorkerError('PHASE_C_SUPERVISED_PILOT_REQUIRED', 'A verified supervised pilot is required before policy dispatch.');
+            }
+            const result = await verify(policy.pilot.productSku);
+            if (pilot.exportId !== policy.pilot.exportId || result.assignment.productId !== policy.pilot.productGid ||
+                !result.hextomVerified || result.verifiedVariants !== 18) {
+              throw new WorkerError('PHASE_C_SUPERVISED_PILOT_REQUIRED', 'Verify the first unpublished Adult Hoodie export and completed SKU processing.');
+            }
+          },
+          verifyCompletion: async () => {
+            const verified = await verify(sku);
+            return { ...verified, completed: verified.hextomVerified && verified.source.completion === 'Yes' };
+          },
+        }));
+      } catch (error) {
+        const issue = asWorkerError(error).code;
+        const state = error instanceof WorkerError ? 'held' : 'failed';
+        results.push({ sku, state, issue });
+      }
+    }
+    const summary: Record<string, number> = {};
+    for (const row of results) summary[row.state] = (summary[row.state] ?? 0) + 1;
+    return { mode: execute ? 'owner_policy' : 'read_only', summary, results };
+  } finally {
+    if (lock) store.productionPipeline.release(lock);
+    store.close();
+  }
+}
+
 export async function runProductionCommand(command: string, positionals: string[], values: Record<string, unknown>,
   env = process.env, clock = Date.now, electricianJournal?: MockupifyJournal, batchStage?: RunBatchStage,
   supervisedSiblings?: Parameters<typeof prepareProduction>[1]['supervisedSiblings']) {
@@ -661,6 +750,7 @@ export async function runProductionCommand(command: string, positionals: string[
   const configuredPath = resolve(requiredText(env.TEES4_PRODUCTION_QUEUE_DATABASE, 'TEES4_PRODUCTION_QUEUE_DATABASE'));
   const workerPath = resolve(requiredText(env.TEES4_DATABASE ?? '.tees4/worker.sqlite', 'TEES4_DATABASE'));
   const path = separateQueuePath(configuredPath, workerPath);
+  if (command === 'production-mockupify-authorized-cycle') return authorizedPhaseCCycle(values, path, workerPath, env, clock);
   if (supervised) return supervisedPhaseC(command, requiredText(positionals[0], 'Exact Product SKU'), values, path, workerPath, env, clock);
   if (command === 'production-artwork-run') return runArtworkOnly(values, env, clock, path, workerPath);
   const queueIdentity = fileIdentity(path);
@@ -788,6 +878,7 @@ export async function runProductionCommand(command: string, positionals: string[
             if (!(error instanceof WorkerError) || error.code !== 'MOCKUPIFY_JOURNAL_NOT_FOUND') throw error;
           }
           return { mode: 'read_only', productSku, correlationId,
+            ...(journal ? { planDigest: mockupifyDigest(journal.plan), registrationState: journal.registrationState ?? 'finalized' } : {}),
             ...nextProductionMockupifyOperation(journal) };
         } finally { store.close(); }
       }
