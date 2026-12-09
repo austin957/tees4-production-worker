@@ -7,7 +7,7 @@ import { integer, object, onlyKeys } from './config.js';
 import { databaseIdentity, durabilityStatus, sqliteBackupTo, verifyDurability } from './mockupify-durability.js';
 import type { GarmentCompletionTarget, SheetsCompletionAdapter } from './garment-completion.js';
 import type { MockupifyPreparationRecord } from './mockupify-preparation.js';
-import { assertMockupifyOperationReview, phaseCRegistrationScope, supervisedBatch, mockupifyDigest, unclaimedMockupifyJournal, unresolvedMockupifyReview } from './mockupify-writer-model.js';
+import { assertMockupifyOperationReview, isScopedPhaseC, supervisedBatch, mockupifyDigest, unclaimedMockupifyJournal, unresolvedMockupifyReview } from './mockupify-writer-model.js';
 import type { MockupifyClaim, MockupifyJournal, PhaseCOperationReview, PostExportSkuHandoff, ProductionRegistrationApproval, SupervisedMockupifyPlan } from './mockupify-writer-model.js';
 import { parseExportEvidence } from './mockupify.js';
 import type { ExportJob, ExportPlan } from './mockupify.js';
@@ -224,7 +224,7 @@ export class Store {
       if (unresolvedMockupifyReview(plan.review).length) {
         throw new WorkerError('MOCKUPIFY_FINALIZATION_EVIDENCE', 'Finalization requires all outstanding review evidence.');
       }
-      const phaseC = current.plan.productionRow?.registrationScope === phaseCRegistrationScope;
+      const phaseC = isScopedPhaseC(current.plan);
       if (phaseC !== !!phaseCOperationReview || phaseCOperationReview &&
           (phaseCOperationReview.registeredPlanDigest !== mockupifyDigest(current.plan) || current.batchId !== null ||
             current.designId !== null || Object.keys(current.claims).length || !this.inspectMockupifyJournal(plan.correlation.correlationId).history

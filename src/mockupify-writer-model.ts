@@ -135,7 +135,7 @@ export function assertMockupifyOperationReview(journal: MockupifyJournal, operat
 
 export function assertMockupifyOperationScope(journal: MockupifyJournal, operation: MockupifyOperation, pilot?: ElectricianExportPilot): void {
   const { plan } = journal;
-  if (plan.productionRow?.registrationScope === phaseCRegistrationScope &&
+  if (isScopedPhaseC(plan) &&
       (journal.registrationState !== 'finalized' || !journal.phaseCOperationReview)) {
     throw new WorkerError('MOCKUPIFY_PENDING_REVIEW', 'Record independent Shopify output and provider review for this Phase C journal first.');
   }
@@ -152,6 +152,11 @@ export interface StarsProviderObservation {
     paused: true; noPendingWork: true; noInFlightWork: true };
 }
 
+export const generalPhaseCScope = 'general-phase-c-v1';
+export function isScopedPhaseC(plan: SupervisedMockupifyPlan) {
+  return plan.productionRow?.registrationScope === phaseCRegistrationScope || plan.productionRow?.registrationScope === generalPhaseCScope;
+}
+
 export const phaseCRegistrationScope = 'christmas-kittens-phase-c-v1';
 export type ProductionRegistrationApproval = {
   scope: 'local_registration_only'; planDigest: string; approvedBy: string; evidence: string;
@@ -164,7 +169,7 @@ export interface SupervisedMockupifyPlan {
     { namedColors?: { name: string; mockupifyColorId: number }[] };
   stars?: { phaseCPlanDigest: string; artworkApprovalDigest: string; exportEvidenceDigest: string; variation: string; namedColorEvidenceDigest?: string; ownerRetailReview?: true };
   productionRow?: { phaseCPlanDigest: string; artworkApprovalDigest: string; exportEvidenceDigest: string;
-    preparationEvidenceDigest: string; variation: string; registrationScope?: typeof phaseCRegistrationScope; mockupAsset?: {
+    preparationEvidenceDigest: string; generalPolicyScopeDigest?: string; variation: string; registrationScope?: typeof phaseCRegistrationScope | typeof generalPhaseCScope; mockupAsset?: {
       status: 'MOCKUP_ASSET_METHOD_APPROVED'; policy: 'mockup-only-resize-palette-v1';
       mockupSha256: string; productionSha256: string; driveFileId: string;
       variation: string; width: number; height: number; bytes: number;

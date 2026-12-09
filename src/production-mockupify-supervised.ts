@@ -1,7 +1,7 @@
 import { integer, object, onlyKeys, requiredText } from './config.js';
 import { matchesInitialDescription } from './mockupify-description.js';
 import { parseMockupifyReview } from './mockupify-pilot.js';
-import { mockupifyDigest, phaseCRegistrationScope } from './mockupify-writer-model.js';
+import { generalPhaseCScope, mockupifyDigest, phaseCRegistrationScope } from './mockupify-writer-model.js';
 import type { MockupifyJournal, SupervisedMockupifyPlan } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
 import { isRegistrationPilotSku } from './production-mockupify-registration.js';
@@ -18,7 +18,12 @@ export function assertSupervisedPhaseC(plan: SupervisedMockupifyPlan) {
 
 export function reviewedPhaseCPlan(journal: MockupifyJournal, value: unknown, now: number) {
   const current = journal.plan;
-  assertSupervisedPhaseC(current);
+  if (current.productionRow?.registrationScope === generalPhaseCScope) {
+    if (current.mode !== 'production' || isRegistrationPilotSku(current.correlation.productSku) ||
+        current.source.sourceRow < 12 || current.source.sourceRow === 15) {
+      throw new WorkerError('GENERAL_PHASE_C_SCOPE', 'Use an unprotected general Phase C assignment.');
+    }
+  } else assertSupervisedPhaseC(current);
   assertProductionRowPlan(current, true);
   const input = object(value, 'Independent provider review');
   onlyKeys(input, ['registeredPlanDigest', 'by', 'evidence', 'observedAt', 'templateId', 'colorIds',
