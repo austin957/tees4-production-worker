@@ -25,6 +25,13 @@ In environments that route HTTPS through a proxy, set `NODE_USE_ENV_PROXY=1` to 
 
 The [Mockupify API documentation](https://mockupify.io/docs/api/) requires a dashboard session. Request the [OpenAPI schema](https://mockupify.io/api/schema/) with `Accept: application/json` for the machine-readable contract. The list commands follow numbered pages. The live API has returned `http:` pagination links. The client validates the next page and reconstructs the request on the fixed HTTPS origin. HTTP 429 responses use `Retry-After` when available, with bounded retries and waits.
 
+`mockupify-template-review <id>` reports the fields returned by the authenticated
+product catalog and the specific blockers for standing admission. The installed
+Hoodie `10681` product list entry and detail response omit description and tags.
+The dashboard edit page exposes both settings for independent review. See the
+[Hoodie standing evidence proposal](unattended-production-rollout.md#proposed-standing-evidence-for-hoodie-10681).
+
+
 The client preserves explicit Shopify Product GIDs and represents missing Shopify IDs as null.
 
 ## Preview live-catalog mappings

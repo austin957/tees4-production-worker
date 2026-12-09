@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { runMockupifyCommand } from '../src/mockupify-cli.js';
+import { reviewedTemplateMetadata } from '../src/production-admission-policy.js';
+import { mockupifyDigest } from '../src/mockupify-writer-model.js';
 import { mockupifyReadOnly } from '../src/mockupify-readonly.js';
 
 const env = { TEES4_MOCKUPIFY_API_KEY: 'fixture-key' };
@@ -46,21 +48,44 @@ test('template review reports only the exact declaration using the read-only cat
     return page(entries);
   });
   const name = 'mockupify-template-review';
+  const noDescriptionOrTags = ['TEMPLATE_DESCRIPTION_NOT_VERIFIED_EMPTY', 'TEMPLATE_TAGS_NOT_VERIFIED'];
+  const installed = { ...target, description: '', tags: ['adjust', ...declaredTags] };
   assert.deepEqual(await runMockupifyCommand(name, ['10681'], read([product, { ...target, tags: declaredTags }])), {
     mode: 'read_only', templateId: 10681, matchCount: 1,
     template: { id: 10681, title: 'Hoodie', type: 'Unisex Hoodie', library: false },
     providerFields: ['colors', 'id', 'library', 'tags', 'title', 'type'], declaredTags,
+    descriptionState: 'unavailable', standingMetadataBlockers: noDescriptionOrTags,
   });
   assert.deepEqual(await runMockupifyCommand(name, ['10681'], read([target])), {
     mode: 'read_only', templateId: 10681, matchCount: 1,
     template: { id: 10681, title: 'Hoodie', type: 'Unisex Hoodie', library: false },
     providerFields: ['colors', 'id', 'library', 'title', 'type'], declaredTags: null,
+    descriptionState: 'unavailable', standingMetadataBlockers: noDescriptionOrTags,
   });
   for (const entries of [[product], [target, { ...target, tags: declaredTags }]]) {
     assert.deepEqual(await runMockupifyCommand(name, ['10681'], read(entries)), {
       mode: 'read_only', templateId: 10681, matchCount: entries.length === 1 ? 0 : 2,
       template: null, providerFields: [], declaredTags: null,
+      descriptionState: 'unavailable', standingMetadataBlockers: ['INSTALLED_TEMPLATE_REQUIRED', ...noDescriptionOrTags],
     });
+  }
+  const good = await runMockupifyCommand(name, ['10681'], read([installed]));
+  assert.ok('descriptionState' in good);
+  assert.equal(good.descriptionState, 'empty');
+  assert.deepEqual(good.standingMetadataBlockers, []);
+  const metadata = { id: target.id, title: target.title, type: target.type, description: '', tags: [...installed.tags].sort() };
+  assert.deepEqual(good.standingMetadata, { ...metadata, digest: mockupifyDigest(metadata) });
+  const ready = await read([installed])().listProductsForExportReview(target.id);
+  assert.deepEqual(reviewedTemplateMetadata(ready, target.id), good.standingMetadata);
+
+  for (const entry of [target, { ...installed, description: null }, { ...installed, description: 'Custom copy' },
+    { ...installed, tags: ['adjust', 'adjust'] }, { ...installed, library: true }]) {
+    const report = await runMockupifyCommand(name, ['10681'], read([entry]));
+    assert.ok('standingMetadataBlockers' in report);
+    assert.ok(report.standingMetadataBlockers.length);
+    assert.ok(!('standingMetadata' in report));
+    const live = await read([entry])().listProductsForExportReview(target.id);
+    assert.throws(() => reviewedTemplateMetadata(live, target.id), { code: 'PHASE_C_TEMPLATE_METADATA_UNVERIFIED' });
   }
   await assert.rejects(runMockupifyCommand(name, [], () => assert.fail('Missing IDs must not read providers')), { code: 'CLI_USAGE' });
   await assert.rejects(runMockupifyCommand(name, ['9007199254740992'], () => assert.fail('Invalid IDs must not read providers')),

@@ -244,11 +244,47 @@ a BOM.
 | Observation `hextom` | Actual `verifiedAt` and `holdUntil`, reviewer and evidence reference. Set `paused`, `noPendingWork`, and `noInFlightWork` to true only after independently verifying each fact. Observations must be current within 30 minutes, with more than 60 minutes left in the hold for this preflight. |
 
 The live Mockupify review must return exactly one installed, non-library
-`10681` Hoodie / Unisex Hoodie with an explicitly empty template description
-and unique declared tags including `adjust`. If the API still omits these
-fields, it will return no `standingMetadata`. Leave the draft disabled.
-Do not substitute a pilot tag approval, source digest, or manually
-constructed digest.
+`10681` Hoodie / Unisex Hoodie. The authenticated list and detail endpoints
+both use the OpenAPI `Product` schema, which exposes `id`, `title`, `type`,
+`library` and `colors`. The verified detail response for `10681` contained
+those five fields. `standingMetadata` is computed by the worker and requires
+an explicitly empty description and unique declared tags including `adjust`.
+When the fields are absent, the command reports `descriptionState: unavailable`
+and the blockers without issuing a digest. Leave the saved draft disabled.
+[Authenticated API schema](https://mockupify.io/api/schema/) ·
+[Template detail](https://mockupify.io/api/products/10681/)
+
+### Proposed standing evidence for Hoodie 10681
+
+A read-only review of the authenticated Mockupify edit page confirmed the
+description is empty and its exact tags are `readytobuy`, `Adult`, `hoodie`,
+`320` and `adjust`. Finished export `20216` links batch `6156`, design
+`70333` and template `10681` to Shopify product
+`gid://shopify/Product/10504471642403`. The design sends four additional
+tags. The independently verified Shopify output had the union of those
+four tags and the five template tags, the design title followed by
+`Hoodie`, and the design description including designer credit.
+[Template settings](https://mockupify.io/dashboard/products/10681/edit/) ·
+[Verified pilot output](christmas-kittens-pilot-execution.md#reconcile-the-existing-adult-hoodie-export)
+
+The proposed alternative is one owner-approved metadata record per installed
+template. Scope the first record to shop `gid://shopify/Shop/76973965603`,
+template `10681` and its `Adult Sweatshirt` mapping. Pin the observed
+description and tags, the title projection, the exact finished export and
+Shopify product IDs, and the review time and expiry. Bind its digest to the
+existing standing grant and record the evidence source in the journal.
+Refresh the dashboard evidence on grant renewal or a template setting change.
+The ordinary cycle still checks the live catalog identity, chosen colors,
+sizes and approved price. Explicit provider fields that disagree with the
+record, stale evidence, a changed template, or an unexpected Shopify readback
+hold the row. Existing artwork, duplicate, Hextom, publication and operation
+authorization checks continue to apply.
+
+This approach would reuse the template review across eligible designs. It
+requires owner approval and a separately implemented evidence path before
+the worker can accept it. The pilot output verifies the projection but
+the pilot's approval applies to its own product. A manually constructed
+digest cannot satisfy the current live metadata gate.
 
 Use the existing reviewed `TEES4_PRODUCTION_ARTWORK_CONFIG` with the
 authorized original and finished folders, `Adult Sweatshirt` mapped to

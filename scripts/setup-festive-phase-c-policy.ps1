@@ -129,9 +129,15 @@ console.log(JSON.stringify(draft));
     $Draft = $ValidatedDraft | ConvertFrom-Json
     $Template = & node.exe '.\dist\src\cli.js' mockupify-template-review 10681 | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0 -or $Template.matchCount -ne 1 -or $Template.template.title -cne 'Hoodie' -or
-        $Template.template.type -cne 'Unisex Hoodie' -or $Template.template.library -ne $false -or
-        -not $Template.standingMetadata.digest -or $Template.standingMetadata.digest -cne $Draft.templates[0].metadataDigest) {
-        throw 'Current Mockupify standing metadata is missing or differs from the owner-reviewed digest.'
+        $Template.template.type -cne 'Unisex Hoodie' -or $Template.template.library -ne $false) {
+        throw 'The authenticated catalog did not confirm exactly one installed Hoodie template 10681.'
+    }
+    if (-not $Template.standingMetadata.digest) {
+        $Blockers = $Template.standingMetadataBlockers -join ', '
+        throw "Mockupify standing metadata is unverified ($Blockers). Keep the policy disabled and review the Hoodie standing evidence proposal."
+    }
+    if ($Template.standingMetadata.digest -cne $Draft.templates[0].metadataDigest) {
+        throw 'Current Mockupify standing metadata differs from the owner-reviewed digest.'
     }
     if ($Draft.enabled -ne $false) { throw 'The stored policy must remain disabled.' }
 

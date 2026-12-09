@@ -72,13 +72,34 @@ export function assertStandingAdmissionPlan(policy: AdmissionPolicy, plan: Super
   }
 }
 
-export function reviewedTemplateMetadata(result: Awaited<ReturnType<Reader['listProductsForExportReview']>>, id: number) {
-  const template = result.catalog.find(entry => entry.id === id);
-  const fields = result.templateFields;
-  if (!template || template.library || !fields || fields.description !== '' || !fields.tags?.includes('adjust') ||
-      new Set(fields.tags).size !== fields.tags.length) {
-    admissionHold('PHASE_C_TEMPLATE_METADATA_UNVERIFIED', 'Standing projection requires one installed template, a verified empty description, and known unique tags including adjust.');
+type TemplateReview = Awaited<ReturnType<Reader['listProductsForExportReview']>>;
+
+export function inspectStandingTemplateMetadata(result: TemplateReview, id: number) {
+  const matches = result.catalog.filter(entry => entry.id === id);
+  const template = matches.length === 1 ? matches[0]! : null;
+  const fields = template ? result.templateFields : null;
+  const descriptionState = fields?.description === '' ? 'empty' : typeof fields?.description === 'string' ? 'nonempty' :
+    fields?.fields.includes('description') ? 'invalid' : 'unavailable';
+  const tags = fields?.tags ?? null;
+  const blockers = [];
+  if (!template || template.library) blockers.push('INSTALLED_TEMPLATE_REQUIRED');
+  if (descriptionState !== 'empty') blockers.push('TEMPLATE_DESCRIPTION_NOT_VERIFIED_EMPTY');
+  if (!tags || !tags.includes('adjust') || new Set(tags).size !== tags.length ||
+      tags.some(tag => !tag || tag.trim() !== tag)) blockers.push('TEMPLATE_TAGS_NOT_VERIFIED');
+
+  const metadata = template && tags && !blockers.length ?
+    { id, title: template.title, type: template.type, description: '', tags: [...tags].sort() } : null;
+  return { template, matchCount: matches.length, providerFields: fields?.fields ?? [], declaredTags: tags,
+    descriptionState, standingMetadataBlockers: blockers,
+    ...(metadata ? { standingMetadata: { ...metadata, digest: mockupifyDigest(metadata) } } : {}) };
+}
+
+export function reviewedTemplateMetadata(result: TemplateReview, id: number) {
+  const { standingMetadata, standingMetadataBlockers } = inspectStandingTemplateMetadata(result, id);
+  if (!standingMetadata) {
+    admissionHold('PHASE_C_TEMPLATE_METADATA_UNVERIFIED',
+      'Standing projection requires one installed template, a verified empty description, and known unique tags including adjust. ' +
+      'See mockupify-template-review for missing evidence (' + standingMetadataBlockers.join(', ') + ').');
   }
-  const metadata = { id, title: template.title, type: template.type, description: fields.description, tags: [...fields.tags].sort() };
-  return { ...metadata, digest: mockupifyDigest(metadata) };
+  return standingMetadata;
 }
