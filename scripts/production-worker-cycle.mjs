@@ -56,9 +56,12 @@ function phaseCArguments() {
   const policy = process.env.TEES4_PHASE_C_POLICY_FILE;
   if (!policy || !isAbsolute(policy) || requestedLive && !active) throw new Error('CYCLE_PHASE_C_POLICY_REQUIRED');
   const admit = process.env.TEES4_PHASE_C_GENERAL_ADMISSION === 'true';
-  const args = [workerScript, 'production-mockupify-authorized-cycle', '--policy', policy, ...(admit ? ['--admit'] : [])];
-  if (!requestedLive) return args;
+  const candidate = process.env.TEES4_PHASE_C_CANDIDATE;
+  if (candidate && (!admit || !/^[A-Za-z0-9_-]+$/u.test(candidate))) throw new Error('CYCLE_PHASE_C_CANDIDATE_INVALID');
+  const args = [workerScript, 'production-mockupify-authorized-cycle', '--policy', policy, ...(admit ? ['--admit'] : []),
+    ...(candidate ? ['--candidate', candidate] : [])];
   const colors = process.env.TEES4_PHASE_C_COLOR_MAPPINGS;
+  if (!requestedLive) return admit && artworkConfig && colors ? [...args, '--config', artworkConfig, '--color-mappings', colors] : args;
   const manifests = JSON.parse(process.env.TEES4_PHASE_C_MANIFESTS ?? '[]');
   if (!artworkConfig || !isAbsolute(artworkConfig) || !colors || !isAbsolute(colors) ||
       !Array.isArray(manifests) || (admit ? manifests.length !== 0 : manifests.length < 1 || manifests.length > 4) ||

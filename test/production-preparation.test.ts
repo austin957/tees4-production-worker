@@ -1280,20 +1280,28 @@ test('a new Master Input SKU admits under a standing grant and never resends an 
     shopId: shop.id, shopDomain: shop.domain, spreadsheetId: masterInput.spreadsheetId, observation: join(root, 'hold.json'),
     approvedAt: state.now - 1000, expiresAt: state.now + 3 * 3600_000, maxProducts: 1,
     templates: [{ id: 10681, garment: source.garment, price, metadataDigest: '1'.repeat(64) }] }, state.now);
-  const preview = () => previewPhaseCRegistration(source.productSku, { ...evidence, inputs: new Map(), readStaged: async () => ({
+  const preview = (readOnly = false) => previewPhaseCRegistration(source.productSku, { ...evidence, inputs: new Map(), readStaged: async () => ({
     artworkSku: source.artworkSku, sheetArtworkName: source.sheetArtworkName!, designerAttribution: 'Fixture Designer',
     artwork: null, expectedShopifyTitle: null, approvedRetailPrice: price,
     supplierColors: [{ brand: 'Tultex', style: '320', code: '50', name: 'Black',
       mockupifyColorId: 959, evidence: 'Fixture supplier crosswalk' }],
     stagedMockup: { scope: 'mockup_only', policy: 'mockup-only-resize-palette-v1', executionAuthorized: false,
-      png, variation: 'Adult', sourceDigest: mockupifyDigest([masterInput, [source]]), preparedPath,
+      png, variation: 'Adult', sourceDigest: mockupifyDigest([masterInput, [source]]), preparedPath: readOnly ? null : preparedPath,
       preparedSha256: sha, originalSha256: sha, originalRef: 'drive:fixture@revision:verified',
       realizedSource: { folderId: 'fixture-folder', revisionId: 'verified', version: '1' },
       provenance: { designId: 'fixture', designer: 'Fixture Designer', productionDriveFileId: 'fixture-production',
         productionSha256: sha, mockupifySha256: sha, originalDriveFileId: 'fixture', originalSha256: sha } },
-  }) }, journalPath, () => state.now, { digest: policy.digest, price });
+  }) }, journalPath, () => state.now, { digest: policy.digest, price, ...(readOnly ? { readOnly: true } : {}) });
   const { plan, planDigest } = await preview();
   assert.equal(plan.productionRow?.registrationScope, standingRegistrationScope);
+  const before = readFileSync(workerPath);
+  const offline = await preview(true);
+  assert.equal(offline.executionAuthorized, false);
+  assert.equal(offline.pngPath, null);
+  assert.equal(offline.planDigest, planDigest);
+  assert.ok(offline.coverage?.complete);
+  assert.deepEqual(readFileSync(workerPath), before);
+  assert.deepEqual(api.posts, []);
   t.mock.method(globalThis, 'fetch', async (url: URL, init: RequestInit) => {
     const headers = new Headers(init.headers);
     headers.set('authorization', 'Bearer mockupify-simulation');

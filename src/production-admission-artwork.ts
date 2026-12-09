@@ -41,7 +41,7 @@ export function originalFromPlan(plan: SupervisedMockupifyPlan): OriginalArtwork
 export async function standingArtwork(row: SupervisedSourceRow, original: OriginalArtworkPin, options: {
   config: ArtworkConfig; journalPath: string; drive: ReturnType<typeof googleDriveArtwork>;
   readRows: () => Promise<MasterInputArtworkRow[]>;
-}, existing?: SupervisedMockupifyPlan): Promise<VerifiedStagedPhaseCArtwork> {
+}, existing?: SupervisedMockupifyPlan, dryRun = false): Promise<VerifiedStagedPhaseCArtwork> {
   const { config, drive, journalPath } = options;
   const scope = config.automaticProduction;
   const variation = config.garmentVariations.get(row.garment ?? '');
@@ -108,8 +108,8 @@ export async function standingArtwork(row: SupervisedSourceRow, original: Origin
   if (!preview.candidate || !preview.candidateSha256 || decision.reviewRequired) {
     admissionHold('MOCKUP_ASSET_REVIEW_REQUIRED', 'A mockup within the existing standing image policy is required.');
   }
-  const preparedPath = join(dirname(journalPath), preview.candidateSha256 + '-mockupify.png');
-  if (!existsSync(preparedPath)) {
+  const preparedPath = dryRun ? null : join(dirname(journalPath), preview.candidateSha256 + '-mockupify.png');
+  if (preparedPath && !existsSync(preparedPath)) {
     const staging = mkdtempSync(join(dirname(journalPath), '.mockupify-stage-'));
     try {
       const file = join(staging, 'asset.png');
@@ -118,7 +118,7 @@ export async function standingArtwork(row: SupervisedSourceRow, original: Origin
       catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
     } finally { rmSync(staging, { recursive: true, force: true }); }
   }
-  if (sha256(readFileSync(preparedPath)) !== preview.candidateSha256) {
+  if (preparedPath && sha256(readFileSync(preparedPath)) !== preview.candidateSha256) {
     admissionHold('MOCKUP_ASSET_CHECKSUM_MISMATCH', 'The existing staged mockup differs from the verified bytes.');
   }
   if (existing) assertProductionMockupPreview(existing, preview.candidate);

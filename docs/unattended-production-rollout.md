@@ -207,3 +207,48 @@ from the journal and the existing tracking relationship. If identity,
 headers, or the tracking record conflict, review the blocker before
 archiving. The worker never removes source rows or contacts the deferred
 services.
+
+## Review one exact standing candidate
+
+The non-executing v2 cycle can be scoped to one SKU. From the existing
+authenticated PRINTHOST checkout and its isolated SQLite paths, use a
+reviewed v2 policy file and the existing approved artwork configuration
+and supplier crosswalk. Set the same candidate for every monitored cycle.
+If another journal owns the cycle, the exact selector holds instead of
+advancing that product.
+
+```powershell
+$env:TEES4_PIPELINE_UNATTENDED_ENABLED = 'false'
+$env:TEES4_PHASE_C_GENERAL_ADMISSION = 'true'
+$env:TEES4_PHASE_C_CANDIDATE = '7447331645-320'
+node.exe .\scripts\production-pipeline.mjs verify-completion 7216454957-320
+node.exe .\dist\src\cli.js mockupify-template-review 10681
+node.exe .\dist\src\cli.js production-discover --summary
+node.exe .\scripts\production-worker-cycle.mjs --phase-c
+```
+
+The discovery command refreshes the existing local queue using provider
+reads. The last command reads that queue and the current provider
+catalog. It reports the exact source digest, template digest, mapped
+color IDs, prices, size matrix, and stable Mockupify batch and design
+identities. With a current verified production-artwork receipt and its
+exact original source pin, it also runs the full Phase C plan and
+duplicate checks and reports the plan digest. The preview keeps the
+mockup bytes in memory. A missing receipt or source pin returns
+`PHASE_C_ARTWORK_RECEIPT_REQUIRED`; a planning digest is never issued
+for an unverified production image.
+
+For an approved monitored write, retain the exact candidate and use the
+single bounded invocation `production-worker-cycle.mjs --phase-c --execute`.
+Use a grant with `maxProducts: 1`, current independent shop and Hextom
+evidence, verified SQLite durability, and the approved provider
+credentials. Confirm approved artwork delivery or a verified existing
+receipt, the exact supplier crosswalk, authorized retail, complete fresh
+Shopify duplicate coverage, and the current publication policy. Enable
+only the write switches expressly approved for that session. Export
+requires the configured safety margin and remains blocked during the
+4:20 PM–9:10 PM America/Chicago window. If the batch, design or export
+outcome is ambiguous, inspect the same journal and reconcile instead of
+restarting the operation. When the Shopify handoff and final SKU readback
+succeed, use the tracked completion procedure, then make two observed
+repeat cycles and confirm all provider IDs and the tracking key are stable.

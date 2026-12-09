@@ -23,7 +23,7 @@ export function isRegistrationPilotSku(sku: string) {
 }
 
 export async function previewPhaseCRegistration(productSku: string, evidence: Parameters<typeof prepareProduction>[1],
-  journalPath: string | undefined, clock = Date.now, standing?: { digest: string; price: string }) {
+  journalPath: string | undefined, clock = Date.now, standing?: { digest: string; price: string; readOnly?: true }) {
   if (isRegistrationPilotSku(productSku) === !!standing) {
     throw new WorkerError('PHASE_C_REGISTRATION_SKU', 'Supply an exact Product SKU from the four-product Christmas Kittens registration pilot.');
   }
@@ -52,7 +52,7 @@ export async function previewPhaseCRegistration(productSku: string, evidence: Pa
   if (!scope || !staged || !mockupOnlyApproval || !packet.coverage.complete ||
       source.sourceRow < 12 || source.sourceRow === 15 || source.productSku !== productSku ||
       source.artworkSku !== scope.artworkSku || source.garment !== scope.garment || staged.variation !== scope.variation ||
-      !isAbsolute(staged.preparedPath) || staged.sourceDigest !== sourceDigest ||
+      (!standing?.readOnly && (!staged.preparedPath || !isAbsolute(staged.preparedPath))) || staged.sourceDigest !== sourceDigest ||
       staged.originalRef !== originalRef || staged.originalSha256 !== originalSha256 || staged.preparedSha256 !== preparedSha256 ||
       staged.provenance.originalSha256 !== originalSha256 || staged.provenance.mockupifySha256 !== preparedSha256 ||
       originalRef !== `drive:${staged.provenance.originalDriveFileId}@revision:${staged.realizedSource.revisionId}` ||
@@ -123,6 +123,7 @@ export async function previewPhaseCRegistration(productSku: string, evidence: Pa
     mode: 'read_only' as const, executionAuthorized: false as const, stage: 'PHASE_C_REGISTRATION_PREVIEW',
     productSku, sourceRow: source.sourceRow, variation: scope.variation, templateId: mappings.template.id,
     variantCount: variants.length, retail: price, discoveryRun: packet.discoveryRun, writeDeferral: packet.writeDeferral,
+    ...(standing?.readOnly ? { coverage: packet.coverage } : {}),
     planDigest: mockupifyDigest(plan), pngPath: staged.preparedPath, pngSha256: preparedSha256,
     unresolvedReview: ['shop.connectionEvidence', ...unresolvedMockupifyReview(plan.review)],
     plan,

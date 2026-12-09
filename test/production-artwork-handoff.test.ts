@@ -48,3 +48,11 @@ test('journal handoff never authorizes export or bypasses duplicate checks', () 
   assert.equal(existing.summary.artworkHandoffsToReview, 0);
   assert.equal(existing.items[0]?.decision, 'HOLD');
 });
+
+test('standing preview uses only the current receipt pin and never guesses missing revision evidence', () => {
+  const pin = { fileId: 'original', revisionId: 'revision', version: '12', sha256: source };
+  const pinned = { ...uploaded, source: pin };
+  assert.deepEqual(latestArtworkUploadHandoffs([report(1, [pinned])], true)[0]?.sourcePin, pin);
+  assert.equal(latestArtworkUploadHandoffs([report(1, [pinned])])[0]?.sourcePin, undefined);
+  assert.equal(latestArtworkUploadHandoffs([report(1, [pinned]), report(2, [uploaded])], true)[0]?.sourcePin, undefined);
+});

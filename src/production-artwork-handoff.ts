@@ -16,8 +16,10 @@ export type ArtworkUploadHandoff = {
  * An interrupted or blocked later attempt invalidates a historical success.
  * This is evidence to verify, never an authorization to export.
  */
-export function latestArtworkUploadHandoffs(runs: { recorded_at: number; report: string }[]) {
-  const latest = new Map<string, ArtworkUploadHandoff | null>();
+export function latestArtworkUploadHandoffs(runs: { recorded_at: number; report: string }[], includeSourcePin = false) {
+  const latest = new Map<string, (ArtworkUploadHandoff & {
+    sourcePin?: { fileId: string; revisionId: string; version: string; sha256: string };
+  }) | null>();
   for (const run of [...runs].sort((a, b) => a.recorded_at - b.recorded_at)) {
     let parsed: unknown;
     try { parsed = JSON.parse(run.report); } catch { continue; }
@@ -37,19 +39,23 @@ export function latestArtworkUploadHandoffs(runs: { recorded_at: number; report:
         driveFileId: row.driveFileId, outputSha256: row.output.sha256,
         sourceSha256: row.source.sha256, sizeBytes: row.output.sizeBytes,
         recordedAt: run.recorded_at,
+        ...(includeSourcePin && [row.source.fileId, row.source.revisionId, row.source.version].every(
+          value => typeof value === 'string' && value.trim()) ? {
+            sourcePin: { fileId: row.source.fileId, revisionId: row.source.revisionId, version: row.source.version, sha256: row.source.sha256 },
+          } : {}),
       } : null);
     }
   }
-  return [...latest.values()].filter((value): value is ArtworkUploadHandoff => value !== null);
+  return [...latest.values()].filter(value => value !== null);
 }
 
-export function readArtworkUploadHandoffs(path: string) {
+export function readArtworkUploadHandoffs(path: string, includeSourcePin = false) {
   if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) return [];
   const db = new DatabaseSync(path, { readOnly: true, timeout: 5000 });
   try {
     const runs = db.prepare('SELECT recorded_at, report FROM artwork_runs ORDER BY recorded_at, id')
       .all() as { recorded_at: number; report: string }[];
-    return latestArtworkUploadHandoffs(runs);
+    return latestArtworkUploadHandoffs(runs, includeSourcePin);
   } finally {
     db.close();
   }

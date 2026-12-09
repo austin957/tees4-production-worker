@@ -118,9 +118,21 @@ test('general Phase C scheduling uses standing admission without per-row manifes
   const preview = cycle(['--phase-c', '--dry-run'], env);
   assert.equal(preview.status, 0, preview.stderr);
   assert.deepEqual(JSON.parse(preview.stdout).argv, ['production-mockupify-authorized-cycle', '--policy',
-    env.TEES4_PHASE_C_POLICY_FILE, '--admit']);
+    env.TEES4_PHASE_C_POLICY_FILE, '--admit', '--config', env.TEES4_PRODUCTION_ARTWORK_CONFIG,
+    '--color-mappings', env.TEES4_PHASE_C_COLOR_MAPPINGS]);
   const execute = cycle(['--phase-c', '--execute', '--dry-run'], env);
   assert.equal(execute.status, 0, execute.stderr);
   assert.match(execute.stdout, /--admit.*--execute/);
   assert.doesNotMatch(execute.stdout, /--manifest/);
+});
+
+test('an exact standing candidate is passed to the non-executing worker with its evidence config', () => {
+  const env = { TEES4_PHASE_C_POLICY_FILE: resolve('standing-policy.json'), TEES4_PHASE_C_GENERAL_ADMISSION: 'true',
+    TEES4_PHASE_C_CANDIDATE: '123-320', TEES4_PHASE_C_COLOR_MAPPINGS: resolve('colors.json'),
+    TEES4_PRODUCTION_ARTWORK_CONFIG: resolve('artwork-config.json') };
+  const preview = cycle(['--phase-c', '--dry-run'], env);
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.deepEqual(JSON.parse(preview.stdout).argv, ['production-mockupify-authorized-cycle', '--policy',
+    env.TEES4_PHASE_C_POLICY_FILE, '--admit', '--candidate', '123-320', '--config',
+    env.TEES4_PRODUCTION_ARTWORK_CONFIG, '--color-mappings', env.TEES4_PHASE_C_COLOR_MAPPINGS]);
 });

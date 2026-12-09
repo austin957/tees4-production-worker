@@ -268,8 +268,9 @@ export async function verifyStagedPhaseCArtwork(options: {
     provenance: reconciliation.proof, png,
   };
 }
-export type VerifiedStagedPhaseCArtwork = Omit<Awaited<ReturnType<typeof verifyStagedPhaseCArtwork>>, 'variation' | 'realizedSource'> & {
+export type VerifiedStagedPhaseCArtwork = Omit<Awaited<ReturnType<typeof verifyStagedPhaseCArtwork>>, 'variation' | 'realizedSource' | 'preparedPath'> & {
   variation: PhaseCArtworkEvidence['variation'];
+  preparedPath: string | null;
   realizedSource: { folderId: string; revisionId: string | null; version?: string };
 };
 
