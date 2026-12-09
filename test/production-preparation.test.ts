@@ -32,6 +32,7 @@ import type { ProductionRegistry } from '../src/production-registry.js';
 import { isolatedRegistrationPaths, previewPhaseCRegistration, registrationApproval,
   writeRegistrationPreview } from '../src/production-mockupify-registration.js';
 import { nextProductionMockupifyOperation } from '../src/production-mockupify-operation-sequencer.js';
+import { adultHoodiePilotTagApproval } from '../src/mockupify-output-presentation.js';
 import { SupervisedMockupifyWriter } from '../src/mockupify-writer.js';
 import { assertProductionRowPlan } from '../src/stars-supervised.js';
 import { masterInput } from '../src/sheets.js';
@@ -42,7 +43,7 @@ import { env as mockupifyEnv, FakeMockupify, initialTime, input, png, productGid
 
 const sku = input.source.productSku!;
 
-function fixture(t: TestContext) {
+function fixture(t: TestContext, shopIdentity = shop) {
   const root = mkdtempSync(join(tmpdir(), 'tees4-prepare-'));
   const queuePath = join(root, 'queue.sqlite');
   const workerPath = join(root, 'worker.sqlite');
@@ -66,12 +67,12 @@ function fixture(t: TestContext) {
   writeFileSync(join(root, 'prepared.png'), png);
   writeFileSync(evidenceFile, JSON.stringify({ schemaVersion: 1, assignments: [eligibilityEntry] }));
   const evidence = {
-    shopId: shop.id,
+    shopId: shopIdentity.id,
     readSource: async () => structuredClone(api.rows),
     readRegistry: () => structuredClone(state.registry),
     readQueue: () => queue.snapshot(),
     shopify: {
-      async verifyShop() { return { ...shop, scopes: ['read_products'], apiVersion: '2026-10' }; },
+      async verifyShop() { return { ...shopIdentity, scopes: ['read_products'], apiVersion: '2026-10' }; },
       async catalog(progress?: (pages: number, products: number) => void) {
         state.shopifyReads++;
         progress?.(1, state.products.length);
@@ -767,7 +768,12 @@ test('Phase C keeps canonical company credit, rechecks sibling Vendor drift, and
 });
 
 test('four staged assignments bridge Phase C to supervised creation with duplicate checks and interrupted operation recovery', async t => {
-  const { api, evidence, state, discover, queuePath, workerPath, queue, root } = fixture(t);
+  const tagApproval = adultHoodiePilotTagApproval;
+  const shop = { id: tagApproval.shopId, domain: tagApproval.shopDomain };
+  const productGid = tagApproval.productGid;
+  const { api, evidence, state, discover, queuePath, workerPath, queue, root } = fixture(t, shop);
+  api.nextBatchId = tagApproval.batchId;
+  api.designId = tagApproval.designId;
   const { kittensPhaseCAssignments } = await import('../src/production-phase-c-artwork-evidence.js');
   const { mockupifyDigest } = await import('../src/mockupify-writer-model.js');
   const { readPilotRetailApproval } = await import('../src/production-retail-price-approval.js');
@@ -1131,7 +1137,40 @@ test('four staged assignments bridge Phase C to supervised creation with duplica
       await assert.rejects(operationPreview('start_export'), { code: 'MOCKUPIFY_ALREADY_CLAIMED' });
       delete api.afterPost;
       api.finish(plan.correlation.mockupifyColorIds);
+      const detail = api.exports[0]!;
+      detail.id = tagApproval.exportId;
+      Object.assign(detail.products[0]!, { shopify_product_id: productGid.split('/').at(-1), shopify_product_gid: productGid });
+      sourceProduct.tags = [...tagApproval.tags, 'unknown'];
+      const held = await supervised().reconcile(id);
+      assert.equal(held.exportStatus, 'held');
+      assert.equal(held.exportId, tagApproval.exportId);
+      assert.equal(held.skuHandoff, undefined);
+      for (const tags of [
+        finalized.plan.review.product.tags, [...tagApproval.tags, 'unknown'], tagApproval.tags.filter(tag => tag !== 'adjust'),
+        tagApproval.tags.map(tag => tag === 'Adult' ? 'adult' : tag), [...tagApproval.tags, '320'],
+      ]) {
+        sourceProduct.tags = tags;
+        assert.equal((await supervised().reconcile(id)).exportStatus, 'held');
+      }
+      sourceProduct.tags = [...tagApproval.tags].reverse();
+      const remoteProduct = detail.products[0]!;
+      remoteProduct.product = { ...remoteProduct.product, id: 10682 };
+      assert.equal((await supervised().reconcile(id)).exportStatus, 'held');
+      remoteProduct.product = api.exportTemplate;
+
       const verified = await supervised().reconcile(id);
+      assert.equal(verified.exportId, held.exportId);
+      assert.equal(verified.batchId, held.batchId);
+      assert.equal(verified.designId, held.designId);
+      assert.deepEqual(verified.claims, held.claims);
+      assert.deepEqual(verified.plan, finalized.plan);
+      const history = store.inspectMockupifyJournal(id).history;
+      const readback = history.filter(event => typeof event === 'object' && event && 'event' in event &&
+        event.event === 'shopify_reconciliation').at(-1) as { verified: { tagApproval: unknown; metadataIssues: string[] }[] };
+      assert.deepEqual(readback.verified[0]?.metadataIssues, []);
+      assert.deepEqual(readback.verified[0]?.tagApproval, {
+        ...tagApproval, digest: mockupifyDigest(tagApproval), originalExpectedTags: finalized.plan.review.product.tags,
+      });
       assert.equal(verified.exportStatus, 'validated_for_binding_review');
       assert.equal(verified.claims.start_export?.state, 'recovered');
       assert.equal(verified.skuHandoff?.assignment.productId, productGid);

@@ -10,7 +10,7 @@ import { assertElectricianBatchPlan, assertElectricianPilotReviewOnly, electrici
 import { WorkerError } from './model.js';
 import { readMasterInputSupervisedRows } from './google-sheets.js';
 import { matchesInitialDescription } from './mockupify-description.js';
-import { matchesAcceptedMockupifyTags, matchesAcceptedMockupifyTitle } from './mockupify-output-presentation.js';
+import { adultHoodiePilotTagApproval, matchesAcceptedMockupifyTags, matchesAcceptedMockupifyTitle } from './mockupify-output-presentation.js';
 import { assertProductionRowPlan, assertStarsObservation, assertStarsPlan, hasStarsRoyalSmall, starsRow15, starsSafety } from './stars-supervised.js';
 import { postExportSkuHandoff, verifiedExport } from './mockupify-sku-replacement.js';
 import { encodeMockupifyDesignMultipart, isMockupifyDesignText } from './mockupify-design-upload.js';
@@ -291,6 +291,31 @@ function sameColors(actual: number[], expected: number[]): boolean {
   return isDeepStrictEqual([...actual].sort((a, b) => a - b), [...expected].sort((a, b) => a - b));
 }
 
+function pilotTagReadback(journal: MockupifyJournal, detail: ExportEvidence, gid: string) {
+  const { plan } = journal;
+  const { correlation, review } = plan;
+  const approval = adultHoodiePilotTagApproval;
+  const claim = journal.claims.start_export;
+  const entry = detail.products[0];
+  if (plan.mode !== 'production' || plan.productionRow?.registrationScope !== phaseCRegistrationScope ||
+      journal.registrationState !== 'finalized' || !journal.phaseCOperationReview ||
+      plan.source.garment !== 'Adult Sweatshirt' || correlation.productSku !== approval.productSku ||
+      correlation.artworkSku !== approval.artworkSku || correlation.mockupifyTemplateId !== approval.templateId ||
+      review.shop.id !== approval.shopId || review.shop.domain !== approval.shopDomain ||
+      journal.batchId !== approval.batchId || journal.designId !== approval.designId || journal.exportId !== approval.exportId ||
+      (claim?.state !== 'acknowledged' && claim?.state !== 'recovered') ||
+      gid !== approval.productGid || detail.id !== approval.exportId || detail.status !== 'finished' || detail.errors.length !== 0 ||
+      detail.batch?.id !== approval.batchId || detail.batch.name !== correlation.batchName ||
+      detail.products.length !== 1 || !entry || entry.status !== 'created' || entry.shopifyProductGid !== approval.productGid ||
+      !relatedProduct(entry, journal) || !sameColors(entry.colorIds, correlation.mockupifyColorIds)) {
+    return { expectedPlan: plan };
+  }
+  return {
+    expectedPlan: { ...plan, review: { ...review, product: { ...review.product, tags: [...approval.tags] } } },
+    tagApproval: { ...approval, digest: mockupifyDigest(approval), originalExpectedTags: review.product.tags },
+  };
+}
+
 export class SupervisedMockupifyWriter {
   private readonly mode: 'dry_run' | 'simulate' | 'production';
   private readonly reads: Reader;
@@ -529,7 +554,8 @@ export class SupervisedMockupifyWriter {
           tags: skuStage === 'hextom' ? [...product.tags, 'adjust'] : product.tags,
           variants: product.variants.map(variant => ({ ...variant, sku: initialSkus.get(variant.id ?? '') ?? null })),
         };
-        if (checkProduct(initialShape, assignment.productId, journal.plan, provenance.provenance.designId, detail.created,
+        const { expectedPlan } = pilotTagReadback(journal, detail, assignment.productId);
+        if (checkProduct(initialShape, assignment.productId, expectedPlan, provenance.provenance.designId, detail.created,
           product.descriptionHtml === journal.plan.review.product.descriptionHtml)) verified.set(product.id, product);
       } catch (error) {
         if (!(error instanceof WorkerError)) throw error;
@@ -1099,6 +1125,7 @@ export class SupervisedMockupifyWriter {
         at: this.clock(), skuHandoffIssue: 'SKU_HANDOFF_EXPORT_PRODUCT_GID_MISSING' }) : observed;
     }
     const verified: { gid: string; metadataMatches: boolean; metadataIssues?: string[]; initialDescriptionMatches?: boolean;
+      tagApproval?: ReturnType<typeof pilotTagReadback>['tagApproval'];
       snapshot: ProductRead | null; issue?: string; artwork?: { acknowledgedUploadSha256: string; exactExportDesign: boolean;
         featuredMedia: Awaited<ReturnType<ShopifyReadonlyClient['exportFeaturedMedia']>>; renderedArtworkBytesVerified: false } }[] = [];
     let shop;
@@ -1122,10 +1149,12 @@ export class SupervisedMockupifyWriter {
           const artwork = pilot && linked && shopify ? { acknowledgedUploadSha256: journal.plan.artwork.preparedSha256,
             exactExportDesign: true, featuredMedia: await this.options.shopify.exportFeaturedMedia?.(gid).catch(() => null) ?? null,
             renderedArtworkBytesVerified: false as const } : undefined;
+          const readback = linked && !pilot ? pilotTagReadback(journal, detail, gid) : undefined;
           const expectedPlan = pilot ? { ...journal.plan, review: { ...review, product: { ...review.product, title: electricianPilot.title,
             tags: pilot.expectedTags, variants: electricianExportSelections(journal.plan).flatMap(color => color.sizes.map(size => ({
-              options: { Color: color.name, Size: size }, price: color.approvedPrice }))) } } } : journal.plan;
+              options: { Color: color.name, Size: size }, price: color.approvedPrice }))) } } } : readback?.expectedPlan ?? journal.plan;
           verified.push({ gid, initialDescriptionMatches, snapshot: shopify,
+            ...(readback?.tagApproval ? { tagApproval: readback.tagApproval } : {}),
             metadataIssues: linked ? productReadbackIssues(shopify, gid, expectedPlan, entry.design.id, detail.created,
               initialDescriptionMatches, !pilot) : ['EXPORT_PRODUCT_LINKAGE'],
             ...(artwork ? { artwork } : {}), metadataMatches: linked &&

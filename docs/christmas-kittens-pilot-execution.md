@@ -157,32 +157,21 @@ initial SKUs tied to design `70333`, and zero live or staged publications.
 The Shopify tag set contains `Holidays`, `Christmas`, `Animals & Pets`,
 `Cats`, and `adjust`, plus `320`, `Adult`, `hoodie`, and `readytobuy`.
 
-Mockupify documents that design search tags are added to template tags.
-That explains a possible source of the four additions. The Shopify read
-alone cannot establish their origin. Keep the existing `TAGS` hold until
-provider evidence identifies the exact additions. The Cloud Mockupify
-credential returned HTTP 401 during the investigation. From PRINTHOST,
-use the same credential configuration that dispatched the original
-export, a reviewed build, and the existing read adapter:
+On December 9, 2026, the Tees-4 owner approved those nine exact tags
+for this existing product in the PR #19 continuation. The authenticated
+Mockupify catalog returned a single matching non-library template
+`10681` but omitted its tag settings. This approval establishes the
+expected Shopify output for the existing export. Future products still
+require independent approval of their expected tags.
 
-```powershell
-$Cli = '.\dist\src\cli.js'
-& node.exe $Cli mockupify-template-review 10681
-if ($LASTEXITCODE -ne 0) { throw 'Could not read the Mockupify template declaration.' }
-```
-
-Require one exact match for ID `10681`, title `Hoodie`, type
-`Unisex Hoodie`, and `library: false`. Capture the exact, case-sensitive
-`declaredTags`, including whether all four additions are present. A null
-value means the response did not provide a usable tag declaration. In
-that case obtain the installed template's tag settings or a dated
-provider record showing the account, template ID and exact tag values.
-Also retain the original upload's `search_tags` from the journal or a
-provider design read for `70333`, and the finished export linkage from
-`mockupify-export 20216`. These distinguish template additions from
-uploaded design tags or later edits. Share only the relevant response or
-settings, without the credential or authorization headers. The review
-command does not open SQLite or send a POST. [Mockupify OpenAPI](https://mockupify.io/api/schema/)
+Reconciliation applies the approval only when the finalized Phase C
+journal and the fresh finished export agree on the shop, Product and
+Artwork SKUs, template, batch, design, export, exact Shopify GID and
+reviewed colors. The stable Shopify read must have all nine tags with
+exact spelling and casing, with no duplicates or additional tags.
+The journal records the approval scope, provenance, digest and original
+expected tags in the reconciliation event. The original plan and
+dispatch claims remain intact.
 
 The live sequence to preserve in the unattended worker is:
 
@@ -194,10 +183,10 @@ The live sequence to preserve in the unattended worker is:
 | 4 | `GET /api/exports/20216/`, confirm one created product for the exact batch, design, template and colors, then independently read the exact Shopify GID twice | `gid://shopify/Product/10504471642403` |
 | 5 | Persist the verified SKU handoff in the same journal | Exact product and variant GIDs, initial SKUs, source row and both assigned SKUs |
 
-Steps 1–3 are recorded pilot history. Once tag provenance has been verified
-and the reconciliation correction reviewed, resume at step 4 using the
-existing isolated journal and the original export claim. Do not
-register another plan, repeat a POST, or replace the journal. The existing
+Steps 1–3 are recorded pilot history. After installing the reviewed
+correction, resume at step 4 using the existing isolated journal and
+the original export claim. Do not register another plan, repeat a POST,
+or replace the journal. The existing
 publication and Hextom checks still apply. An expired reconciliation window
 or a previously observed publication keeps the handoff held.
 
@@ -214,8 +203,9 @@ $Correlation = 'ced0c5fb5cf84e39f7ac7c0fd503ac12a84c47aafcdbb7f14d377d9a8be6b47a
 Before reconciliation, verify the batch, design, export and existing
 claim in the inspected journal. Afterward require
 `validated_for_binding_review`, no metadata issues, the exact Shopify GID
-above and a handoff with 18 variants before running the read-only SKU
-handoff check.
+above and a handoff with 18 variants. The reconciliation event should
+include `tagApproval` with scope `existing_export_tag_readback` and the
+nine approved tags. Then run the read-only SKU handoff check.
 
 ```powershell
 & node.exe '.\dist\src\observed-worker.js' mockupify-sku-replacement-handoff $Correlation
