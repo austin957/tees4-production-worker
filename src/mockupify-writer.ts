@@ -2,7 +2,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { batchStages, withoutBatchStages } from './batch-stages.js';
 import type { RunBatchStage } from './batch-stages.js';
 import { isIndexedArtworkPng } from './artwork-png.js';
-import { reviewedPhaseCPlan } from './production-mockupify-supervised.js';
+import type { SupervisedSourceIdentity } from './production-mockupify-supervised.js';
+import { inspectSupervisedSource, reviewedPhaseCPlan } from './production-mockupify-supervised.js';
 import { assertSameRegistrationPlan, isRegistrationPilotSku, registrationApproval } from './production-mockupify-registration.js';
 import { assertCurrentMockupHandoff, assertProductionMockupPreview } from './production-mockupify-upload-policy.js';
 import { inspectMockupifyShopifyDuplicates, verifyElectricianExportSource } from './mockupify-export-preflight.js';
@@ -69,7 +70,6 @@ type DesignEvidence = ReturnType<typeof parseDesignEvidence>;
 type ExportEvidence = ReturnType<typeof parseExportDetail>;
 type ShopifyReader = CatalogReader & Pick<ShopifyReadonlyClient, 'productForExport' | 'verifyExportPublicationAccess'> &
   Partial<Pick<ShopifyReadonlyClient, 'exportFeaturedMedia'>>;
-type SourceIdentity = Pick<SupervisedSourceRow, 'sourceRow' | 'productSku' | 'artworkSku' | 'garment'>;
 export type MockupifyRecoveryEvidence = {
   operation: 'create_batch' | 'upload_design'; remoteId: number; requestDigest: string;
   by: string; evidence: string; dispatcherStoppedEvidence: string; artworkSha256?: string;
@@ -377,15 +377,10 @@ export class SupervisedMockupifyWriter {
     return identity;
   }
 
-  private async verifySource(expected: SourceIdentity, override?: () => Promise<SupervisedSourceRow[]>) {
+  private async verifySource(expected: SupervisedSourceIdentity, override?: () => Promise<SupervisedSourceRow[]>) {
     const read = override ?? (this.mode === 'production' ? readMasterInputSupervisedRows : this.options.readSource);
-    const rows = (await read?.()) ?? [];
-    const matches = rows.filter(row => row.productSku === expected.productSku);
-    const source = matches[0];
-    if (matches.length !== 1 || !source || !nonblank(expected.productSku) || !nonblank(expected.artworkSku) ||
-      !nonblank(expected.garment) || !Number.isSafeInteger(expected.sourceRow) || expected.sourceRow < 2 ||
-      source.sourceRow !== expected.sourceRow || source.artworkSku !== expected.artworkSku ||
-      source.garment !== expected.garment || rows.filter(row => row.sourceRow === expected.sourceRow).length !== 1) {
+    const { source } = inspectSupervisedSource((await read?.()) ?? [], expected);
+    if (!source) {
       return stop('MOCKUPIFY_SOURCE_CHANGED', 'Verify a unique Product SKU, the Artwork SKU and garment on the selected physical Master Input row.');
     }
     return source;

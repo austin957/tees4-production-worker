@@ -64,6 +64,7 @@ const help = `Tees-4 Production Worker
   production-mockupify-supervised-step <product-sku> --operation <operation> --observation <file>
     --manifest <file> --color-mappings <file> --config <file> [--execute --approval <file>]
   production-mockupify-supervised-reconcile <product-sku> [--proof <file>]
+  production-mockupify-source-diagnose <product-sku> [--header-row <number>] [--garment-header <name>]
   production-mockupify-workflow-status --product-sku <sku>
   production-preparation-status [--evidence <file>] [--config <file>] [--sku <product-sku>] [--limit <count>]
   production-artwork-discover [--config <file>] [--evidence <file>] [--output <directory>] [--limit <count>]

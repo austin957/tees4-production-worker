@@ -1,3 +1,4 @@
+import { diagnoseRegisteredMockupifySource } from '../src/mockupify-source-diagnostic.js';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -1158,6 +1159,37 @@ test('four staged assignments bridge Phase C to supervised creation with duplica
       assert.equal((await supervised().reconcile(id)).exportStatus, 'held');
       remoteProduct.product = api.exportTemplate;
 
+      const pilotRow = api.rows.find(row => row.productSku === sku)!;
+      pilotRow.completion = 'Yes';
+      const sourceHeld = await supervised().reconcile(id);
+      assert.equal(sourceHeld.exportStatus, 'held');
+      assert.equal(sourceHeld.skuHandoff, undefined);
+      const beforeDiagnostic = store.inspectMockupifyJournal(id);
+      const beforeDiagnosticBytes = readFileSync(workerPath);
+      const diagnosed = await diagnoseRegisteredMockupifySource(workerPath, sku, evidence.readSource);
+      assert.equal(diagnosed.sourceMatches, false);
+      assert.equal(diagnosed.identityMatches, true);
+      assert.deepEqual(diagnosed.matchingSkuRows, [pilotRow.sourceRow]);
+      assert.deepEqual(diagnosed.differences, [{ field: 'completion', column: 'I', kind: 'completion_state_changed',
+        registered: null, current: 'Yes', registeredPresent: true, currentPresent: true }]);
+      assert.deepEqual(store.inspectMockupifyJournal(id), beforeDiagnostic);
+      assert.deepEqual(readFileSync(workerPath), beforeDiagnosticBytes);
+
+      const formatted = await diagnoseRegisteredMockupifySource(workerPath, sku, async () =>
+        api.rows.map(row => row === pilotRow ? { ...row, completion: null, title: row.title + ' ' } : row));
+      assert.equal(formatted.sourceMatches, false);
+      assert.equal(formatted.differences[0]?.kind, 'formatting_only');
+      const moved = await diagnoseRegisteredMockupifySource(workerPath, sku, async () =>
+        api.rows.map(row => row === pilotRow ? { ...row, sourceRow: 999 } : row));
+      assert.equal(moved.identityMatches, false);
+      assert.deepEqual(moved.matchingSkuRows, [999]);
+      assert.equal(moved.physicalRowMatches, 0);
+
+      pilotRow.completion = null;
+      const unchanged = await diagnoseRegisteredMockupifySource(workerPath, sku, evidence.readSource);
+      assert.equal(unchanged.sourceMatches, true);
+      assert.equal(unchanged.currentSourceDigest, unchanged.registeredSourceDigest);
+      assert.deepEqual(unchanged.differences, []);
       const verified = await supervised().reconcile(id);
       assert.equal(verified.exportId, held.exportId);
       assert.equal(verified.batchId, held.batchId);

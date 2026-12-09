@@ -1,3 +1,4 @@
+import type { SupervisedSourceRow } from './mockupify-writer-model.js';
 import { integer, object, onlyKeys, requiredText } from './config.js';
 import { matchesInitialDescription } from './mockupify-description.js';
 import { parseMockupifyReview } from './mockupify-pilot.js';
@@ -71,4 +72,17 @@ export function verifyRegisteredMockup(plan: SupervisedMockupifyPlan, input: Pre
   assertProductionMockupPreview(plan, staged.png);
   assertCurrentMockupHandoff(plan, journalPath);
   return staged.png;
+}
+
+export type SupervisedSourceIdentity = Pick<SupervisedSourceRow, 'sourceRow' | 'productSku' | 'artworkSku' | 'garment'>;
+
+export function inspectSupervisedSource(rows: readonly SupervisedSourceRow[], expected: SupervisedSourceIdentity) {
+  const skuMatches = rows.filter(row => row.productSku === expected.productSku);
+  const physicalMatches = rows.filter(row => row.sourceRow === expected.sourceRow);
+  const source = skuMatches[0];
+  const identityMatches = skuMatches.length === 1 && physicalMatches.length === 1 && !!source &&
+    [expected.productSku, expected.artworkSku, expected.garment].every(value => typeof value === 'string' && value.trim().length > 0) &&
+    Number.isSafeInteger(expected.sourceRow) && expected.sourceRow >= 2 &&
+    source.sourceRow === expected.sourceRow && source.artworkSku === expected.artworkSku && source.garment === expected.garment;
+  return { skuMatches, physicalMatches, source: identityMatches ? source : undefined };
 }

@@ -1,3 +1,4 @@
+import { diagnoseRegisteredMockupifySource } from './mockupify-source-diagnostic.js';
 import { advanceAuthorizedPhaseC, parseAuthorizedCyclePolicy } from './production-mockupify-authorized-cycle.js';
 import { verifyPipelineCompletion } from './production-pipeline-verification.js';
 import { assertSupervisedPhaseC, verifyRegisteredMockup } from './production-mockupify-supervised.js';
@@ -95,6 +96,7 @@ export const productionCommands = {
   'production-mockupify-supervised-step': { ...phaseCOptions, operation: { type: 'string' }, observation: { type: 'string' },
     execute: { type: 'boolean' }, approval: { type: 'string' } },
   'production-mockupify-supervised-reconcile': { 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, proof: { type: 'string' } },
+  'production-mockupify-source-diagnose': { 'header-row': { type: 'string' }, 'garment-header': { type: 'string' } },
   'production-mockupify-workflow-status': { 'product-sku': { type: 'string' } },
   'production-prepare': { ...phaseCOptions, evidence: { type: 'string' } },
   'production-artwork-run': { 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, config: { type: 'string' },
@@ -680,6 +682,12 @@ export async function runProductionCommand(command: string, positionals: string[
   if (command === 'production-incoming-artwork-preview') {
     if (positionals.length !== 0) throw new WorkerError('CLI_USAGE', 'No positional arguments expected.');
     return previewIncomingArtwork();
+  }
+  if (command === 'production-mockupify-source-diagnose') {
+    if (positionals.length !== 1) throw new WorkerError('CLI_USAGE', 'Supply the exact registered Product SKU.');
+    const sku = requiredText(positionals[0], 'Exact registered Product SKU');
+    const path = resolve(requiredText(env.TEES4_DATABASE, 'Existing worker journal database'));
+    return diagnoseRegisteredMockupifySource(path, sku, readConfiguredSource(values));
   }
   const prepare = command === 'production-prepare';
   const registrationPreview = command === 'production-mockupify-registration-preview';

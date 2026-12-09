@@ -215,6 +215,34 @@ Any subsequent Shopify SKU mutation follows the existing
 [supervised SKU procedure](sku-processing.md#supervised-handoff-from-a-verified-mockupify-export).
 Publication remains a separate decision.
 
+### Diagnose a source hold before retrying reconciliation
+
+When Shopify readback passes but the handoff reports
+`MOCKUPIFY_SOURCE_CHANGED`, use the existing isolated worker database on
+PRINTHOST and run:
+
+```powershell
+& node.exe '.\dist\src\cli.js' production-mockupify-source-diagnose 7216454957-320
+```
+
+The command opens the journal read-only and uses the same Master Input
+reader and exact matching rules as supervised reconciliation. It reports
+the SKU's physical row matches and the original and current values of
+changed fields, including Column I. Use the same `--header-row` and
+`--garment-header` as reconciliation if either default was overridden.
+Formatting labels are diagnostic only. Any exact value difference still
+blocks the handoff.
+
+For row 192, Column I was blank during Phase C and later displayed
+`Yes` while the SKU handoff was still held. Confirm whether the
+completion entry is correct before changing anything. A valid completion
+requires investigation of the existing recorded product and SKU state.
+If the entry was premature, resolve it through the authorized sheet
+operator workflow. Rerun the diagnostic and confirm `sourceMatches: true`
+before running supervised reconciliation against the same export and
+journal. Preserve the original plan, dispatch claims and unpublished
+state.
+
 ## After the Adult Hoodie passes
 
 Scope the first time-limited policy to `7216454957-202LS`,
