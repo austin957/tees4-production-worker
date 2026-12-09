@@ -91,7 +91,7 @@ export const productionCommands = {
   'production-mockupify-batch-register': { ...phaseCOptions, plan: { type: 'string' }, png: { type: 'string' },
     register: { type: 'boolean' }, approval: { type: 'string' } },
   'production-mockupify-authorized-cycle': { ...phaseCOptions, execute: { type: 'boolean' }, policy: { type: 'string' } },
-  'production-mockupify-supervised-review': { ...phaseCOptions, review: { type: 'string' } },
+  'production-mockupify-supervised-review': { ...phaseCOptions, review: { type: 'string' }, preview: { type: 'boolean' } },
   'production-mockupify-supervised-step': { ...phaseCOptions, operation: { type: 'string' }, observation: { type: 'string' },
     execute: { type: 'boolean' }, approval: { type: 'string' } },
   'production-mockupify-supervised-reconcile': { 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, proof: { type: 'string' } },
@@ -529,6 +529,7 @@ async function supervisedPhaseC(command: string, sku: string, values: Record<str
   const journalPath = isolatedRegistrationPaths(queuePath, workerPath, env);
   const reconcile = command === 'production-mockupify-supervised-reconcile';
   const review = command === 'production-mockupify-supervised-review';
+  const reviewPreview = review && values.preview === true;
   const execute = values.execute === true;
   if (execute !== (values.approval !== undefined)) {
     throw new WorkerError('CLI_USAGE', 'An explicit provider write requires --execute and the exact operation approval file.');
@@ -543,7 +544,7 @@ async function supervisedPhaseC(command: string, sku: string, values: Record<str
   const proof = values.proof === undefined ? undefined : recoveryEvidence(requiredText(values.proof, 'Provider recovery evidence file'));
   const id = mockupifyCorrelation(masterInput.spreadsheetId, sku).correlationId;
   const readSource = readConfiguredSource(values);
-  const store = new Store(workerPath, { existing: true, readOnly: !(execute || review || reconcile) });
+  const store = new Store(workerPath, { existing: true, readOnly: !(execute || review && !reviewPreview || reconcile) });
   try {
     const current = store.getMockupifyJournal(id);
     assertSupervisedPhaseC(current.plan);
@@ -560,6 +561,11 @@ async function supervisedPhaseC(command: string, sku: string, values: Record<str
         batchStage: batchStages(undefined, name => name === 'SHOPIFY_PRODUCT_DETAILS' ? 15 * 60_000 : name === 'POST' ? 15_000 : 180_000),
         ...(observation ? { starsPreflight: { observation, verifyArtwork } } : {}),
       });
+      if (reviewPreview) {
+        const report = await writer.previewPhaseCOperationReview(id, reviewInput, verifyArtwork);
+        return { state: 'PROVIDER_REVIEW_PREVIEW', executionAuthorized: false, correlationId: id,
+          planDigest: mockupifyDigest(report.plan), ...report };
+      }
       if (review) {
         const journal = await writer.finalizePhaseCOperationReview(id, reviewInput, verifyArtwork);
         return { state: 'PROVIDER_REVIEW_RECORDED', executionAuthorized: false, correlationId: id, journal };

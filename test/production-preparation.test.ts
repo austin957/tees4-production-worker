@@ -1042,6 +1042,22 @@ test('four staged assignments bridge Phase C to supervised creation with duplica
       await assert.rejects(supervised().finalizePhaseCOperationReview(id, { ...providerReview,
         review: { ...providerReview.review, product: { ...providerReview.review.product, title, descriptionHtml: '<p>Other</p>' } },
       }, asset), { code: 'PHASE_C_PROVIDER_REVIEW_MISMATCH' });
+      const reviewReader = new Store(workerPath, { existing: true, readOnly: true });
+      try {
+        const beforeReview = store.inspectMockupifyJournal(id);
+        const beforeBytes = readFileSync(workerPath);
+        await assert.rejects(supervised(reviewReader).previewPhaseCOperationReview(id,
+          { ...providerReview, observedAt: api.now - 31 * 60_000 }, asset), { code: 'PHASE_C_PROVIDER_REVIEW_EXPIRED' });
+        state.products = [{ ...sourceProduct, variants: [{ ...sourceProduct.variants[0]!, sku }] }];
+        await assert.rejects(supervised(reviewReader).previewPhaseCOperationReview(id, providerReview, asset),
+          { code: 'SHOPIFY_EXPORT_DUPLICATE_CANDIDATES' });
+        state.products = [];
+        const preview = await supervised(reviewReader).previewPhaseCOperationReview(id, providerReview, asset);
+        assert.equal(preview.coverage.complete, true);
+        assert.equal(preview.plan.review.product.variants?.length, 18);
+        assert.deepEqual(store.inspectMockupifyJournal(id), beforeReview);
+        assert.deepEqual(readFileSync(workerPath), beforeBytes);
+      } finally { reviewReader.close(); }
       const finalized = await supervised().finalizePhaseCOperationReview(id, providerReview, asset);
       assert.equal(finalized.registrationState, 'finalized');
       assert.equal(finalized.phaseCOperationReview?.registeredPlanDigest, planDigest);

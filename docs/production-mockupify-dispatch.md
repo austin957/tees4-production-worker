@@ -154,6 +154,8 @@ provider readback, and the 4:20–9:10 PM America/Chicago protected window.
 
 ### Supervise the first Shopify product
 
+See the [Adult Hoodie execution packet](christmas-kittens-pilot-execution.md) for the single-SKU preflight, observed provider evidence, and remaining gates.
+
 Use the same isolated checkout, database paths, and `$Evidence` arguments
 as above. Start with one exact SKU. The examples use Adult Hoodie
 `7216454957-320`, template 10681, 18 variants at $33.99. Keep the other
@@ -191,6 +193,9 @@ receipt, and PNG before each operation.
 ```powershell
 $Sku = '7216454957-320'
 $ProviderReview = Join-Path $Review 'provider-review.json'
+node.exe $Cli production-mockupify-supervised-review $Sku @Evidence --review $ProviderReview --preview
+if ($LASTEXITCODE -ne 0) { throw 'Read-only provider review was held.' }
+# Record the previewed review locally after confirming the current evidence.
 node.exe $Cli production-mockupify-supervised-review $Sku @Evidence --review $ProviderReview
 if ($LASTEXITCODE -ne 0) { throw 'Provider review was held.' }
 node.exe $Cli production-mockupify-workflow-status --product-sku $Sku

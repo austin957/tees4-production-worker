@@ -25,6 +25,9 @@ export function reviewedPhaseCPlan(journal: MockupifyJournal, value: unknown, no
     'livePublications', 'stagedPublications', 'remainsUnpublishedUntilReview', 'review'], 'Independent provider review');
   const registeredPlanDigest = mockupifyDigest(current);
   const observedAt = integer(input.observedAt, 'Provider review time (Unix milliseconds)', 1, now);
+  if (now - observedAt > 30 * 60_000) {
+    throw new WorkerError('PHASE_C_PROVIDER_REVIEW_EXPIRED', 'Refresh independent provider output observations within 30 minutes of recording review.');
+  }
   const review = parseMockupifyReview(input.review);
   const recorded = current.review;
   const tags = review.product.tags;

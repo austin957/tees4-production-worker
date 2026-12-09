@@ -621,25 +621,52 @@ export class SupervisedMockupifyWriter {
     return this.options.store.registerMockupifyPlan(plan, phaseC ? now : undefined, { ...reviewed, at: now });
   }
 
-  async finalizePhaseCOperationReview(id: string, evidence: unknown,
+  private async verifyPhaseCOperationReview(id: string, evidence: unknown,
     verifyArtwork: (plan: SupervisedMockupifyPlan) => Promise<unknown>) {
-    if (this.mode !== 'production' || this.options.store.readOnly || !this.options.phaseCSupervised) {
+    if (this.mode !== 'production' || !this.options.phaseCSupervised) {
       stop('PRODUCTION_ROLLOUT_DISABLED', 'Use the exact-SKU supervised Phase C review command.');
     }
-    this.options.guardDispatch?.();
     if (!this.options.store.hasVerifiedMockupifyDurability()) {
-      stop('MOCKUPIFY_DURABLE_STORAGE_REQUIRED', 'Verify durable SQLite journal and backup recovery before recording review.');
+      stop('MOCKUPIFY_DURABLE_STORAGE_REQUIRED', 'Verify durable SQLite journal and backup recovery before reviewing.');
     }
     const current = this.options.store.getMockupifyJournal(id);
     const { plan, attestation } = reviewedPhaseCPlan(current, evidence, this.clock());
     assertReview(plan.source, plan.review);
+    const stage = this.options.batchStage ?? withoutBatchStages;
     await this.verifyPlanSource(plan);
     await this.options.shopify.verifyExportPublicationAccess();
-    await this.verifyCatalog(plan);
-    await this.confirmNewBatch(plan);
-    await verifyArtwork(plan);
+    const duplicates = await inspectMockupifyShopifyDuplicates(plan, null, this.options.shopify, this.clock, stage);
+    if (!duplicates.coverage.complete || duplicates.candidateCount) {
+      stop('SHOPIFY_EXPORT_DUPLICATE_CANDIDATES', 'Complete Shopify coverage without duplicate candidates is required for provider review.');
+    }
+    await this.verifyCatalog(plan, stage);
+    await this.confirmNewBatch(plan, stage);
+    if ((await stage('FINAL_EXPORT_COLLISION', this.reads.listExports)).some(entry =>
+      entry.batch?.name === plan.correlation.batchName || entry.status === 'generating_images' || entry.status === 'exporting')) {
+      stop('MOCKUPIFY_RECONCILIATION_REQUIRED', 'Resolve matching or active exports before provider review.');
+    }
+    await stage('ARTWORK_FINAL', () => verifyArtwork(plan));
+    await this.verifyPlanSource(plan);
+    reviewedPhaseCPlan(current, evidence, this.clock());
+    if (this.options.store.getMockupifyJournal(id).revision !== current.revision) {
+      stop('MOCKUPIFY_FINALIZATION_CONFLICT', 'The registered plan changed during review. Inspect the current journal.');
+    }
+    return { plan, attestation, coverage: duplicates.coverage, revision: current.revision };
+  }
+
+  async previewPhaseCOperationReview(id: string, evidence: unknown,
+    verifyArtwork: (plan: SupervisedMockupifyPlan) => Promise<unknown>) {
+    if (!this.options.store.readOnly) stop('STARS_READ_ONLY_JOURNAL_REQUIRED', 'Use a read-only journal to preview the provider review.');
+    return this.verifyPhaseCOperationReview(id, evidence, verifyArtwork);
+  }
+
+  async finalizePhaseCOperationReview(id: string, evidence: unknown,
+    verifyArtwork: (plan: SupervisedMockupifyPlan) => Promise<unknown>) {
+    if (this.options.store.readOnly) stop('PRODUCTION_ROLLOUT_DISABLED', 'Recording the provider review requires the isolated writable journal.');
     this.options.guardDispatch?.();
-    return this.options.store.finalizeMockupifyPlan(plan, this.clock(), current.revision, attestation);
+    const { plan, attestation, revision } = await this.verifyPhaseCOperationReview(id, evidence, verifyArtwork);
+    this.options.guardDispatch?.();
+    return this.options.store.finalizeMockupifyPlan(plan, this.clock(), revision, attestation);
   }
 
   async dispatchElectricianBatch(plan: SupervisedMockupifyPlan, approval: MockupifyApproval): Promise<MockupifyJournal> {
