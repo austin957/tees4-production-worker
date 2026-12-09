@@ -1,3 +1,5 @@
+import { completeTrackedProduction } from './pipeline-sheet-completion.js';
+import { authenticatedTrackedCompletionSheet } from './pending-integrations.js';
 import { admissionHold, admissionTemplate, assertStandingAdmissionPlan, parseAdmissionPolicy, reviewedTemplateMetadata } from './production-admission-policy.js';
 import { originalFromPlan, originalFromRun, standingArtwork } from './production-admission-artwork.js';
 import type { AdmissionPolicy } from './production-admission-policy.js';
@@ -821,23 +823,15 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
       const active = owned.filter(journal => !journal.skuHandoff);
       if (active.length > 1) admissionHold('PHASE_C_ADMISSION_CONFLICT', 'Reconcile the active standing registrations before admitting another row.');
       // Completion verification remains available even when the lifetime quota has been used.
-      const waiting = owned.filter(journal => journal.skuHandoff);
+      const waiting = owned.filter(journal => journal.skuHandoff && journal.trackedCompletion?.completedAt === undefined);
       if (active.length) {
         targets = active.map(journal => ({ productSku: journal.plan.correlation.productSku,
           planDigest: mockupifyDigest(journal.plan), observation: standing.observation }));
       } else if (waiting.length) {
-        // Finish an existing target's SKU handoff before spending another admission.
-        // A final Hextom result does not authorize Column I or downstream writes.
-        for (const journal of waiting) {
-          const result = await verify(journal.plan.correlation.productSku);
-          if (result.hextomVerified) {
-            results.push({ sku: journal.plan.correlation.productSku, state: 'waiting_downstream', issue: 'PIPELINE_DOWNSTREAM_HANDOFFS_REQUIRED' });
-          } else {
-            targets = [{ productSku: journal.plan.correlation.productSku,
-              planDigest: mockupifyDigest(journal.plan), observation: standing.observation }];
-            break;
-          }
-        }
+        // Resume SKU or sheet work from the existing product journal first.
+        const journal = waiting[0]!;
+        targets = [{ productSku: journal.plan.correlation.productSku,
+          planDigest: mockupifyDigest(journal.plan), observation: standing.observation }];
       }
       if (!targets.length && owned.length >= standing.maxProducts) {
         results.push({ sku: null, state: 'held', issue: 'PHASE_C_POLICY_ADMISSION_LIMIT' });
@@ -945,6 +939,18 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
           verifyArtwork: () => verifyArtwork(journal.plan),
           verifyPilot,
           verifyCompletion: () => verify(sku),
+          ...(execute && env.TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED === 'true' ? {
+            complete: () => completeTrackedProduction(store, id(sku), {
+              verify: () => verify(sku), guard: () => {
+                guard();
+                if (env.TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED !== 'true') {
+                  admissionHold('MASTER_INPUT_COMPLETION_APPROVAL_REQUIRED', 'Completion write authorization was disabled.');
+                }
+              },
+              sheet: authenticatedTrackedCompletionSheet(), artworkJournal: journalPath,
+              headerRow: configuredSourceHeaders(values)[0], clock,
+            }),
+          } : {}),
           ...(skuEvidence ? { automaticSku: {
             verifyAuthority: () => {
               const authority = verifyAutomaticSkuAuthority(store, skuEvidence, clock());

@@ -4,8 +4,7 @@ The December 9 supervised Christmas Kittens Adult Hoodie pilot reached
 `AWAITING_HEXTOM`. Shopify product `10504471642403`, Mockupify batch
 `6156`, design `70333`, and export `20216` already exist. The supervised
 SKU dispatch independently read back all 18 variants at base SKU
-`7216454957-320`. Final Hextom and downstream completion are still
-unverified. Preserve the existing journal and product.
+`7216454957-320`. Final Hextom completion is still unverified. Preserve the existing journal and product.
 
 ## Capability and rollout status
 
@@ -17,7 +16,7 @@ unverified. Preserve the existing journal and product.
 | Batch, design, export, and Shopify readback | Live pilot verified; both policy versions advance finalized journals | Verify a new supervised target and fresh provider observations; reconcile uncertain claims before any further operation |
 | Binding and SKU update | Pilot used the supervised binding and SKU path. The exact-target cycle can now reuse the verified export handoff and existing automatic SKU claim and writer | Configure the dedicated writer's approved installation and a continuous independently verified shop hold before export |
 | Hextom | Read-only verification with exact final SKUs, preserved handoff metadata and zero publications | Verify the pilot and establish operational hold and release evidence; the scheduled time and local JSON alone are insufficient |
-| TeeInBlue, Flash Transfers, and Column I | The Phase C policy cycle displays a downstream hold after Shopify verification; no live downstream path is wired into this cycle | Settle applicability for each downstream stage and verify durable provider receipts before authorizing a Column I write in this flow |
+| Pending Integrations and Master Input | After final Shopify and Hextom readback, the worker verifies the tracking record before updating the configured completion headers | Authorize the Sheets writer separately. TeeInBlue and Flash Transfers remain pending in the tracker |
 | Windows runner | Existing task installer has a disabled Phase C mode with overlap protection and an execution ceiling | Verify the actual account, renewable credentials, local ACLs, builds, SQLite backup and restart behavior on PRINTHOST |
 
 ## Read-only pilot and policy checks
@@ -167,5 +166,44 @@ production receipt, and candidate checksum in the journal.
 After preparation and registration, runs continue from the durable journal
 through batch, design, export, disputed-write reconciliation, SKU handoff,
 and Hextom readback. The existing status command shows attempted rows and
-their latest issue. Required downstream provider receipts are still held.
-This route has no Column I mutation or publication operation.
+their latest issue. With the separate completion-write flag enabled under
+an approved cycle, the worker records Pending Integrations and then updates
+the recognized completion cells. TeeInBlue and Flash Transfers remain pending.
+Publication requires separate authorization.
+
+
+## Complete a source row and preserve the backlog
+
+The Pending Integrations worksheet uses one row per Artwork SKU and Product
+SKU pair. It keeps the verified source and Shopify identities, artwork
+Drive file and checksum where recorded, designer credit, completion date,
+and independent downstream statuses. After Hextom verification, the worker
+writes Shopify `Yes` and initializes each deferred service to `Pending`.
+An existing service status, date, or note is preserved. The worker writes
+and reads back the tracking row, records that evidence in SQLite, then
+writes and reads back Master Input completion fields. Existing explicitly
+named Shopify completion headers are supported. On the current Master Input
+the only completion header for this workflow is `Tees-4 Completed`.
+Keep the Master Input row and tracking tab stable during writeback.
+Filter or archive the source only after verified writeback. The journal
+and tracking record remain available after archival.
+
+For supervised completion, run the verifier below. When it reports final
+Shopify SKU completion, use its exact `digest` in an owner approval file
+with `owner`, `evidence`, `digest`, and `expiresAt` in Unix milliseconds.
+For exact-target and standing cycles, use the existing reviewed policy
+and separate completion-write flag instead of a per-row approval.
+
+```powershell
+node.exe .\scripts\production-pipeline.mjs verify-completion 7216454957-320
+# Only after final Hextom verification and exact owner approval
+$env:TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED = 'true'
+node.exe .\scripts\production-pipeline.mjs complete 7216454957-320 --completion-approval $CompletionApproval
+Remove-Item Env:TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED
+```
+
+An uncertain write is checked by readback. A later authorized run resumes
+from the journal and the existing tracking relationship. If identity,
+headers, or the tracking record conflict, review the blocker before
+archiving. The worker never removes source rows or contacts the deferred
+services.

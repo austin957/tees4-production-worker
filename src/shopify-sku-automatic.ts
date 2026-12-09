@@ -4,7 +4,6 @@ import { mockupifyCorrelation } from './mockupify-preparation.js';
 import { handoffSnapshotDigest, readUnpublishedSkuProduct, verifiedExport, verifySkuSource } from './mockupify-sku-replacement.js';
 import type { SkuReplacementEvidence } from './mockupify-sku-replacement.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
-import { authenticatedCompletionValues, completeMasterInputRow, finalShopifyCompletionEvidence } from './master-input-completion.js';
 import type { MockupifyJournal } from './mockupify-writer-model.js';
 import type { parseExportDetail } from './mockupify-readonly.js';
 import { WorkerError } from './model.js';
@@ -149,26 +148,6 @@ export async function processAutomaticSku(store: Store, initial: MockupifyJourna
       throw new WorkerError('AUTOMATIC_SKU_READBACK_HELD', 'The independently read product, SKUs, or Hextom hold changed.');
     }
     store.updateMockupifyJournal(current, { event: 'automatic_sku_readback', at: clock(), status: 'AWAITING_HEXTOM', verifiedCount });
-    // The export handoff is not completion. Only the final independently read
-    // Shopify SKUs qualify; owner opt-in is required for any Sheets mutation.
-    if (!initial.plan.stars && !initial.plan.productionRow && process.env.TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED === 'true') {
-      const completion = finalShopifyCompletionEvidence({
-        sourceRow: assignment.rowNumber, productSku: assignment.productSku, artworkSku: assignment.artworkSku,
-        verificationReference: mockupifyDigest({
-          productId: assignment.productId, exportId: handoff.exportId, source,
-          verifiedVariantIds: readback.variants.map(variant => variant.id),
-        }),
-      }, readback);
-      try {
-        await completeMasterInputRow(completion, authenticatedCompletionValues());
-      } catch (error) {
-        const issue = error instanceof WorkerError ? error.code : 'MASTER_INPUT_COMPLETION_WRITE_FAILED';
-        store.updateMockupifyJournal(store.getMockupifyJournal(id), {
-          event: 'master_input_completion_held', at: clock(), issue, sourceRow: assignment.rowNumber,
-        });
-        return { status: 'AWAITING_HEXTOM', verifiedCount, completion: 'WRITE_FAILED', completionIssue: issue };
-      }
-    }
     return { status: 'AWAITING_HEXTOM', verifiedCount };
   } catch (error) {
     const issue = error instanceof WorkerError ? error.code : 'AUTOMATIC_SKU_IO_ERROR';

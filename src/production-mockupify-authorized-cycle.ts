@@ -59,6 +59,7 @@ export async function advanceAuthorizedPhaseC(journal: MockupifyJournal, options
   verifyArtwork: () => Promise<Uint8Array>;
   exportMarginMinutes?: number;
   verifyCompletion: () => Promise<{ baseVerified: boolean; hextomVerified: boolean }>;
+  complete?: () => Promise<unknown>;
   automaticSku?: {
     verifyAuthority: () => void;
     advance: () => Promise<{ status: string; issue?: string }>;
@@ -79,8 +80,14 @@ export async function advanceAuthorizedPhaseC(journal: MockupifyJournal, options
   const next = nextProductionMockupifyOperation(journal);
   if (journal.publicationObserved) return report('held', 'SHOPIFY_EXPORT_REQUIRES_RECONCILIATION');
   if (journal.skuHandoff) {
+    if (journal.trackedCompletion?.completedAt !== undefined) return report('complete');
     const result = await options.verifyCompletion();
-    if (result.hextomVerified) return report('waiting_downstream', 'PIPELINE_DOWNSTREAM_HANDOFFS_REQUIRED');
+    if (result.hextomVerified) {
+      if (!options.execute || !options.complete) return report('ready_completion', 'MASTER_INPUT_COMPLETION_APPROVAL_REQUIRED');
+      options.guard();
+      await options.complete();
+      return report('complete');
+    }
     if (result.baseVerified) return report('waiting_hextom', 'PIPELINE_HEXTOM_PENDING');
     if (!options.execute || !options.automaticSku) return report('held', 'PIPELINE_BASE_SKU_APPROVAL_REQUIRED');
     options.guard();

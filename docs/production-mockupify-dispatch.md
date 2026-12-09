@@ -467,9 +467,9 @@ existing lock. An ambiguous batch or design follows the existing operator
 recovery path. Once export readback has produced a verified Shopify handoff,
 configure the existing automatic SKU policy and independent Hextom hold to
 let the cycle continue to the SKU-only update. A durable SKU claim is
-reconciled by readback. When Hextom is complete, the cycle reports
-`PIPELINE_DOWNSTREAM_HANDOFFS_REQUIRED`; Shopify completion alone never
-authorizes a Column I write. See the [rollout runbook](unattended-production-rollout.md)
+reconciled by readback. After final Hextom readback, the separately authorized completion writer
+verifies a Pending Integrations record and then marks the source completion
+fields. TeeInBlue and Flash Transfers remain independently pending. See the [rollout runbook](unattended-production-rollout.md)
 for configuration, monitoring, and recovery.
 
 ### Implementation audit

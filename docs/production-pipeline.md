@@ -108,7 +108,11 @@ For Issue #4 automatic base-SKU processing, enable the separately [authorized Sh
 
 ## Finish, pause and recover
 
-After Hextom completes, the worker checks the exact approved variant IDs, Shopify option positions, `ColumnH-Color-Size`, removal of `adjust`, and zero live or staged publications. Run the read-only-provider command to obtain the `completionDigest`. If the owner authorizes Column I, add `completionApproval` to the row ticket with `owner`, `evidence`, the exact `digest` and `expiresAt` in Unix milliseconds. Set `TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED=true` only for that separately authorized operator session. A completion claim is durable. If the readback is uncertain, inspect H:K and rerun a read-only-provider verification. The worker will only record completion when it sees the matching row and `Yes`, and preserves the existing claim when it cannot establish the outcome.
+After Hextom completes, use the [tracked completion procedure](unattended-production-rollout.md#complete-a-source-row-and-preserve-the-backlog).
+The worker verifies the final Shopify variants and the Pending Integrations
+record before it marks the header-identified Master Input completion cells.
+TeeInBlue and Flash Transfers remain pending and can be processed later
+using the saved artwork and Shopify identities.
 
 ```powershell
 node.exe .\scripts\production-pipeline.mjs pause

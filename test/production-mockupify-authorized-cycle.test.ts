@@ -86,7 +86,7 @@ test('authorized cycles bind the live pilot and reviewed plan and reconcile inst
   assert.equal(posts, 1);
   assert.equal(reads, 1);
   const completed = { ...journal, skuHandoff: {} as NonNullable<typeof journal.skuHandoff> };
-  assert.equal((await advanceAuthorizedPhaseC(completed, options)).state, 'waiting_downstream');
+  assert.equal((await advanceAuthorizedPhaseC(completed, options)).state, 'ready_completion');
   assert.equal(posts, 1);
 });
 
@@ -119,6 +119,6 @@ test('a verified Shopify handoff reaches the automatic SKU writer only under liv
   baseVerified = true;
   assert.equal((await advanceAuthorizedPhaseC(handoff, options)).state, 'waiting_hextom');
   hextomVerified = true;
-  assert.equal((await advanceAuthorizedPhaseC(handoff, options)).issue, 'PIPELINE_DOWNSTREAM_HANDOFFS_REQUIRED');
+  assert.equal((await advanceAuthorizedPhaseC(handoff, options)).issue, 'MASTER_INPUT_COMPLETION_APPROVAL_REQUIRED');
   assert.equal(writes, 1);
 });

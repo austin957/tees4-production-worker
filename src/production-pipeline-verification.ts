@@ -40,6 +40,9 @@ function assignedSource(rows: SupervisedSourceRow[], journal: MockupifyJournal) 
   const assignment = journal.skuHandoff!.assignment;
   const matching = rows.filter(row => row.productSku === assignment.productSku);
   const row = matching[0];
+  if (!row && journal.trackedCompletion?.completedAt !== undefined) {
+    return { ...journal.plan.source, completion: 'Yes' };
+  }
   if (!row || matching.length !== 1 || rows.filter(item => item.sourceRow === assignment.rowNumber).length !== 1 ||
       row.sourceRow !== assignment.rowNumber || row.artworkSku !== assignment.artworkSku ||
       (row.completion !== null && row.completion !== 'Yes') ||
