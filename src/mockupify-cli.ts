@@ -15,6 +15,7 @@ export const mockupifyCommands = {
   'mockupify-batches': {},
   'mockupify-designs': {},
   'mockupify-products': {},
+  'mockupify-template-review': {},
   'mockupify-exports': {},
   'mockupify-export': {},
   'mockupify-prepare': { save: { type: 'boolean' } },
@@ -25,17 +26,19 @@ export const mockupifyCommands = {
   },
 } as const;
 
-export async function runMockupifyCommand(command: Exclude<keyof typeof mockupifyCommands, 'mockupify-plan' | 'mockupify-prepare'>, args: string[]) {
+export async function runMockupifyCommand(command: Exclude<keyof typeof mockupifyCommands, 'mockupify-plan' | 'mockupify-prepare'>,
+  args: string[], createClient = mockupifyReadOnly) {
   const id = args[0];
-  const takesId = command === 'mockupify-designs' || command === 'mockupify-export';
-  if (args.length > (takesId ? 1 : 0) || (command === 'mockupify-export' && id === undefined)) {
+  const requiresId = command === 'mockupify-export' || command === 'mockupify-template-review';
+  const takesId = command === 'mockupify-designs' || requiresId;
+  if (args.length > (takesId ? 1 : 0) || requiresId && id === undefined) {
     throw new WorkerError('CLI_USAGE', 'Wrong number of arguments. Run worker help for usage.');
   }
-  if (id !== undefined && !/^[1-9][0-9]*$/.test(id)) {
+  if (id !== undefined && (!/^[1-9][0-9]*$/.test(id) || !Number.isSafeInteger(Number(id)))) {
     throw new WorkerError('MOCKUPIFY_INVALID_ID', 'Supply a positive integer Mockupify ID.');
   }
 
-  const client = mockupifyReadOnly();
+  const client = createClient();
   switch (command) {
     case 'mockupify-auth':
       await client.listBatches();
@@ -43,6 +46,15 @@ export async function runMockupifyCommand(command: Exclude<keyof typeof mockupif
     case 'mockupify-batches': return client.listBatches();
     case 'mockupify-designs': return client.listDesigns(id === undefined ? undefined : Number(id));
     case 'mockupify-products': return client.listProducts();
+    case 'mockupify-template-review': {
+      const templateId = Number(id);
+      const { catalog, templateFields } = await client.listProductsForExportReview(templateId);
+      const templates = catalog.filter(template => template.id === templateId);
+      const template = templates.length === 1 ? templates[0]! : null;
+      return { mode: 'read_only', templateId, matchCount: templates.length,
+        template: template ? { id: template.id, title: template.title, type: template.type, library: template.library } : null,
+        providerFields: templateFields?.fields ?? [], declaredTags: templateFields?.tags ?? null };
+    }
     case 'mockupify-exports': return client.listExports();
     case 'mockupify-export': return client.getExport(Number(id));
   }

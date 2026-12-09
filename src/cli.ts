@@ -118,6 +118,7 @@ const help = `Tees-4 Production Worker
   mockupify-batches
   mockupify-designs [batch-id]
   mockupify-products
+  mockupify-template-review <template-id>
   mockupify-exports
   mockupify-export <export-id>
   mockupify-writer-dry-run

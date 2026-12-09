@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { runMockupifyCommand } from '../src/mockupify-cli.js';
 import { mockupifyReadOnly } from '../src/mockupify-readonly.js';
 
 const env = { TEES4_MOCKUPIFY_API_KEY: 'fixture-key' };
@@ -34,6 +35,36 @@ test('export catalog review exposes only the selected template metadata from the
   assert.equal(absent.templateFields?.tags, null);
   const ambiguous = await mockupifyReadOnly(env, async () => page([product, selected])).listProductsForExportReview(product.id);
   assert.equal(ambiguous.templateFields, null);
+});
+
+test('template review reports only the exact declaration using the read-only catalog adapter', async () => {
+  const target = { ...product, id: 10681, title: 'Hoodie', type: 'Unisex Hoodie' };
+  const declaredTags = ['320', 'Adult', 'hoodie', 'readytobuy'];
+  const read = (entries: unknown[]) => () => mockupifyReadOnly(env, async (input, options) => {
+    assert.equal(new URL(String(input)).pathname, '/api/products/');
+    assert.equal(options?.method, 'GET');
+    return page(entries);
+  });
+  const name = 'mockupify-template-review';
+  assert.deepEqual(await runMockupifyCommand(name, ['10681'], read([product, { ...target, tags: declaredTags }])), {
+    mode: 'read_only', templateId: 10681, matchCount: 1,
+    template: { id: 10681, title: 'Hoodie', type: 'Unisex Hoodie', library: false },
+    providerFields: ['colors', 'id', 'library', 'tags', 'title', 'type'], declaredTags,
+  });
+  assert.deepEqual(await runMockupifyCommand(name, ['10681'], read([target])), {
+    mode: 'read_only', templateId: 10681, matchCount: 1,
+    template: { id: 10681, title: 'Hoodie', type: 'Unisex Hoodie', library: false },
+    providerFields: ['colors', 'id', 'library', 'title', 'type'], declaredTags: null,
+  });
+  for (const entries of [[product], [target, { ...target, tags: declaredTags }]]) {
+    assert.deepEqual(await runMockupifyCommand(name, ['10681'], read(entries)), {
+      mode: 'read_only', templateId: 10681, matchCount: entries.length === 1 ? 0 : 2,
+      template: null, providerFields: [], declaredTags: null,
+    });
+  }
+  await assert.rejects(runMockupifyCommand(name, [], () => assert.fail('Missing IDs must not read providers')), { code: 'CLI_USAGE' });
+  await assert.rejects(runMockupifyCommand(name, ['9007199254740992'], () => assert.fail('Invalid IDs must not read providers')),
+    { code: 'MOCKUPIFY_INVALID_ID' });
 });
 
 test('Mockupify requires a credential and handles 401 and 403 without leaking response bodies', async () => {

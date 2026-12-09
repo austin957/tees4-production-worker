@@ -148,6 +148,83 @@ appears published or differs from the reviewed matrix, preserve the GIDs
 and journal and stop for owner review. The runbook has the exact recovery
 proof fields for ambiguous batch or design writes.
 
+## Reconcile the existing Adult Hoodie export
+
+The reported live run for `7216454957-320` used batch `6156`, design
+`70333` and finished export `20216`. Independent Shopify reads confirmed
+Product GID `gid://shopify/Product/10504471642403`, 18 variants at $33.99,
+initial SKUs tied to design `70333`, and zero live or staged publications.
+The Shopify tag set contains `Holidays`, `Christmas`, `Animals & Pets`,
+`Cats`, and `adjust`, plus `320`, `Adult`, `hoodie`, and `readytobuy`.
+
+Mockupify documents that design search tags are added to template tags.
+That explains a possible source of the four additions. The Shopify read
+alone cannot establish their origin. Keep the existing `TAGS` hold until
+provider evidence identifies the exact additions. The Cloud Mockupify
+credential returned HTTP 401 during the investigation. From PRINTHOST,
+use the same credential configuration that dispatched the original
+export, a reviewed build, and the existing read adapter:
+
+```powershell
+$Cli = '.\dist\src\cli.js'
+& node.exe $Cli mockupify-template-review 10681
+if ($LASTEXITCODE -ne 0) { throw 'Could not read the Mockupify template declaration.' }
+```
+
+Require one exact match for ID `10681`, title `Hoodie`, type
+`Unisex Hoodie`, and `library: false`. Capture the exact, case-sensitive
+`declaredTags`, including whether all four additions are present. A null
+value means the response did not provide a usable tag declaration. In
+that case obtain the installed template's tag settings or a dated
+provider record showing the account, template ID and exact tag values.
+Also retain the original upload's `search_tags` from the journal or a
+provider design read for `70333`, and the finished export linkage from
+`mockupify-export 20216`. These distinguish template additions from
+uploaded design tags or later edits. Share only the relevant response or
+settings, without the credential or authorization headers. The review
+command does not open SQLite or send a POST. [Mockupify OpenAPI](https://mockupify.io/api/schema/)
+
+The live sequence to preserve in the unattended worker is:
+
+| Step | Provider operation | Pilot linkage |
+| --- | --- | --- |
+| 1 | `POST /api/batches/` with the deterministic batch name, then verify the empty batch | Batch `6156` |
+| 2 | `POST /api/designs/` with the approved PNG and reviewed multipart metadata, then verify the design in the batch | Design `70333` |
+| 3 | `POST /api/exports/` with the batch ID and verified color IDs | Export `20216` |
+| 4 | `GET /api/exports/20216/`, confirm one created product for the exact batch, design, template and colors, then independently read the exact Shopify GID twice | `gid://shopify/Product/10504471642403` |
+| 5 | Persist the verified SKU handoff in the same journal | Exact product and variant GIDs, initial SKUs, source row and both assigned SKUs |
+
+Steps 1–3 are recorded pilot history. Once tag provenance has been verified
+and the reconciliation correction reviewed, resume at step 4 using the
+existing isolated journal and the original export claim. Do not
+register another plan, repeat a POST, or replace the journal. The existing
+publication and Hextom checks still apply. An expired reconciliation window
+or a previously observed publication keeps the handoff held.
+
+```powershell
+$Sku = '7216454957-320'
+$Cli = '.\dist\src\cli.js'
+$Correlation = 'ced0c5fb5cf84e39f7ac7c0fd503ac12a84c47aafcdbb7f14d377d9a8be6b47a'
+& node.exe $Cli production-mockupify-workflow-status --product-sku $Sku
+& node.exe $Cli mockupify-writer-inspect $Correlation
+& node.exe $Cli production-mockupify-supervised-reconcile $Sku
+& node.exe $Cli mockupify-writer-inspect $Correlation
+```
+
+Before reconciliation, verify the batch, design, export and existing
+claim in the inspected journal. Afterward require
+`validated_for_binding_review`, no metadata issues, the exact Shopify GID
+above and a handoff with 18 variants before running the read-only SKU
+handoff check.
+
+```powershell
+& node.exe '.\dist\src\observed-worker.js' mockupify-sku-replacement-handoff $Correlation
+```
+
+Any subsequent Shopify SKU mutation follows the existing
+[supervised SKU procedure](sku-processing.md#supervised-handoff-from-a-verified-mockupify-export).
+Publication remains a separate decision.
+
 ## After the Adult Hoodie passes
 
 Scope the first time-limited policy to `7216454957-202LS`,
