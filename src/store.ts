@@ -8,7 +8,7 @@ import { databaseIdentity, durabilityStatus, sqliteBackupTo, verifyDurability } 
 import type { GarmentCompletionTarget, SheetsCompletionAdapter } from './garment-completion.js';
 import type { MockupifyPreparationRecord } from './mockupify-preparation.js';
 import { assertMockupifyOperationReview, supervisedBatch, mockupifyDigest, unclaimedMockupifyJournal, unresolvedMockupifyReview } from './mockupify-writer-model.js';
-import type { MockupifyClaim, MockupifyJournal, PostExportSkuHandoff, SupervisedMockupifyPlan } from './mockupify-writer-model.js';
+import type { MockupifyClaim, MockupifyJournal, PostExportSkuHandoff, ProductionRegistrationApproval, SupervisedMockupifyPlan } from './mockupify-writer-model.js';
 import { parseExportEvidence } from './mockupify.js';
 import type { ExportJob, ExportPlan } from './mockupify.js';
 import { completionAction, isProduction, WorkerError } from './model.js';
@@ -157,7 +157,7 @@ export class Store {
     };
   }
 
-  registerMockupifyPlan(plan: SupervisedMockupifyPlan, pendingAt?: number): MockupifyJournal {
+  registerMockupifyPlan(plan: SupervisedMockupifyPlan, pendingAt?: number, approval?: ProductionRegistrationApproval & { at: number }): MockupifyJournal {
     return this.transaction(() => {
       const { correlationId, productSku } = plan.correlation;
       this.assertMockupifyBindingClear(plan);
@@ -168,6 +168,10 @@ export class Store {
         ON CONFLICT(correlation_id) DO NOTHING
       `).run(correlationId, productSku, JSON.stringify(journal));
       if (result.changes === 1) {
+        if (approval) {
+          this.db.prepare('INSERT INTO mockupify_writer_events (correlation_id, body) VALUES (?, ?)')
+            .run(correlationId, JSON.stringify({ event: 'production_local_registration_approved', ...approval }));
+        }
         if (pendingAt !== undefined) {
           this.db.prepare('INSERT INTO mockupify_writer_events (correlation_id, body) VALUES (?, ?)')
             .run(correlationId, JSON.stringify({ event: 'pending_review_registered', at: pendingAt,

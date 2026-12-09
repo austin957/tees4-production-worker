@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { batchStages, withoutBatchStages } from './batch-stages.js';
 import type { RunBatchStage } from './batch-stages.js';
 import { isIndexedArtworkPng } from './artwork-png.js';
+import { assertSameRegistrationPlan, isRegistrationPilotSku, registrationApproval } from './production-mockupify-registration.js';
 import { assertCurrentMockupHandoff, assertProductionMockupPreview } from './production-mockupify-upload-policy.js';
 import { inspectMockupifyShopifyDuplicates, verifyElectricianExportSource } from './mockupify-export-preflight.js';
 import { assertElectricianBatchPlan, assertElectricianPilotReviewOnly, electricianExportSelections, electricianPilot } from './electrician-mockupify-pilot.js';
@@ -20,11 +21,11 @@ import {
 import { assertMockupifyPng, mockupifyCorrelation, parseMockupifyPreparationInput, prepareMockupifyExport, readApprovedMockupifyConfig } from './mockupify-preparation.js';
 import {
   assertMockupifyOperationReview, assertMockupifyOperationScope, electricianExportRiskAcceptance, hasUploadedDescriptionReview, mockupifyDigest, mockupifyInitialSku,
-  mockupifyRequestDigest, supervisedBatch, unclaimedMockupifyJournal, usesRow15DispatchHold, unresolvedMockupifyReview,
+  mockupifyRequestDigest, phaseCRegistrationScope, supervisedBatch, unclaimedMockupifyJournal, usesRow15DispatchHold, unresolvedMockupifyReview,
 } from './mockupify-writer-model.js';
 import type {
   ElectricianExportPilot, MockupifyApproval, MockupifyClaim, MockupifyExportReviewInput, MockupifyJournal, MockupifyOperation, MockupifyPost,
-  MockupifyReviewInput, StarsProviderObservation, SupervisedMockupifyPlan, SupervisedSourceRow,
+  MockupifyReviewInput, ProductionRegistrationApproval, StarsProviderObservation, SupervisedMockupifyPlan, SupervisedSourceRow,
 } from './mockupify-writer-model.js';
 import { pipelineSkuStage } from './production-pipeline-verification.js';
 import { assertExportWindow, exportVerificationMargin, hasExportVerificationTime } from './production-schedule.js';
@@ -348,8 +349,8 @@ export class SupervisedMockupifyWriter {
     return identity;
   }
 
-  private async verifySource(expected: SourceIdentity) {
-    const read = this.mode === 'production' ? readMasterInputSupervisedRows : this.options.readSource;
+  private async verifySource(expected: SourceIdentity, override?: () => Promise<SupervisedSourceRow[]>) {
+    const read = override ?? (this.mode === 'production' ? readMasterInputSupervisedRows : this.options.readSource);
     const rows = (await read?.()) ?? [];
     const matches = rows.filter(row => row.productSku === expected.productSku);
     const source = matches[0];
@@ -472,10 +473,10 @@ export class SupervisedMockupifyWriter {
     return this.options.store.finalizeMockupifyPlan(next, now, journal.revision);
   }
 
-  private async verifyPlanSource(plan: SupervisedMockupifyPlan) {
+  private async verifyPlanSource(plan: SupervisedMockupifyPlan, readSource?: () => Promise<SupervisedSourceRow[]>) {
     const { correlation, source } = plan;
     if (correlation.spreadsheetId !== masterInput.spreadsheetId ||
-      !isDeepStrictEqual(await this.verifySource({ ...correlation, garment: source.garment }), source)) {
+      !isDeepStrictEqual(await this.verifySource({ ...correlation, garment: source.garment }, readSource), source)) {
       stop('MOCKUPIFY_SOURCE_CHANGED', 'The physical Master Input row or exact metadata changed after approval.');
     }
   }
@@ -573,18 +574,26 @@ export class SupervisedMockupifyWriter {
    * Every product still needs a complete, fresh Phase C plan, Shopify/Mockupify
    * duplicate checks, exact shop identity and durable journal storage.
    */
-  async registerProductionRow(plan: SupervisedMockupifyPlan, png: Uint8Array): Promise<MockupifyJournal> {
+  async registerProductionRow(plan: SupervisedMockupifyPlan, png: Uint8Array, approval?: ProductionRegistrationApproval,
+    revalidatePhaseC?: (sku: string) => Promise<SupervisedMockupifyPlan>): Promise<MockupifyJournal> {
     if (this.mode !== 'production' || this.options.store.readOnly ||
         plan.mode !== 'production' || !plan.productionRow?.mockupAsset) {
       stop('PRODUCTION_ROLLOUT_DISABLED', 'General production registration requires a reviewed production-row plan and writable durable journal.');
     }
-    assertProductionRowPlan(plan);
+    if (!approval) stop('MOCKUPIFY_REGISTRATION_APPROVAL_REQUIRED', 'Supply separate owner approval for the exact local registration plan.');
+    const reviewed = registrationApproval(approval, plan);
+    const phaseC = plan.productionRow.registrationScope === phaseCRegistrationScope;
+    if (isRegistrationPilotSku(plan.correlation.productSku) !== phaseC || (phaseC && !revalidatePhaseC)) {
+      stop('PHASE_C_REGISTRATION_SCOPE', 'Revalidate the exact pilot plan through the current Phase C registration preview.');
+    }
+    assertProductionRowPlan(plan, phaseC);
     assertProductionMockupPreview(plan, png);
     assertCurrentMockupHandoff(plan, this.options.env.TEES4_ARTWORK_UPLOAD_JOURNAL);
     if (!this.options.store.hasVerifiedMockupifyDurability()) {
       stop('MOCKUPIFY_DURABLE_STORAGE_REQUIRED', 'Verify durable SQLite journal and backup recovery before production registration.');
     }
-    await this.verifyPlanSource(plan);
+    if (revalidatePhaseC) assertSameRegistrationPlan(await revalidatePhaseC(plan.correlation.productSku), plan);
+    await this.verifyPlanSource(plan, phaseC ? this.options.readSource : undefined);
     await this.verifyShop(plan);
     await this.verifyCatalog(plan);
     await this.confirmNewBatch(plan);
@@ -602,8 +611,10 @@ export class SupervisedMockupifyWriter {
     }
     // Recheck the physical Master Input row before the local durable journal
     // reservation. No external writes, even when registration succeeds.
-    await this.verifyPlanSource(plan);
-    return this.options.store.registerMockupifyPlan(plan);
+    await this.verifyPlanSource(plan, phaseC ? this.options.readSource : undefined);
+    assertCurrentMockupHandoff(plan, this.options.env.TEES4_ARTWORK_UPLOAD_JOURNAL);
+    const now = this.clock();
+    return this.options.store.registerMockupifyPlan(plan, phaseC ? now : undefined, { ...reviewed, at: now });
   }
 
   async dispatchElectricianBatch(plan: SupervisedMockupifyPlan, approval: MockupifyApproval): Promise<MockupifyJournal> {

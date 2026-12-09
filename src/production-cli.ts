@@ -1,3 +1,6 @@
+import { isolatedRegistrationPaths, isRegistrationPilotSku, previewPhaseCRegistration,
+  registrationApproval, writeRegistrationPreview } from './production-mockupify-registration.js';
+import { phaseCRegistrationScope } from './mockupify-writer-model.js';
 import { kittensPhaseCAssignments, resolveStagedPhaseCColors, verifyStagedPhaseCArtwork } from './production-phase-c-artwork-evidence.js';
 import type { SupervisedSourceRow } from './mockupify-writer-model.js';
 import { readPilotRetailApproval, verifyCatalogRetailPrices } from './production-retail-price-approval.js';
@@ -57,6 +60,8 @@ import { ShopifyReadonlyClient, shopifyReadConfig } from './shopify-readonly.js'
 const stagedPhaseCOptions = {
   manifest: { type: 'string', multiple: true }, 'color-mappings': { type: 'string' }, 'retail-approvals': { type: 'string' },
 } as const;
+const phaseCOptions = { ...stagedPhaseCOptions, config: { type: 'string' }, 'header-row': { type: 'string' },
+  'garment-header': { type: 'string' } } as const;
 
 export const productionCommands = {
   'production-incoming-artwork-preview': {},
@@ -76,9 +81,11 @@ export const productionCommands = {
   'production-mockupify-artwork-stage': { 'artwork-sku': { type: 'string' }, output: { type: 'string' } },
   'production-mockupify-dispatch-plan': { manifest: { type: 'string', multiple: true } },
   'production-mockupify-catalog-plan': { manifest: { type: 'string', multiple: true }, 'color-mappings': { type: 'string' }, 'retail-approvals': { type: 'string' } },
-  'production-mockupify-batch-register': { plan: { type: 'string' }, png: { type: 'string' }, register: { type: 'boolean' } },
+  'production-mockupify-registration-preview': { ...phaseCOptions, output: { type: 'string' } },
+  'production-mockupify-batch-register': { ...phaseCOptions, plan: { type: 'string' }, png: { type: 'string' },
+    register: { type: 'boolean' }, approval: { type: 'string' } },
   'production-mockupify-workflow-status': { 'product-sku': { type: 'string' } },
-  'production-prepare': { ...stagedPhaseCOptions, config: { type: 'string' }, 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, evidence: { type: 'string' } },
+  'production-prepare': { ...phaseCOptions, evidence: { type: 'string' } },
   'production-artwork-run': { 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, config: { type: 'string' },
     'artwork-sku': { type: 'string' }, upload: { type: 'boolean' }, scheduled: { type: 'boolean' } },
   'production-artwork-discover': { 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, config: { type: 'string' }, evidence: { type: 'string' }, output: { type: 'string' }, limit: { type: 'string' } },
@@ -473,6 +480,33 @@ async function queuePlan(snapshot: Snapshot, queue: ProductionQueue | undefined,
   return result;
 }
 
+function phaseCReads(values: Record<string, unknown>, env: NodeJS.ProcessEnv, queue: ProductionQueue, workerPath: string,
+  clock: () => number, options: Pick<Parameters<typeof prepareProduction>[1],
+    'inputs' | 'approved' | 'attributions' | 'electricianJournal' | 'batchStage' | 'supervisedSiblings'>): Parameters<typeof prepareProduction>[1] {
+  const { batchStage, approved } = options;
+  const config = shopifyReadConfig(env);
+  const readSource = readConfiguredSource(values);
+  const artworkDrive: typeof googleDriveArtwork = batchStage ? folders => {
+    const drive = googleDriveArtwork(folders);
+    return {
+      list: (...args) => batchStage('ARTWORK_DRIVE_LIST', () => drive.list(...args)),
+      stat: (...args) => batchStage('ARTWORK_DRIVE_STAT', () => drive.stat(...args)),
+      download: (...args) => batchStage('ARTWORK_DRIVE_DOWNLOAD', () => drive.download(...args)),
+    };
+  } : googleDriveArtwork;
+  return {
+    ...options,
+    shopId: config.shopId, shopify: new ShopifyReadonlyClient(config), mockupify: () => mockupifyReadOnly(env),
+    readSource, readRegistry: () => readProductionRegistry(workerPath, config.shopId, true),
+    ...(values.manifest !== undefined ? { readStaged: stagedPhaseCReader(values, env, approved)! } : {}),
+    readLossyApproval: path => runLocalLossyArtwork('production-artwork-lossy-status', { ...values, report: path },
+      env, batchStage ? () => batchStage('ARTWORK_SHEETS', readSource) : readSource, clock, artworkDrive,
+      digest => queue.readSourceObservations([digest]).get(digest)),
+    readQueue: () => queue.snapshot(),
+    exportMarginMinutes: settings(env).exportMarginMinutes,
+  };
+}
+
 export async function runProductionCommand(command: string, positionals: string[], values: Record<string, unknown>,
   env = process.env, clock = Date.now, electricianJournal?: MockupifyJournal, batchStage?: RunBatchStage,
   supervisedSiblings?: Parameters<typeof prepareProduction>[1]['supervisedSiblings']) {
@@ -481,7 +515,8 @@ export async function runProductionCommand(command: string, positionals: string[
     return previewIncomingArtwork();
   }
   const prepare = command === 'production-prepare';
-  if (positionals.length !== (prepare ? 1 : 0)) {
+  const registrationPreview = command === 'production-mockupify-registration-preview';
+  if (positionals.length !== (prepare || registrationPreview ? 1 : 0)) {
     throw new WorkerError('CLI_USAGE', 'Wrong number of arguments. Run worker help for usage.');
   }
   if (command === 'production-artwork-approval-ui') {
@@ -562,6 +597,88 @@ export async function runProductionCommand(command: string, positionals: string[
     try { return queue.recoverAbandoned(run, clock(), legacy); }
     finally { queue.close(); }
   }
+  const previewRegistration = async (sku: string) => {
+    const journal = isolatedRegistrationPaths(path, workerPath, env);
+    const queue = new ProductionQueue(path, true);
+    try {
+      return await previewPhaseCRegistration(sku, phaseCReads(values, env, queue, workerPath, clock, {
+        inputs: new Map(), approved: readApprovedMockupifyConfig(), batchStage,
+      }), journal, clock);
+    } finally { queue.close(); }
+  };
+  if (registrationPreview) {
+    const result = await previewRegistration(requiredText(positionals[0], 'Exact Product SKU'));
+    const output = values.output === undefined ? undefined :
+      writeRegistrationPreview(requiredText(values.output, 'New review plan JSON'), env, result.plan);
+    return { ...result, ...(output ? { output } : {}) };
+  }
+  if (command === 'production-mockupify-batch-register') {
+    const input = readJson(requiredText(values.plan, 'Reviewed general production-row plan'), 'Reviewed general production-row plan') as SupervisedMockupifyPlan;
+    const phaseC = input?.productionRow?.registrationScope === phaseCRegistrationScope;
+    const png = readMockupifyPng(requiredText(values.png, 'Standing-approved mockup PNG'));
+    assertProductionRowPlan(input, phaseC);
+    assertProductionMockupPreview(input, png);
+    const request = { operation: 'create_batch' as const, path: '/api/batches/' as const,
+      json: { name: input.correlation.batchName } };
+    const planDigest = mockupifyDigest(input);
+    const preview = { mode: 'read_only', executionAuthorized: false,
+      stage: 'production_batch_registration', correlationId: input.correlation.correlationId,
+      productSku: input.source.productSku, artworkSku: input.source.artworkSku, planDigest,
+      batchName: input.correlation.batchName, requestDigest: mockupifyRequestDigest(request),
+      mockupSha256: input.artwork.preparedSha256,
+      checked: ['STANDING_MOCKUP_POLICY', 'SOURCE_PIN_IN_PLAN', 'EXACT_PHASE_C_ROW_SCOPE'],
+      requirements: ['EXPLICIT_OWNER_LOCAL_REGISTRATION_APPROVAL', 'CURRENT_MASTER_INPUT_ROW', 'FRESH_SHOPIFY_DUPLICATE_SCAN',
+        'FRESH_MOCKUPIFY_BATCH_AND_DESIGN_SCAN', 'DURABLE_JOURNAL_VERIFIED'] };
+    if (values.register !== true) return preview;
+    if (typeof values.approval !== 'string') {
+      throw new WorkerError('MOCKUPIFY_REGISTRATION_APPROVAL_REQUIRED', 'Supply separate owner approval for the exact registration plan.');
+    }
+    const approval = registrationApproval(readJson(values.approval, 'Owner local registration approval'), input);
+    if (isRegistrationPilotSku(input.correlation.productSku) !== phaseC) {
+      throw new WorkerError('PHASE_C_REGISTRATION_SCOPE', 'Use the Phase C registration bridge for the four approved pilot products.');
+    }
+    const result = (journal: MockupifyJournal, reused = false) => ({
+      ...preview, stage: 'production_batch_registered', journalRevision: journal.revision,
+      registrationState: journal.registrationState ?? 'finalized', reused, externalWrites: 0, batchId: journal.batchId,
+    });
+    if (phaseC) {
+      isolatedRegistrationPaths(path, workerPath, env);
+      const store = new Store(workerPath, { readOnly: true, existing: true });
+      try {
+        let previous: MockupifyJournal | undefined;
+        try {
+          const existing = store.inspectMockupifyJournal(input.correlation.correlationId);
+          previous = existing.journal;
+          if (!existing.history.some(event => typeof event === 'object' && event !== null &&
+              'event' in event && event.event === 'production_local_registration_approved' &&
+              'planDigest' in event && event.planDigest === planDigest)) {
+            throw new WorkerError('MOCKUPIFY_JOURNAL_CONFLICT', 'The existing journal has no matching owner registration receipt.');
+          }
+        } catch (error) {
+          if (!(error instanceof WorkerError) || error.code !== 'MOCKUPIFY_JOURNAL_NOT_FOUND') throw error;
+        }
+        if (previous) {
+          if (mockupifyDigest(previous.plan) !== planDigest || previous.registrationState !== 'pending_review' ||
+              Object.keys(previous.claims).length || previous.batchId !== null || previous.designId !== null || previous.exportId !== null) {
+            throw new WorkerError('MOCKUPIFY_JOURNAL_CONFLICT', 'The isolated registry already contains a different or advanced journal for this SKU.');
+          }
+          return result(previous, true);
+        }
+      } finally { store.close(); }
+    }
+    // The writer method reserves an unclaimed journal using provider reads and local SQLite only.
+    const store = new Store(workerPath, { existing: true });
+    try {
+      const writer = new SupervisedMockupifyWriter({
+        store, env, mode: 'production',
+        shopify: new ShopifyReadonlyClient(phaseC ? shopifyReadConfig(env) : shopifyExportReadConfig(env)),
+        ...(phaseC ? { readSource: readConfiguredSource(values) } : {}),
+        clock,
+      });
+      return result(await writer.registerProductionRow(input, png, approval,
+        phaseC ? async sku => (await previewRegistration(sku)).plan : undefined));
+    } finally { store.close(); }
+  }
   if (!discover) {
     const queue = queueIdentity ? new ProductionQueue(path, true) : undefined;
     try {
@@ -596,39 +713,6 @@ export async function runProductionCommand(command: string, positionals: string[
           }
           return { mode: 'read_only', productSku, correlationId,
             ...nextProductionMockupifyOperation(journal) };
-        } finally { store.close(); }
-      }
-      if (command === 'production-mockupify-batch-register') {
-        const input = readJson(requiredText(values.plan, 'Reviewed general production-row plan'), 'Reviewed general production-row plan') as SupervisedMockupifyPlan;
-        const png = readMockupifyPng(requiredText(values.png, 'Standing-approved mockup PNG'));
-        assertProductionRowPlan(input);
-        assertProductionMockupPreview(input, png);
-        const request = { operation: 'create_batch' as const, path: '/api/batches/' as const,
-          json: { name: input.correlation.batchName } };
-        const preview = { mode: 'read_only', executionAuthorized: false,
-          stage: 'production_batch_registration', correlationId: input.correlation.correlationId,
-          productSku: input.source.productSku, artworkSku: input.source.artworkSku,
-          batchName: input.correlation.batchName, requestDigest: mockupifyRequestDigest(request),
-          mockupSha256: input.artwork.preparedSha256,
-          checked: ['STANDING_MOCKUP_POLICY', 'SOURCE_PIN_IN_PLAN', 'EXACT_PHASE_C_ROW_SCOPE'],
-          requirements: ['CURRENT_MASTER_INPUT_ROW', 'FRESH_SHOPIFY_DUPLICATE_SCAN',
-            'FRESH_MOCKUPIFY_BATCH_AND_DESIGN_SCAN', 'DURABLE_JOURNAL_VERIFIED'] };
-        if (values.register !== true) return preview;
-        // An explicit local register records the reviewed plan only; no provider
-        // POST is possible in this command. The existing durable writer still
-        // checks fresh live source, shop, catalog and duplicate evidence.
-        const store = new Store(settings(env).databasePath, { existing: true });
-        try {
-          const writer = new SupervisedMockupifyWriter({
-            store, env, mode: 'production',
-            shopify: new ShopifyReadonlyClient(shopifyExportReadConfig(env)),
-            clock,
-          });
-          const registered = await writer.registerProductionRow(input, png);
-          return { ...preview, stage: 'production_batch_registered', journalRevision: registered.revision,
-            registrationState: registered.registrationState ?? 'finalized',
-            externalWrites: 0, batchId: registered.batchId,
-            executionAuthorized: false };
         } finally { store.close(); }
       }
       if (command === 'production-mockupify-dispatch-plan' || command === 'production-mockupify-catalog-plan') {
@@ -673,26 +757,9 @@ export async function runProductionCommand(command: string, positionals: string[
         if (prepare) {
           const productSku = requiredText(positionals[0], 'Product SKU');
           if (!queue) throw new WorkerError('PREPARATION_SCAN_INCOMPLETE', 'Complete production discovery before preparation.');
-          const config = shopifyReadConfig(env);
-          const readSource = readConfiguredSource(values);
-          const artworkDrive: typeof googleDriveArtwork = batchStage ? folders => {
-            const drive = googleDriveArtwork(folders);
-            return {
-              list: (...args) => batchStage('ARTWORK_DRIVE_LIST', () => drive.list(...args)),
-              stat: (...args) => batchStage('ARTWORK_DRIVE_STAT', () => drive.stat(...args)),
-              download: (...args) => batchStage('ARTWORK_DRIVE_DOWNLOAD', () => drive.download(...args)),
-            };
-          } : googleDriveArtwork;
-          return await prepareProduction(productSku, {
-            shopId: config.shopId, shopify: new ShopifyReadonlyClient(config), mockupify: () => mockupifyReadOnly(env),
-            readSource, readRegistry: () => readProductionRegistry(workerPath, config.shopId, true),
-            ...(values.manifest !== undefined ? { readStaged: stagedPhaseCReader(values, env, approved)! } : {}),
-            readLossyApproval: path => runLocalLossyArtwork('production-artwork-lossy-status', { ...values, report: path },
-              env, batchStage ? () => batchStage('ARTWORK_SHEETS', readSource) : readSource, clock, artworkDrive,
-              digest => queue.readSourceObservations([digest]).get(digest)),
-            readQueue: () => queue.snapshot(), inputs, approved, attributions, electricianJournal, batchStage, supervisedSiblings,
-            exportMarginMinutes: settings(env).exportMarginMinutes,
-          }, clock);
+          return await prepareProduction(productSku, phaseCReads(values, env, queue, workerPath, clock, {
+            inputs, approved, attributions, electricianJournal, batchStage, supervisedSiblings,
+          }), clock);
         }
         const shopId = snapshot.scan?.shopId;
         const registry = typeof shopId === 'string' ? readProductionRegistry(workerPath, shopId, true) :

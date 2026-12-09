@@ -1,3 +1,4 @@
+import { phaseCRegistrationScope, unresolvedMockupifyReview } from './mockupify-writer-model.js';
 import type { MockupifyJournal, MockupifyOperation } from './mockupify-writer-model.js';
 
 /**
@@ -29,6 +30,12 @@ export function nextProductionMockupifyOperation(journal: MockupifyJournal | nul
     operation: null, blockers: journal.exportTerminal && journal.skuHandoff ? [] :
       ['EXPORT_AND_SHOPIFY_READBACK_PENDING'], executionAuthorized: false,
   };
+  if (plan.productionRow.registrationScope === phaseCRegistrationScope) {
+    return { stage: 'HOLD' as const, operation: null,
+      blockers: ['PHASE_C_REGISTERED_PENDING_OPERATION_REVIEW'], unresolvedReview: [
+        'shop.connectionEvidence', ...unresolvedMockupifyReview(plan.review),
+      ], executionAuthorized: false };
+  }
   if (journal.batchId === null) return {
     stage: claims.create_batch ? 'HOLD' as const : 'CREATE_ISOLATED_BATCH' as const,
     operation: claims.create_batch ? null : 'create_batch' as const,

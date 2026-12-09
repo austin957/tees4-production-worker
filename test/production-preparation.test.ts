@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { backup, DatabaseSync } from 'node:sqlite';
 import { Readable } from 'node:stream';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
@@ -27,6 +27,11 @@ import { planProductionQueue } from '../src/production-queue-plan.js';
 import { ProductionQueue } from '../src/production-queue.js';
 import { readProductionRegistry } from '../src/production-registry.js';
 import type { ProductionRegistry } from '../src/production-registry.js';
+import { isolatedRegistrationPaths, previewPhaseCRegistration, registrationApproval,
+  writeRegistrationPreview } from '../src/production-mockupify-registration.js';
+import { nextProductionMockupifyOperation } from '../src/production-mockupify-operation-sequencer.js';
+import { SupervisedMockupifyWriter } from '../src/mockupify-writer.js';
+import { assertProductionRowPlan } from '../src/stars-supervised.js';
 import { masterInput } from '../src/sheets.js';
 import type { ProductRead } from '../src/shopify-readonly.js';
 import { shopifyRecoverySchema, shopifySkuSchema } from '../src/store-schema.js';
@@ -760,7 +765,7 @@ test('Phase C keeps canonical company credit, rechecks sibling Vendor drift, and
 });
 
 test('four staged assignments use normal read-only Phase C and retain discovery and duplicate gates', async t => {
-  const { api, evidence, state, discover, queuePath, workerPath, queue } = fixture(t);
+  const { api, evidence, state, discover, queuePath, workerPath, queue, root } = fixture(t);
   const { kittensPhaseCAssignments } = await import('../src/production-phase-c-artwork-evidence.js');
   const { mockupifyDigest } = await import('../src/mockupify-writer-model.js');
   const { readPilotRetailApproval } = await import('../src/production-retail-price-approval.js');
@@ -770,6 +775,13 @@ test('four staged assignments use normal read-only Phase C and retain discovery 
     sheetArtworkName: 'Fixture Kittens', title: 'Fixture garment ' + index, description: 'Designed by Fixture Designer',
     sourceRow: index + 50, rawColors: '01',
   }));
+  const previews = new Map(await Promise.all(['Adult', 'Youth'].map(async (variation, index) => {
+    const bytes = await sharp({ create: { width: 1800, height: 1800, channels: 4,
+      background: { r: 100 + index, g: 50, b: 20, alpha: 0.8 } } }).withMetadata({ density: 300 }).png({ palette: true }).toBuffer();
+    const path = join(root, variation + '.png');
+    writeFileSync(path, bytes);
+    return [variation, { bytes, path, sha: createHash('sha256').update(bytes).digest('hex') }] as const;
+  })));
   const planEvidence = new Map<string, Awaited<ReturnType<NonNullable<Parameters<typeof prepareProduction>[1]['readStaged']>>>>();
   for (const [index, row] of api.rows.entries()) {
     const productSku = row.productSku!;
@@ -777,17 +789,17 @@ test('four staged assignments use normal read-only Phase C and retain discovery 
     const templateId = evidence.approved.config.mappings.find(mapping => mapping.garment === row.garment)!.templateId;
     const price = approvals.get(productSku)!;
     const color = { id: 900 + index, name: 'Fixture color ' + index, price,
-      sizes: Array.from({ length: 18 }, (_, size) => 'Fixture size ' + size) };
+      sizes: Array.from({ length: [24, 20, 10, 18][index]! }, (_, size) => 'Fixture size ' + size) };
     api.catalog.find(template => template.id === templateId)!.colors = [color];
-    const sha256 = createHash('sha256').update(png).digest('hex');
+    const { bytes, path, sha: sha256 } = previews.get(scope.variation)!;
     planEvidence.set(productSku, {
       artworkSku: scope.artworkSku, sheetArtworkName: row.sheetArtworkName!, designerAttribution: 'Fixture Designer',
       artwork: null, expectedShopifyTitle: null, approvedRetailPrice: price,
       supplierColors: [{ brand: 'Tultex', style: productSku.split('-')[1], code: '01', name: color.name,
         mockupifyColorId: color.id, evidence: 'Fixture supplier crosswalk' }],
       stagedMockup: { scope: 'mockup_only', policy: 'mockup-only-resize-palette-v1', executionAuthorized: false,
-        png, variation: scope.variation, sourceDigest: mockupifyDigest([masterInput, [row]]),
-        preparedPath: '/fixture.png', preparedSha256: sha256, originalSha256: sha256, originalRef: 'drive:fixture@revision:verified',
+        png: bytes, variation: scope.variation, sourceDigest: mockupifyDigest([masterInput, [row]]),
+        preparedPath: path, preparedSha256: sha256, originalSha256: sha256, originalRef: 'drive:fixture@revision:verified',
         realizedSource: { folderId: 'fixture-folder', revisionId: 'verified' },
         provenance: { designId: 'fixture', designer: 'Fixture Designer', productionDriveFileId: 'fixture-production',
           productionSha256: sha256, mockupifySha256: sha256, originalDriveFileId: 'fixture', originalSha256: sha256 },
@@ -805,7 +817,7 @@ test('four staged assignments use normal read-only Phase C and retain discovery 
   const prepare = (productSku: string) => prepareProduction(productSku, { ...evidence, inputs: new Map(),
     readStaged: async sku => { reads.push(sku); return planEvidence.get(sku)!; },
   }, () => state.now);
-  const reports = [];
+  const reports: Awaited<ReturnType<typeof prepareProduction>>[] = [];
   for (const [productSku, price] of approvals) {
     const result = await prepare(productSku);
     reports.push(result);
@@ -820,7 +832,149 @@ test('four staged assignments use normal read-only Phase C and retain discovery 
   assert.deepEqual([readFileSync(queuePath), readFileSync(workerPath)], before);
   assert.deepEqual(api.posts, []);
 
+  const journalPath = join(root, 'artwork-receipt-copy.sqlite');
+  using receipt = new DatabaseSync(journalPath);
+  receipt.exec('CREATE TABLE artwork_runs (id INTEGER PRIMARY KEY, recorded_at INTEGER, report TEXT)');
+  const handoffs = [...previews].map(([variation, image]) => ({
+    artworkSku: variation === 'Adult' ? '7216454957' : '2874528761', variation, status: 'REUSED',
+    driveFileId: 'fixture-production', source: { sha256: image.sha }, output: { sha256: image.sha, sizeBytes: image.bytes.length },
+  }));
+  const addHandoffs = (results: unknown[]) => receipt.prepare('INSERT INTO artwork_runs(recorded_at, report) VALUES (?, ?)')
+    .run(state.now, JSON.stringify({ results }));
+  addHandoffs(handoffs);
   const sku = [...approvals.keys()][0]!;
+  const stagedReads = { ...evidence, inputs: new Map(), readStaged: async (productSku: string) => planEvidence.get(productSku)! };
+  const bridge = (productSku = sku) => previewPhaseCRegistration(productSku, stagedReads, journalPath, () => state.now);
+  const registeredPreviews = await Promise.all([...approvals.keys()].map(bridge));
+  assert.deepEqual(registeredPreviews.map(result => result.variantCount), [24, 20, 10, 18]);
+  assert.deepEqual(registeredPreviews.map(result => result.templateId), [10683, 10680, 10682, 10681]);
+  assert.equal(new Set(registeredPreviews.map(result => result.plan.correlation.correlationId)).size, 4);
+  assert.equal(new Set(registeredPreviews.map(result => result.pngSha256)).size, 2);
+  assert.ok(registeredPreviews.every((result, index) =>
+    result.plan.productionRow?.phaseCPlanDigest === reports[index]!.planDigest && !result.executionAuthorized &&
+    result.plan.review.product.title === null && result.plan.review.product.descriptionHtml === null &&
+    result.unresolvedReview.includes('exclusiveBatchControlEvidence') && result.unresolvedReview.includes('publicationSafety')));
+  assert.deepEqual([readFileSync(queuePath), readFileSync(workerPath)], before);
+
+  await assert.rejects(bridge('7216454957-235'), { code: 'PHASE_C_REGISTRATION_SKU' });
+  const art = planEvidence.get(sku)!.stagedMockup!;
+  art.variation = 'Youth';
+  await assert.rejects(bridge(), { code: 'PHASE_C_REGISTRATION_SCOPE' });
+  art.variation = 'Adult';
+  const changedRow = { ...api.rows[0]! };
+  api.rows[0]!.sourceRow++;
+  await assert.rejects(bridge(), { code: 'PREPARATION_SOURCE_CHANGED' });
+  api.rows[0] = changedRow;
+  const sha = art.preparedSha256;
+  art.preparedSha256 = '0'.repeat(64);
+  await assert.rejects(bridge(), { code: 'MOCKUPIFY_PNG_EVIDENCE_MISMATCH' });
+  art.preparedSha256 = sha;
+  const originalPng = art.png;
+  art.png = await sharp(originalPng).resize(900, 900).withMetadata({ density: 300 }).png({ palette: true }).toBuffer();
+  art.preparedSha256 = createHash('sha256').update(art.png).digest('hex');
+  art.provenance.mockupifySha256 = art.preparedSha256;
+  await assert.rejects(bridge(), { code: 'PHASE_C_MOCKUP_DIMENSIONS' });
+  art.png = originalPng;
+  art.provenance.mockupifySha256 = art.preparedSha256 = sha;
+  const color = api.catalog.find(template => template.id === 10683)!.colors[0]!;
+  color.sizes.pop();
+  await assert.rejects(bridge(), { code: 'PHASE_C_REGISTRATION_SCOPE' });
+  color.sizes.push('Fixture size 23');
+  color.price = '0.01';
+  await assert.rejects(bridge(), { code: 'RETAIL_CATALOG_PRICE_MISMATCH' });
+  color.price = '21.99';
+  await assert.rejects(previewPhaseCRegistration(sku, stagedReads, undefined, () => state.now),
+    { code: 'MOCKUPIFY_HANDOFF_JOURNAL_REQUIRED' });
+  addHandoffs([{ artworkSku: '7216454957', variation: 'Adult', status: 'BLOCKED' }]);
+  await assert.rejects(bridge(), { code: 'MOCKUPIFY_HANDOFF_SUPERSEDED' });
+  addHandoffs(handoffs);
+  state.now += maxDiscoveryAgeMs;
+  await assert.rejects(bridge(), { code: 'PREPARATION_SCAN_STALE' });
+  state.now = initialTime;
+  await assert.rejects(previewPhaseCRegistration(sku, { ...stagedReads, readQueue: () => ({ ...snapshot, coverage: null }) },
+    journalPath, () => state.now), { code: 'PREPARATION_SCAN_INCOMPLETE' });
+
+  const { plan, planDigest } = registeredPreviews[0]!;
+  assert.throws(() => assertProductionRowPlan(plan), { code: 'MOCKUPIFY_PENDING_REVIEW' });
+  const damaged = structuredClone(plan);
+  damaged.correlation.sourceRow++;
+  assert.throws(() => assertProductionRowPlan(damaged, true), { code: 'PRODUCTION_ROW_SCOPE' });
+  damaged.correlation.sourceRow--;
+  damaged.correlation.mockupifyTemplateId = 10681;
+  assert.throws(() => assertProductionRowPlan(damaged, true), { code: 'PRODUCTION_ROW_SCOPE' });
+  damaged.correlation.mockupifyTemplateId = plan.correlation.mockupifyTemplateId;
+  damaged.colors[0]!.mockupifyColorId++;
+  assert.throws(() => assertProductionRowPlan(damaged, true), { code: 'PRODUCTION_ROW_SCOPE' });
+  damaged.colors[0]!.mockupifyColorId--;
+  damaged.review.product.variants![0]!.price = '0.01';
+  assert.throws(() => assertProductionRowPlan(damaged, true), { code: 'PRODUCTION_ROW_SCOPE' });
+
+  assert.throws(() => registrationApproval({ scope: 'local_registration_only', planDigest: '0'.repeat(64) }, plan),
+    { code: 'MOCKUPIFY_REGISTRATION_APPROVAL_REQUIRED' });
+  const approved = registrationApproval({ scope: 'local_registration_only', planDigest,
+    approvedBy: 'Fixture owner', evidence: 'Fixture explicit local registration approval' }, plan);
+  const store = new Store(workerPath, { existing: true });
+  try {
+    assert.equal(nextProductionMockupifyOperation(null).stage, 'REGISTER_BATCH_PLAN');
+    const transport = t.mock.method(globalThis, 'fetch', async (url: URL, init: RequestInit) => {
+      assert.equal(init.method, 'GET');
+      return api.fetch(new URL(url.pathname + url.search, 'https://mockupify.invalid'),
+        { ...init, headers: { authorization: 'Bearer mockupify-simulation' } });
+    });
+    await store.verifyMockupifyDurability(root);
+    const writer = new SupervisedMockupifyWriter({ store, env: { ...mockupifyEnv, TEES4_ARTWORK_UPLOAD_JOURNAL: journalPath },
+      mode: 'production', shopify: { ...evidence.shopify, productForExport: async () => assert.fail('Unexpected export read'),
+        verifyExportPublicationAccess: async () => assert.fail('Unexpected publication check') },
+      readSource: evidence.readSource, clock: () => state.now });
+    const bytes = previews.get('Adult')!.bytes;
+    const revalidate = async () => (await bridge()).plan;
+    await assert.rejects(writer.registerProductionRow(plan, bytes), { code: 'MOCKUPIFY_REGISTRATION_APPROVAL_REQUIRED' });
+    await assert.rejects(writer.registerProductionRow(plan, bytes, approved, async () => damaged),
+      { code: 'PHASE_C_REGISTRATION_CHANGED' });
+    assert.equal(transport.mock.callCount(), 0);
+    const journal = await writer.registerProductionRow(plan, bytes, approved, revalidate);
+    assert.equal(journal.registrationState, 'pending_review');
+    assert.deepEqual(journal.claims, {});
+    assert.equal(journal.batchId, null);
+    assert.equal(nextProductionMockupifyOperation(journal).stage, 'HOLD');
+    assert.deepEqual(await writer.registerProductionRow(plan, bytes, approved, async () => plan), journal);
+    const history = store.inspectMockupifyJournal(plan.correlation.correlationId).history;
+    assert.equal(history.length, 2);
+    assert.deepEqual(history[0], { event: 'production_local_registration_approved', ...approved, at: state.now });
+    const conflict = structuredClone(plan);
+    conflict.productionRow!.exportEvidenceDigest = '1'.repeat(64);
+    await assert.rejects(writer.registerProductionRow(conflict, bytes, { ...approved, planDigest: mockupifyDigest(conflict) },
+      async () => conflict), { code: 'MOCKUPIFY_JOURNAL_CONFLICT' });
+    await assert.rejects(writer.dispatch(plan.correlation.correlationId, 'create_batch'), { code: 'MOCKUPIFY_PENDING_REVIEW' });
+    const isolated = join(root, 'Tees4-Production-Worker', 'phase-c-isolated-discovery');
+    mkdirSync(isolated, { recursive: true });
+    const local = { LOCALAPPDATA: root, TEES4_DATABASE: join(isolated, 'registry.sqlite'),
+      TEES4_PRODUCTION_QUEUE_DATABASE: join(isolated, 'christmas-kittens-queue.sqlite'),
+      TEES4_ARTWORK_UPLOAD_JOURNAL: join(isolated, 'handoff.sqlite') };
+    using registry = new DatabaseSync(workerPath, { readOnly: true });
+    using discovery = new DatabaseSync(queuePath, { readOnly: true });
+    await backup(registry, local.TEES4_DATABASE);
+    await backup(discovery, local.TEES4_PRODUCTION_QUEUE_DATABASE);
+    await backup(receipt, local.TEES4_ARTWORK_UPLOAD_JOURNAL);
+    const approvalFile = join(isolated, 'approval.json');
+    writeFileSync(approvalFile, JSON.stringify(approved));
+    const values = { plan: writeRegistrationPreview(join(isolated, 'registration.json'), local, plan),
+      png: previews.get('Adult')!.path };
+    const copied = readFileSync(local.TEES4_DATABASE);
+    const providerCalls = transport.mock.callCount();
+    const localPreview = await runProductionCommand('production-mockupify-batch-register', [], values, local);
+    assert.ok('planDigest' in localPreview);
+    assert.equal(localPreview.planDigest, planDigest);
+    await assert.rejects(runProductionCommand('production-mockupify-batch-register', [], { ...values, register: true }, local),
+      { code: 'MOCKUPIFY_REGISTRATION_APPROVAL_REQUIRED' });
+    const retry = await runProductionCommand('production-mockupify-batch-register', [],
+      { ...values, register: true, approval: approvalFile }, local);
+    assert.ok('reused' in retry && retry.reused);
+    assert.equal(transport.mock.callCount(), providerCalls);
+    assert.deepEqual(readFileSync(local.TEES4_DATABASE), copied);
+    assert.ok(transport.mock.calls.every(call => call.arguments[1]?.method === 'GET'));
+  } finally { store.close(); }
+  assert.deepEqual(api.posts, []);
   state.now += maxDiscoveryAgeMs;
   await assert.rejects(prepare(sku), { code: 'PREPARATION_SCAN_STALE' });
   assert.equal(reads.length, 8);
@@ -832,4 +986,27 @@ test('four staged assignments use normal read-only Phase C and retain discovery 
   }];
   await assert.rejects(prepare(sku), { code: 'PREPARATION_SHOPIFY_DUPLICATE' });
   assert.deepEqual(api.posts, []);
+});
+
+test('registration output and databases are fenced to the isolated review directory', t => {
+  const { root } = fixture(t);
+  const isolated = join(root, 'Tees4-Production-Worker', 'phase-c-isolated-discovery');
+  mkdirSync(isolated, { recursive: true });
+  const database = (name: string) => {
+    const path = join(isolated, name);
+    writeFileSync(path, '');
+    return path;
+  };
+  const queue = database('christmas-kittens-queue.sqlite');
+  const worker = database('registration.sqlite');
+  const receipt = database('artwork-copy.sqlite');
+  const env = { LOCALAPPDATA: root, TEES4_ARTWORK_UPLOAD_JOURNAL: receipt };
+  assert.equal(isolatedRegistrationPaths(queue, worker, env), receipt);
+  assert.throws(() => isolatedRegistrationPaths(queue, join(root, 'worker.sqlite'), env), { code: 'PHASE_C_ISOLATED_PATH' });
+  assert.throws(() => isolatedRegistrationPaths(queue, worker, { ...env, TEES4_ARTWORK_UPLOAD_JOURNAL: worker }), { code: 'PHASE_C_ISOLATED_PATH' });
+  const path = join(isolated, 'preview.json');
+  const plan = {} as Parameters<typeof writeRegistrationPreview>[2];
+  assert.equal(writeRegistrationPreview(path, env, plan), path);
+  assert.throws(() => writeRegistrationPreview(path, env, plan), { code: 'EEXIST' });
+  assert.throws(() => writeRegistrationPreview(join(root, 'outside.json'), env, plan), { code: 'PHASE_C_ISOLATED_PATH' });
 });

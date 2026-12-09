@@ -134,6 +134,9 @@ export function assertMockupifyOperationReview(journal: MockupifyJournal, operat
 }
 
 export function assertMockupifyOperationScope(plan: SupervisedMockupifyPlan, operation: MockupifyOperation, pilot?: ElectricianExportPilot): void {
+  if (plan.productionRow?.registrationScope === phaseCRegistrationScope) {
+    throw new WorkerError('MOCKUPIFY_PENDING_REVIEW', 'This Phase C journal is scoped to local registration and cannot claim provider operations.');
+  }
   if (pilot && (!plan.electricianBatch || operation !== 'start_export') || plan.electricianBatch && operation === 'start_export' && !pilot) {
     throw new WorkerError('MOCKUPIFY_ELECTRICIAN_BATCH_ONLY', 'The electrician journal does not authorize exports.');
   }
@@ -147,6 +150,11 @@ export interface StarsProviderObservation {
     paused: true; noPendingWork: true; noInFlightWork: true };
 }
 
+export const phaseCRegistrationScope = 'christmas-kittens-phase-c-v1';
+export type ProductionRegistrationApproval = {
+  scope: 'local_registration_only'; planDigest: string; approvedBy: string; evidence: string;
+};
+
 export interface SupervisedMockupifyPlan {
   mode: 'simulate' | 'production';
   correlation: Omit<MockupifyPreparationRecord, 'supplierStyle' | 'supplierColorCodes'> &
@@ -154,7 +162,7 @@ export interface SupervisedMockupifyPlan {
     { namedColors?: { name: string; mockupifyColorId: number }[] };
   stars?: { phaseCPlanDigest: string; artworkApprovalDigest: string; exportEvidenceDigest: string; variation: string; namedColorEvidenceDigest?: string; ownerRetailReview?: true };
   productionRow?: { phaseCPlanDigest: string; artworkApprovalDigest: string; exportEvidenceDigest: string;
-    preparationEvidenceDigest: string; variation: string; mockupAsset?: {
+    preparationEvidenceDigest: string; variation: string; registrationScope?: typeof phaseCRegistrationScope; mockupAsset?: {
       status: 'MOCKUP_ASSET_METHOD_APPROVED'; policy: 'mockup-only-resize-palette-v1';
       mockupSha256: string; productionSha256: string; driveFileId: string;
       variation: string; width: number; height: number; bytes: number;

@@ -38,32 +38,119 @@ making mockup images only; it does not grant Mockupify or Shopify write access.
 
 ## Step 3: generalized batch journal registration (not remote creation)
 
-The new `production-mockupify-batch-register` command accepts a complete
-reviewed `SupervisedMockupifyPlan` (including `productionRow.mockupAsset`
-source/size/checksum evidence) and the verified staging PNG.
+The Christmas Kittens bridge turns live-verified Phase C evidence into four
+separate pending registration plans. The pilot covers 24 Adult Long Sleeve,
+20 Youth T-Shirt, 10 Youth Hoodie, and 18 Adult Hoodie variants. The two
+other SKUs stay outside the pilot. The Adult and Youth indexed PNGs are
+approved for mockups only.
+
+### Preview the four plans on PRINTHOST
+
+Use the isolated review checkout. Keep the existing
+`christmas-kittens-queue.sqlite` and prior Phase C packets. Place standalone
+SQLite copies of the authorized worker registry and artwork handoff journal
+in the same directory under the names below. Use existing consistent SQLite
+backups that contain the relevant evidence. The bridge refuses database
+paths outside that directory, symlinks, and hard links. Use the existing
+original-artwork config and verified Tultex crosswalk from Phase C.
 
 ```powershell
-node dist/src/cli.js production-mockupify-batch-register --plan "C:\path\reviewed-production-row-plan.json" --png "C:\path\approved-mockup.png"
+Set-Location 'C:\Users\austi\tees4-phase-c-review'
+git fetch origin fix-18-accepted-shopify-output
+if ($LASTEXITCODE -ne 0) { throw 'Unable to fetch PR #19.' }
+git merge --ff-only origin/fix-18-accepted-shopify-output
+if ($LASTEXITCODE -ne 0) { throw 'The isolated checkout needs review before updating.' }
+npm.cmd ci
+if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed.' }
+npm.cmd run build
+if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
+
+$Root = Join-Path $env:LOCALAPPDATA 'Tees4-Production-Worker'
+$Review = Join-Path $Root 'phase-c-isolated-discovery'
+$env:TEES4_PRODUCTION_QUEUE_DATABASE = Join-Path $Review 'christmas-kittens-queue.sqlite'
+$env:TEES4_DATABASE = Join-Path $Review 'registration-worker.sqlite'
+$env:TEES4_ARTWORK_UPLOAD_JOURNAL = Join-Path $Review 'artwork-upload-handoff-copy.sqlite'
+
+$ArtworkConfig = $env:TEES4_PRODUCTION_ARTWORK_CONFIG
+if (-not $ArtworkConfig) { $ArtworkConfig = Read-Host 'Full path to the reviewed Phase C artwork config' }
+$ColorMappings = Join-Path (Get-Location) 'config\tees4-verified-tultex-colors-v1.json'
+if (-not (Test-Path -LiteralPath $ColorMappings -PathType Leaf)) {
+  $ColorMappings = Read-Host 'Full path to the existing verified Tultex crosswalk'
+}
+$Evidence = @(
+  '--config', $ArtworkConfig,
+  '--manifest', (Join-Path $Root 'mockupify-staging\7216454957-cbe3c259d855403ebaa4ee24bbae5684\mockupify-artwork-staging.json'),
+  '--manifest', (Join-Path $Root 'mockupify-staging\2874528761-23b4e1db5eda4af8ace05da32e2476b2\mockupify-artwork-staging.json'),
+  '--color-mappings', $ColorMappings,
+  '--retail-approvals', (Join-Path (Get-Location) 'config\production-retail-approved-2026-12-08.json')
+)
+$Cli = '.\dist\src\cli.js'
+$Coverage = node.exe $Cli production-coverage | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or -not $Coverage.complete) { throw 'Complete isolated Shopify discovery is required.' }
+
+$PreviewId = [Guid]::NewGuid().ToString('N')
+$Previews = @{}
+$Summary = foreach ($Sku in '7216454957-202LS', '2874528761-235', '2874528761-320Y', '7216454957-320') {
+  $PlanFile = Join-Path $Review "$Sku-$PreviewId.registration.json"
+  $Raw = node.exe $Cli production-mockupify-registration-preview $Sku @Evidence --output $PlanFile 2>&1
+  if ($LASTEXITCODE -ne 0) {
+    [pscustomobject]@{ SKU = $Sku; Template = $null; Variants = $null; Retail = $null; Status = ($Raw -join ' ') }
+    continue
+  }
+  $Result = ($Raw -join "`n") | ConvertFrom-Json
+  $Previews[$Sku] = $Result
+  [pscustomobject]@{ SKU = $Sku; Template = $Result.templateId; Variants = $Result.variantCount; Retail = $Result.retail; Status = 'PREVIEW' }
+}
+$Summary | Format-Table -Wrap
+if ($Previews.Count -ne 4 -or ($Summary | Measure-Object -Property Variants -Sum).Sum -ne 72) {
+  throw 'Review the per-SKU blockers. The complete pilot must total 72 variants.'
+}
 ```
 
-Without `--register`, the command performs local **read-only** plan, image,
-identity, and policy checks and shows its deterministic `create_batch` request.
-It does not reserve a journal or perform remote operations.
+Each preview reuses the isolated discovery run and revalidates the current
+row, original revision, mockup bytes, approved retail, template and duplicate
+evidence through Phase C. The preview does not refresh or write the discovery
+database. If the snapshot has expired, run one fresh read-only Shopify
+`production-discover --summary` against the same **isolated** discovery SQLite
+file and rerun the preview loop. Omit `--output` to inspect a single plan on
+stdout without saving it. Saved plans use create-only paths.
 
-With the explicit `--register` option, it additionally requires verified
-SQLite durability, rechecks the physical Master Input row, correct Shopify
-shop, Mockupify catalog/mapping and empty batch, complete Shopify duplicate
-scan and no matching designs or active exports. It writes an **unclaimed local
-journal only**; zero Mockupify POSTs and zero Shopify mutations. This is not
-a live batch or export command.
+### Register one reviewed plan after separate owner approval
 
-The required reviewed production-row plan is **not** automatically generated
-by the six-image handoff planner yet. Its Phase C source/variant/pricing and
-provider evidence must be assembled and independently verified. Do not run the
-local `--register` option using invented plan details or until a corresponding
-Phase C packet has been produced. The existing production writer still gates
-remote writes behind separate operation approvals and provider-specific
-readback, as well as safety intervals and duplicate checks.
+Review the full plan and preview image for the exact SKU. The owner must
+provide an approval JSON file for that reviewed `planDigest`. Its exact keys
+are `scope` (value `local_registration_only`), `planDigest` (the digest in
+the preview report), `approvedBy` (the actual owner approver), and
+`evidence` (the actual approval reference). The Phase C review, a retailer
+price approval, and an artwork approval do not substitute for this receipt.
+
+```powershell
+$Sku = '7216454957-320'
+$Plan = $Previews[$Sku]
+$Plan | Select-Object productSku, planDigest, pngPath, pngSha256, output, unresolvedReview
+node.exe $Cli production-mockupify-batch-register --plan $Plan.output --png $Plan.pngPath
+if ($LASTEXITCODE -ne 0) { throw 'Local registration preview failed.' }
+
+$ApprovalFile = Read-Host 'Full path to the separate owner registration approval JSON'
+$Backup = Join-Path $Review 'registration-backups'
+New-Item -ItemType Directory -Force -Path $Backup | Out-Null
+node.exe $Cli mockupify-durability-verify $Backup
+if ($LASTEXITCODE -ne 0) { throw 'Isolated SQLite durability verification failed.' }
+node.exe $Cli production-mockupify-batch-register --plan $Plan.output --png $Plan.pngPath @Evidence --register --approval $ApprovalFile
+if ($LASTEXITCODE -ne 0) { throw 'Local registration held. Review the reported blocker.' }
+node.exe $Cli production-mockupify-workflow-status --product-sku $Sku
+```
+
+Registration revalidates Phase C against the same evidence and checks the
+current row, catalog, duplicate status and latest available handoff before
+recording one local unclaimed journal and the owner receipt. An exact retry
+reuses the pending journal. A conflicting plan or an existing claim requires
+review. Expect `pending_review`, a null batch ID, and
+`PHASE_C_REGISTERED_PENDING_OPERATION_REVIEW` in workflow status. Title,
+description, publication policy, account connection and exclusive batch
+control remain open. These commands send zero provider writes. Future
+provider operations still require separate approval, fresh duplicate and
+provider readback, and the 4:20–9:10 PM America/Chicago protected window.
 
 Both local registration and the eventual design upload must re-read the latest
 successful receipt from the protected `TEES4_ARTWORK_UPLOAD_JOURNAL` to

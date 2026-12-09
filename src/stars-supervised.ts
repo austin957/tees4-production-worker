@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { integer, object, onlyKeys, requiredText } from './config.js';
 import { mockupifyCorrelation, readApprovedMockupifyConfig } from './mockupify-preparation.js';
-import { mockupifyDigest, unresolvedMockupifyReview, usesRow15DispatchHold } from './mockupify-writer-model.js';
+import { mockupifyDigest, phaseCRegistrationScope, unresolvedMockupifyReview, usesRow15DispatchHold } from './mockupify-writer-model.js';
 import type { MockupifyJournal, MockupifyOperation, MockupifyReview, StarsProviderObservation, SupervisedMockupifyPlan } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
 import { assertExportWindow, hasExportVerificationTime } from './production-schedule.js';
@@ -94,12 +94,24 @@ export function assertStarsPlan(plan: SupervisedMockupifyPlan) {
   }
 }
 
-export function assertProductionRowPlan(plan: SupervisedMockupifyPlan) {
+export function assertProductionRowPlan(plan: SupervisedMockupifyPlan, allowPhaseCRegistration = false) {
+  if (!plan?.correlation || !plan.source || !plan.review?.product || !plan.review.design || !plan.review.shop ||
+      !plan.artwork || !Array.isArray(plan.colors) || !Array.isArray(plan.catalogColors)) {
+    throw new WorkerError('PRODUCTION_ROW_SCOPE', 'Supply a complete Phase C production-row plan.');
+  }
   const row = plan.productionRow;
   const { correlation, source, review, artwork, colors, catalogColors } = plan;
   const mapping = readApprovedMockupifyConfig();
   const identity = mockupifyCorrelation(masterInput.spreadsheetId, correlation.productSku);
   const variants = review.product.variants;
+  const pending = row?.registrationScope === phaseCRegistrationScope;
+  if (pending && (!allowPhaseCRegistration || review.product.title !== null || review.product.descriptionHtml !== null ||
+      review.publicationSafety !== null || review.exclusiveBatchControlEvidence !== null ||
+      review.shop.connectionEvidence !== '' || review.initialDescriptionEvidence !== undefined ||
+      review.expectedInitialDescription !== undefined || review.variantOptionsEvidence !== undefined ||
+      correlation.planFingerprint !== row?.phaseCPlanDigest)) {
+    throw new WorkerError('MOCKUPIFY_PENDING_REVIEW', 'This Phase C registration has unresolved operation review and is held from provider writes.');
+  }
   const mockupAsset = row?.mockupAsset;
   if (mockupAsset && (mockupAsset.variation !== row?.variation ||
       mockupAsset.mockupSha256 !== artwork.preparedSha256 ||
@@ -114,7 +126,9 @@ export function assertProductionRowPlan(plan: SupervisedMockupifyPlan) {
       !mockupAsset.driveFileId.trim())) {
     throw new WorkerError('PRODUCTION_ROW_MOCKUP_POLICY', 'The mockup-only file proof must match exact prepared artwork and standing owner policy.');
   }
-  const pairs = catalogColors.flatMap(color => color.sizes.map(Size => mockupifyDigest({ Color: color.name, Size }))).sort();
+  const variantDigest = (options: Record<string, string>, price: string | null) =>
+    mockupifyDigest(pending ? { options, price } : options);
+  const pairs = catalogColors.flatMap(color => color.sizes.map(Size => variantDigest({ Color: color.name, Size }, color.price))).sort();
   if (!row || plan.stars || plan.electricianBatch || starsAssignments.some(item => item.productSku === correlation.productSku) ||
       ![row.phaseCPlanDigest, row.artworkApprovalDigest, row.exportEvidenceDigest, row.preparationEvidenceDigest].every(sha) ||
       !['Adult', 'Youth', 'Toddler', 'Infant'].includes(row.variation) ||
@@ -123,7 +137,7 @@ export function assertProductionRowPlan(plan: SupervisedMockupifyPlan) {
       !Number.isSafeInteger(source.sourceRow) || source.sourceRow < 2 || source.sourceRow !== correlation.sourceRow ||
       !source.artworkSku?.trim() || source.artworkSku !== correlation.artworkSku ||
       !source.productSku?.trim() || source.productSku !== correlation.productSku || source.completion !== null ||
-      !source.title?.trim() || source.title !== review.product.title || source.title !== review.design.title ||
+      !source.title?.trim() || (!pending && source.title !== review.product.title) || source.title !== review.design.title ||
       source.vendor !== review.product.vendor || source.vendor !== review.design.vendor ||
       plan.sourceEvidence !== mockupifyDigest([masterInput, [source]]) ||
       correlation.mappingFingerprint !== mapping.approval.fingerprint ||
@@ -136,9 +150,10 @@ export function assertProductionRowPlan(plan: SupervisedMockupifyPlan) {
       new Set(correlation.mockupifyColorIds).size !== colors.length ||
       (correlation.namedColors !== undefined && !isDeepStrictEqual(correlation.namedColors,
         colors.map(({ name, mockupifyColorId }) => ({ name, mockupifyColorId })))) ||
-      unresolvedMockupifyReview(review).length > 0 || review.product.status !== 'ACTIVE' || !review.product.tags.includes('adjust') ||
+      (!pending && unresolvedMockupifyReview(review).length > 0) || review.product.status !== 'ACTIVE' || !review.product.tags.includes('adjust') ||
       !variants || variants.some(variant => variant.price === null) || variants.length > maxSkuBulkVariants || new Set(pairs).size !== pairs.length ||
-      !isDeepStrictEqual(pairs, variants.map(variant => mockupifyDigest(variant.options)).sort())) {
+      !isDeepStrictEqual(pairs, variants.map(variant => variantDigest(variant.options, variant.price)).sort()) ||
+      (pending && (!review.designerAttribution.trim() || !review.design.description.includes(review.designerAttribution)))) {
     throw new WorkerError('PRODUCTION_ROW_SCOPE', 'Confirm the exact approved source, artwork, catalog and Shopify output for this physical row.');
   }
 }
