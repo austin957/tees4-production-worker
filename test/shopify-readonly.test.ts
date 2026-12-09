@@ -461,7 +461,7 @@ test('all Shopify CLI paths stay read-only during the protected window', t => {
   const preview = run('shopify-sku-preview', id, '--shop-id', config.shopId, '--row', '2', '--product-sku', '000710',
     '--artwork-sku', '00042', '--diagnostic');
   assert.equal(preview.status, 'DIAGNOSTIC_ONLY');
-  assert.equal(preview.futureWritesProtectedUntil, '2026-11-24T03:10:00.000Z');
+  assert.equal(preview.futureWritesProtectedUntil, '2026-11-24T04:00:00.000Z');
   assert.deepEqual(preview.counts, { UNCHANGED: 1, WOULD_ASSIGN: 0, NEEDS_REVIEW: 1 });
   const compare = ['examples/shopify-readonly-bindings.json', '2', 'examples/sheet-input.json', '--fixture'];
   assert.equal(run('shopify-compare', ...compare).status, 'sku_assignment_required');

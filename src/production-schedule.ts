@@ -1,8 +1,8 @@
 import { WorkerError } from './model.js';
 
 const minuteMs = 60_000;
-const protectedStart = 16 * 60 + 20;
-const protectedEnd = 21 * 60 + 10;
+const protectedStart = 16 * 60 + 15;
+const protectedEnd = 22 * 60;
 
 const central = new Intl.DateTimeFormat('en-US', {
   timeZone: 'America/Chicago', hourCycle: 'h23',
@@ -37,11 +37,33 @@ export class ProductionWriteDeferred extends WorkerError {
   }
 }
 
-export function assertSkuWindow(now: number): void {
-  const until = protectedUntil(now);
+function nextBoundary(now: number, minute: number) {
+  const { year, month, day, minuteOfDay } = centralParts(now);
+  return centralAfternoon(year, month, day + Number(minuteOfDay >= minute), minute);
+}
+
+function writeDeferredUntil(now: number, reserveMs: number): number | undefined {
+  return protectedUntil(now) ??
+    (nextBoundary(now, protectedStart) - now <= reserveMs ? nextBoundary(now, protectedEnd) : undefined);
+}
+
+// The mutation has a 15-second deadline. Leave room to checkpoint the result.
+const skuWriteReserveMs = 30_000;
+export function skuWriteDeferredUntil(now: number) {
+  return writeDeferredUntil(now, skuWriteReserveMs);
+}
+
+export function assertProductionWindow(now: number, reserveMs: number, code = 'PRODUCTION_WINDOW'): void {
+  const until = writeDeferredUntil(now, reserveMs);
   if (until !== undefined) {
-    throw new ProductionWriteDeferred('HEXTOM_WINDOW', 'Initial SKU writes are deferred until 9:10 PM America/Chicago.', until);
+    throw new ProductionWriteDeferred(code,
+      'Production is deferred until 10:00 PM America/Chicago to leave time to checkpoint before cutoff.',
+      until);
   }
+}
+
+export function assertSkuWindow(now: number): void {
+  assertProductionWindow(now, skuWriteReserveMs, 'HEXTOM_WINDOW');
 }
 
 export function exportVerificationMargin(configured: number | undefined, minimumMinutes: number | undefined) {
@@ -59,20 +81,18 @@ export function hasExportVerificationTime(now: number, startsAt: number, endsAt:
 export function assertExportWindow(now: number, marginMinutes: number | undefined): void {
   const until = protectedUntil(now);
   if (until !== undefined) {
-    throw new ProductionWriteDeferred('MOCKUPIFY_WINDOW', 'Mockupify exports are deferred until 9:10 PM America/Chicago.', until);
+    throw new ProductionWriteDeferred('MOCKUPIFY_WINDOW', 'Mockupify exports are deferred until 10:00 PM America/Chicago.', until);
   }
   if (marginMinutes === undefined || !Number.isSafeInteger(marginMinutes) || marginMinutes < 1) {
     throw new ProductionWriteDeferred(
       'EXPORT_MARGIN_REQUIRED', 'Configure TEES4_MOCKUPIFY_EXPORT_MARGIN_MINUTES before starting a new export.', now + minuteMs,
     );
   }
-  const { year, month, day, minuteOfDay } = centralParts(now);
-  const cutoffDay = day + Number(minuteOfDay >= protectedEnd);
-  const cutoff = centralAfternoon(year, month, cutoffDay, protectedStart);
+  const cutoff = nextBoundary(now, protectedStart);
   if (marginMinutes >= (cutoff - now) / minuteMs) {
-    const resume = centralAfternoon(year, month, cutoffDay, protectedEnd);
+    const resume = nextBoundary(now, protectedEnd);
     throw new ProductionWriteDeferred(
-      'EXPORT_SAFETY_MARGIN', 'Insufficient time before the next protected window. Mockupify exports resume at 9:10 PM America/Chicago.',
+      'EXPORT_SAFETY_MARGIN', 'Insufficient time before the next protected window. Mockupify exports resume at 10:00 PM America/Chicago.',
       resume,
     );
   }

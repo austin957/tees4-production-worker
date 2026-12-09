@@ -1,3 +1,4 @@
+import { assertProductionWindow } from './production-schedule.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import { link, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
@@ -538,6 +539,7 @@ export async function runLocalArtworkOptimization(command: OptimizationCommand, 
 
   const candidatePath = generate && values.candidate !== undefined ?
     resolve(requiredText(values.candidate, 'Previously reviewed lossless PNG path')) : null;
+  if (generate && candidatePath === null) assertProductionWindow(clock(), 90_000);
   const derived = generate && candidatePath === null ? optimizeArtworkPng(source) :
     await readLocalFile(candidatePath ?? pngPath, maxLocalReviewPngBytes);
   if (!derived) return { ...base, status: 'no_smaller_lossless_png', derived: null, reportPath: null };

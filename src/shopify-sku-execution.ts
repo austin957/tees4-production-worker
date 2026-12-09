@@ -5,7 +5,7 @@ import { mockupifyCorrelation } from './mockupify-preparation.js';
 import type { parseExportDetail } from './mockupify-readonly.js';
 import type { SkuReplacementEvidence } from './mockupify-sku-replacement.js';
 import { WorkerError } from './model.js';
-import { assertSkuWindow, protectedUntil } from './production-schedule.js';
+import { assertSkuWindow, skuWriteDeferredUntil } from './production-schedule.js';
 import { adjustTag, readStableShopifyProduct } from './shopify-readonly.js';
 import { verifyHextom } from './shopify-hextom.js';
 import type { ProductRead } from './shopify-readonly.js';
@@ -76,7 +76,7 @@ export async function dryRunSkuReplacement(
   store: PlanStore, bindingId: string, evidence: SkuReplacementEvidence, clock = Date.now, readExport?: LiveEvidence['readExport'],
 ) {
   const { plan, request } = await buildPlan(store, bindingId, evidence, false, readExport);
-  const until = protectedUntil(clock());
+  const until = skuWriteDeferredUntil(clock());
   return {
     mode: 'dry_run', liveWritesEnabled: false, executionAuthorized: false,
     status: until === undefined ? 'ELIGIBLE_FOR_REVIEW' : 'DEFERRED_PROTECTED_WINDOW',

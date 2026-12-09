@@ -131,7 +131,7 @@ test('prepares the exact plan twice using GET-only Mockupify evidence and leaves
   assert.ok(api.requests.every(request => request.startsWith('GET ')));
   assert.equal(api.posts.length, 0);
   assert.deepEqual([readFileSync(queuePath), readFileSync(workerPath)], before);
-  state.now = Date.parse('2026-01-02T22:20:00Z');
+  state.now = Date.parse('2026-01-02T22:15:00Z');
   const protectedResult = await prepare(evidence);
   assert.equal(protectedResult.writeDeferral?.code, 'MOCKUPIFY_WINDOW');
   assert.equal(protectedResult.planDigest, first.planDigest);

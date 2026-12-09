@@ -71,7 +71,7 @@ import { readPreparationEvidence } from './production-preparation-input.js';
 import { discoveryIssue, preparationEligibility, preparationDetailLimit, preparationStatus, prepareProduction } from './production-preparation.js';
 import { fileIdentity, ProductionQueue } from './production-queue.js';
 import { readProductionRegistry } from './production-registry.js';
-import { assertExportWindow, ProductionWriteDeferred, protectedUntil } from './production-schedule.js';
+import { assertExportWindow, ProductionWriteDeferred, protectedUntil, skuWriteDeferredUntil } from './production-schedule.js';
 import { ShopifyReadonlyClient, shopifyReadConfig } from './shopify-readonly.js';
 
 const stagedPhaseCOptions = {
@@ -243,8 +243,11 @@ function nextActions(snapshot: Snapshot, now: number, margin: number | undefined
           writeDeferral = { code: error.code,
             until: error.code === 'EXPORT_MARGIN_REQUIRED' ? null : new Date(error.retryAt).toISOString() };
         }
-      } else if (until !== undefined && (state === 'PRE_HEXTOM' || state === 'SKU_RECOVERY_REQUIRED')) {
-        writeDeferral = { code: 'HEXTOM_WINDOW', until: new Date(until).toISOString() };
+      } else if (state === 'PRE_HEXTOM' || state === 'SKU_RECOVERY_REQUIRED') {
+        const skuDeferredUntil = skuWriteDeferredUntil(now);
+        if (skuDeferredUntil !== undefined) {
+          writeDeferral = { code: 'HEXTOM_WINDOW', until: new Date(skuDeferredUntil).toISOString() };
+        }
       }
       return { id, productSku, artworkSku, state, shopifyProductId, bindingId,
         observedProductIds: observations.map(observation => observation.productId), exportAssessment, nextAction, operatorApprovalRequired, writeDeferral, issues };
@@ -342,7 +345,7 @@ async function runArtworkOnly(values: Record<string, unknown>, env: NodeJS.Proce
     }
     if (scheduled) renewableWrite = await stage('LOAD_DRIVE_UPLOADER_CREDENTIAL', () => renewableArtworkWrite(credential));
     if (upload) {
-      const driveWriter = googleDriveArtworkWriter(scope.sourceFolderId, scope.destination, credential, renewableWrite);
+      const driveWriter = googleDriveArtworkWriter(scope.sourceFolderId, scope.destination, credential, renewableWrite, undefined, clock);
       writer = admission ? {
         reserveId: () => { admission.guard(); return driveWriter.reserveId(); },
         create: (...args: Parameters<typeof driveWriter.create>) => { admission.guard(); return driveWriter.create(...args); },
@@ -606,11 +609,11 @@ async function supervisedPhaseC(command: string, sku: string, values: Record<str
   } finally { store.close(); }
 }
 
-function standingArtworkOptions(values: Record<string, unknown>, env: NodeJS.ProcessEnv, journalPath: string) {
+function standingArtworkOptions(values: Record<string, unknown>, env: NodeJS.ProcessEnv, journalPath: string, clock: () => number) {
   const config = readArtworkConfig(requiredText(values.config ?? env.TEES4_PRODUCTION_ARTWORK_CONFIG, 'Reviewed artwork configuration'));
   const scope = config.automaticProduction;
   if (!scope) admissionHold('ARTWORK_AUTOMATIC_CONFIGURATION', 'Configure the approved original and finished artwork folders.');
-  return { config, journalPath, drive: googleDriveArtwork([
+  return { config, journalPath, clock, drive: googleDriveArtwork([
     { id: scope.sourceFolderId, driveId: scope.destination.driveId }, scope.destination,
   ]), readRows: () => readMasterInputArtworkCreditRows(...configuredSourceHeaders(values)) };
 }
@@ -704,7 +707,7 @@ async function admitStandingRow(options: {
   }
   const stage = batchStages(event => diagnostic({ ...event, event: 'phase_c_admission_stage', sku }),
     name => name === 'REGISTRATION_PHASE_C' ? 24 * 60_000 : name === 'SHOPIFY_PRODUCT_DETAILS' ? 15 * 60_000 : 180_000);
-  const artwork = standingArtworkOptions(values, env, journalPath);
+  const artwork = standingArtworkOptions(values, env, journalPath, clock);
   const variation = artwork.config.garmentVariations.get(source.garment ?? '');
   if (!variation) admissionHold('ARTWORK_GARMENT_MAPPING_REQUIRED', 'Configure the verified production artwork variation.');
   const verifyCatalog = standingCatalogReader(env, values['color-mappings'], rule);
@@ -754,7 +757,7 @@ async function previewStandingRow(options: {
   if (!rule || !approved.config.mappings.some(entry => entry.garment === source.garment && entry.templateId === rule.id)) {
     admissionHold('PREPARATION_GARMENT_UNMAPPED', 'Match the standing template to the approved garment mapping.');
   }
-  const artwork = standingArtworkOptions(values, env, journalPath);
+  const artwork = standingArtworkOptions(values, env, journalPath, clock);
   const variation = artwork.config.garmentVariations.get(source.garment ?? '');
   if (!variation) admissionHold('ARTWORK_GARMENT_MAPPING_REQUIRED', 'Configure the verified artwork variation.');
   const stage = batchStages(event => diagnostic({ ...event, event: 'phase_c_preview_stage', sku }));
@@ -960,7 +963,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
             if (reviewedTemplateMetadata(live, rule.id).digest !== rule.metadataDigest) {
               admissionHold('PHASE_C_TEMPLATE_METADATA_CHANGED', 'Template output metadata differs from the reviewed standing policy.');
             }
-            return (await standingArtwork(plan.source, originalFromPlan(plan), standingArtworkOptions(values, env, journalPath), plan)).png;
+            return (await standingArtwork(plan.source, originalFromPlan(plan), standingArtworkOptions(values, env, journalPath, clock), plan)).png;
           }
           if (!readStaged) throw new WorkerError('MOCKUPIFY_DISPATCH_MANIFEST_REQUIRED', 'Supply the verified Phase C staging evidence.');
           return verifyRegisteredMockup(plan, await readStaged(sku, plan.source), journalPath);
@@ -1261,7 +1264,7 @@ export async function runProductionCommand(command: string, positionals: string[
         // checksum-verified PNG unsafe to inspect or optimize. Shopify writer admission
         // MUST still require a fresh scan, duplicate checks, and Phase C evidence.
         const handoffs = readArtworkUploadHandoffs(journal);
-        return await stageMockupifyHandoff({ sku, outputDirectory, handoffs, automatic: config.automaticProduction });
+        return await stageMockupifyHandoff({ sku, outputDirectory, handoffs, automatic: config.automaticProduction, clock });
       }
       if (command === 'production-mockupify-workflow-status') {
         const productSku = requiredText(values['product-sku'], 'Exact Product SKU');

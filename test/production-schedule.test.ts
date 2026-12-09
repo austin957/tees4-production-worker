@@ -2,35 +2,38 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { simulatedAdapters, writeAction } from '../src/adapters.js';
 import { readJson, settings } from '../src/config.js';
-import { assertExportWindow, assertSkuWindow, protectedUntil } from '../src/production-schedule.js';
+import { assertExportWindow, assertProductionWindow, assertSkuWindow, protectedUntil } from '../src/production-schedule.js';
 import { Store } from '../src/store.js';
 import { Worker } from '../src/worker.js';
 
-const start = Date.parse('2026-07-11T21:20:00Z');
-const end = Date.parse('2026-07-12T02:10:00Z');
+const start = Date.parse('2026-07-11T21:15:00Z');
+const end = Date.parse('2026-07-12T03:00:00Z');
 const minute = 60_000;
 const artwork = readJson('examples/artwork.json', 'artwork');
 const workflow = readJson('examples/workflow.json', 'workflow');
 
-test('the protected window covers 4:20 PM through 9:09 PM Central in both DST offsets', () => {
+test('the protected window covers 4:15 PM until 10:00 PM Central in both DST offsets', () => {
   for (const [start, end] of [
-    ['2026-01-11T22:20:00Z', '2026-01-12T03:10:00Z'], // CST
-    ['2026-07-11T21:20:00Z', '2026-07-12T02:10:00Z'], // CDT
-    ['2026-03-07T22:20:00Z', '2026-03-08T03:10:00Z'], // before spring transition
-    ['2026-03-08T21:20:00Z', '2026-03-09T02:10:00Z'], // after spring transition
-    ['2026-10-31T21:20:00Z', '2026-11-01T02:10:00Z'], // before fall transition
-    ['2026-11-01T22:20:00Z', '2026-11-02T03:10:00Z'], // after fall transition
+    ['2026-01-11T22:15:00Z', '2026-01-12T04:00:00Z'], // CST
+    ['2026-07-11T21:15:00Z', '2026-07-12T03:00:00Z'], // CDT
+    ['2026-03-07T22:15:00Z', '2026-03-08T04:00:00Z'], // before spring transition
+    ['2026-03-08T21:15:00Z', '2026-03-09T03:00:00Z'], // after spring transition
+    ['2026-10-31T21:15:00Z', '2026-11-01T03:00:00Z'], // before fall transition
+    ['2026-11-01T22:15:00Z', '2026-11-02T04:00:00Z'], // after fall transition
   ] as const) {
     const from = Date.parse(start);
     const until = Date.parse(end);
-    assert.equal(protectedUntil(from - minute), undefined); // 4:19 PM
-    assert.doesNotThrow(() => assertSkuWindow(from - 1));
-    for (const now of [from, until - minute, until - 1]) { // 4:20 PM, 9:09 PM
+    assert.equal(protectedUntil(from - minute), undefined); // 4:14 PM
+    assert.doesNotThrow(() => assertSkuWindow(from - 30_001));
+    assert.throws(() => assertSkuWindow(from - 30_000), { code: 'HEXTOM_WINDOW', retryAt: until });
+    assert.throws(() => assertProductionWindow(from - 90_000, 90_000), { code: 'PRODUCTION_WINDOW', retryAt: until });
+    assert.doesNotThrow(() => assertProductionWindow(from - 90_001, 90_000));
+    for (const now of [from, until - minute, until - 1]) { // 4:15 PM, 9:59 PM
       assert.equal(protectedUntil(now), until);
       assert.throws(() => assertSkuWindow(now), { code: 'HEXTOM_WINDOW', retryAt: until });
       assert.throws(() => assertExportWindow(now, 1), { code: 'MOCKUPIFY_WINDOW', retryAt: until });
     }
-    assert.equal(protectedUntil(until), undefined); // 9:10 PM
+    assert.equal(protectedUntil(until), undefined); // 10:00 PM
     assert.doesNotThrow(() => assertSkuWindow(until));
     assert.doesNotThrow(() => assertExportWindow(until, 1));
   }
@@ -46,14 +49,14 @@ test('new exports need a configured margin and must finish strictly before the n
   assert.throws(() => assertExportWindow(start - minute, 1), { code: 'EXPORT_SAFETY_MARGIN', retryAt: end });
   assert.doesNotThrow(() => assertExportWindow(start - minute - 1, 1));
 
-  // The next afternoon is 18h10m away across spring forward and 20h10m across fall back.
-  assert.throws(() => assertExportWindow(Date.parse('2026-03-08T03:10:00Z'), 18 * 60 + 10), {
-    code: 'EXPORT_SAFETY_MARGIN', retryAt: Date.parse('2026-03-09T02:10:00Z'),
+  // The next afternoon is 17h15m away across spring forward and 19h15m across fall back.
+  assert.throws(() => assertExportWindow(Date.parse('2026-03-08T04:00:00Z'), 17 * 60 + 15), {
+    code: 'EXPORT_SAFETY_MARGIN', retryAt: Date.parse('2026-03-09T03:00:00Z'),
   });
-  assert.doesNotThrow(() => assertExportWindow(Date.parse('2026-11-01T02:10:00Z'), 20 * 60 + 9));
+  assert.doesNotThrow(() => assertExportWindow(Date.parse('2026-11-01T03:00:00Z'), 19 * 60 + 14));
 });
 
-test('a simulated Mockupify export checks the clock after adapter work and resumes at 9:10 PM', async t => {
+test('a simulated Mockupify export checks the clock after adapter work and resumes at 10:00 PM', async t => {
   const store = new Store(':memory:');
   t.after(() => store.close());
   let now = start - 2 * minute;

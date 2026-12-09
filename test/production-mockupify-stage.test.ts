@@ -89,7 +89,7 @@ test('local PNG staging remains possible without a Shopify scan but never grants
     const result = await stageMockupifyHandoff({
       sku: '123', outputDirectory: dest, handoffs: [receipt(bytes)],
       automatic: { sourceFolderId: 'original-folder', destination: { id: 'finished-folder', driveId: null },
-        filenameTemplate: '{ArtworkSKU}.png', namingApproval: null }, drive,
+        filenameTemplate: '{ArtworkSKU}.png', namingApproval: null }, drive, clock: () => Date.UTC(2026, 11, 8, 19),
     });
     assert.equal(result.executionAuthorized, false);
     assert.equal(result.outputs.length, 1);
@@ -132,7 +132,7 @@ test('staging manifest marks separate preview as review-only and preserves print
     const result = await stageMockupifyHandoff({
       sku: '123', outputDirectory: dest, handoffs: [receipt(bytes)],
       automatic: { sourceFolderId: 'original-folder', destination: { id: 'finished-folder', driveId: null },
-        filenameTemplate: '{ArtworkSKU}.png', namingApproval: null }, drive,
+        filenameTemplate: '{ArtworkSKU}.png', namingApproval: null }, drive, clock: () => Date.UTC(2026, 11, 8, 19),
     });
     assert.equal(result.executionAuthorized, false);
     assert.equal(result.outputs[0]?.status, 'MOCKUP_ASSET_METHOD_APPROVED');

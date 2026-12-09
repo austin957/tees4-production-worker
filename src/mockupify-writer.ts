@@ -30,7 +30,7 @@ import type {
   MockupifyReviewInput, ProductionRegistrationApproval, StarsProviderObservation, SupervisedMockupifyPlan, SupervisedSourceRow,
 } from './mockupify-writer-model.js';
 import { pipelineSkuStage } from './production-pipeline-verification.js';
-import { assertExportWindow, exportVerificationMargin, hasExportVerificationTime } from './production-schedule.js';
+import { assertExportWindow, assertProductionWindow, exportVerificationMargin, hasExportVerificationTime } from './production-schedule.js';
 import type { CatalogReader } from './production-catalog.js';
 import { readStableShopifyProduct, shopifyGid } from './shopify-readonly.js';
 import type { ProductRead, ShopifyReadonlyClient } from './shopify-readonly.js';
@@ -814,6 +814,9 @@ export class SupervisedMockupifyWriter {
     assertReview(plan.source, plan.review, operation !== 'start_export' || !!pilot, plan.stars?.ownerRetailReview === true, usesRow15DispatchHold(plan));
     this.options.validatePlan?.(plan);
     const checkWindow = () => {
+      if (!previewOnly && operation !== 'start_export') {
+        assertProductionWindow(this.clock(), requestTimeout * 2, 'MOCKUPIFY_WINDOW');
+      }
       if (starsObservation) return checkStars();
       if (operation !== 'start_export') return;
       const now = this.clock();

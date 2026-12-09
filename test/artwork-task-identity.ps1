@@ -64,6 +64,9 @@ $task.Actions += $task.Actions[0]
 Assert-RejectedTask $task
 Assert-RejectedTask $null
 
+& (Join-Path $PSScriptRoot 'production-task-triggers.ps1')
+. (Join-Path $root 'scripts/production-task-triggers.ps1')
+
 # Migrate two isolated, disabled fixtures through the real Windows scheduler without starting either.
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $suffix = [guid]::NewGuid().ToString('N')
@@ -91,6 +94,16 @@ try {
         throw 'Migration changed the registered logon type.'
     }
     Update-ArtworkTaskLaunch $live $dry
+    $triggers = @(New-Tees4ProductionTriggers 17)
+    Set-ScheduledTask -TaskName $liveName -Trigger $triggers | Out-Null
+    $scheduled = Get-ArtworkTask $liveName
+    Assert-ArtworkTask $scheduled $true
+    if ($scheduled.Settings.Enabled -or @($scheduled.Triggers).Count -ne 3) {
+        throw 'Expected the updated periodic and daily triggers on the disabled fixture.'
+    }
+    $utcHours = @($scheduled.Triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskDailyTrigger' } |
+        ForEach-Object { [DateTimeOffset]::Parse($_.StartBoundary).UtcDateTime.Hour } | Sort-Object)
+    if (($utcHours -join ',') -ne '3,4') { throw 'Task Scheduler did not preserve the UTC resume boundaries.' }
 } finally {
     foreach ($name in @($liveName, $dryName)) {
         if (Get-ArtworkTask $name) { Unregister-ScheduledTask -TaskName $name -Confirm:$false }

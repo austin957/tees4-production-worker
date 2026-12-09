@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import sharp from 'sharp';
 import { inspectArtworkPng } from './artwork-png.js';
 import { mockupifyDesignPngMaxBytes, assertMockupifyPng } from './mockupify-preparation.js';
+import { assertProductionWindow } from './production-schedule.js';
 import { WorkerError } from './model.js';
 
 const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
@@ -14,7 +15,8 @@ const paletteSizes = [256, 128, 64] as const;
  * Tries larger dimensions and richer palettes first, with no upscaling or
  * changes to the authoritative production PNG.
  */
-export async function prepareMockupifyPreview(source: Buffer) {
+export async function prepareMockupifyPreview(source: Buffer, clock?: () => number) {
+  if (clock) assertProductionWindow(clock(), 30_000);
   const original = inspectArtworkPng(source, { staticOnly: true, expectedDpi: 300 });
   if (original.width * original.height > maxPixels) {
     throw new WorkerError('MOCKUPIFY_PREVIEW_PIXEL_LIMIT', 'Preview artwork exceeds the bounded processing limit.');
@@ -28,9 +30,11 @@ export async function prepareMockupifyPreview(source: Buffer) {
     const height = Math.max(1, Math.round(original.height * width / original.width));
     if (width * height > maxPixels) continue;
     for (const colors of paletteSizes) {
+      if (clock) assertProductionWindow(clock(), 30_000);
       let bytes: Buffer;
       try {
         bytes = await sharp(source, { limitInputPixels: maxPixels, failOn: 'warning' })
+          .timeout({ seconds: 15 })
           .resize({ width, height, fit: 'fill', kernel: 'lanczos3', withoutEnlargement: true })
           .withDensity(300)
           .png({ palette: true, colours: colors, dither: 0.5, compressionLevel: 9 })

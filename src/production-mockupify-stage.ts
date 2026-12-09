@@ -8,6 +8,7 @@ import { assertLosslessArtworkPng, inspectArtworkPng, optimizeArtworkPng } from 
 import type { ArtworkUploadHandoff } from './production-artwork-handoff.js';
 import { googleDriveArtwork } from './google-drive-artwork.js';
 import { assertMockupifyPng, mockupifyDesignPngMaxBytes } from './mockupify-preparation.js';
+import { assertProductionWindow } from './production-schedule.js';
 import { WorkerError } from './model.js';
 import type { AutomaticArtworkConfig } from './production-artwork-config.js';
 
@@ -21,11 +22,12 @@ type StagedResult = Omit<ReturnType<typeof prepareMockupifyHandoffPng>, 'status'
 };
 type Drive = ReturnType<typeof googleDriveArtwork>;
 
-export function prepareMockupifyHandoffPng(original: Buffer, receipt: ArtworkUploadHandoff) {
+export function prepareMockupifyHandoffPng(original: Buffer, receipt: ArtworkUploadHandoff, clock?: () => number) {
   if (original.length !== receipt.sizeBytes || digest(original) !== receipt.outputSha256) {
     throw new WorkerError('MOCKUPIFY_HANDOFF_CHECKSUM', 'Production artwork does not match the verified upload journal.');
   }
   const dimensions = inspectArtworkPng(original, { staticOnly: true, expectedDpi: 300 });
+  if (clock && original.length > mockupifyDesignPngMaxBytes) assertProductionWindow(clock(), 90_000);
   const improved = original.length > mockupifyDesignPngMaxBytes ? optimizeArtworkPng(original) : null;
   if (improved) assertLosslessArtworkPng(original, improved);
   const candidate = improved ?? original;
@@ -48,7 +50,7 @@ export function prepareMockupifyHandoffPng(original: Buffer, receipt: ArtworkUpl
  */
 export async function stageMockupifyHandoff(options: {
   sku: string; outputDirectory: string; handoffs: ArtworkUploadHandoff[];
-  automatic: AutomaticArtworkConfig; drive?: Drive;
+  automatic: AutomaticArtworkConfig; drive?: Drive; clock?: () => number;
 }) {
   const { sku, outputDirectory, handoffs, automatic } = options;
   if (!validSku(sku)) throw new WorkerError('MOCKUPIFY_HANDOFF_SKU', 'Supply one exact Artwork SKU.');
@@ -76,8 +78,8 @@ export async function stageMockupifyHandoff(options: {
     if (!isDeepStrictEqual(before, after)) {
       throw new WorkerError('MOCKUPIFY_HANDOFF_SOURCE_CHANGED', 'Drive output metadata changed during download.');
     }
-    const lossless = prepareMockupifyHandoffPng(bytes, receipt);
-    const preview = lossless.candidate ? null : await prepareMockupifyPreview(bytes);
+    const lossless = prepareMockupifyHandoffPng(bytes, receipt, options.clock ?? Date.now);
+    const preview = lossless.candidate ? null : await prepareMockupifyPreview(bytes, options.clock ?? Date.now);
     const result = preview && preview.candidate ? {
       ...lossless,
       status: preview.status,

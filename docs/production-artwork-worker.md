@@ -47,6 +47,18 @@ Get-WinEvent -FilterHashtable @{
 Get-ExecutionPolicy -List
 ```
 
+## Apply the production schedule to an existing task
+
+From the updated, built checkout that owns the existing task, use the same Windows account while the recurring task is disabled and idle. This updates its triggers in place and preserves the profile and separate dry-run task. Pass the current interval explicitly if it differs from 15 minutes.
+
+```powershell
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\scripts\install-production-artwork-task.ps1 -Action UpdateSchedule -EveryMinutes 15
+if ($LASTEXITCODE -ne 0) { throw 'Artwork schedule update failed.' }
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\scripts\install-production-artwork-task.ps1 -Action Status
+```
+
+Artwork generation and uploads pause at 4:15 PM America/Chicago and become eligible again at 10:00 PM. A protected-window dry run can report `DEFERRED` with a UTC `retryAt` while still verifying credentials, reading source evidence and checking the pinned existing upload. Run the dry run during production hours to verify that an eligible PNG can be generated. Keep the recurring task disabled until the controlled live automation test passes and the owner authorizes activation.
+
 ## Owner activation checklist
 
 1. Install the disabled repeating task from the reviewed checkout.

@@ -40,7 +40,7 @@ export function originalFromPlan(plan: SupervisedMockupifyPlan): OriginalArtwork
 
 export async function standingArtwork(row: SupervisedSourceRow, original: OriginalArtworkPin, options: {
   config: ArtworkConfig; journalPath: string; drive: ReturnType<typeof googleDriveArtwork>;
-  readRows: () => Promise<MasterInputArtworkRow[]>;
+  readRows: () => Promise<MasterInputArtworkRow[]>; clock: () => number;
 }, existing?: SupervisedMockupifyPlan, dryRun = false): Promise<VerifiedStagedPhaseCArtwork> {
   const { config, drive, journalPath } = options;
   const scope = config.automaticProduction;
@@ -101,7 +101,7 @@ export async function standingArtwork(row: SupervisedSourceRow, original: Origin
   if (sha256(bytes) !== receipt.outputSha256) {
     admissionHold('MOCKUPIFY_HANDOFF_CHECKSUM', 'The production PNG differs from the verified receipt.');
   }
-  const preview = await prepareMockupifyPreview(bytes);
+  const preview = await prepareMockupifyPreview(bytes, options.clock);
   const decision = standingMockupPreviewDecision({ status: preview.status, candidateSha256: preview.candidateSha256,
     candidateSize: preview.candidateSize, paletteColors: preview.colors, width: preview.dimensions?.width ?? null,
     transparencyVerified: true, sourceVerified: true });

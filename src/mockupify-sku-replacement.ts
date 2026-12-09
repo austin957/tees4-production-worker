@@ -8,7 +8,7 @@ import { WorkerError } from './model.js';
 import { sameBindingProductSnapshot } from './product-bindings.js';
 import type { BindingAssignment, ProductBinding } from './product-bindings.js';
 import { starsRow15 } from './stars-supervised.js';
-import { protectedUntil } from './production-schedule.js';
+import { skuWriteDeferredUntil } from './production-schedule.js';
 import { masterInput } from './sheets.js';
 import { adjustTag, readStableShopifyProduct, shopifyGid } from './shopify-readonly.js';
 import type { ProductRead, ShopifyReadonlyClient } from './shopify-readonly.js';
@@ -194,7 +194,7 @@ export async function previewExportSkuReplacement(store: Pick<Store, 'inspectMoc
       !isDeepStrictEqual(record, store.inspectMockupifyJournal(correlation.correlationId))) {
     throw new WorkerError('SKU_REPLACEMENT_SOURCE_CHANGED', 'The source or export journal changed during preview.');
   }
-  const until = protectedUntil(clock());
+  const until = skuWriteDeferredUntil(clock());
   return { mode: 'read_only', executionAuthorized: false, bindingAssignment, provenance, variantCount: variants.length, variants,
     request: skuBulkUpdateRequest(target.productId, variants),
     status: until === undefined ? 'ELIGIBLE_FOR_BINDING_REVIEW' : 'DEFERRED_PROTECTED_WINDOW',
@@ -263,7 +263,7 @@ export async function previewMockupifySkuReplacement(
 ) {
   const { binding, provenance, variants } = await validateMockupifySkuReplacement(store, bindingId, evidence);
   const checkedAt = clock();
-  const until = protectedUntil(checkedAt);
+  const until = skuWriteDeferredUntil(checkedAt);
   const eligibility = until === undefined ? 'ELIGIBLE_FOR_REVIEW' : 'DEFERRED_PROTECTED_WINDOW';
   return {
     mode: 'read_only', executionAuthorized: false, status: eligibility, checkedAt,

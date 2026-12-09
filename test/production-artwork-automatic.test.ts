@@ -15,6 +15,7 @@ import { mockupifyDigest } from '../src/mockupify-writer-model.js';
 import { WorkerError } from '../src/model.js';
 import { emptyCoverage } from '../src/production-catalog.js';
 import { runAutomaticArtwork, verifyExistingArtwork } from '../src/production-artwork-automatic.js';
+import { readArtworkUploadHandoffs } from '../src/production-artwork-handoff.js';
 import { parseArtworkConfig } from '../src/production-artwork-config.js';
 import { runProductionCommand } from '../src/production-cli.js';
 import type { ProductionItem } from '../src/production-discovery.js';
@@ -118,10 +119,42 @@ function setup(path: string) {
       config.approvedLinks[0]!.version = newVersion;
     },
     advance() { now += 180_001; },
+    setTime(at: number) { now = at; snapshot.scan.finishedAt = at; },
+    handoffs: () => readArtworkUploadHandoffs(path),
     reopen() { journal.close(); journal = new ArtworkUploadJournal(path); },
     close() { journal.close(); },
   };
 }
+
+test('artwork stops at the cutoff, resumes with its reserved ID, and retains verified handoffs', async () => fixture(async f => {
+  const cutoff = Date.parse('2026-12-06T22:15:00Z');
+  const resume = Date.parse('2026-12-07T04:00:00Z');
+  f.setTime(cutoff - 4 * 60_000);
+  let reads = 0;
+  const paused = await f.run(true, async () => {
+    // Move the clock during the final Sheets preflight, after reserving the ID.
+    if (++reads === 2) f.setTime(cutoff);
+    return f.rows;
+  });
+  assert.partialDeepStrictEqual(paused.results, [{ status: 'DEFERRED', issue: 'PRODUCTION_WINDOW', retryAt: resume }]);
+  assert.deepEqual(f.sends, []);
+  assert.deepEqual(f.reviews(), []);
+
+  f.setTime(resume - 1);
+  const before = f.downloads();
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ status: 'DEFERRED', retryAt: resume }]);
+  assert.ok(f.downloads() > before, 'read-only source verification still runs');
+  assert.deepEqual(f.sends, []);
+
+  f.reopen();
+  f.setTime(resume);
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ status: 'UPLOADED', driveFileId: 'generated-1' }]);
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ status: 'REUSED' }]);
+  f.setTime(resume + 24 * 60 * 60_000 - 1);
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ status: 'DEFERRED' }]);
+  assert.partialDeepStrictEqual(f.handoffs(), [{ driveFileId: 'generated-1' }]);
+  assert.deepEqual(f.sends, ['generated-1']);
+}));
 
 test('Master Input inclusion authorizes an unambiguous original without a visual approval', async () => fixture(async f => {
   f.config.approvedLinks.length = 0;
@@ -450,6 +483,27 @@ test('large uploads send data to a create session and reject a location on anoth
   location = 'https://example.invalid/upload/drive/v3/files?upload_id=fixture';
   await assert.rejects(() => writer.create('reserved-id', plan, bytes), { code: 'ARTWORK_UPLOAD_REQUEST_UNCERTAIN' });
   assert.deepEqual(methods, ['POST', 'PUT', 'POST']);
+});
+
+test('a Drive resume session cannot send its PNG body after the cutoff', async () => {
+  const bytes = Buffer.alloc(5_000_001);
+  const plan = destinationArtworkUpload('originals', folder).plan(productionName, {
+    artworkSku: 'fixture-Art', variation: 'Adult', sourceSha256: digest(sourceBytes),
+    fileId: 'fixture-original-id', version: '4', revisionId: 'fixture-revision', outputSha256: digest(bytes),
+  });
+  const cutoff = Date.parse('2026-12-06T22:15:00Z');
+  let now = cutoff - 180_000;
+  const methods: string[] = [];
+  const writer = googleDriveArtworkWriter('originals', folder, 'unused', async (_url, init) => {
+    methods.push(init.method!);
+    now = cutoff;
+    return new Response(null, { headers: {
+      location: 'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=fixture',
+    } });
+  }, undefined, () => now);
+  await assert.rejects(writer.create('reserved-id', plan, bytes),
+    { code: 'PRODUCTION_WINDOW', retryAt: Date.parse('2026-12-07T04:00:00Z') });
+  assert.deepEqual(methods, ['POST']);
 });
 
 test('concurrent cycles sharing a journal dispatch at most one create for the same destination', async () => fixture(async f => {

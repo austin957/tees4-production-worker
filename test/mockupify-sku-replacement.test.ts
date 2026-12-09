@@ -112,17 +112,17 @@ test('maps the complete pilot SKU pattern from the approved binding and leaves t
   assert.deepEqual([store.inspectProductBinding(id), store.inspectMockupifyJournal(correlationId)], before);
 });
 
-test('holds preview eligibility from 4:20 PM inclusive until 9:10 PM exclusive in Chicago', async t => {
+test('holds preview eligibility from 4:15 PM inclusive until 10:00 PM exclusive in Chicago', async t => {
   const store = new Store(':memory:');
   t.after(() => store.close());
   const { id, snapshot } = await seed(store);
   for (const [timestamp, deferred] of [
-    ['2026-11-27T22:19:59Z', false], ['2026-11-27T22:20:00Z', true],
-    ['2026-11-28T03:09:59Z', true], ['2026-11-28T03:10:00Z', false],
+    ['2026-11-27T22:14:29Z', false], ['2026-11-27T22:14:30Z', true], ['2026-11-27T22:15:00Z', true],
+    ['2026-11-28T03:59:59Z', true], ['2026-11-28T04:00:00Z', false],
   ] as const) {
     const preview = await previewMockupifySkuReplacement(store, id, liveEvidence(snapshot), () => Date.parse(timestamp));
     assert.equal(preview.status, deferred ? 'DEFERRED_PROTECTED_WINDOW' : 'ELIGIBLE_FOR_REVIEW');
-    assert.equal(preview.futureWritesProtectedUntil, deferred ? '2026-11-28T03:10:00.000Z' : null);
+    assert.equal(preview.futureWritesProtectedUntil, deferred ? '2026-11-28T04:00:00.000Z' : null);
     assert.ok(preview.variants.every(variant => variant.eligibility === preview.status));
     assert.equal(preview.executionAuthorized, false);
   }
@@ -265,7 +265,7 @@ test('Phase 22B dry-run maps all 14 variants and prepares a single SKU-only requ
     variants: plan.variants.map(row => ({ id: row.variantId, inventoryItem: { sku: assignment.productSku } })),
   });
   assert.match(dryRun.request.query, /allowPartialUpdates: false/);
-  const later = await dryRunSkuReplacement(store, id, evidence, () => Date.parse('2026-11-27T22:20:00Z'));
+  const later = await dryRunSkuReplacement(store, id, evidence, () => Date.parse('2026-11-27T22:15:00Z'));
   assert.equal(later.status, 'DEFERRED_PROTECTED_WINDOW');
   assert.equal(later.plan.id, plan.id);
   assert.equal(requests.length, 0);
@@ -350,9 +350,9 @@ test('approval requires the exact plan ID and the latest unexpired approval sequ
 
 test('execution checks Shopify scope, Hextom pause, and both ends of the protected window', async t => {
   const { store, plan, evidence, writer, requests, id } = await executionFixture(t);
-  const cutoff = Date.parse('2026-11-27T22:20:00Z');
-  const end = Date.parse('2026-11-28T03:10:00Z');
-  let now = cutoff - 500;
+  const cutoff = Date.parse('2026-11-27T22:15:00Z');
+  const end = Date.parse('2026-11-28T04:00:00Z');
+  let now = cutoff - 31_000;
   const executionClock = () => now;
   const approval = await approveSkuReplacement(store, id, plan.id, 'Fixture owner', 'Fixture review', evidence, executionClock);
   const simulate = (adapter = writer, time = executionClock) =>
@@ -362,7 +362,7 @@ test('execution checks Shopify scope, Hextom pause, and both ends of the protect
   await assert.rejects(simulate({ ...writer, hextomPaused: () => false }), { code: 'SKU_EXECUTION_HEXTOM_HOLD' });
   now = cutoff;
   await assert.rejects(simulate(), { code: 'HEXTOM_WINDOW' });
-  now = cutoff - 1;
+  now = cutoff - 31_000;
   let pauses = 0;
   await assert.rejects(simulate({ ...writer, hextomPaused() {
     if (++pauses === 2) now = cutoff;
@@ -729,14 +729,14 @@ test('live readback holds an acknowledged result when the Hextom pause expires d
 
 test('single-app live path blocks the protected window and rechecks the cutoff immediately before dispatch', async t => {
   const f = await liveExecutionFixture(t, { env: singleAppWriterEnv });
-  const cutoff = Date.parse('2026-11-27T22:20:00Z');
-  const end = Date.parse('2026-11-28T03:10:00Z');
+  const cutoff = Date.parse('2026-11-27T22:15:00Z');
+  const end = Date.parse('2026-11-28T04:00:00Z');
   const prepare = async (at: number) => {
     f.setTime(at);
     Object.assign(f.pause, { verifiedAt: at, holdUntil: at + 60_000 });
     return (await f.approveLive()).approvalSequence;
   };
-  const afternoon = await prepare(cutoff - 1);
+  const afternoon = await prepare(cutoff - 31_000);
   let reads = 0;
   await assert.rejects(f.run(afternoon, { readPause: () => {
     if (++reads === 2) f.setTime(cutoff);
@@ -1091,7 +1091,7 @@ test('automatic SKU mode requires owner authorization, verified live pilot and a
 test('automatic SKU window and last-moment disable prevent a mutation', async t => {
   const f = await automaticFixture(t);
   const initial = f.api.now;
-  f.api.now = Date.parse('2026-11-27T22:20:00Z');
+  f.api.now = Date.parse('2026-11-27T22:15:00Z');
   f.policy.expiresAt = f.api.now + 1;
   assert.equal((await f.run()).issue, 'HEXTOM_WINDOW');
   f.api.now = initial;

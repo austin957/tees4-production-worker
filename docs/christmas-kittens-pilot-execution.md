@@ -125,7 +125,7 @@ reconciliation. Preserve the same journal and do not try to register it again.
    `approvalDigest` with its expiry before issuing that operation's
    `--execute` command. Use the [exact PowerShell dispatch commands](production-mockupify-dispatch.md#supervise-the-first-shopify-product).
    Export requires the independent Hextom hold, zero publications, and
-   the configured margin before 4:20 PM America/Chicago.
+   the configured margin before 4:15 PM America/Chicago.
 4. **Readback.** Run supervised reconciliation and inspect the same
    journal. Require a linked finished export, one Shopify Product GID,
    18 exact verified Variant GIDs, the reviewed matrix at $33.99, the

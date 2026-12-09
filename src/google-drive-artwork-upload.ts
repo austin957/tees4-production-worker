@@ -1,3 +1,4 @@
+import { assertProductionWindow } from './production-schedule.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { GoogleAuth, Impersonated, UserRefreshClient } from 'google-auth-library';
@@ -136,11 +137,16 @@ export async function verifyArtworkWriterAccess(destination: AuthorizedArtworkFo
   }
 }
 
+const driveWriteTimeoutMs = 75_000;
+// A resumable create consists of a session POST and one upload PUT.
+export const driveCreateReserveMs = 2 * driveWriteTimeoutMs + 15_000;
+
 export function googleDriveArtworkWriter(sourceFolderId: string, destination: AuthorizedArtworkFolder, keyFilename: string,
-  write = authenticatedWriter(keyFilename), timeoutMs = 75_000): ArtworkCreateWriter {
+  write = authenticatedWriter(keyFilename), timeoutMs = driveWriteTimeoutMs, clock?: () => number): ArtworkCreateWriter {
   destinationArtworkUpload(sourceFolderId, destination);
   async function request<T>(url: URL, init: RequestInit, consume: (response: Response) => T | Promise<T>) {
     const read = init.method === 'GET';
+    if (!read && clock) assertProductionWindow(clock(), timeoutMs + 10_000);
     return artworkDeadline(timeoutMs, new WorkerError(read ? 'ARTWORK_UPLOAD_RESERVATION_TIMEOUT' : 'ARTWORK_UPLOAD_TIMEOUT_UNCERTAIN',
       read ? 'Drive did not return an ID before the deadline.' : 'Drive create timed out. Reconcile the reserved ID before retrying.', read),
     async signal => {

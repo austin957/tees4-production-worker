@@ -308,14 +308,14 @@ test('status and next actions are offline and defer future writes at the Chicago
     assert.equal(report.executionAuthorized, false);
     return report;
   };
-  const protectedStart = await at('2026-07-10T21:20:00Z');
-  assert.equal(protectedStart.protectedUntil, '2026-07-11T02:10:00.000Z');
+  const protectedStart = await at('2026-07-10T21:15:00Z');
+  assert.equal(protectedStart.protectedUntil, '2026-07-11T03:00:00.000Z');
   assert.equal(protectedStart.items.find(item => item.productSku === base)?.writeDeferral?.code, 'HEXTOM_WINDOW');
   assert.equal(protectedStart.items.find(item => item.productSku === '00017-G2')?.writeDeferral?.code, 'MOCKUPIFY_WINDOW');
-  const beforeStart = await at('2026-07-10T21:19:59Z');
+  const beforeStart = await at('2026-07-10T21:14:59Z');
   assert.equal(beforeStart.protectedUntil, null);
   assert.equal(beforeStart.items.find(item => item.productSku === '00017-G2')?.writeDeferral?.code, 'EXPORT_SAFETY_MARGIN');
-  assert.ok((await at('2026-07-11T02:10:00Z')).items.every(item => item.writeDeferral === null));
+  assert.ok((await at('2026-07-11T03:00:00Z')).items.every(item => item.writeDeferral === null));
   assert.deepEqual(readFileSync(path), before);
   assert.equal(existsSync(worker), false);
   const cli = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('../src/cli.js', import.meta.url)),

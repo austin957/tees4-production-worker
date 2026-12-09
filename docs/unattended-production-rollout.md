@@ -88,7 +88,7 @@ SKU write stays on its existing supervised reconciliation path.
 1. Verify the prior pilot's final Shopify/Hextom result. Install the reviewed code only in the authorized product runner, using the single authoritative journal and verified backups.
 2. Prepare one new supported design under supervision. Verify source, Drive receipt, exact planned template/matrix, duplicate coverage, authorized publication state and separate Shopify writer scope before approving writes.
 3. Verify one bounded automatic target and two repeat cycles against the same journals. Confirm no duplicate operations and reconcile any uncertain attempt.
-4. Only after owner approval, configure the existing product task with `install-production-worker-task.ps1 -PhaseC -Execute` and the established task name. The installer registers it disabled, with a 15-minute interval by default and overlapping launches ignored. Verify the task identity, stored environment, and dry-run before arming it. Keep the artwork scheduler separate.
+4. Only after owner approval, configure the existing product task with `install-production-worker-task.ps1 -PhaseC -Execute` and the established task name. The installer registers it disabled, with a 15-minute interval by default and overlapping launches ignored. Verify the task identity, stored environment, and dry-run. Keep it disabled until the controlled live automation test passes and the owner authorizes activation. Keep the artwork scheduler separate.
 5. To stop new writes, disable the existing product task and disable or remove the owner policy. Do not clear journals. Check that the original dispatcher has exited before using the existing stopped-worker recovery procedure.
 6. Monitor `%LOCALAPPDATA%\Tees4-Production-Worker\logs\cycle-YYYY-MM-DD.log`, Task Scheduler's last result and next run, and the journal. A start without completion requires inspection of the current stage and SQLite claim, followed by reconciliation when a write may have reached its provider.
 
@@ -245,9 +245,10 @@ evidence, verified SQLite durability, and the approved provider
 credentials. Confirm approved artwork delivery or a verified existing
 receipt, the exact supplier crosswalk, authorized retail, complete fresh
 Shopify duplicate coverage, and the current publication policy. Enable
-only the write switches expressly approved for that session. Export
-requires the configured safety margin and remains blocked during the
-4:20 PM–9:10 PM America/Chicago window. If the batch, design or export
+only the write switches expressly approved for that session. The daily
+4:15–10:00 PM America/Chicago window blocks artwork generation and uploads,
+Mockupify batch creation, design uploads and exports, and Shopify SKU writes.
+Exports also require the configured safety margin before cutoff. If the batch, design or export
 outcome is ambiguous, inspect the same journal and reconcile instead of
 restarting the operation. When the Shopify handoff and final SKU readback
 succeed, use the tracked completion procedure, then make two observed

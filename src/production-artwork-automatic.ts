@@ -11,7 +11,7 @@ import { resolveMasterInputArtworkCredit } from './master-input-artwork-credit.j
 import type { MasterInputArtworkRow } from './google-sheets.js';
 import type { DriveArtworkFile, googleDriveArtwork } from './google-drive-artwork.js';
 import { maxArtworkBytes } from './google-drive-artwork.js';
-import { destinationArtworkUpload, driveArtworkNameKey } from './google-drive-artwork-upload.js';
+import { destinationArtworkUpload, driveArtworkNameKey, driveCreateReserveMs } from './google-drive-artwork-upload.js';
 import type { ArtworkCreateWriter } from './google-drive-artwork-upload.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
@@ -20,6 +20,7 @@ import type { ApprovedArtworkLink, ArtworkConfig, ArtworkVariation } from './pro
 import { assertSheetReference, artworkSourceQuality, inspectSource, locateArtworkOriginal, standingSourcePin } from './production-artwork-intake.js';
 import type { SourceInspection } from './production-artwork-intake.js';
 import { parseArtworkSourceNotes } from './production-artwork-source.js';
+import { assertProductionWindow, ProductionWriteDeferred } from './production-schedule.js';
 import { resizeProductionArtwork } from './production-artwork-resize.js';
 import { discoveryIssue, hasNearbyShopifyEvidence, hasRecordedMockupifyOperation, nearbyEvidence } from './production-preparation.js';
 import type { ProductionQueue } from './production-queue.js';
@@ -157,6 +158,7 @@ async function deliver(options: { plan: UploadPlan; drive: Drive; bytes: Buffer;
   if (!writer) return { status: 'READY' };
   if (claim && claim.retryAt > clock()) return { status: 'RETRY_WAIT', retryAt: claim.retryAt };
 
+  assertProductionWindow(clock(), driveCreateReserveMs);
   if (!claim) {
     const reservedId = await stage('DRIVE_RESERVE_FILE_ID', () => writer.reserveId());
     claim = await stage('JOURNAL_RESERVED_ID_COMMIT', () => journal.reserve(key, plan.operationId, reservedId));
@@ -169,13 +171,19 @@ async function deliver(options: { plan: UploadPlan; drive: Drive; bytes: Buffer;
   }
   const attempt = claim;
   const reservedId = attempt.reservedId;
-  if (!reservedId || !await stage('JOURNAL_UPLOAD_ATTEMPT_COMMIT', () => journal.beginAttempt(key, attempt, clock()))) {
+  if (!reservedId || !await stage('JOURNAL_UPLOAD_ATTEMPT_COMMIT', () => {
+    assertProductionWindow(clock(), driveCreateReserveMs);
+    return journal.beginAttempt(key, attempt, clock());
+  })) {
     return { status: 'RETRY_WAIT' };
   }
 
   let writeIssue: WorkerError | null = null;
   try {
-    await stage('DRIVE_UPLOAD', () => writer.create(reservedId, plan, bytes));
+    await stage('DRIVE_UPLOAD', () => {
+      assertProductionWindow(clock(), driveCreateReserveMs);
+      return writer.create(reservedId, plan, bytes);
+    });
   } catch (error) {
     if (!(error instanceof WorkerError)) throw error;
     writeIssue = error;
@@ -387,7 +395,7 @@ export async function runAutomaticArtwork(options: {
         journal.observeSource(policy.sourceFolderId, artworkSku, fingerprint(file, pin.sha256));
         const { bytes, ...png } = await stage('GENERATE_ARTWORK', () =>
           artworkDeadline(90_000, new WorkerError('ARTWORK_GENERATION_TIMEOUT', 'PNG generation exceeded its deadline.'),
-            () => resizeProductionArtwork(verified.originalBytes, variation, !!verified.upscaleApproval)));
+            () => resizeProductionArtwork(verified.originalBytes, variation, !!verified.upscaleApproval, clock)));
         const evidence = { ...result, name: verified.name, source: verified.original,
           sourceApproval: visual ? 'visual' : pins.length ? 'manual' : authorization?.policy,
           ...(stored?.versionTransition && !pins.length ? { sourceVersionTransition: {
@@ -442,11 +450,16 @@ export async function runAutomaticArtwork(options: {
             knownOutput: knownOutput && driveArtworkNameKey(knownOutput.name) === driveArtworkNameKey(plan.name) ? knownOutput : undefined });
           report.results.push({ ...evidence, operationId: plan.operationId, ...delivery });
         } catch (error) {
+          if (error instanceof ProductionWriteDeferred) throw error;
           if (!(error instanceof WorkerError)) throw error;
           report.results.push({ ...evidence, operationId: plan.operationId, status: 'BLOCKED', issue: error.code });
         }
       } catch (error) {
         if (!(error instanceof WorkerError)) throw error;
+        if (error instanceof ProductionWriteDeferred) {
+          report.results.push({ ...result, status: 'DEFERRED', issue: error.code, retryAt: error.retryAt });
+          continue;
+        }
         let inspectionIssue: string | null = null;
         try { assessment ??= await stage('LOCATE_AND_INSPECT_ORIGINAL', assessSource); }
         catch (inspectionError) {

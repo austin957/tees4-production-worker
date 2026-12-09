@@ -42,4 +42,4 @@ When live Sheets access is unavailable, `--sheet-fixture examples/reconciliation
 | `CANDIDATE` | Shopify has at least one exact observed SKU match, or the sheet data has an exact H and K pair, but the product-to-source link is unverified or conflicting. |
 | `MISSING_EVIDENCE` | Neither an exact observed SKU, an exact H and K pair, nor a valid reviewed source record supports the proposed assignment. |
 
-A proposed binding is returned only when the source and physical row are verified and the Shopify variant IDs are complete. Its status is `OWNER_REVIEW_REQUIRED`. The command does not persist a binding, update Master Input, or change Shopify, Mockupify, or Hextom. The 4:20–9:10 PM America/Chicago protections for exports and initial SKU writes are unaffected.
+A proposed binding is returned only when the source and physical row are verified and the Shopify variant IDs are complete. Its status is `OWNER_REVIEW_REQUIRED`. The command does not persist a binding, update Master Input, or change Shopify, Mockupify, or Hextom. The 4:15–10:00 PM America/Chicago protections for exports and initial SKU writes are unaffected.

@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Install', 'Migrate', 'Verify', 'Status', 'Pause', 'Resume', 'Uninstall')]
+    [ValidateSet('Install', 'Migrate', 'UpdateSchedule', 'Verify', 'Status', 'Pause', 'Resume', 'Uninstall')]
     [string]$Action = 'Install',
     [ValidateRange(1, 60)]
     [int]$EveryMinutes = 15,
@@ -9,6 +9,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'production-task-triggers.ps1')
 $taskName = 'Tees4 Production Artwork'
 $verifyName = 'Tees4 Production Artwork - Dry Run'
 $root = Split-Path -Parent $PSScriptRoot
@@ -99,9 +100,7 @@ function Register-ArtworkTask([string]$Name, [bool]$Live, [bool]$UsePassword) {
         Description = 'Tees-4 artwork only. Dry-run verification uses read-only requests.'
     }
     if ($Live) {
-        $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes $EveryMinutes) -RepetitionDuration (New-TimeSpan -Days 1)
-        $trigger.Repetition.Duration = $null
-        $definition.Trigger = $trigger
+        $definition.Trigger = @(New-Tees4ProductionTriggers $EveryMinutes)
     }
     $task = New-ScheduledTask @definition
     $registration = @{ TaskName = $Name; TaskPath = '\'; InputObject = $task }
@@ -158,6 +157,20 @@ switch ($Action) {
     'Migrate' {
         Update-ArtworkTaskLaunch $task $verification
         Write-Output 'Artwork task launch actions updated. The live task remains disabled.'
+    }
+    'UpdateSchedule' {
+        Assert-ArtworkTask $task $true
+        if ($task.Settings.Enabled -or $task.State -in @('Running', 'Queued')) {
+            throw 'Keep the live task disabled and wait for it to be idle before updating its triggers.'
+        }
+        $triggers = @(New-Tees4ProductionTriggers $EveryMinutes)
+        Set-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -Trigger $triggers | Out-Null
+        $updated = Get-ArtworkTask $task.TaskName
+        Assert-ArtworkTask $updated $true
+        if ($updated.Settings.Enabled -or @($updated.Triggers).Count -ne $triggers.Count) {
+            throw 'Task Scheduler returned unexpected scheduling settings.'
+        }
+        Write-Output 'Artwork schedule updated. The live task remains disabled.'
     }
     'Verify' {
         Assert-ArtworkTask $task $true

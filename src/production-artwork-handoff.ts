@@ -14,6 +14,7 @@ export type ArtworkUploadHandoff = {
 
 /** Select only the latest outcome for each artwork and variation.
  * An interrupted or blocked later attempt invalidates a historical success.
+ * A schedule deferral leaves the last verified receipt available for live revalidation.
  * This is evidence to verify, never an authorization to export.
  */
 export function latestArtworkUploadHandoffs(runs: { recorded_at: number; report: string }[], includeSourcePin = false) {
@@ -28,6 +29,7 @@ export function latestArtworkUploadHandoffs(runs: { recorded_at: number; report:
     for (const row of parsed.results) {
       if (!row || typeof row !== 'object' || typeof row.artworkSku !== 'string' ||
           typeof row.variation !== 'string') continue;
+      if (row.status === 'DEFERRED' && row.issue === 'PRODUCTION_WINDOW') continue;
       const key = row.artworkSku + '\u0000' + row.variation;
       const valid = (row.status === 'UPLOADED' || row.status === 'REUSED') &&
         typeof row.driveFileId === 'string' && row.driveFileId.length > 0 &&

@@ -337,7 +337,7 @@ export async function verifyLocalArtworkSource(request: LocalArtworkRequest, con
 
 export async function reviewProductionArtwork(...args: Parameters<typeof verifyLocalArtworkSource>) {
   const { originalBytes, assertCurrentSource, upscaleApproval, originalPin: _originalPin, ...evidence } = await verifyLocalArtworkSource(...args);
-  const { bytes, ...generated } = await resizeProductionArtwork(originalBytes, args[0].variation, !!upscaleApproval);
+  const { bytes, ...generated } = await resizeProductionArtwork(originalBytes, args[0].variation, !!upscaleApproval, args[4]);
   await assertCurrentSource();
   return { bytes, ...evidence, generated, upscaleApproval: generated.upscaled ? upscaleApproval : null };
 }
@@ -359,7 +359,7 @@ function selectEvidence(matches: Candidate[], pins: ApprovedArtworkLink[], issue
 async function generateProductionArtwork(options: {
   config: AutomaticArtworkConfig; original: Candidate; attribution: ArtworkAttribution; candidates: Candidate[]; variation: ArtworkVariation;
   pins: ApprovedArtworkLink[]; names: Map<string, number>; destinationFiles: Map<string, DriveArtworkFile[]>;
-  readStaged: (path: string) => Promise<Buffer>; stage: (digest: string, bytes: Buffer) => Promise<string>;
+  clock: () => number; readStaged: (path: string) => Promise<Buffer>; stage: (digest: string, bytes: Buffer) => Promise<string>;
 }): Promise<ArtworkProductionResult> {
   const { config, original, attribution, candidates, variation, pins, names, destinationFiles, readStaged, stage } = options;
   const source = await readStaged(original.stagedPath!);
@@ -389,7 +389,7 @@ async function generateProductionArtwork(options: {
 
   let resized: Awaited<ReturnType<typeof resizeProductionArtwork>>;
   try {
-    resized = await resizeProductionArtwork(source, variation, !!upscaleApproval);
+    resized = await resizeProductionArtwork(source, variation, !!upscaleApproval, options.clock);
   } catch (error) {
     if (!(error instanceof WorkerError)) throw error;
     issues.push(error.code);
@@ -694,7 +694,7 @@ export async function discoverProductionArtwork(options: DiscoveryOptions) {
         !results.get(sku)?.some(result => result.variation === variation)) {
       if (!options.readStaged) throw new WorkerError('ARTWORK_STAGED_SOURCE_UNAVAILABLE', 'Automatic production requires access to the staged original.');
       const result = await generateProductionArtwork({ config: automatic, original, attribution: attribution!, candidates: all, pins,
-        variation, names, destinationFiles, readStaged: options.readStaged, stage: stage! });
+        variation, names, destinationFiles, clock, readStaged: options.readStaged, stage: stage! });
       results.set(sku, [...(results.get(sku) ?? []), result]);
     }
     const generated = !prepared && sku ? results.get(sku)?.find(result => result.variation === variation) : undefined;

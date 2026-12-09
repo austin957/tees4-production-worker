@@ -17,7 +17,8 @@ $Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $Inv
 if ($PhaseC) { $Arguments += ' -PhaseC' }
 if ($Execute) { $Arguments += ' -Execute' }
 $Action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $Arguments -WorkingDirectory $Root
-$Trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).Date.AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes $EveryMinutes) -RepetitionDuration (New-TimeSpan -Days 3650)
+. (Join-Path $PSScriptRoot "production-task-triggers.ps1")
+$Trigger = @(New-Tees4ProductionTriggers $EveryMinutes)
 $RunLimitMinutes = if ($PhaseC) { 60 } else { 15 }
 $Settings = New-ScheduledTaskSettingsSet -Disable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes $RunLimitMinutes) -StartWhenAvailable
 Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Description "Tees4 bounded production worker cycles" -Force | Out-Null

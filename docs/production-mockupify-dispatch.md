@@ -154,7 +154,7 @@ review. Expect `pending_review`, a null batch ID, and
 description, publication policy, account connection and exclusive batch
 control remain open. These commands send zero provider writes. Future
 provider operations still require separate approval, fresh duplicate and
-provider readback, and the 4:20–9:10 PM America/Chicago protected window.
+provider readback, and the 4:15–10:00 PM America/Chicago protected window.
 
 ### Supervise the first Shopify product
 
@@ -208,7 +208,7 @@ node.exe $Cli production-mockupify-workflow-status --product-sku $Sku
 4. Set `TEES4_MOCKUPIFY_EXPORT_MARGIN_MINUTES` to at least 60 minutes.
    Reserve enough time for export, Shopify readback, and supervised SKU
    handoff before the Hextom hold ends. New exports are blocked daily from
-   4:20 PM through 9:09 PM America/Chicago and must clear the configured
+   4:15 PM until 10:00 PM America/Chicago and must clear the configured
    margin before cutoff. For each operation, independently record a fresh
    `observation.json` with the current journal's `correlationId`, `shopId`,
    `shopDomain`, `batchId` and `designId` (use JSON null for absent IDs).
