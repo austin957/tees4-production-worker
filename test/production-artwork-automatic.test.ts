@@ -103,6 +103,20 @@ function setup(path: string) {
     downloads: () => downloads,
     run: (live = false, readRows = async () => rows, knownOutput?: Parameters<typeof runAutomaticArtwork>[0]['knownOutput'], progress?: ArtworkProgress) => runAutomaticArtwork({ config, readRows, drive, journal,
       readiness: () => ({ snapshot, registry }), writer: live ? writer : undefined, knownOutput, progress, clock: () => now }),
+    reconcileVersion(newVersion: string) {
+      const original = files.get('fixture-original-id')!;
+      const checksum = digest(original.bytes);
+      const previous = mockupifyDigest([original.file.id, original.file.version, original.file.revisionId, checksum]);
+      const current = mockupifyDigest([original.file.id, newVersion, original.file.revisionId, checksum]);
+      journal.reconcileSourceFingerprint({
+        now, folderId: 'originals', artworkSku: 'fixture-Art', previous, current,
+        fileId: original.file.id, version: newVersion, revisionId: original.file.revisionId!,
+        sha256: checksum, approvedBy: 'Fixture Owner', reason: 'Approved unchanged PNG test revision reconciliation',
+        sheetDigest: 'fixture-sheet-digest',
+      });
+      original.file.version = newVersion;
+      config.approvedLinks[0]!.version = newVersion;
+    },
     advance() { now += 180_001; },
     reopen() { journal.close(); journal = new ArtworkUploadJournal(path); },
     close() { journal.close(); },
@@ -310,9 +324,7 @@ test('reuses a verified prior upload after source-version-only operation drift, 
   const generated = f.files.get('generated-1')!;
   const baseline = await f.run();
   assert.partialDeepStrictEqual(baseline.results, [{ status: 'REUSED', driveFileId: 'generated-1' }]);
-  const changedFile = f.files.get('fixture-original-id')!;
-  changedFile.file.version = '6';
-  f.config.approvedLinks[0]!.version = '6';
+  f.reconcileVersion('6');
   f.reopen();
 
   assert.partialDeepStrictEqual((await f.run()).results, [{ status: 'REUSED', driveFileId: 'generated-1' }]);
