@@ -143,7 +143,11 @@ node.exe $Cli production-mockupify-workflow-status --product-sku $Sku
 
 Registration revalidates Phase C against the same evidence and checks the
 current row, catalog, duplicate status and latest available handoff before
-recording one local unclaimed journal and the owner receipt. An exact retry
+recording one local unclaimed journal and the owner receipt. Registration can
+perform two full Shopify scans. Watch the `production_registration_stage`
+records on stderr for catalog progress and the local journal commit. If the
+console stops updating or the final response is lost, check the original
+process and run the read-only workflow status command above before retrying. An exact retry
 reuses the pending journal. A conflicting plan or an existing claim requires
 review. Expect `pending_review`, a null batch ID, and
 `PHASE_C_REGISTERED_PENDING_OPERATION_REVIEW` in workflow status. Title,

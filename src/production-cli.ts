@@ -769,12 +769,12 @@ export async function runProductionCommand(command: string, positionals: string[
     try { return queue.recoverAbandoned(run, clock(), legacy); }
     finally { queue.close(); }
   }
-  const previewRegistration = async (sku: string) => {
+  const previewRegistration = async (sku: string, stage = batchStage) => {
     const journal = isolatedRegistrationPaths(path, workerPath, env);
     const queue = new ProductionQueue(path, true);
     try {
       return await previewPhaseCRegistration(sku, phaseCReads(values, env, queue, workerPath, clock, {
-        inputs: new Map(), approved: readApprovedMockupifyConfig(), batchStage,
+        inputs: new Map(), approved: readApprovedMockupifyConfig(), batchStage: stage,
       }), journal, clock);
     } finally { queue.close(); }
   };
@@ -839,16 +839,20 @@ export async function runProductionCommand(command: string, positionals: string[
       } finally { store.close(); }
     }
     // The writer method reserves an unclaimed journal using provider reads and local SQLite only.
+    const registrationStage = batchStage ?? batchStages(
+      event => diagnostic({ ...event, event: 'production_registration_stage', productSku: input.correlation.productSku }),
+      name => name === 'REGISTRATION_PHASE_C' ? 24 * 60_000 : name === 'SHOPIFY_PRODUCT_DETAILS' ? 15 * 60_000 : 180_000,
+    );
     const store = new Store(workerPath, { existing: true });
     try {
       const writer = new SupervisedMockupifyWriter({
         store, env, mode: 'production',
         shopify: new ShopifyReadonlyClient(phaseC ? shopifyReadConfig(env) : shopifyExportReadConfig(env)),
         ...(phaseC ? { readSource: readConfiguredSource(values) } : {}),
-        clock,
+        clock, batchStage: registrationStage,
       });
       return result(await writer.registerProductionRow(input, png, approval,
-        phaseC ? async sku => (await previewRegistration(sku)).plan : undefined));
+        phaseC ? async sku => (await previewRegistration(sku, registrationStage)).plan : undefined));
     } finally { store.close(); }
   }
   if (!discover) {

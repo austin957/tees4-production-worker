@@ -10,7 +10,7 @@ import test from 'node:test';
 import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
-import { withoutBatchStages } from '../src/batch-stages.js';
+import { batchStages, withoutBatchStages, type BatchStageEvent } from '../src/batch-stages.js';
 import { verifyRegisteredMockup } from '../src/production-mockupify-supervised.js';
 import { inspectArtworkPng } from '../src/artwork-png.js';
 import { googleDriveArtwork } from '../src/google-drive-artwork.js';
@@ -933,17 +933,27 @@ test('four staged assignments bridge Phase C to supervised creation with duplica
       }
     });
     await store.verifyMockupifyDurability(root);
+    const registrationEvents: BatchStageEvent[] = [];
     const writer = new SupervisedMockupifyWriter({ store, env: { ...mockupifyEnv, TEES4_ARTWORK_UPLOAD_JOURNAL: journalPath },
       mode: 'production', shopify: { ...evidence.shopify, productForExport: async () => assert.fail('Unexpected export read'),
         verifyExportPublicationAccess: async () => assert.fail('Unexpected publication check') },
-      readSource: evidence.readSource, clock: () => state.now });
+      readSource: evidence.readSource, clock: () => state.now,
+      batchStage: batchStages(event => registrationEvents.push(event)) });
     const bytes = previews.get('Adult')!.bytes;
     const revalidate = async () => (await bridge()).plan;
     await assert.rejects(writer.registerProductionRow(plan, bytes), { code: 'MOCKUPIFY_REGISTRATION_APPROVAL_REQUIRED' });
     await assert.rejects(writer.registerProductionRow(plan, bytes, approved, async () => damaged),
       { code: 'PHASE_C_REGISTRATION_CHANGED' });
     assert.equal(transport.mock.callCount(), 0);
+    assert.deepEqual(registrationEvents.map(({ stage, state }) => [stage, state]), [
+      ['REGISTRATION_LOCAL_EVIDENCE', 'started'], ['REGISTRATION_LOCAL_EVIDENCE', 'completed'],
+      ['REGISTRATION_PHASE_C', 'started'], ['REGISTRATION_PHASE_C', 'failed'],
+    ]);
+    registrationEvents.length = 0;
     const journal = await writer.registerProductionRow(plan, bytes, approved, revalidate);
+    assert.ok(registrationEvents.some(event => event.stage === 'SHOPIFY_PRODUCT_DETAILS' && event.state === 'completed'));
+    assert.equal(registrationEvents.at(-1)?.stage, 'REGISTRATION_JOURNAL_COMMIT');
+    assert.equal(registrationEvents.at(-1)?.state, 'completed');
     assert.equal(journal.registrationState, 'pending_review');
     assert.deepEqual(journal.claims, {});
     assert.equal(journal.batchId, null);

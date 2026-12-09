@@ -590,23 +590,28 @@ export class SupervisedMockupifyWriter {
     if (isRegistrationPilotSku(plan.correlation.productSku) !== phaseC || (phaseC && !revalidatePhaseC)) {
       stop('PHASE_C_REGISTRATION_SCOPE', 'Revalidate the exact pilot plan through the current Phase C registration preview.');
     }
-    assertProductionRowPlan(plan, phaseC);
-    assertProductionMockupPreview(plan, png);
-    assertCurrentMockupHandoff(plan, this.options.env.TEES4_ARTWORK_UPLOAD_JOURNAL);
-    if (!this.options.store.hasVerifiedMockupifyDurability()) {
-      stop('MOCKUPIFY_DURABLE_STORAGE_REQUIRED', 'Verify durable SQLite journal and backup recovery before production registration.');
+    const stage = this.options.batchStage ?? withoutBatchStages;
+    await stage('REGISTRATION_LOCAL_EVIDENCE', () => {
+      assertProductionRowPlan(plan, phaseC);
+      assertProductionMockupPreview(plan, png);
+      assertCurrentMockupHandoff(plan, this.options.env.TEES4_ARTWORK_UPLOAD_JOURNAL);
+      if (!this.options.store.hasVerifiedMockupifyDurability()) {
+        stop('MOCKUPIFY_DURABLE_STORAGE_REQUIRED', 'Verify durable SQLite journal and backup recovery before production registration.');
+      }
+    });
+    if (revalidatePhaseC) {
+      await stage('REGISTRATION_PHASE_C', async () => assertSameRegistrationPlan(await revalidatePhaseC(plan.correlation.productSku), plan));
     }
-    if (revalidatePhaseC) assertSameRegistrationPlan(await revalidatePhaseC(plan.correlation.productSku), plan);
-    await this.verifyPlanSource(plan, phaseC ? this.options.readSource : undefined);
-    await this.verifyShop(plan);
-    await this.verifyCatalog(plan);
-    await this.confirmNewBatch(plan);
-    const duplicate = await inspectMockupifyShopifyDuplicates(plan, null, this.options.shopify, this.clock, withoutBatchStages);
+    await stage('REGISTRATION_SOURCE_INITIAL', () => this.verifyPlanSource(plan, phaseC ? this.options.readSource : undefined));
+    await stage('REGISTRATION_SHOP_IDENTITY', () => this.verifyShop(plan));
+    await this.verifyCatalog(plan, stage);
+    await this.confirmNewBatch(plan, stage);
+    const duplicate = await inspectMockupifyShopifyDuplicates(plan, null, this.options.shopify, this.clock, stage);
     if (!duplicate.coverage.complete || duplicate.candidateCount) {
       stop('SHOPIFY_EXPORT_DUPLICATE_CANDIDATES', 'Fresh complete Shopify scan without product candidates is required to register a production-row batch.');
     }
-    const designs = await this.reads.listDesigns();
-    const exports = await this.reads.listExports();
+    const designs = await stage('REGISTRATION_DESIGN_COLLISION', () => this.reads.listDesigns());
+    const exports = await stage('REGISTRATION_EXPORT_COLLISION', () => this.reads.listExports());
     if (designs.some(design => design.designReference === plan.correlation.designReference ||
         design.batchName === plan.correlation.batchName) ||
         exports.some(entry => entry.batch?.name === plan.correlation.batchName ||
@@ -615,10 +620,12 @@ export class SupervisedMockupifyWriter {
     }
     // Recheck the physical Master Input row before the local durable journal
     // reservation. No external writes, even when registration succeeds.
-    await this.verifyPlanSource(plan, phaseC ? this.options.readSource : undefined);
-    assertCurrentMockupHandoff(plan, this.options.env.TEES4_ARTWORK_UPLOAD_JOURNAL);
-    const now = this.clock();
-    return this.options.store.registerMockupifyPlan(plan, phaseC ? now : undefined, { ...reviewed, at: now });
+    await stage('REGISTRATION_SOURCE_FINAL', () => this.verifyPlanSource(plan, phaseC ? this.options.readSource : undefined));
+    return stage('REGISTRATION_JOURNAL_COMMIT', () => {
+      assertCurrentMockupHandoff(plan, this.options.env.TEES4_ARTWORK_UPLOAD_JOURNAL);
+      const now = this.clock();
+      return this.options.store.registerMockupifyPlan(plan, phaseC ? now : undefined, { ...reviewed, at: now });
+    });
   }
 
   private async verifyPhaseCOperationReview(id: string, evidence: unknown,
