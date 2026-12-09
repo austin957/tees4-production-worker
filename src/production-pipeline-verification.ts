@@ -3,16 +3,19 @@ import { mockupifyCorrelation } from './mockupify-preparation.js';
 import { handoffSnapshotDigest, readUnpublishedSkuProduct, verifiedExport } from './mockupify-sku-replacement.js';
 import type { SkuReplacementEvidence } from './mockupify-sku-replacement.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
-import type { MockupifyJournal } from './mockupify-writer-model.js';
+import { masterInput } from './sheets.js';
+import type { MockupifyJournal, SupervisedSourceRow } from './mockupify-writer-model.js';
 import type { parseExportDetail } from './mockupify-readonly.js';
 import { WorkerError } from './model.js';
 import { verifyHextom } from './shopify-hextom.js';
 import { adjustTag } from './shopify-readonly.js';
 import type { ProductRead } from './shopify-readonly.js';
-import type { MasterInputProductionRow } from './google-sheets.js';
 import type { Store } from './store.js';
 
-type Evidence = Omit<SkuReplacementEvidence, 'readMasterInput'> & { readMasterInput: () => Promise<MasterInputProductionRow[]>; readExport: (id: number) => Promise<ReturnType<typeof parseExportDetail>> };
+type Evidence = Omit<SkuReplacementEvidence, 'readMasterInput'> & {
+  readSource: () => Promise<SupervisedSourceRow[]>;
+  readExport: (id: number) => Promise<ReturnType<typeof parseExportDetail>>;
+};
 
 function baseVerified(store: Store, journal: MockupifyJournal, history: unknown[]) {
   const handoff = journal.skuHandoff!;
@@ -33,14 +36,15 @@ function baseVerified(store: Store, journal: MockupifyJournal, history: unknown[
         row.status === 'AT_TARGET' && row.observedSku === variant.targetSku)));
 }
 
-function assignedSource(rows: MasterInputProductionRow[], journal: MockupifyJournal) {
+function assignedSource(rows: SupervisedSourceRow[], journal: MockupifyJournal) {
   const assignment = journal.skuHandoff!.assignment;
   const matching = rows.filter(row => row.productSku === assignment.productSku);
   const row = matching[0];
-  if (!row || matching.length !== 1 || rows.filter(item => item.rowNumber === assignment.rowNumber).length !== 1 ||
-      row.rowNumber !== assignment.rowNumber || row.artworkSku !== assignment.artworkSku ||
-      (row.completion !== null && row.completion !== undefined && row.completion !== 'Yes')) {
-    throw new WorkerError('PIPELINE_SOURCE_CHANGED', 'The current physical row and both SKUs must equal the verified export.');
+  if (!row || matching.length !== 1 || rows.filter(item => item.sourceRow === assignment.rowNumber).length !== 1 ||
+      row.sourceRow !== assignment.rowNumber || row.artworkSku !== assignment.artworkSku ||
+      (row.completion !== null && row.completion !== 'Yes') ||
+      mockupifyDigest([masterInput, [{ ...row, completion: null }]]) !== journal.plan.sourceEvidence) {
+    throw new WorkerError('PIPELINE_SOURCE_CHANGED', 'The current physical row, both SKUs, and registered source fields must still match the verified export.');
   }
   return row;
 }
@@ -63,9 +67,23 @@ export function pipelineSkuStage(product: ProductRead, handoff: NonNullable<Mock
     return variant.sku;
   });
   if (expected.size || actual.includes(null)) return 'held';
-  if (product.tags.includes(adjustTag) && actual.every(sku => sku === assignment.productSku)) return 'base';
+  const originalSkus = new Map(variants.map(variant => [variant.variantId, variant.currentSku]));
+  const originalShape = { ...product, variants: product.variants.map(variant => ({
+    ...variant, sku: originalSkus.get(variant.id!)!,
+  })) };
+  const matchesHandoff = (tags: string[]) =>
+    handoffSnapshotDigest({ ...originalShape, tags }, handoff.priceReview) === handoff.productSnapshotDigest;
+  if (product.tags.includes(adjustTag)) {
+    return actual.every(sku => sku === assignment.productSku) && matchesHandoff(product.tags) ? 'base' : 'held';
+  }
   const hextom = verifyHextom(product, assignment.productSku);
-  return !hextom.hasAdjustTag && hextom.status === 'VERIFIED_COMPLETE' ? 'hextom' : 'held';
+  if (hextom.status !== 'VERIFIED_COMPLETE') return 'held';
+  // The handoff pins the provider's tag order. Hextom may remove adjust but
+  // every other field, including the relative order of the remaining tags, stays pinned.
+  for (let index = 0; index <= product.tags.length; index++) {
+    if (matchesHandoff([...product.tags.slice(0, index), adjustTag, ...product.tags.slice(index)])) return 'hextom';
+  }
+  return 'held';
 }
 
 export async function verifyPipelineCompletion(store: Store, id: string, evidence: Evidence) {
@@ -81,9 +99,9 @@ export async function verifyPipelineCompletion(store: Store, id: string, evidenc
   if (!proof.matchesExport(await evidence.readExport(handoff.exportId))) {
     throw new WorkerError('PIPELINE_EXPORT_UNVERIFIED', 'The provider export must still match the journal and Shopify Product GID.');
   }
-  const source = assignedSource(await evidence.readMasterInput(), journal);
+  const source = assignedSource(await evidence.readSource(), journal);
   const product = await readUnpublishedSkuProduct(evidence, assignment.productId);
-  if (!isDeepStrictEqual(source, assignedSource(await evidence.readMasterInput(), journal)) ||
+  if (!isDeepStrictEqual(source, assignedSource(await evidence.readSource(), journal)) ||
       journal.revision !== store.getMockupifyJournal(id).revision) {
     throw new WorkerError('PIPELINE_VERIFICATION_CHANGED', 'The source or export journal changed during verification.');
   }
@@ -91,6 +109,6 @@ export async function verifyPipelineCompletion(store: Store, id: string, evidenc
   const base = baseVerified(store, journal, history);
   const skuStage = pipelineSkuStage(product, handoff);
   const digest = mockupifyDigest({ assignment, exportId: handoff.exportId, snapshot: handoffSnapshotDigest(product) });
-  return { source, product, assignment, verifiedVariants: handoff.variants.length, digest,
+  return { source, product, assignment, verifiedVariants: handoff.variants.length, digest, skuStage, baseReadbackRecorded: base,
     baseVerified: base && skuStage !== 'held', hextomVerified: base && skuStage === 'hextom' };
 }

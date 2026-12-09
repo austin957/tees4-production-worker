@@ -86,6 +86,9 @@ function productFixture(count: number) {
     variants: variants.map(entry => ({ id: entry.variantId, sku: entry.targetSku, price: '14.00',
       selectedOptions: [{ name: 'Color', value: entry.color }, { name: 'Size', value: entry.size }] })),
   };
+  handoff.productSnapshotDigest = handoffSnapshotDigest({ ...product, variants: product.variants.map((variant, index) => ({
+    ...variant, sku: variants[index]!.currentSku,
+  })) });
   return { product, handoff };
 }
 
@@ -107,6 +110,22 @@ for (const count of [1, 14, 140, 156]) {
     assert.equal(pipelineSkuStage(product, handoff), 'held');
   });
 }
+
+test('final Hextom SKUs preserve export metadata and tolerate removal of adjust in the middle of the tag list', () => {
+  const { product, handoff } = productFixture(1);
+  product.tags = ['adult', 'adjust', 'hoodie'];
+  handoff.productSnapshotDigest = handoffSnapshotDigest({ ...product, variants: [
+    { ...product.variants[0]!, sku: handoff.variants[0]!.currentSku },
+  ] });
+  product.tags = ['adult', 'hoodie'];
+  const variant = handoff.variants[0]!;
+  product.variants[0]!.sku = `${variant.targetSku}-${variant.color}-${variant.size}`;
+  assert.equal(pipelineSkuStage(product, handoff), 'hextom');
+  assert.equal(pipelineSkuStage({ ...product, tags: ['adult'] }, handoff), 'held');
+  assert.equal(pipelineSkuStage({ ...product, vendor: 'Wrong vendor' }, handoff), 'held');
+  assert.equal(pipelineSkuStage({ ...product, descriptionHtml: '<p>Changed artwork credit</p>' }, handoff), 'held');
+  assert.equal(pipelineSkuStage({ ...product, variants: [{ ...product.variants[0]!, price: '0.01' }] }, handoff), 'held');
+});
 
 test('owner price corrections preserve Row 15 handoff identity while other changes remain digest-bound', () => {
   const { product } = productFixture(1);

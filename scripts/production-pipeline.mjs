@@ -115,7 +115,8 @@ function journalStages(journal) {
 }
 
 function evidenceFor(shopify, mockupify, shopId) {
-  return { shopId, shopify, readExport: mockupify.getExport, readMasterInput: () => readMasterInputProductionRows(1),
+  return { shopId, shopify, readExport: mockupify.getExport, readSource: readMasterInputSupervisedRows,
+    readMasterInput: () => readMasterInputProductionRows(1),
     readPublicationProduct: id => shopify.productForExport(id) };
 }
 
@@ -239,8 +240,8 @@ async function main() {
     'min-row': { type: 'string' }, 'exclude-sku': { type: 'string', multiple: true },
     proof: { type: 'string' }, 'stopped-evidence': { type: 'string' },
   } });
-  const commands = new Set(['queue-preview', 'run-eligible', 'pause', 'resume', 'status', 'reconcile', 'fail-report', 'prices']);
-  if (!commands.has(command) || extra.length || (['reconcile', 'prices'].includes(command) && !sku) ||
+  const commands = new Set(['queue-preview', 'run-eligible', 'pause', 'resume', 'status', 'reconcile', 'fail-report', 'prices', 'verify-completion']);
+  if (!commands.has(command) || extra.length || (['reconcile', 'prices', 'verify-completion'].includes(command) && !sku) ||
       (values.execute || values.tickets) && command !== 'run-eligible' || values.proof && command !== 'reconcile' ||
       values['stopped-evidence'] && command !== 'resume' ||
       (values['min-row'] !== undefined || values['exclude-sku'] !== undefined) && !['queue-preview', 'run-eligible'].includes(command)) fail('PIPELINE_USAGE');
@@ -250,7 +251,7 @@ async function main() {
   const allowed = entry => entry.row.row >= minRow && !excludedSkus.has(entry.row.productSku);
   const path = requiredText(process.env.TEES4_DATABASE, 'Absolute authoritative SQLite path');
   if (!isAbsolute(path)) fail('PIPELINE_AUTHORITATIVE_DATABASE_REQUIRED');
-  const readOnly = ['queue-preview', 'status', 'fail-report', 'prices'].includes(command);
+  const readOnly = ['queue-preview', 'status', 'fail-report', 'prices', 'verify-completion'].includes(command);
   const store = new Store(path, { existing: true, readOnly });
   try {
     const ledger = store.productionPipeline;
@@ -275,6 +276,21 @@ async function main() {
     const mockupify = mockupifyReadOnly();
     const identity = await shopify.verifyShop();
     const context = { shopify, mockupify, shopId: identity.id };
+    if (command === 'verify-completion') {
+      const journal = journalFor(store, sku);
+      if (!journal?.skuHandoff || journal.plan.review.shop.id !== identity.id ||
+          journal.plan.review.shop.domain !== identity.domain) fail('PIPELINE_EXPORT_UNVERIFIED');
+      const verified = await verifyPipelineCompletion(store, correlation(sku), evidenceFor(shopify, mockupify, identity.id));
+      return { executionAuthorized: false, sku, productId: verified.assignment.productId, exportId: journal.exportId,
+        status: verified.hextomVerified ? 'VERIFIED_COMPLETE' : verified.baseVerified ? 'AWAITING_HEXTOM' : 'HELD_FOR_REVIEW',
+        scope: 'shopify_skus', expectedVariants: verified.verifiedVariants,
+        verifiedVariants: verified.baseVerified ? verified.verifiedVariants : 0, baseVerified: verified.baseVerified,
+        ...(verified.skuStage === 'held' ? { issue: 'PIPELINE_SHOPIFY_STAGE_UNVERIFIED' } :
+          !verified.baseReadbackRecorded ? { issue: 'PIPELINE_BASE_SKU_READBACK_REQUIRED' } : {}),
+        hextomVerified: verified.hextomVerified, columnI: verified.source.completion,
+        ...(journal.plan.productionRow?.registrationScope === phaseCRegistrationScope
+          ? { downstream: { teeinblue: 'UNVERIFIED', flashTransfers: 'UNVERIFIED' }, rowCompletionAuthorized: false } : {}) };
+    }
     if (command === 'prices') {
       const journal = journalFor(store, sku);
       if (!journal?.skuHandoff || journal.plan.review.shop.id !== identity.id ||

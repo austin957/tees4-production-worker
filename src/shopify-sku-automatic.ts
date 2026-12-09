@@ -23,7 +23,7 @@ type AutomaticEvidence = SkuReplacementEvidence & {
   guard?: () => void;
 };
 
-function readAuthority(store: Store, evidence: AutomaticEvidence, now: number) {
+export function verifyAutomaticSkuAuthority(store: Store, evidence: Pick<AutomaticEvidence, 'shopId' | 'readPolicy'>, now: number) {
   const value = object(evidence.readPolicy(), 'Automatic SKU policy');
   onlyKeys(value, ['enabled', 'shopId', 'installationId', 'owner', 'approvalReference', 'pilotPlanId', 'approvedAt', 'expiresAt'], 'Automatic SKU policy');
   const approvedAt = integer(value.approvedAt, 'Approval time', 1, Number.MAX_SAFE_INTEGER);
@@ -86,7 +86,7 @@ export async function processAutomaticSku(store: Store, initial: MockupifyJourna
   let current = initial;
   let sent = false;
   try {
-    const authority = readAuthority(store, evidence, clock());
+    const authority = verifyAutomaticSkuAuthority(store, evidence, clock());
     assertSkuWindow(clock());
     const { assignment, variants } = handoff;
     const exportStarted = initial.claims.start_export?.claimedAt;
@@ -122,7 +122,7 @@ export async function processAutomaticSku(store: Store, initial: MockupifyJourna
     const guard = () => {
       evidence.guard?.();
       assertSkuWindow(clock());
-      if (authority.digest !== readAuthority(store, evidence, clock()).digest || holdDigest !== currentHold(evidence, initial, clock)) {
+      if (authority.digest !== verifyAutomaticSkuAuthority(store, evidence, clock()).digest || holdDigest !== currentHold(evidence, initial, clock)) {
         throw new WorkerError('AUTOMATIC_SKU_AUTHORIZATION_CHANGED', 'The owner authorization or Hextom hold changed during preflight.');
       }
     };

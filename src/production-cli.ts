@@ -1,6 +1,8 @@
 import { diagnoseRegisteredMockupifySource } from './mockupify-source-diagnostic.js';
 import { advanceAuthorizedPhaseC, parseAuthorizedCyclePolicy } from './production-mockupify-authorized-cycle.js';
 import { verifyPipelineCompletion } from './production-pipeline-verification.js';
+import { processAutomaticSku, reconcileAutomaticSku, verifyAutomaticSkuAuthority } from './shopify-sku-automatic.js';
+import { shopifySkuWriter } from './shopify-sku-write-adapter.js';
 import { assertSupervisedPhaseC, verifyRegisteredMockup } from './production-mockupify-supervised.js';
 import { mockupifyOperation, readApproval, recoveryEvidence } from './mockupify-writer-cli.js';
 import { parseStarsObservation } from './stars-supervised.js';
@@ -617,14 +619,27 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
         throw new WorkerError('PHASE_C_POLICY_CHANGED', 'The owner authorization changed during the cycle.');
       }
     };
-    const verify = (sku: string) => verifyPipelineCompletion(store, id(sku), {
-      shopId: policy.shopId, shopify, readExport: exportId => mockupifyReadOnly(env).getExport(exportId),
+    const evidence = {
+      shopId: policy.shopId, shopify, readExport: (exportId: number) => mockupifyReadOnly(env).getExport(exportId),
       readMasterInput: () => readMasterInputProductionRows(configuredSourceHeaders(values)[0]),
-      readPublicationProduct: gid => shopify.productForExport(gid),
-    });
+      readPublicationProduct: (gid: string) => shopify.productForExport(gid),
+    };
+    const verify = (sku: string) => verifyPipelineCompletion(store, id(sku), { ...evidence, readSource });
+    const skuPolicy = env.TEES4_AUTOMATIC_SKU_POLICY_FILE;
+    const skuHold = env.TEES4_AUTOMATIC_SKU_HEXTOM_FILE;
+    if (execute && (skuPolicy || skuHold) && (!skuPolicy || !isAbsolute(skuPolicy) || !skuHold || !isAbsolute(skuHold))) {
+      throw new WorkerError('PHASE_C_SKU_POLICY_REQUIRED', 'Use absolute paths to the approved SKU policy and independent Hextom hold.');
+    }
+    const skuEvidence = execute && skuPolicy && skuHold ? {
+      ...evidence, guard,
+      readPolicy: () => readJson(skuPolicy, 'Owner automatic SKU policy'),
+      readShopHold: () => readJson(skuHold, 'Current independent Hextom shop hold'),
+    } : undefined;
     const results = [];
     for (const target of policy.targets) {
       const sku = target.productSku;
+      const started = Date.now();
+      diagnostic({ event: 'phase_c_target', state: 'started', sku });
       try {
         const journal = store.getMockupifyJournal(id(sku));
         assertSupervisedPhaseC(journal.plan);
@@ -656,16 +671,30 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
               throw new WorkerError('PHASE_C_SUPERVISED_PILOT_REQUIRED', 'Verify the first unpublished Adult Hoodie export and completed SKU processing.');
             }
           },
-          verifyCompletion: async () => {
-            const verified = await verify(sku);
-            return { ...verified, completed: verified.hextomVerified && verified.source.completion === 'Yes' };
-          },
+          verifyCompletion: () => verify(sku),
+          ...(skuEvidence ? { automaticSku: {
+            verifyAuthority: () => {
+              const authority = verifyAutomaticSkuAuthority(store, skuEvidence, clock());
+              if (authority.expiresAt <= clock() + (exportMarginMinutes ?? 60) * 60_000) {
+                throw new WorkerError('PHASE_C_SKU_POLICY_EXPIRING', 'The SKU policy must cover the export and verification margin.');
+              }
+            },
+            advance: async () => {
+              const handoff = journal.skuHandoff!;
+              if (journal.automaticSkuClaim) return reconcileAutomaticSku(store, journal, skuEvidence, clock);
+              if (store.shopifySkuJournal.hasProductDispatch(handoff.assignment.shopId, handoff.assignment.productId)) {
+                return { status: 'PIPELINE_SKU_RECONCILE_REQUIRED' };
+              }
+              return processAutomaticSku(store, journal, skuEvidence, () => shopifySkuWriter(env), clock);
+            },
+          } } : {}),
         }));
       } catch (error) {
         const issue = asWorkerError(error).code;
         const state = error instanceof WorkerError ? 'held' : 'failed';
         results.push({ sku, state, issue });
       }
+      diagnostic({ event: 'phase_c_target', elapsedMs: Date.now() - started, ...results.at(-1) });
     }
     const summary: Record<string, number> = {};
     for (const row of results) summary[row.state] = (summary[row.state] ?? 0) + 1;

@@ -57,7 +57,7 @@ test('authorized cycles bind the live pilot and reviewed plan and reconcile inst
       if (!pilotVerified) throw new WorkerError('PHASE_C_SUPERVISED_PILOT_REQUIRED', 'Fixture pilot unverified');
     },
     readObservation: () => observation, verifyArtwork: () => assert.fail('Batch creation does not send artwork bytes'),
-    verifyCompletion: async () => ({ completed: true, baseVerified: true, hextomVerified: true }),
+    verifyCompletion: async () => ({ baseVerified: true, hextomVerified: true }),
     writer: () => ({
       async dispatch(id, operation, approval) {
         posts++;
@@ -86,6 +86,39 @@ test('authorized cycles bind the live pilot and reviewed plan and reconcile inst
   assert.equal(posts, 1);
   assert.equal(reads, 1);
   const completed = { ...journal, skuHandoff: {} as NonNullable<typeof journal.skuHandoff> };
-  assert.equal((await advanceAuthorizedPhaseC(completed, options)).state, 'completed');
+  assert.equal((await advanceAuthorizedPhaseC(completed, options)).state, 'waiting_downstream');
   assert.equal(posts, 1);
+});
+
+test('a verified Shopify handoff reaches the automatic SKU writer only under live policy and never declares downstream complete', async () => {
+  const { policy, journal } = fixture();
+  const handoff = { ...journal, skuHandoff: {} as NonNullable<typeof journal.skuHandoff> };
+  let baseVerified = false;
+  let hextomVerified = false;
+  let writes = 0;
+  let authorized = false;
+  const unexpected = () => assert.fail('Shopify handoff tried to use a Mockupify write path');
+  const options: Parameters<typeof advanceAuthorizedPhaseC>[1] = {
+    execute: true, policy, clock: () => initialTime, writer: unexpected, readObservation: unexpected, verifyArtwork: unexpected,
+    guard: () => { if (!authorized) throw new WorkerError('PHASE_C_POLICY_CHANGED', 'Fixture policy revoked'); },
+    verifyPilot: async () => {},
+    verifyCompletion: async () => ({ baseVerified, hextomVerified }),
+    automaticSku: {
+      verifyAuthority: () => {},
+      advance: async () => {
+        writes++;
+        return { status: 'AWAITING_HEXTOM' };
+      },
+    },
+  };
+  assert.equal((await advanceAuthorizedPhaseC(handoff, { ...options, execute: false })).issue, 'PIPELINE_BASE_SKU_APPROVAL_REQUIRED');
+  await assert.rejects(advanceAuthorizedPhaseC(handoff, options), { code: 'PHASE_C_POLICY_CHANGED' });
+  assert.equal(writes, 0);
+  authorized = true;
+  assert.equal((await advanceAuthorizedPhaseC(handoff, options)).state, 'waiting_hextom');
+  baseVerified = true;
+  assert.equal((await advanceAuthorizedPhaseC(handoff, options)).state, 'waiting_hextom');
+  hextomVerified = true;
+  assert.equal((await advanceAuthorizedPhaseC(handoff, options)).issue, 'PIPELINE_DOWNSTREAM_HANDOFFS_REQUIRED');
+  assert.equal(writes, 1);
 });

@@ -463,14 +463,14 @@ owner approval. Configure the product task to ignore overlapping runs and
 preserve the shared SQLite dispatcher lock. Leave the artwork task alone.
 
 Each run advances at most one operation per authorized SKU under the
-existing lock. A durable claim prevents repeats. Export reconciliation
-runs in subsequent cycles, and an ambiguous batch or design stays on the
-existing operator recovery path. A completed handoff is reused. Pending
-SKU work, Hextom, and the Master Input completion update remain on their
-respective authorization paths. The cycle reports a record as completed
-only after verifying the downstream evidence and observing the recorded
-completion in the sheet. Remove or expire the policy to prevent new
-dispatches. An already sent request must still be reconciled.
+existing lock. An ambiguous batch or design follows the existing operator
+recovery path. Once export readback has produced a verified Shopify handoff,
+configure the existing automatic SKU policy and independent Hextom hold to
+let the cycle continue to the SKU-only update. A durable SKU claim is
+reconciled by readback. When Hextom is complete, the cycle reports
+`PIPELINE_DOWNSTREAM_HANDOFFS_REQUIRED`; Shopify completion alone never
+authorizes a Column I write. See the [rollout runbook](unattended-production-rollout.md)
+for configuration, monitoring, and recovery.
 
 ### Implementation audit
 

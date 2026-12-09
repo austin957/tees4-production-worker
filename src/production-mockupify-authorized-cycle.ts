@@ -58,7 +58,11 @@ export async function advanceAuthorizedPhaseC(journal: MockupifyJournal, options
   writer: (observation?: StarsProviderObservation) => Pick<SupervisedMockupifyWriter, 'dispatch' | 'reconcile'>;
   verifyArtwork: () => Promise<Uint8Array>;
   exportMarginMinutes?: number;
-  verifyCompletion: () => Promise<{ completed: boolean; baseVerified: boolean; hextomVerified: boolean }>;
+  verifyCompletion: () => Promise<{ baseVerified: boolean; hextomVerified: boolean }>;
+  automaticSku?: {
+    verifyAuthority: () => void;
+    advance: () => Promise<{ status: string; issue?: string }>;
+  };
   clock: () => number;
 }) {
   const { plan } = journal;
@@ -76,9 +80,15 @@ export async function advanceAuthorizedPhaseC(journal: MockupifyJournal, options
   if (journal.publicationObserved) return report('held', 'SHOPIFY_EXPORT_REQUIRES_RECONCILIATION');
   if (journal.skuHandoff) {
     const result = await options.verifyCompletion();
-    return result.completed ? report('completed') : report('reused',
-      result.hextomVerified ? 'PIPELINE_COMPLETION_APPROVAL_REQUIRED' :
-        result.baseVerified ? 'PIPELINE_HEXTOM_PENDING' : 'PIPELINE_BASE_SKU_APPROVAL_REQUIRED');
+    if (result.hextomVerified) return report('waiting_downstream', 'PIPELINE_DOWNSTREAM_HANDOFFS_REQUIRED');
+    if (result.baseVerified) return report('waiting_hextom', 'PIPELINE_HEXTOM_PENDING');
+    if (!options.execute || !options.automaticSku) return report('held', 'PIPELINE_BASE_SKU_APPROVAL_REQUIRED');
+    options.guard();
+    await options.verifyPilot();
+    options.guard();
+    const outcome = await options.automaticSku.advance();
+    if (outcome.status === 'AWAITING_HEXTOM') return report('waiting_hextom', 'PIPELINE_HEXTOM_PENDING');
+    return report('held', outcome.issue ?? outcome.status);
   }
   if (!options.execute) return { ...report('preview', next.blockers[0] ?? null), next: next.stage, operation: next.operation };
   options.guard();
@@ -94,6 +104,7 @@ export async function advanceAuthorizedPhaseC(journal: MockupifyJournal, options
   await options.verifyPilot();
   const observation = options.readObservation();
   const operation = next.operation;
+  if (operation === 'start_export') options.automaticSku?.verifyAuthority();
   const candidate = previewMockupifyOperation(journal, operation, undefined, observation, options.exportMarginMinutes);
   const png = operation === 'upload_design' ? await options.verifyArtwork() : undefined;
   options.guard();

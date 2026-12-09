@@ -1,39 +1,97 @@
-# Unattended worker implementation: staged activation
+# Unattended product rollout
 
-This document tracks the work needed to turn the accepted `Stars, Stripes & Sparks Tee` Shopify export into unattended processing. See #18 and draft PRs #17 and #19.
+The December 9 supervised Christmas Kittens Adult Hoodie pilot reached
+`AWAITING_HEXTOM`. Shopify product `10504471642403`, Mockupify batch
+`6156`, design `70333`, and export `20216` already exist. The supervised
+SKU dispatch independently read back all 18 variants at base SKU
+`7216454957-320`. Final Hextom and downstream completion are still
+unverified. Preserve the existing journal and product.
 
-## Current functionality (not activated)
+## Capability and rollout status
 
-- `scripts/production-worker-cycle.mjs` runs one bounded cycle. It refreshes the source/Shopify discovery queue before calling `run-eligible` with a configurable limit (default five).
-- Without `--execute`, the runner performs provider reads and local queue bookkeeping only. It does **not** create products, change SKUs, or mark Master Input complete.
-- `--execute` is blocked unless `TEES4_PIPELINE_UNATTENDED_ENABLED=true`, an absolute `TEES4_PIPELINE_TICKETS_FILE`, the rollout policy file, and export safety margin are present. **These are only first-stage guards**: the existing pipeline still requires an approved per-operation ticket and the shop-wide Hextom and publication evidence. This is **not** per-row unattended dispatch yet.
-- `scripts/install-production-worker-task.ps1` registers an opt-in recurring Windows task. Registration does not set credentials or activation flags. It should not be run until the reviewed code passes CI and the Windows service identity is configured. `scripts/invoke-production-cycle.ps1` logs errors to `%LOCALAPPDATA%\Tees4-Production-Worker\logs`.
+| Stage | Current status | Required before unattended activation |
+|---|---|---|
+| Master Input discovery | Existing read-only queue for eligible rows and blockers | Apply the live identity, source, and duplicate checks to every new candidate |
+| Drive discovery, print PNG, and verified receipt | Existing independent artwork workflow with approval, pinned source version and create-only recovery | Reuse verified receipts; automate intake only for eligible, unambiguous sources under separately authorized artwork rules |
+| Mockupify admission | Reviewed Phase C can prepare and register exact pilot assignments | General registration and deterministic provider review for new eligible rows remain incomplete |
+| Batch, design, export, and Shopify readback | Live pilot verified; exact-target policy can advance existing finalized follow-up journals | Verify a new supervised target and fresh provider observations; reconcile uncertain claims before any further operation |
+| Binding and SKU update | Pilot used the supervised binding and SKU path. The exact-target cycle can now reuse the verified export handoff and existing automatic SKU claim and writer | Configure the dedicated writer's approved installation and a continuous independently verified shop hold before export |
+| Hextom | Read-only verification with exact final SKUs, preserved handoff metadata and zero publications | Verify the pilot and establish operational hold and release evidence; the scheduled time and local JSON alone are insufficient |
+| TeeInBlue, Flash Transfers, and Column I | The Phase C policy cycle displays a downstream hold after Shopify verification; no live downstream path is wired into this cycle | Settle applicability for each downstream stage and verify durable provider receipts before authorizing a Column I write in this flow |
+| Windows runner | Existing task installer has a disabled Phase C mode with overlap protection and an execution ceiling | Verify the actual account, renewable credentials, local ACLs, builds, SQLite backup and restart behavior on PRINTHOST |
 
-## Owner-accepted pilot
+## Read-only pilot and policy checks
 
-- Master Input Row 15, SKU `9412568726-202`, artwork `9412568726`.
-- Mockupify Batch 6146, Design 70307, Export 20214, Shopify Product 10492095660323.
-- The accepted product title is `Stars, Stripes & Sparks Tee`, Shopify vendor `Tees 4`, with the approved designer credit and observed standard catalog tags. Do not change it merely to match old review formatting.
-- Initial SKU identity is `70307-<Color>-<Size>`. Reconcile **the existing export**; never POST a second export.
-- Maintain the zero-live/staged-publication guard and fail closed on mismatched variants, missing Royal/Small, unknown tag additions or changed title/content.
-
-## Remaining engineering milestones
-
-1. Verify CI on the current head, then run a read-only Row 15 reconciliation using the authoritative SQLite journal and verified Shopify read access.
-2. Implement fresh, machine-verifiable Mockupify/Shopify connection and publication observations, read/write durable evidence for each row, and unambiguous replay-safe recovery.
-3. Replace individual Mockupify operation approval files with a bounded owner-approved standing policy. Its scope must be tied to the exact Shopify Shop GID, source spreadsheet, garment/template allowlist, one-product-per-row, maximum products per cycle/day and expiry. All safety checks remain.
-4. Independently verify Hextom has no pending/in-flight work or implement an approved alternative SKU process. The schedule alone is insufficient to prove a safe hold. Respect 4:20 PM–9:10 PM America/Chicago for new exports and initial SKU changes.
-5. Generate approved artwork preparation and a stable per-row input packet automatically, preserving the approved revision and 300 DPI garment output. Missing mapping/approvals must produce a failure record, not an invented value.
-6. Finish/review TeeInBlue and Flash Transfers provider writes. Do not mark Column I Yes until required production stages and Shopify/Hextom readback are actually verified.
-7. After a successful second-row unattended pilot, configure service-account environment and register the Task Scheduler job. Keep it disabled until the approved rollout gate.
-
-## Safe local diagnostic (do not enable writes)
-
-From the reviewed checkout with Node 24 and `npm ci`, `npm run build`, and configured service identity:
+Use the existing PRINTHOST pilot checkout and its already authenticated
+settings. Build the reviewed revision with Node.js 24, `npm.cmd ci`,
+and `npm.cmd run build`. Use the authoritative journal and existing queue.
+Keep the unattended and Column I write flags disabled.
 
 ```powershell
-node.exe .\scripts\production-worker-cycle.mjs --dry-run
+$Root = Join-Path $env:LOCALAPPDATA 'Tees4-Production-Worker'
+$Review = Join-Path $Root 'phase-c-isolated-discovery'
+Set-Location -LiteralPath (Join-Path $Root 'shopify-pilot-50d6363')
+$env:TEES4_DATABASE = Join-Path $Review 'registration-worker.sqlite'
+$env:TEES4_PRODUCTION_QUEUE_DATABASE = Join-Path $Review 'christmas-kittens-queue.sqlite'
+$env:TEES4_ARTWORK_UPLOAD_JOURNAL = Join-Path $Review 'artwork-upload-handoff-copy.sqlite'
+$env:TEES4_PIPELINE_UNATTENDED_ENABLED = 'false'
+$env:TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED = 'false'
+node.exe .\scripts\production-pipeline.mjs verify-completion 7216454957-320
 node.exe .\scripts\production-pipeline.mjs status
 ```
 
-The dry-run prints the commands only; it makes no network or local queue changes.
+The first command reads the pinned source, exact Mockupify export and
+Shopify Product GID, and durable SKU evidence. Its `VERIFIED_COMPLETE`
+status is scoped to Shopify SKUs. It does not update the sheet, release
+Hextom or publish. `AWAITING_HEXTOM` remains a safe waiting state.
+If the hold expired before an ambiguous write was reconciled, use the
+existing supervised evidence and recovery path.
+
+## Standing authorization for the bounded Phase C cycle
+
+Use the existing [exact-target Phase C policy schema](production-mockupify-dispatch.md#policy-gated-follow-up-cycles).
+Bind the policy to the existing shop GID `gid://shopify/Shop/76973965603`
+and pilot export `20216` and Shopify Product GID
+`gid://shopify/Product/10504471642403`. Start with one target, an exact
+finalized plan digest and a fresh independent observation file. Record
+the owner's authorization reference, approval time and expiry. The worker
+limits policy validity to seven days. Presence in the Master Input is
+business approval and remains distinct from the technical checks and
+bounded authority for each provider operation.
+
+Automatic SKU assignment uses the separate existing
+[Shopify writer authorization and Hextom format](sku-processing.md).
+On the product worker set both `TEES4_AUTOMATIC_SKU_POLICY_FILE` and
+`TEES4_AUTOMATIC_SKU_HEXTOM_FILE` to absolute paths in the protected local
+configuration. The SKU policy must be valid when export starts and through
+the verification margin. The hold must be continuous from before export
+through independent Shopify readback. The worker cannot verify or establish
+a pause merely from the absence of scheduled exports. After readback, use
+the authorized Hextom release process and verify the final variants via
+the read-only command above.
+
+```powershell
+$env:TEES4_PHASE_C_POLICY_FILE = Read-Host 'Full path to the reviewed owner policy'
+node.exe .\scripts\production-worker-cycle.mjs --phase-c --dry-run
+node.exe .\scripts\production-worker-cycle.mjs --phase-c
+```
+
+The first command prints arguments offline. The second performs the existing
+read-only policy assessment. Execution reports print the current target
+and blocker or result to the scheduler log. Inspect final Hextom state with
+`verify-completion`, and inspect an ambiguous provider claim with the
+existing journal inspector. A later cycle routes an automatic SKU claim
+through readback reconciliation without resending it. A manually claimed
+SKU write stays on its existing supervised reconciliation path.
+
+## Deployment checklist
+
+1. Verify the prior pilot's final Shopify/Hextom result. Install the reviewed code only in the authorized product runner, using the single authoritative journal and verified backups.
+2. Prepare one new supported design under supervision. Verify source, Drive receipt, exact planned template/matrix, duplicate coverage, authorized publication state and separate Shopify writer scope before approving writes.
+3. Verify one bounded automatic target and two repeat cycles against the same journals. Confirm no duplicate operations and reconcile any uncertain attempt.
+4. Only after owner approval, configure the existing product task with `install-production-worker-task.ps1 -PhaseC -Execute` and the established task name. The installer registers it disabled, with a 15-minute interval by default and overlapping launches ignored. Verify the task identity, stored environment, and dry-run before arming it. Keep the artwork scheduler separate.
+5. To stop new writes, disable the existing product task and disable or remove the owner policy. Do not clear journals. Check that the original dispatcher has exited before using the existing stopped-worker recovery procedure.
+6. Monitor `%LOCALAPPDATA%\Tees4-Production-Worker\logs\cycle-YYYY-MM-DD.log`, Task Scheduler's last result and next run, and the journal. A start without completion requires inspection of the current stage and SQLite claim, followed by reconciliation when a write may have reached its provider.
+
+The scheduler and standing policies were not activated as part of this code
+change. No new live product or downstream receipt was observed.
