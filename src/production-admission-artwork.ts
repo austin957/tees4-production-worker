@@ -63,6 +63,10 @@ export async function standingArtwork(row: SupervisedSourceRow, original: Origin
       mockupifyDigest([masterInput, [source]]) !== sourceDigest) {
     admissionHold('PREPARATION_SOURCE_CHANGED', 'The current artwork assignment differs from the discovery row.');
   }
+  const originals = await drive.list(scope.sourceFolderId);
+  if (!originals.some(entry => entry.id === original.fileId)) {
+    admissionHold('DRIVE_ARTWORK_UNAUTHORIZED_FILE', 'The pinned original is absent from the authorized Drive folder listing.');
+  }
   const file = await drive.stat(scope.sourceFolderId, original.fileId);
   const configured = config.approvedLinks.filter(pin => pin.artworkSku === artworkSku && pin.slot === 'original');
   const journal = new ArtworkUploadJournal(journalPath, true);

@@ -4,12 +4,14 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import { test } from 'node:test';
 import sharp from 'sharp';
 import type { ArtworkProgress } from '../src/artwork-progress.js';
 import { standingArtwork } from '../src/production-admission-artwork.js';
 import { standingVersionFingerprint } from '../src/artwork-standing-version.js';
 import { ArtworkUploadJournal } from '../src/artwork-upload-journal.js';
+import { googleDriveArtwork } from '../src/google-drive-artwork.js';
 import type { DriveArtworkFile } from '../src/google-drive-artwork.js';
 import { destinationArtworkUpload, googleDriveArtworkWriter, verifyArtworkWriterAccess } from '../src/google-drive-artwork-upload.js';
 import type { ArtworkCreateWriter } from '../src/google-drive-artwork-upload.js';
@@ -133,9 +135,10 @@ function setup(path: string) {
       finally { db.close(); }
     },
     fingerprint: (sku: string) => journal.sourceFingerprint('originals', sku),
-    staged: (row: MasterInputArtworkRow, pin: NonNullable<ReturnType<typeof readArtworkUploadHandoffs>[number]['sourcePin']>) => {
+    staged: (row: MasterInputArtworkRow, pin: NonNullable<ReturnType<typeof readArtworkUploadHandoffs>[number]['sourcePin']>,
+      artworkDrive = drive) => {
       const { notes: _notes, ledgerCredits: _credits, ...source } = row;
-      return standingArtwork(source, pin, { config, journalPath: path, drive, readRows: async () => rows, clock: () => now }, undefined, true);
+      return standingArtwork(source, pin, { config, journalPath: path, drive: artworkDrive, readRows: async () => rows, clock: () => now }, undefined, true);
     },
     reopen() { journal.close(); journal = new ArtworkUploadJournal(path); },
     close() { journal.close(); },
@@ -261,6 +264,51 @@ test('same-byte 2 to 4 rebaseline keeps shared SKU receipts separate and passes 
   ]);
   assert.deepEqual(f.sends, ['generated-1', 'generated-2']);
 }));
+
+for (const scenario of ['valid original', 'absent original', 'changed parent'] as const) {
+  test(`Phase C checks a verified production receipt against Drive with ${scenario}`, async () => fixture(async f => {
+    assert.partialDeepStrictEqual((await f.run(true)).results, [{ status: 'UPLOADED', variation: 'Adult' }]);
+    const [receipt] = f.handoffs();
+    assert.ok(receipt?.sourcePin);
+    const originalId = receipt.sourcePin.fileId;
+    const originalFolder = { id: 'originals', driveId: folder.driveId };
+    const reads: string[] = [];
+    const metadata = (file: DriveArtworkFile) => ({ ...file, trashed: false, size: String(file.size),
+      headRevisionId: file.revisionId, capabilities: { canDownload: file.canDownload } });
+    const original = metadata(f.files.get(originalId)!.file);
+    const production = metadata(f.files.get(receipt.driveFileId)!.file);
+    const drive = googleDriveArtwork([originalFolder, folder], async (url, type) => {
+      const id = url.pathname.split('/').at(-1)!;
+      if (id === 'files') {
+        if (url.searchParams.get('q')!.startsWith(`'${folder.id}'`)) return { files: [production] };
+        const page = url.searchParams.get('pageToken');
+        reads.push(page ? 'source list page 2' : 'source list page 1');
+        if (!page) return { files: [], nextPageToken: 'second-page' };
+        return { files: scenario === 'absent original' ? [] : [original] };
+      }
+      if (id === originalFolder.id || id === folder.id) {
+        return { id, driveId: folder.driveId, name: id, mimeType: 'application/vnd.google-apps.folder', trashed: false };
+      }
+      if (id === originalId) reads.push(type === 'stream' ? 'source download' : 'source stat');
+      if (type === 'stream') return Readable.from([f.files.get(id)!.bytes]);
+      if (id === originalId) return scenario === 'changed parent' ? { ...original, parents: ['other-folder'] } : original;
+      assert.equal(id, receipt.driveFileId);
+      return production;
+    });
+
+    const staged = f.staged(f.rows[0]!, receipt.sourcePin, drive);
+    if (scenario === 'valid original') {
+      assert.partialDeepStrictEqual(await staged, { variation: 'Adult', executionAuthorized: false, preparedPath: null,
+        provenance: { designer: 'Fixture Designer', productionDriveFileId: receipt.driveFileId,
+          productionSha256: receipt.outputSha256, originalDriveFileId: originalId } });
+      assert.deepEqual(reads, ['source list page 1', 'source list page 2', 'source stat', 'source stat', 'source download', 'source stat']);
+    } else {
+      await assert.rejects(staged, { code: 'DRIVE_ARTWORK_UNAUTHORIZED_FILE' });
+      assert.deepEqual(reads, scenario === 'absent original' ? ['source list page 1', 'source list page 2'] :
+        ['source list page 1', 'source list page 2', 'source stat']);
+    }
+  }));
+}
 
 test('metadata reconciliation never accepts a changed checksum or changed head revision', async () => fixture(async f => {
   configureSharedStanding(f);
