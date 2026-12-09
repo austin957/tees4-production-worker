@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { batchStages, withoutBatchStages } from './batch-stages.js';
 import type { RunBatchStage } from './batch-stages.js';
 import { isIndexedArtworkPng } from './artwork-png.js';
+import { reviewedPhaseCPlan } from './production-mockupify-supervised.js';
 import { assertSameRegistrationPlan, isRegistrationPilotSku, registrationApproval } from './production-mockupify-registration.js';
 import { assertCurrentMockupHandoff, assertProductionMockupPreview } from './production-mockupify-upload-policy.js';
 import { inspectMockupifyShopifyDuplicates, verifyElectricianExportSource } from './mockupify-export-preflight.js';
@@ -140,7 +141,7 @@ function assertReview(source: SupervisedSourceRow, review: MockupifyReviewInput,
 }
 
 export function previewMockupifyOperation(journal: MockupifyJournal, operation: MockupifyOperation, pilot?: ElectricianExportPilot, starsObservation?: StarsProviderObservation, starsExportMarginMinutes?: number) {
-  assertMockupifyOperationScope(journal.plan, operation, pilot);
+  assertMockupifyOperationScope(journal, operation, pilot);
   const expectedSideEffects = pilot ? electricianExportRiskAcceptance : expectedEffects[operation];
   const claim = journal.claims[operation];
   if (claim) return { request: claim.request, requestDigest: claim.requestDigest,
@@ -174,6 +175,7 @@ export function previewMockupifyOperation(journal: MockupifyJournal, operation: 
   const approvalDigest = mockupifyDigest({ plan, requestDigest, batchId, designId, expectedSideEffects,
     ...(pilot ? { pilot, revision: journal.revision } : {}),
     ...(starsObservation ? { starsObservation, revision: journal.revision } : {}),
+    ...(journal.phaseCOperationReview ? { phaseCOperationReview: journal.phaseCOperationReview } : {}),
     ...(starsObservation && operation === 'start_export' && (plan.productionRow || plan.correlation.productSku === starsRow15.productSku)
       ? { exportMarginMinutes: starsExportMarginMinutes } : {}) });
   return { request, requestDigest, expectedSideEffects, approvalDigest };
@@ -313,7 +315,8 @@ export class SupervisedMockupifyWriter {
     batchStage?: RunBatchStage;
     guardDispatch?: (() => void) | undefined;
     authorizeProductionRow?: () => void;
-    starsPreflight?: { observation: StarsProviderObservation; verifyArtwork: (plan: SupervisedMockupifyPlan) => Promise<void> };
+    phaseCSupervised?: boolean;
+    starsPreflight?: { observation: StarsProviderObservation; verifyArtwork: (plan: SupervisedMockupifyPlan) => Promise<unknown> };
   }) {
     this.mode = options.mode ?? 'dry_run';
     this.clock = options.clock ?? Date.now;
@@ -475,6 +478,7 @@ export class SupervisedMockupifyWriter {
 
   private async verifyPlanSource(plan: SupervisedMockupifyPlan, readSource?: () => Promise<SupervisedSourceRow[]>) {
     const { correlation, source } = plan;
+    readSource ??= plan.productionRow?.registrationScope === phaseCRegistrationScope ? this.options.readSource : undefined;
     if (correlation.spreadsheetId !== masterInput.spreadsheetId ||
       !isDeepStrictEqual(await this.verifySource({ ...correlation, garment: source.garment }, readSource), source)) {
       stop('MOCKUPIFY_SOURCE_CHANGED', 'The physical Master Input row or exact metadata changed after approval.');
@@ -617,6 +621,27 @@ export class SupervisedMockupifyWriter {
     return this.options.store.registerMockupifyPlan(plan, phaseC ? now : undefined, { ...reviewed, at: now });
   }
 
+  async finalizePhaseCOperationReview(id: string, evidence: unknown,
+    verifyArtwork: (plan: SupervisedMockupifyPlan) => Promise<unknown>) {
+    if (this.mode !== 'production' || this.options.store.readOnly || !this.options.phaseCSupervised) {
+      stop('PRODUCTION_ROLLOUT_DISABLED', 'Use the exact-SKU supervised Phase C review command.');
+    }
+    this.options.guardDispatch?.();
+    if (!this.options.store.hasVerifiedMockupifyDurability()) {
+      stop('MOCKUPIFY_DURABLE_STORAGE_REQUIRED', 'Verify durable SQLite journal and backup recovery before recording review.');
+    }
+    const current = this.options.store.getMockupifyJournal(id);
+    const { plan, attestation } = reviewedPhaseCPlan(current, evidence, this.clock());
+    assertReview(plan.source, plan.review);
+    await this.verifyPlanSource(plan);
+    await this.options.shopify.verifyExportPublicationAccess();
+    await this.verifyCatalog(plan);
+    await this.confirmNewBatch(plan);
+    await verifyArtwork(plan);
+    this.options.guardDispatch?.();
+    return this.options.store.finalizeMockupifyPlan(plan, this.clock(), current.revision, attestation);
+  }
+
   async dispatchElectricianBatch(plan: SupervisedMockupifyPlan, approval: MockupifyApproval): Promise<MockupifyJournal> {
     if (this.mode === 'dry_run' || this.mode !== plan.mode || !this.options.electricianBatchPreflight) {
       stop('MOCKUPIFY_ELECTRICIAN_PREFLIGHT_REQUIRED', 'Use the dedicated electrician batch workflow with a fresh execution preflight.');
@@ -660,7 +685,7 @@ export class SupervisedMockupifyWriter {
     const { plan } = journal;
     const stage = supervisedBatch(plan) ? this.options.batchStage ?? batchStages() : plan.electricianBatch ? this.options.batchStage ?? withoutBatchStages :
       operation === 'start_export' && this.mode === 'production' ? batchStages() : withoutBatchStages;
-    assertMockupifyOperationScope(plan, operation, pilot);
+    assertMockupifyOperationScope(journal, operation, pilot);
     const electricianUpload = !!plan.electricianBatch && operation === 'upload_design';
     const starsPreflight = supervisedBatch(plan) && this.options.starsPreflight;
     const starsObservation = starsPreflight ? structuredClone(starsPreflight.observation) : undefined;
@@ -670,6 +695,9 @@ export class SupervisedMockupifyWriter {
     };
     if (plan.stars) assertStarsPlan(plan);
     if (plan.productionRow) {
+      if (plan.productionRow.registrationScope === phaseCRegistrationScope && !this.options.phaseCSupervised) {
+        stop('PRODUCTION_ROLLOUT_DISABLED', 'Use the exact-SKU supervised Phase C command.');
+      }
       assertProductionRowPlan(plan);
       if (!previewOnly && this.mode === 'production') {
         if (!this.options.authorizeProductionRow) stop('PRODUCTION_ROLLOUT_DISABLED', 'Use the reviewed production rollout command.');
@@ -947,7 +975,7 @@ export class SupervisedMockupifyWriter {
     const { claims, plan } = journal;
     const operation = claims.start_export ? 'start_export' : claims.upload_design ? 'upload_design' : 'create_batch';
     const claim = claims[operation];
-    assertMockupifyOperationScope(plan, operation, claim?.electricianExportPilot);
+    assertMockupifyOperationScope(journal, operation, claim?.electricianExportPilot);
     if (!claim) return journal;
     if (claim.state === 'dispatching' && this.clock() - claim.claimedAt < requestTimeout) {
       stop('MOCKUPIFY_DISPATCH_IN_FLIGHT', 'Wait for the original dispatch to settle before reconciliation.');

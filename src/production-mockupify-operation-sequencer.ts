@@ -30,7 +30,8 @@ export function nextProductionMockupifyOperation(journal: MockupifyJournal | nul
     operation: null, blockers: journal.exportTerminal && journal.skuHandoff ? [] :
       ['EXPORT_AND_SHOPIFY_READBACK_PENDING'], executionAuthorized: false,
   };
-  if (plan.productionRow.registrationScope === phaseCRegistrationScope) {
+  if (plan.productionRow.registrationScope === phaseCRegistrationScope &&
+      (journal.registrationState !== 'finalized' || !journal.phaseCOperationReview)) {
     return { stage: 'HOLD' as const, operation: null,
       blockers: ['PHASE_C_REGISTERED_PENDING_OPERATION_REVIEW'], unresolvedReview: [
         'shop.connectionEvidence', ...unresolvedMockupifyReview(plan.review),

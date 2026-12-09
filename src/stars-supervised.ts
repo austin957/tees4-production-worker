@@ -104,13 +104,19 @@ export function assertProductionRowPlan(plan: SupervisedMockupifyPlan, allowPhas
   const mapping = readApprovedMockupifyConfig();
   const identity = mockupifyCorrelation(masterInput.spreadsheetId, correlation.productSku);
   const variants = review.product.variants;
-  const pending = row?.registrationScope === phaseCRegistrationScope;
-  if (pending && (!allowPhaseCRegistration || review.product.title !== null || review.product.descriptionHtml !== null ||
+  const phaseC = row?.registrationScope === phaseCRegistrationScope;
+  const pending = phaseC && allowPhaseCRegistration;
+  if (pending && (review.product.title !== null || review.product.descriptionHtml !== null ||
       review.publicationSafety !== null || review.exclusiveBatchControlEvidence !== null ||
       review.shop.connectionEvidence !== '' || review.initialDescriptionEvidence !== undefined ||
       review.expectedInitialDescription !== undefined || review.variantOptionsEvidence !== undefined ||
       correlation.planFingerprint !== row?.phaseCPlanDigest)) {
     throw new WorkerError('MOCKUPIFY_PENDING_REVIEW', 'This Phase C registration has unresolved operation review and is held from provider writes.');
+  }
+  if (phaseC && !pending && (!review.product.title?.trim() || !review.shop.connectionEvidence?.trim() ||
+      !review.publicationSafety || !review.initialDescriptionEvidence?.trim() ||
+      correlation.planFingerprint !== row?.phaseCPlanDigest)) {
+    throw new WorkerError('MOCKUPIFY_PENDING_REVIEW', 'Supply independent evidence for the exact Shopify output and provider connection.');
   }
   const mockupAsset = row?.mockupAsset;
   if (mockupAsset && (mockupAsset.variation !== row?.variation ||
@@ -127,7 +133,7 @@ export function assertProductionRowPlan(plan: SupervisedMockupifyPlan, allowPhas
     throw new WorkerError('PRODUCTION_ROW_MOCKUP_POLICY', 'The mockup-only file proof must match exact prepared artwork and standing owner policy.');
   }
   const variantDigest = (options: Record<string, string>, price: string | null) =>
-    mockupifyDigest(pending ? { options, price } : options);
+    mockupifyDigest(phaseC ? { options, price } : options);
   const pairs = catalogColors.flatMap(color => color.sizes.map(Size => variantDigest({ Color: color.name, Size }, color.price))).sort();
   if (!row || plan.stars || plan.electricianBatch || starsAssignments.some(item => item.productSku === correlation.productSku) ||
       ![row.phaseCPlanDigest, row.artworkApprovalDigest, row.exportEvidenceDigest, row.preparationEvidenceDigest].every(sha) ||
@@ -137,7 +143,7 @@ export function assertProductionRowPlan(plan: SupervisedMockupifyPlan, allowPhas
       !Number.isSafeInteger(source.sourceRow) || source.sourceRow < 2 || source.sourceRow !== correlation.sourceRow ||
       !source.artworkSku?.trim() || source.artworkSku !== correlation.artworkSku ||
       !source.productSku?.trim() || source.productSku !== correlation.productSku || source.completion !== null ||
-      !source.title?.trim() || (!pending && source.title !== review.product.title) || source.title !== review.design.title ||
+      !source.title?.trim() || (!phaseC && source.title !== review.product.title) || source.title !== review.design.title ||
       source.vendor !== review.product.vendor || source.vendor !== review.design.vendor ||
       plan.sourceEvidence !== mockupifyDigest([masterInput, [source]]) ||
       correlation.mappingFingerprint !== mapping.approval.fingerprint ||
@@ -153,7 +159,7 @@ export function assertProductionRowPlan(plan: SupervisedMockupifyPlan, allowPhas
       (!pending && unresolvedMockupifyReview(review).length > 0) || review.product.status !== 'ACTIVE' || !review.product.tags.includes('adjust') ||
       !variants || variants.some(variant => variant.price === null) || variants.length > maxSkuBulkVariants || new Set(pairs).size !== pairs.length ||
       !isDeepStrictEqual(pairs, variants.map(variant => variantDigest(variant.options, variant.price)).sort()) ||
-      (pending && (!review.designerAttribution.trim() || !review.design.description.includes(review.designerAttribution)))) {
+      (phaseC && (!review.designerAttribution.trim() || !review.design.description.includes(review.designerAttribution)))) {
     throw new WorkerError('PRODUCTION_ROW_SCOPE', 'Confirm the exact approved source, artwork, catalog and Shopify output for this physical row.');
   }
 }

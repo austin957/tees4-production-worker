@@ -59,6 +59,10 @@ const help = `Tees-4 Production Worker
   production-mockupify-registration-preview <product-sku> --manifest <file> --color-mappings <file> --config <file> [--output <new-plan.json>]
   production-mockupify-batch-register --plan <file> --png <file> [--register --approval <owner-approval.json>]
     [--manifest <file> --color-mappings <file> --config <file>]
+  production-mockupify-supervised-review <product-sku> --review <file> --manifest <file> --color-mappings <file> --config <file>
+  production-mockupify-supervised-step <product-sku> --operation <operation> --observation <file>
+    --manifest <file> --color-mappings <file> --config <file> [--execute --approval <file>]
+  production-mockupify-supervised-reconcile <product-sku> [--proof <file>]
   production-mockupify-workflow-status --product-sku <sku>
   production-preparation-status [--evidence <file>] [--config <file>] [--sku <product-sku>] [--limit <count>]
   production-artwork-discover [--config <file>] [--evidence <file>] [--output <directory>] [--limit <count>]
@@ -270,6 +274,9 @@ async function main(): Promise<void> {
     }
     const result = await runProductionCommand(command, positionals, values);
     console.log(JSON.stringify(result, null, 2));
+    if (command === 'production-mockupify-supervised-step' && 'reconciliationRequired' in result && result.reconciliationRequired) {
+      process.exitCode = 1;
+    }
     if (command === 'production-artwork-run') {
       const scheduled = 'scheduled' in values && values.scheduled === true;
       const outcome = artworkCycleOutcome(result, scheduled);

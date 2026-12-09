@@ -7,12 +7,12 @@ import { integer, object, onlyKeys } from './config.js';
 import { databaseIdentity, durabilityStatus, sqliteBackupTo, verifyDurability } from './mockupify-durability.js';
 import type { GarmentCompletionTarget, SheetsCompletionAdapter } from './garment-completion.js';
 import type { MockupifyPreparationRecord } from './mockupify-preparation.js';
-import { assertMockupifyOperationReview, supervisedBatch, mockupifyDigest, unclaimedMockupifyJournal, unresolvedMockupifyReview } from './mockupify-writer-model.js';
-import type { MockupifyClaim, MockupifyJournal, PostExportSkuHandoff, ProductionRegistrationApproval, SupervisedMockupifyPlan } from './mockupify-writer-model.js';
+import { assertMockupifyOperationReview, phaseCRegistrationScope, supervisedBatch, mockupifyDigest, unclaimedMockupifyJournal, unresolvedMockupifyReview } from './mockupify-writer-model.js';
+import type { MockupifyClaim, MockupifyJournal, PhaseCOperationReview, PostExportSkuHandoff, ProductionRegistrationApproval, SupervisedMockupifyPlan } from './mockupify-writer-model.js';
 import { parseExportEvidence } from './mockupify.js';
 import type { ExportJob, ExportPlan } from './mockupify.js';
 import { completionAction, isProduction, WorkerError } from './model.js';
-import { ProductionPipeline } from './production-pipeline.js';
+import { pipelineSchema, ProductionPipeline } from './production-pipeline.js';
 import { assertExportWindow, assertSkuWindow, ProductionWriteDeferred } from './production-schedule.js';
 import type { BindingAssignment, BindingEvent, BindingReviewEvent, ProductBinding } from './product-bindings.js';
 import type { ProductRead } from './shopify-readonly.js';
@@ -129,6 +129,9 @@ export class Store {
   }
 
   verifyMockupifyDurability(directory: string) {
+    // Include the dispatcher lock in the tested schema so the first supervised
+    // claim does not invalidate a durability receipt by installing it.
+    this.transaction(() => this.db.exec(pipelineSchema));
     return verifyDurability(this.db, this.path, this.openedIdentity, directory, path => this.backupTo(path));
   }
 
@@ -208,7 +211,7 @@ export class Store {
     });
   }
 
-  finalizeMockupifyPlan(plan: SupervisedMockupifyPlan, at: number, revision: number): MockupifyJournal {
+  finalizeMockupifyPlan(plan: SupervisedMockupifyPlan, at: number, revision: number, phaseCOperationReview?: PhaseCOperationReview): MockupifyJournal {
     return this.transaction(() => {
       const current = this.getMockupifyJournal(plan.correlation.correlationId);
       if (current.revision !== revision || current.registrationState !== 'pending_review' || current.claims.start_export ||
@@ -221,7 +224,20 @@ export class Store {
       if (unresolvedMockupifyReview(plan.review).length) {
         throw new WorkerError('MOCKUPIFY_FINALIZATION_EVIDENCE', 'Finalization requires all outstanding review evidence.');
       }
+      const phaseC = current.plan.productionRow?.registrationScope === phaseCRegistrationScope;
+      if (phaseC !== !!phaseCOperationReview || phaseCOperationReview &&
+          (phaseCOperationReview.registeredPlanDigest !== mockupifyDigest(current.plan) || current.batchId !== null ||
+            current.designId !== null || Object.keys(current.claims).length || !this.inspectMockupifyJournal(plan.correlation.correlationId).history
+              .some(event => typeof event === 'object' && event !== null && 'event' in event &&
+                event.event === 'production_local_registration_approved' && 'planDigest' in event &&
+                event.planDigest === phaseCOperationReview.registeredPlanDigest))) {
+        throw new WorkerError('MOCKUPIFY_FINALIZATION_CONFLICT', 'The Phase C review must bind the original, locally approved and unclaimed registration.');
+      }
       const expected = structuredClone(current.plan);
+      if (phaseC) {
+        expected.review.shop.connectionEvidence = plan.review.shop.connectionEvidence;
+        expected.review.product.tags = plan.review.product.tags;
+      }
       expected.review.product.descriptionHtml ??= plan.review.product.descriptionHtml;
       expected.review.product.title ??= plan.review.product.title;
       expected.review.product.variants ??= plan.review.product.variants;
@@ -240,8 +256,9 @@ export class Store {
         throw new WorkerError('MOCKUPIFY_FINALIZATION_CONFLICT', 'Finalization changed recorded source, artwork, catalog or review values.');
       }
       this.assertMockupifyBindingClear(plan);
-      return this.saveMockupifyJournal({ ...current, plan, registrationState: 'finalized' },
-        { event: 'plan_finalized', at, resolved: unresolvedMockupifyReview(current.plan.review) });
+      return this.saveMockupifyJournal({ ...current, plan, registrationState: 'finalized', ...(phaseCOperationReview ? { phaseCOperationReview } : {}) },
+        { event: 'plan_finalized', at, resolved: unresolvedMockupifyReview(current.plan.review),
+          ...(phaseCOperationReview ? { phaseCOperationReview } : {}) });
     });
   }
 

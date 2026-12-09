@@ -93,7 +93,7 @@ export function recoveryEvidence(path: string): MockupifyRecoveryEvidence {
   };
 }
 
-function mockupifyOperation(value: unknown): MockupifyOperation {
+export function mockupifyOperation(value: unknown): MockupifyOperation {
   const operation = mockupifyOperations.find(candidate => candidate === value);
   if (!operation) throw new WorkerError('MOCKUPIFY_OPERATION', 'Supply create_batch, upload_design or start_export.');
   return operation;

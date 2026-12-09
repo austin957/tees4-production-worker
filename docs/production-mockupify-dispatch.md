@@ -152,6 +152,121 @@ control remain open. These commands send zero provider writes. Future
 provider operations still require separate approval, fresh duplicate and
 provider readback, and the 4:20–9:10 PM America/Chicago protected window.
 
+### Supervise the first Shopify product
+
+Use the same isolated checkout, database paths, and `$Evidence` arguments
+as above. Start with one exact SKU. The examples use Adult Hoodie
+`7216454957-320`, template 10681, 18 variants at $33.99. Keep the other
+products on hold while verifying the first. Use the existing artwork and
+mockup approval. The worker rechecks the original revision, finished-artwork
+receipt, and PNG before each operation.
+
+1. Register the reviewed plan using the separate local owner approval above.
+   Verify SQLite durability and make sure this is the only dispatcher using
+   the isolated worker journal. Preserve that journal through reconciliation
+   and SKU handoff.
+2. Independently verify the linked Mockupify account, isolated batch control,
+   exact installed template and color IDs, title, description, vendor, tags,
+   options, and retailer-approved prices. Verify the provider will keep the
+   product unpublished with zero live and staged channel publications.
+   An `ACTIVE` Shopify product can still be unpublished. Hold if any of
+   these facts cannot be verified.
+3. Save the provider review as `provider-review.json` and record it locally.
+   It has the following fields. All times are Unix milliseconds.
+
+   | Field | Required value |
+   |---|---|
+   | `registeredPlanDigest` | The digest in the registered preview |
+   | `by`, `evidence`, `observedAt` | Operator, independent evidence reference, and observation time |
+   | `templateId`, `colorIds` | Verified template ID and ordered color IDs |
+   | `livePublications`, `stagedPublications`, `remainsUnpublishedUntilReview` | Provider observations of `0`, `0`, and `true` |
+   | `review` | The registered plan's `review` object, filled with independently verified `shop.connectionEvidence`, `product.title`, `product.descriptionHtml`, `initialDescriptionEvidence`, `exclusiveBatchControlEvidence`, and `publicationSafety` |
+   | `review.publicationSafety` | `evidence`, `startsAt`, `endsAt`, `minimumMinutes`, and, if observed, `hextomHold` with `source`, `verifiedAt`, `noPendingWork:true`, `noInFlightWork:true` |
+
+   Preserve all registered design fields and the exact existing price and
+   variant matrix. Include any independently verified template tags alongside
+   the registered tags. Supply only the expected description markup for the
+   same uploaded text and designer credit.
+
+```powershell
+$Sku = '7216454957-320'
+$ProviderReview = Join-Path $Review 'provider-review.json'
+node.exe $Cli production-mockupify-supervised-review $Sku @Evidence --review $ProviderReview
+if ($LASTEXITCODE -ne 0) { throw 'Provider review was held.' }
+node.exe $Cli production-mockupify-workflow-status --product-sku $Sku
+```
+
+4. Set `TEES4_MOCKUPIFY_EXPORT_MARGIN_MINUTES` to at least 60 minutes.
+   Reserve enough time for export, Shopify readback, and supervised SKU
+   handoff before the Hextom hold ends. New exports are blocked daily from
+   4:20 PM through 9:09 PM America/Chicago and must clear the configured
+   margin before cutoff. For each operation, independently record a fresh
+   `observation.json` with the current journal's `correlationId`, `shopId`,
+   `shopDomain`, `batchId` and `designId` (use JSON null for absent IDs).
+   Include `observedAt`, `connectionEvidence`, and
+   `exclusiveBatchControlEvidence`. Before export include `publication`
+   with `verifiedAt`, `evidence`, `livePublications:0`, and
+   `stagedPublications:0`, and `hextom` with `verifiedAt`, `holdUntil`,
+   `evidence`, `verifiedBy`, `paused:true`, `noPendingWork:true`, and
+   `noInFlightWork:true`. Verify these with the provider before recording
+   them. The live observations must be refreshed for each operation.
+
+5. Run the following twice per operation, beginning with `create_batch`,
+   then `upload_design`, then `start_export`. First run only the preview
+   and review its request. After the owner approves that exact operation,
+   use its approval JSON with `operation`, `digest` (the preview's
+   `approvalDigest`), `by`, `evidence`, and `expiresAt`. Use the same
+   observation file for preview and execute. Refresh preview and approval
+   if the observation, journal revision, or approval has expired or changed.
+
+```powershell
+$env:TEES4_MOCKUPIFY_EXPORT_MARGIN_MINUTES = '60'
+$Operation = 'create_batch'
+$Observation = Join-Path $Review 'observation.json'
+$OwnerApproval = Join-Path $Review "$Operation-owner-approval.json"
+node.exe $Cli production-mockupify-supervised-step $Sku @Evidence --operation $Operation --observation $Observation
+if ($LASTEXITCODE -ne 0) { throw 'Operation preview was held.' }
+
+# Run after the owner supplies the approval for this operation.
+node.exe $Cli production-mockupify-supervised-step $Sku @Evidence --operation $Operation --observation $Observation --execute --approval $OwnerApproval
+if ($LASTEXITCODE -ne 0) { throw 'Inspect the journal and reconcile the operation before proceeding.' }
+node.exe $Cli production-mockupify-workflow-status --product-sku $Sku
+```
+
+6. After export, reconcile using provider reads. Wait for the trusted export
+   to finish, then repeat the reconciliation command as needed within the
+   reviewed hold. Require `validated_for_binding_review`, the exact export
+   and Shopify Product GID, a matching unpublished snapshot, and a
+   `skuHandoff` with 18 variants for this example. If the product appeared
+   published, linkage is missing, or metadata or prices differ, stop and
+   review the journal. Preserve the product and journal.
+
+```powershell
+node.exe $Cli production-mockupify-supervised-reconcile $Sku
+node.exe $Cli mockupify-writer-inspect $Plan.plan.correlation.correlationId
+node.exe .\dist\src\observed-worker.js mockupify-sku-replacement-handoff $Plan.plan.correlation.correlationId
+```
+
+   The handoff command above is the read-only preflight. Any subsequent
+   SKU change requires independent binding and SKU authorization. Follow
+   [the existing SKU processing runbook](sku-processing.md) before releasing
+   the Hextom hold or setting Master Input completion. Publication remains
+   a separate owner decision.
+
+If a POST times out or the process stops, use the same journal and the
+reconcile command before any further dispatch. For an uncertain batch or
+design, first inspect the read-only evidence and then supply `--proof`
+through the reconcile command with the exact `operation`, `remoteId`,
+`requestDigest`, `by`, `evidence`, and `dispatcherStoppedEvidence`.
+Include `artworkSha256` for the upload. An uncertain export is recovered
+from the provider's matching isolated batch, design, and export linkage.
+If no authoritative result exists, leave the claim held. If an abandoned
+process still owns the isolated runner lock, verify it has exited before
+using `node.exe .\scripts\production-pipeline.mjs resume --stopped-evidence <reference>`
+against the same isolated registry. Clearing the lock preserves the existing
+operation claim. Keep the artwork scheduler configuration and unattended
+product creation settings as they are.
+
 Both local registration and the eventual design upload must re-read the latest
 successful receipt from the protected `TEES4_ARTWORK_UPLOAD_JOURNAL` to
 verify the exact finished Drive file ID and production SHA-256. A superseded,

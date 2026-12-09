@@ -75,6 +75,7 @@ export class FakeMockupify {
   designs: { id: number; title: string; batch: number; batch_name: string; design_id: string; created: string }[] = [];
   exports: ReturnType<FakeMockupify['makeExport']>[] = [];
   expectedDesign = review.design;
+  expectedPng = png;
   exportTemplate = { id: 10779, title: 'Adult Tank Top' };
   designId = 72;
   nextBatchId = 71;
@@ -195,7 +196,7 @@ export class FakeMockupify {
       assert.ok(file instanceof File);
       assert.equal(file.name, 'review.png');
       assert.equal(file.type, 'image/png');
-      assert.deepEqual(Buffer.from(await file.arrayBuffer()), png);
+      assert.deepEqual(Buffer.from(await file.arrayBuffer()), this.expectedPng);
       const { file: _file, ...fields } = Object.fromEntries(form);
       for (const [key, value] of Object.entries(this.expectedDesign)) assert.equal(fields[key], value);
       const batch = this.batches.find(item => String(item.id) === fields.batch)!;

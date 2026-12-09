@@ -117,7 +117,7 @@ export function unresolvedMockupifyReview(review: MockupifyReviewInput, operatio
 }
 
 export function assertMockupifyOperationReview(journal: MockupifyJournal, operation: MockupifyOperation, pilot?: ElectricianExportPilot): void {
-  assertMockupifyOperationScope(journal.plan, operation, pilot);
+  assertMockupifyOperationScope(journal, operation, pilot);
   if (operation === 'start_export' && pilot) {
     assertElectricianExportIdentity(journal);
     return;
@@ -133,9 +133,11 @@ export function assertMockupifyOperationReview(journal: MockupifyJournal, operat
   }
 }
 
-export function assertMockupifyOperationScope(plan: SupervisedMockupifyPlan, operation: MockupifyOperation, pilot?: ElectricianExportPilot): void {
-  if (plan.productionRow?.registrationScope === phaseCRegistrationScope) {
-    throw new WorkerError('MOCKUPIFY_PENDING_REVIEW', 'This Phase C journal is scoped to local registration and cannot claim provider operations.');
+export function assertMockupifyOperationScope(journal: MockupifyJournal, operation: MockupifyOperation, pilot?: ElectricianExportPilot): void {
+  const { plan } = journal;
+  if (plan.productionRow?.registrationScope === phaseCRegistrationScope &&
+      (journal.registrationState !== 'finalized' || !journal.phaseCOperationReview)) {
+    throw new WorkerError('MOCKUPIFY_PENDING_REVIEW', 'Record independent Shopify output and provider review for this Phase C journal first.');
   }
   if (pilot && (!plan.electricianBatch || operation !== 'start_export') || plan.electricianBatch && operation === 'start_export' && !pilot) {
     throw new WorkerError('MOCKUPIFY_ELECTRICIAN_BATCH_ONLY', 'The electrician journal does not authorize exports.');
@@ -220,7 +222,10 @@ export interface PostExportSkuHandoff {
   variants: { variantId: string; color: string; size: string; currentSku: string; targetSku: string }[];
 }
 
+export type PhaseCOperationReview = { registeredPlanDigest: string; evidenceDigest: string; by: string; evidence: string; observedAt: number };
+
 export interface MockupifyJournal {
+  phaseCOperationReview?: PhaseCOperationReview;
   plan: SupervisedMockupifyPlan;
   registrationState?: 'pending_review' | 'finalized';
   revision: number;

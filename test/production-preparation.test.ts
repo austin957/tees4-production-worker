@@ -10,6 +10,8 @@ import test from 'node:test';
 import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
+import { withoutBatchStages } from '../src/batch-stages.js';
+import { verifyRegisteredMockup } from '../src/production-mockupify-supervised.js';
 import { inspectArtworkPng } from '../src/artwork-png.js';
 import { googleDriveArtwork } from '../src/google-drive-artwork.js';
 import { mockupifyCorrelation, readApprovedMockupifyConfig } from '../src/mockupify-preparation.js';
@@ -764,7 +766,7 @@ test('Phase C keeps canonical company credit, rechecks sibling Vendor drift, and
   assert.deepEqual(api.posts, []);
 });
 
-test('four staged assignments use normal read-only Phase C and retain discovery and duplicate gates', async t => {
+test('four staged assignments bridge Phase C to supervised creation with duplicate checks and interrupted operation recovery', async t => {
   const { api, evidence, state, discover, queuePath, workerPath, queue, root } = fixture(t);
   const { kittensPhaseCAssignments } = await import('../src/production-phase-c-artwork-evidence.js');
   const { mockupifyDigest } = await import('../src/mockupify-writer-model.js');
@@ -916,10 +918,18 @@ test('four staged assignments use normal read-only Phase C and retain discovery 
   const store = new Store(workerPath, { existing: true });
   try {
     assert.equal(nextProductionMockupifyOperation(null).stage, 'REGISTER_BATCH_PLAN');
+    let acceptFixturePosts = false;
+    let fixturePostError: unknown;
     const transport = t.mock.method(globalThis, 'fetch', async (url: URL, init: RequestInit) => {
-      assert.equal(init.method, 'GET');
-      return api.fetch(new URL(url.pathname + url.search, 'https://mockupify.invalid'),
-        { ...init, headers: { authorization: 'Bearer mockupify-simulation' } });
+      if (!acceptFixturePosts) assert.equal(init.method, 'GET');
+      const headers = new Headers(init.headers);
+      headers.set('authorization', 'Bearer mockupify-simulation');
+      try {
+        return await api.fetch(new URL(url.pathname + url.search, 'https://mockupify.invalid'), { ...init, headers });
+      } catch (error) {
+        fixturePostError = error;
+        throw error;
+      }
     });
     await store.verifyMockupifyDurability(root);
     const writer = new SupervisedMockupifyWriter({ store, env: { ...mockupifyEnv, TEES4_ARTWORK_UPLOAD_JOURNAL: journalPath },
@@ -973,8 +983,115 @@ test('four staged assignments use normal read-only Phase C and retain discovery 
     assert.equal(transport.mock.callCount(), providerCalls);
     assert.deepEqual(readFileSync(local.TEES4_DATABASE), copied);
     assert.ok(transport.mock.calls.every(call => call.arguments[1]?.method === 'GET'));
+    // Use the real supervised writer and journal with a stand-in provider transport.
+    acceptFixturePosts = true;
+    api.expectedPng = bytes;
+    api.expectedDesign = plan.review.design;
+    api.exportTemplate = { id: plan.correlation.mockupifyTemplateId,
+      title: api.catalog.find(template => template.id === plan.correlation.mockupifyTemplateId)!.title };
+    state.now = api.now = initialTime;
+    const liveInput = { ...planEvidence.get(sku)!, stagedCatalogDigest: mockupifyDigest(plan.catalogColors) };
+    const asset = async (currentPlan: typeof plan) => verifyRegisteredMockup(currentPlan, liveInput, journalPath);
+    const descriptionHtml = '<p>' + plan.review.design.description + '</p>';
+    const title = plan.source.title + ' Verified Template Title';
+    const providerReview = {
+      registeredPlanDigest: planDigest, by: 'Fixture reviewer', evidence: 'Independent fixture output',
+      observedAt: api.now, templateId: plan.correlation.mockupifyTemplateId, colorIds: plan.correlation.mockupifyColorIds,
+      livePublications: 0, stagedPublications: 0, remainsUnpublishedUntilReview: true,
+      review: { ...plan.review, shop: { ...plan.review.shop, connectionEvidence: 'Fixture linked account' },
+        product: { ...plan.review.product, title, descriptionHtml },
+        initialDescriptionEvidence: 'Fixture installed template description',
+        exclusiveBatchControlEvidence: 'Fixture exclusive batch',
+        publicationSafety: { evidence: 'Fixture verified hold', startsAt: api.now, endsAt: api.now + 180 * 60_000, minimumMinutes: 60 } },
+    };
+    const sourceProduct = {
+      id: productGid, title, descriptionHtml, vendor: plan.review.product.vendor, handle: 'fixture-created-product',
+      status: 'ACTIVE', tags: plan.review.product.tags, productType: '', publishedAt: null, hasSalesChannelPublication: false,
+      createdAt: new Date(api.now).toISOString(), updatedAt: new Date(api.now).toISOString(),
+      options: ['Color', 'Size'].map((name, index) => ({ id: 'gid://shopify/ProductOption/' + (index + 1), name,
+        position: index + 1, values: [...new Set(plan.review.product.variants!.map(variant => variant.options[name]!))] })),
+      variants: plan.review.product.variants!.map((variant, index) => ({ id: 'gid://shopify/ProductVariant/' + (index + 1),
+        sku: String(api.designId) + '-' + variant.options.Color + '-' + variant.options.Size, price: variant.price!,
+        selectedOptions: Object.entries(variant.options).map(([name, value]) => ({ name, value })) })),
+    };
+    const id = plan.correlation.correlationId;
+    const lock = store.productionPipeline.acquire();
+    try {
+      const guard = () => store.productionPipeline.guard(lock);
+      const supervised = (session = store) => {
+        const latest = store.getMockupifyJournal(id);
+        return new SupervisedMockupifyWriter({ store: session, mode: 'production', phaseCSupervised: true, guardDispatch: guard,
+          authorizeProductionRow: guard, readSource: evidence.readSource, clock: () => api.now, exportMarginMinutes: 60,
+          batchStage: withoutBatchStages, env: { ...mockupifyEnv, TEES4_ARTWORK_UPLOAD_JOURNAL: journalPath },
+          shopify: { ...evidence.shopify, productForExport: async gid => {
+            assert.equal(gid, productGid);
+            return sourceProduct;
+          }, verifyExportPublicationAccess: async () => {} },
+          starsPreflight: { verifyArtwork: asset, observation: {
+            correlationId: id, shopId: shop.id, shopDomain: shop.domain, batchId: latest.batchId, designId: latest.designId,
+            observedAt: api.now, connectionEvidence: 'Fixture current account', exclusiveBatchControlEvidence: 'Fixture current batch',
+            publication: { verifiedAt: api.now, evidence: 'Fixture zero channels', livePublications: 0, stagedPublications: 0 },
+            hextom: { verifiedAt: api.now, holdUntil: api.now + 180 * 60_000, evidence: 'Fixture paused rule', verifiedBy: 'Fixture reviewer',
+              paused: true, noPendingWork: true, noInFlightWork: true },
+          } },
+        });
+      };
+      await assert.rejects(supervised().finalizePhaseCOperationReview(id, { ...providerReview, stagedPublications: 1 }, asset),
+        { code: 'PHASE_C_PROVIDER_REVIEW_MISMATCH' });
+      await assert.rejects(supervised().finalizePhaseCOperationReview(id, { ...providerReview,
+        review: { ...providerReview.review, product: { ...providerReview.review.product, title, descriptionHtml: '<p>Other</p>' } },
+      }, asset), { code: 'PHASE_C_PROVIDER_REVIEW_MISMATCH' });
+      const finalized = await supervised().finalizePhaseCOperationReview(id, providerReview, asset);
+      assert.equal(finalized.registrationState, 'finalized');
+      assert.equal(finalized.phaseCOperationReview?.registeredPlanDigest, planDigest);
+      assert.equal(nextProductionMockupifyOperation(finalized).operation, 'create_batch');
+      assert.deepEqual(api.posts, []);
+
+      const operationPreview = async (operation: 'create_batch' | 'upload_design' | 'start_export') => {
+        const reader = new Store(workerPath, { existing: true, readOnly: true });
+        try { return await supervised(reader).reviewStarsOperation(id, operation, operation === 'upload_design' ? bytes : undefined); }
+        finally { reader.close(); }
+      };
+      state.products = [{ ...sourceProduct, variants: [{ ...sourceProduct.variants[0]!, sku }] }];
+      await assert.rejects(operationPreview('create_batch'), { code: 'SHOPIFY_EXPORT_DUPLICATE_CANDIDATES' });
+      state.products = [];
+      const dispatch = async (operation: 'create_batch' | 'upload_design' | 'start_export') => {
+        const active = supervised();
+        const candidate = await operationPreview(operation);
+        await assert.rejects(active.dispatch(id, operation, undefined, bytes), { code: 'MOCKUPIFY_APPROVAL_REQUIRED' });
+        return active.dispatch(id, operation, { operation, digest: candidate.approvalDigest, by: 'Fixture owner',
+          evidence: 'Fixture separate authorization', expiresAt: api.now + 60_000 }, operation === 'upload_design' ? bytes : undefined);
+      };
+
+      api.afterPost = async path => { if (path === '/api/batches/') throw new Error('Fixture interrupted response'); };
+      const interrupted = await dispatch('create_batch');
+      assert.equal(interrupted.claims.create_batch?.state, 'uncertain');
+      assert.equal(api.batches.at(-1)?.name, plan.correlation.batchName, String(fixturePostError));
+      await assert.rejects(operationPreview('create_batch'), { code: 'MOCKUPIFY_ALREADY_CLAIMED' });
+      delete api.afterPost;
+      assert.equal((await supervised().reconcile(id)).batchId, null);
+      const recovered = await supervised().reconcile(id, { operation: 'create_batch', remoteId: api.nextBatchId,
+        requestDigest: interrupted.claims.create_batch!.requestDigest, by: 'Fixture reviewer', evidence: 'Exact isolated batch',
+        dispatcherStoppedEvidence: 'Fixture request ended' });
+      assert.equal(recovered.claims.create_batch?.state, 'recovered');
+      assert.equal((await dispatch('upload_design')).designId, api.designId);
+      api.afterPost = async path => { if (path === '/api/exports/') throw new Error('Fixture lost export acknowledgment'); };
+      const exported = await dispatch('start_export');
+      assert.equal(exported.claims.start_export?.state, 'uncertain');
+      assert.equal(exported.exportId, null);
+      await assert.rejects(operationPreview('start_export'), { code: 'MOCKUPIFY_ALREADY_CLAIMED' });
+      delete api.afterPost;
+      api.finish(plan.correlation.mockupifyColorIds);
+      const verified = await supervised().reconcile(id);
+      assert.equal(verified.exportStatus, 'validated_for_binding_review');
+      assert.equal(verified.claims.start_export?.state, 'recovered');
+      assert.equal(verified.skuHandoff?.assignment.productId, productGid);
+      assert.equal(verified.skuHandoff?.assignment.productSku, sku);
+      assert.equal(verified.skuHandoff?.variants.length, 24);
+      assert.deepEqual(api.posts, ['/api/batches/', '/api/designs/', '/api/exports/']);
+    } finally { store.productionPipeline.release(lock); }
   } finally { store.close(); }
-  assert.deepEqual(api.posts, []);
+  const writes = api.posts.length;
   state.now += maxDiscoveryAgeMs;
   await assert.rejects(prepare(sku), { code: 'PREPARATION_SCAN_STALE' });
   assert.equal(reads.length, 8);
@@ -985,7 +1102,7 @@ test('four staged assignments use normal read-only Phase C and retain discovery 
     publishedAt: null, options: [], variants: [{ id: 'gid://shopify/ProductVariant/123', sku, selectedOptions: [] }],
   }];
   await assert.rejects(prepare(sku), { code: 'PREPARATION_SHOPIFY_DUPLICATE' });
-  assert.deepEqual(api.posts, []);
+  assert.equal(api.posts.length, writes);
 });
 
 test('registration output and databases are fenced to the isolated review directory', t => {
