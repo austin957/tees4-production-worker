@@ -38,6 +38,18 @@ export function standingVersionFingerprint(fileId: string, version: string, revi
   return mockupifyDigest([fileId, version, revisionId, sha256]);
 }
 
+export function previousMatchingDriveVersion(previous: string, fileId: string, version: string, revisionId: string, sha256: string) {
+  if (!/^[1-9][0-9]{0,18}$/u.test(version)) return undefined;
+  const current = BigInt(version);
+  // Legacy observations saved only the hash. Reconstruct a bounded number of
+  // earlier hashes using the same file, revision and freshly verified PNG bytes.
+  for (let candidate = current - 1n; candidate > 0n && current - candidate <= 128n; candidate--) {
+    const prior = candidate.toString();
+    if (standingVersionFingerprint(fileId, prior, revisionId, sha256) === previous) return prior;
+  }
+  return undefined;
+}
+
 export function isKittensStandingVersion(evidence: StandingVersionEvidence) {
   const scope = kittensStandingVersion;
   return evidence.fileId === scope.fileId && evidence.filename === scope.filename && evidence.revisionId === scope.revisionId &&

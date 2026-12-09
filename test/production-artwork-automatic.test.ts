@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import sharp from 'sharp';
 import type { ArtworkProgress } from '../src/artwork-progress.js';
+import { standingArtwork } from '../src/production-admission-artwork.js';
+import { standingVersionFingerprint } from '../src/artwork-standing-version.js';
 import { ArtworkUploadJournal } from '../src/artwork-upload-journal.js';
 import type { DriveArtworkFile } from '../src/google-drive-artwork.js';
 import { destinationArtworkUpload, googleDriveArtworkWriter, verifyArtworkWriterAccess } from '../src/google-drive-artwork-upload.js';
@@ -120,7 +123,20 @@ function setup(path: string) {
     },
     advance() { now += 180_001; },
     setTime(at: number) { now = at; snapshot.scan.finishedAt = at; },
-    handoffs: () => readArtworkUploadHandoffs(path),
+    handoffs: () => readArtworkUploadHandoffs(path, true),
+    observe(sku: string, version: string, revision = 'fixture-revision', sha = digest(sourceBytes)) {
+      journal.observeSource('originals', sku, standingVersionFingerprint('fixture-original-id', version, revision, sha));
+    },
+    reconciliations() {
+      const db = new DatabaseSync(path, { readOnly: true });
+      try { return db.prepare('SELECT artwork_sku, approved_by, file_version, sha256 FROM artwork_source_reconciliations ORDER BY id').all(); }
+      finally { db.close(); }
+    },
+    fingerprint: (sku: string) => journal.sourceFingerprint('originals', sku),
+    staged: (row: MasterInputArtworkRow, pin: NonNullable<ReturnType<typeof readArtworkUploadHandoffs>[number]['sourcePin']>) => {
+      const { notes: _notes, ledgerCredits: _credits, ...source } = row;
+      return standingArtwork(source, pin, { config, journalPath: path, drive, readRows: async () => rows, clock: () => now }, undefined, true);
+    },
     reopen() { journal.close(); journal = new ArtworkUploadJournal(path); },
     close() { journal.close(); },
   };
@@ -194,6 +210,88 @@ test('Master Input authorization accepts exact shared Adult and Youth originals 
   const reused = await f.run(true);
   assert.deepEqual(reused.results.map((result: any) => result.status), ['REUSED', 'REUSED']);
   assert.equal(f.sends.length, 2);
+}));
+
+function configureSharedStanding(f: ReturnType<typeof setup>) {
+  f.config.approvedLinks.length = 0;
+  f.config.automaticProduction!.standingSourceApproval = {
+    policy: 'master-input-authorized-v1', effectiveAt: '2026-12-07T00:00:00.000Z',
+    approvedBy: 'Fixture owner', evidence: 'Master Input standing authorization',
+  };
+  f.rows[1]!.artworkSku = 'fixture-Youth';
+  f.rows[1]!.garment = 'Youth Shirt';
+  f.config.attributions.push({ artworkSku: 'fixture-Youth', value: 'Fixture Designer', evidence: 'Fixture credit' });
+  for (const row of f.rows) row.notes = 'Drive file ID: fixture-original-id · Original filename: Original Artwork.png';
+  f.snapshot.items.splice(0, f.snapshot.items.length, ...f.rows.map(queueItem));
+}
+
+test('same-byte 2 to 4 rebaseline keeps shared SKU receipts separate and passes Phase C artwork verification', async () => fixture(async f => {
+  configureSharedStanding(f);
+  for (const sku of ['fixture-Art', 'fixture-Youth']) f.observe(sku, '2');
+  const prior = f.fingerprint('fixture-Art');
+  const preview = await f.run();
+  assert.partialDeepStrictEqual(preview.results, [
+    { status: 'READY', sourceObservationRebaseline: { fromVersion: '2', toVersion: '4', previewOnly: true } },
+    { status: 'READY', sourceObservationRebaseline: { fromVersion: '2', toVersion: '4', previewOnly: true } },
+  ]);
+  assert.equal(f.fingerprint('fixture-Art'), prior);
+  assert.equal(f.standing(), undefined);
+  assert.deepEqual(f.handoffs(), []);
+  assert.deepEqual(f.reconciliations(), []);
+
+  assert.partialDeepStrictEqual((await f.run(true)).results, [
+    { status: 'UPLOADED', variation: 'Adult', name: 'fixture-Art.png', attribution: 'Fixture Designer' },
+    { status: 'UPLOADED', variation: 'Youth', name: 'fixture-Youth.png', attribution: 'Fixture Designer' },
+  ]);
+  f.reopen();
+  assert.equal(f.standing()?.pin.version, '4');
+  assert.partialDeepStrictEqual(f.reconciliations(), [
+    { artwork_sku: 'fixture-Art', file_version: '4', approved_by: 'Fixture owner', sha256: digest(sourceBytes) },
+    { artwork_sku: 'fixture-Youth', file_version: '4', approved_by: 'Fixture owner', sha256: digest(sourceBytes) },
+  ]);
+  const adult = f.handoffs().find(item => item.artworkSku === 'fixture-Art' && item.variation === 'Adult')!;
+  assert.equal(adult.sourcePin?.version, '4');
+  const staged = await f.staged(f.rows[0]!, adult.sourcePin!);
+  assert.equal(staged.provenance.designer, 'Fixture Designer');
+  assert.equal(staged.provenance.productionDriveFileId, 'generated-1');
+  assert.equal(staged.preparedPath, null);
+
+  assert.partialDeepStrictEqual((await f.run(true)).results, [
+    { status: 'REUSED', driveFileId: 'generated-1' }, { status: 'REUSED', driveFileId: 'generated-2' },
+  ]);
+  assert.deepEqual(f.sends, ['generated-1', 'generated-2']);
+}));
+
+test('metadata reconciliation never accepts a changed checksum or changed head revision', async () => fixture(async f => {
+  configureSharedStanding(f);
+  f.observe('fixture-Art', '2', 'fixture-revision', 'a'.repeat(64));
+  f.observe('fixture-Youth', '2', 'different-historical-revision');
+  const adult = f.fingerprint('fixture-Art');
+  const youth = f.fingerprint('fixture-Youth');
+  assert.partialDeepStrictEqual((await f.run(true)).results, [
+    { status: 'BLOCKED', issue: 'ARTWORK_SOURCE_CHANGED_SINCE_DISCOVERY' },
+    { status: 'BLOCKED', issue: 'ARTWORK_SOURCE_CHANGED_SINCE_DISCOVERY' },
+  ]);
+  assert.equal(f.fingerprint('fixture-Art'), adult);
+  assert.equal(f.fingerprint('fixture-Youth'), youth);
+  assert.deepEqual(f.sends, []);
+}));
+
+test('a shared designer change during rebaseline cannot commit an approval or upload', async () => fixture(async f => {
+  configureSharedStanding(f);
+  f.observe('fixture-Art', '2');
+  const historical = f.fingerprint('fixture-Art');
+  // Put the sibling outside this run's eligible groups to isolate the Adult write path.
+  f.snapshot.items[1]!.shopifyProductId = 'gid://shopify/Product/100';
+  let reads = 0;
+  const result = await f.run(true, async () => {
+    if (++reads === 1) return f.rows;
+    return f.rows.map(row => row.artworkSku === 'fixture-Youth' ? { ...row, vendor: 'Different designer' } : row);
+  });
+  assert.partialDeepStrictEqual(result.results, [{ status: 'BLOCKED', issue: 'ARTWORK_STANDING_SOURCE_CHANGED' }]);
+  assert.equal(f.fingerprint('fixture-Art'), historical);
+  assert.deepEqual(f.reconciliations(), []);
+  assert.deepEqual(f.sends, []);
 }));
 
 test('shared original blocks mismatched designer credit without an upload', async () => fixture(async f => {

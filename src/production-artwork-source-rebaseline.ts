@@ -1,4 +1,4 @@
-import { kittensStandingVersion, standingVersionFingerprint } from './artwork-standing-version.js';
+import { kittensStandingVersion, previousMatchingDriveVersion, standingVersionFingerprint } from './artwork-standing-version.js';
 import type { StandingVersionEvidence } from './artwork-standing-version.js';
 import { isDeepStrictEqual } from 'node:util';
 import { resolve } from 'node:path';
@@ -106,6 +106,7 @@ export async function reconcileObservedArtworkSource(values: Record<string, unkn
     const sheetDigest = mockupifyDigest(rows.filter(row => references.sharedArtworkSkus.includes(row.artworkSku ?? '')));
     const preview = { mode: approve ? 'approved_source_reconciliation' : 'read_only_preview',
       artworkSku: sku, folderId, previousFingerprint: previous, currentFingerprint: current,
+      matchedPreviousVersion: previousMatchingDriveVersion(previous, file.id, file.version, file.revisionId, source.sha256) ?? null,
       fileId: file.id, filename: file.name, version: file.version, revisionId: file.revisionId,
       sha256: source.sha256, width: source.image.width, height: source.image.height,
       sheetRows: siblings.map(row => row.sourceRow), sharedArtworkSkus: references.sharedArtworkSkus,

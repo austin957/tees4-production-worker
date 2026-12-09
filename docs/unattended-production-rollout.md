@@ -331,6 +331,83 @@ receipt and original file ID, Drive version, revision and SHA-256 for
 `7447331645`. The three isolated SQLite paths are the same as in
 [the pilot checks](#read-only-pilot-and-policy-checks).
 
+### Finish the Festive artwork handoff
+
+The historical fingerprint for Artwork SKU `7447331645` corresponds to Drive
+version 2. The current fingerprint corresponds to version 4 with the same
+file ID, head revision and SHA-256. The Artwork Production Ledger confirms
+`test test` for both the Adult and Youth artwork identities. The standing
+artwork worker may reconcile an unpinned historical observation when it can
+reproduce its hash with the same freshly verified file, revision and PNG
+bytes at an earlier Drive version. It rechecks the explicit Master Input
+references and matching designer credit for all linked rows, then records
+the fingerprint change and the exact standing pin in one journal transaction.
+Changed bytes, changed revisions and existing version-bound approvals still
+require their existing review paths.
+
+With the artwork scheduler paused and idle, use the built checkout, current
+read and Drive writer credentials, and the isolated registry and discovery
+paths above. Point `TEES4_ARTWORK_UPLOAD_JOURNAL` at the authoritative journal
+used by the existing artwork worker. The first command previews the exact SKU.
+Expect `READY` or `REUSED` for the Adult PNG and a version-only rebaseline
+in the report if that journal still has the old fingerprint.
+
+```powershell
+$profile = Import-Clixml -LiteralPath (Join-Path $Root 'artwork-scheduler/profile.clixml')
+$env:TEES4_ARTWORK_UPLOAD_JOURNAL = $profile.Environment['TEES4_ARTWORK_UPLOAD_JOURNAL']
+$env:TEES4_ARTWORK_DRIVE_UPLOAD_ENABLED = 'false'
+node.exe .\dist\src\cli.js production-artwork-run --artwork-sku 7447331645
+```
+
+After confirming the result, run the same SKU once with the create-only Drive
+writer during the production window. Require an `UPLOADED` or `REUSED` result
+with the verified file ID. If the create outcome is uncertain, reconcile on
+the authoritative journal before taking another snapshot.
+
+```powershell
+try {
+    $env:TEES4_ARTWORK_DRIVE_UPLOAD_ENABLED = 'true'
+    node.exe .\dist\src\cli.js production-artwork-run --artwork-sku 7447331645 --upload
+    if ($LASTEXITCODE -ne 0) { throw 'Artwork run failed. Inspect its journal before retrying.' }
+} finally {
+    $env:TEES4_ARTWORK_DRIVE_UPLOAD_ENABLED = 'false'
+}
+```
+
+After a verified receipt, use SQLite's backup API to make a new standalone
+snapshot for Phase C. Keep the previous evidence copy in place.
+
+```powershell
+$snapshot = Join-Path $Review ("festive-artwork-handoff-{0}.sqlite" -f [guid]::NewGuid())
+@'
+import { backup, DatabaseSync } from 'node:sqlite';
+const source = new DatabaseSync(process.argv[2], { readOnly: true });
+try { await backup(source, process.argv[3]); } finally { source.close(); }
+'@ | node.exe --input-type=module - $env:TEES4_ARTWORK_UPLOAD_JOURNAL $snapshot
+if ($LASTEXITCODE -ne 0) { throw 'Artwork journal snapshot failed.' }
+$env:TEES4_ARTWORK_UPLOAD_JOURNAL = $snapshot
+```
+
+Use this snapshot with the built worker and existing artwork and color
+mapping environment settings. The direct preview can verify the candidate
+while the live observation is on hold. Require `executionAuthorized: false`,
+`variantCount: 18`, and a non-null `planDigest`.
+
+```powershell
+$policy = Get-Content -LiteralPath (Join-Path $Review 'festive-phase-c-admission-v2.json') -Raw | ConvertFrom-Json
+$temp = Join-Path $Review ("festive-preview-{0}.json" -f [guid]::NewGuid())
+try {
+    $policy.enabled = $true
+    [IO.File]::WriteAllText($temp, ($policy | ConvertTo-Json -Depth 12), [Text.UTF8Encoding]::new($false))
+    node.exe .\dist\src\cli.js production-mockupify-authorized-cycle --admit `
+        --policy $temp --candidate 7447331645-320 `
+        --config $env:TEES4_PRODUCTION_ARTWORK_CONFIG `
+        --color-mappings $env:TEES4_PHASE_C_COLOR_MAPPINGS
+} finally {
+    Remove-Item -LiteralPath $temp -ErrorAction SilentlyContinue
+}
+```
+
 If the isolated discovery scan is stale, refresh that queue using provider
 reads. This refresh writes only the local discovery SQLite file.
 

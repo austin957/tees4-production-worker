@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { isKittensStandingVersion, kittensStandingVersion, standingVersionFingerprint } from './artwork-standing-version.js';
+import { isKittensStandingVersion, kittensStandingVersion, previousMatchingDriveVersion, standingVersionFingerprint } from './artwork-standing-version.js';
 import type { StandingSourceRecord, StandingVersionTransition } from './artwork-standing-version.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
 import { pathToFileURL } from 'node:url';
@@ -35,6 +35,12 @@ export interface ArtworkUploadClaim {
   attempts: number;
   retryAt: number;
 }
+
+type SourceReconciliation = {
+  now: number; folderId: string; artworkSku: string; previous: string; current: string;
+  fileId: string; version: string; revisionId: string; sha256: string;
+  approvedBy: string; reason: string; sheetDigest: string;
+};
 
 export class ArtworkUploadJournal {
   private readonly db: DatabaseSync;
@@ -200,24 +206,24 @@ export class ArtworkUploadJournal {
     return row?.fingerprint ?? null;
   }
 
-  reconcileSourceFingerprint(record: {
-    now: number; folderId: string; artworkSku: string; previous: string; current: string;
-    fileId: string; version: string; revisionId: string; sha256: string;
-    approvedBy: string; reason: string; sheetDigest: string;
-  }) {
+  private applySourceReconciliation(record: SourceReconciliation) {
+    const changed = this.db.prepare('UPDATE artwork_source_observations SET fingerprint = ? WHERE folder_id = ? AND artwork_sku = ? AND fingerprint = ?')
+      .run(record.current, record.folderId, record.artworkSku, record.previous);
+    if (changed.changes !== 1 || record.previous === record.current) {
+      throw new WorkerError('ARTWORK_RECONCILE_OBSERVATION_CHANGED', 'The historical observation changed; do not override it.');
+    }
+    this.db.prepare(`INSERT INTO artwork_source_reconciliations
+      (recorded_at, folder_id, artwork_sku, previous_fingerprint, approved_fingerprint, file_id,
+        file_version, revision_id, sha256, approved_by, reason, sheet_digest)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(record.now, record.folderId, record.artworkSku, record.previous, record.current, record.fileId,
+        record.version, record.revisionId, record.sha256, record.approvedBy, record.reason, record.sheetDigest);
+  }
+
+  reconcileSourceFingerprint(record: SourceReconciliation) {
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const changed = this.db.prepare('UPDATE artwork_source_observations SET fingerprint = ? WHERE folder_id = ? AND artwork_sku = ? AND fingerprint = ?')
-        .run(record.current, record.folderId, record.artworkSku, record.previous);
-      if (changed.changes !== 1 || record.previous === record.current) {
-        throw new WorkerError('ARTWORK_RECONCILE_OBSERVATION_CHANGED', 'The historical observation changed; do not override it.');
-      }
-      this.db.prepare(`INSERT INTO artwork_source_reconciliations
-        (recorded_at, folder_id, artwork_sku, previous_fingerprint, approved_fingerprint, file_id,
-          file_version, revision_id, sha256, approved_by, reason, sheet_digest)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-        .run(record.now, record.folderId, record.artworkSku, record.previous, record.current, record.fileId,
-          record.version, record.revisionId, record.sha256, record.approvedBy, record.reason, record.sheetDigest);
+      this.applySourceReconciliation(record);
       this.db.exec('COMMIT');
     } catch (error) {
       this.db.exec('ROLLBACK');
@@ -294,7 +300,31 @@ export class ArtworkUploadJournal {
     }
   }
 
-  recordStandingSourceApproval(now: number, authorization: string, pin: ApprovedArtworkLink) {
+  recordStandingSourceApproval(now: number, authorization: string, pin: ApprovedArtworkLink,
+    rebaseline?: { previous: string; fromVersion: string; sheetDigest: string }) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (rebaseline) {
+        const { previous, fromVersion, sheetDigest } = rebaseline;
+        const { folderId, artworkSku, fileId, version, revisionId, sha256, approvedBy } = pin;
+        if (!version || !revisionId ||
+            previousMatchingDriveVersion(previous, fileId, version, revisionId, sha256) !== fromVersion ||
+            this.standingSourceApproval(folderId, artworkSku) || this.visualSourcePin(folderId, artworkSku)) {
+          throw new WorkerError('ARTWORK_STANDING_APPROVAL_CONFLICT', 'The same-revision rebaseline does not match an unapproved source observation.');
+        }
+        this.applySourceReconciliation({ now, folderId, artworkSku, previous, fileId, version, revisionId, sha256,
+          current: standingVersionFingerprint(fileId, version, revisionId, sha256), approvedBy, sheetDigest,
+          reason: `Master Input standing authorization ${authorization}: same Drive revision and PNG SHA-256, version ${fromVersion} to ${version}.` });
+      }
+      this.insertStandingSourceApproval(now, authorization, pin);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  private insertStandingSourceApproval(now: number, authorization: string, pin: ApprovedArtworkLink) {
     const encoded = JSON.stringify(pin);
     this.db.prepare(`INSERT INTO artwork_standing_source_approvals VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`)
       .run(pin.folderId, pin.artworkSku, authorization, encoded, now);

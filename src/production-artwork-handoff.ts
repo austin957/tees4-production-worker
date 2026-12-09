@@ -29,7 +29,8 @@ export function latestArtworkUploadHandoffs(runs: { recorded_at: number; report:
     for (const row of parsed.results) {
       if (!row || typeof row !== 'object' || typeof row.artworkSku !== 'string' ||
           typeof row.variation !== 'string') continue;
-      if (row.status === 'DEFERRED' && row.issue === 'PRODUCTION_WINDOW') continue;
+      if ((row.status === 'DEFERRED' && row.issue === 'PRODUCTION_WINDOW') ||
+          row.sourceObservationRebaseline?.previewOnly === true) continue;
       const key = row.artworkSku + '\u0000' + row.variation;
       const valid = (row.status === 'UPLOADED' || row.status === 'REUSED') &&
         typeof row.driveFileId === 'string' && row.driveFileId.length > 0 &&
