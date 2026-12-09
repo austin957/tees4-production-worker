@@ -305,6 +305,38 @@ test('blocks conflicting file identities, duplicate names and changed bytes', as
   assert.deepEqual(f.sends, ['generated-1']);
 }));
 
+test('reuses a verified prior upload after source-version-only operation drift, without rewriting its receipt', async () => fixture(async f => {
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ status: 'UPLOADED', driveFileId: 'generated-1' }]);
+  const generated = f.files.get('generated-1')!;
+  const baseline = await f.run();
+  assert.partialDeepStrictEqual(baseline.results, [{ status: 'REUSED', driveFileId: 'generated-1' }]);
+  const changedFile = f.files.get('fixture-original-id')!;
+  changedFile.file.version = '6';
+  f.config.approvedLinks[0]!.version = '6';
+  f.reopen();
+
+  assert.partialDeepStrictEqual((await f.run()).results, [{ status: 'REUSED', driveFileId: 'generated-1' }]);
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ status: 'REUSED', driveFileId: 'generated-1' }]);
+  assert.deepEqual(f.sends, ['generated-1']);
+  assert.equal(f.files.get('generated-1'), generated);
+  // A changed generated output must not inherit the old verification receipt.
+  generated.bytes = Buffer.alloc(generated.bytes.length);
+  assert.partialDeepStrictEqual((await f.run()).results, [{ issue: 'ARTWORK_DESTINATION_CHECKSUM' }]);
+  assert.deepEqual(f.sends, ['generated-1']);
+}));
+
+test('does not adopt a different operation while the prior upload claim is incomplete', async () => fixture(async f => {
+  const create = f.writer.create;
+  f.writer.create = async () => { throw new WorkerError('ARTWORK_UPLOAD_RETRYABLE', 'fixture upload failure'); };
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ issue: 'ARTWORK_UPLOAD_RETRYABLE' }]);
+  f.writer.create = create;
+  f.files.get('fixture-original-id')!.file.version = '6';
+  f.config.approvedLinks[0]!.version = '6';
+  f.reopen();
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ issue: 'ARTWORK_UPLOAD_CLAIM_CONFLICT' }]);
+  assert.deepEqual(f.sends, []);
+}));
+
 test('transient checksum readback retries the same Drive file without another create', async () => fixture(async f => {
   const originalDownload = f.drive.download;
   let corruptedReadbacks = 0;
