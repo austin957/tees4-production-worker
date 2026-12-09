@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { integer, object, onlyKeys, requiredText } from './config.js';
 import { mockupifyCorrelation, readApprovedMockupifyConfig } from './mockupify-preparation.js';
-import { mockupifyDigest, phaseCRegistrationScope, unresolvedMockupifyReview, usesRow15DispatchHold } from './mockupify-writer-model.js';
+import { mockupifyDigest, isScopedPhaseC, unresolvedMockupifyReview, usesRow15DispatchHold } from './mockupify-writer-model.js';
 import type { MockupifyJournal, MockupifyOperation, MockupifyReview, StarsProviderObservation, SupervisedMockupifyPlan } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
 import { assertExportWindow, hasExportVerificationTime } from './production-schedule.js';
@@ -104,7 +104,7 @@ export function assertProductionRowPlan(plan: SupervisedMockupifyPlan, allowPhas
   const mapping = readApprovedMockupifyConfig();
   const identity = mockupifyCorrelation(masterInput.spreadsheetId, correlation.productSku);
   const variants = review.product.variants;
-  const phaseC = row?.registrationScope === phaseCRegistrationScope;
+  const phaseC = isScopedPhaseC(plan);
   const pending = phaseC && allowPhaseCRegistration;
   if (pending && (review.product.title !== null || review.product.descriptionHtml !== null ||
       review.publicationSafety !== null || review.exclusiveBatchControlEvidence !== null ||

@@ -12,7 +12,9 @@ import type { VerifiedLossyArtwork } from './production-artwork-cli.js';
 import type { VerifiedStagedPhaseCArtwork } from './production-phase-c-artwork-evidence.js';
 
 export interface PreparationEvidence {
-  stagedMockup?: VerifiedStagedPhaseCArtwork;
+  stagedMockup?: Omit<VerifiedStagedPhaseCArtwork, 'variation'> & {
+    variation: import('./production-artwork-config.js').ArtworkVariation;
+  };
   approvedRetailPrice?: string;
   stagedCatalogDigest?: string;
   driveArtwork?: { manifestPath: string; manifestDigest: string; snapshot: string; provenance: Record<string, unknown> };

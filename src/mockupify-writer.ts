@@ -22,7 +22,7 @@ import {
 import { assertMockupifyPng, mockupifyCorrelation, parseMockupifyPreparationInput, prepareMockupifyExport, readApprovedMockupifyConfig } from './mockupify-preparation.js';
 import {
   assertMockupifyOperationReview, assertMockupifyOperationScope, electricianExportRiskAcceptance, hasUploadedDescriptionReview, mockupifyDigest, mockupifyInitialSku,
-  mockupifyRequestDigest, phaseCRegistrationScope, supervisedBatch, unclaimedMockupifyJournal, usesRow15DispatchHold, unresolvedMockupifyReview,
+  mockupifyRequestDigest, generalPhaseCScope, isScopedPhaseC, phaseCRegistrationScope, supervisedBatch, unclaimedMockupifyJournal, usesRow15DispatchHold, unresolvedMockupifyReview,
 } from './mockupify-writer-model.js';
 import type {
   ElectricianExportPilot, MockupifyApproval, MockupifyClaim, MockupifyExportReviewInput, MockupifyJournal, MockupifyOperation, MockupifyPost,
@@ -316,6 +316,7 @@ export class SupervisedMockupifyWriter {
     guardDispatch?: (() => void) | undefined;
     authorizeProductionRow?: () => void;
     phaseCSupervised?: boolean;
+    generalPhaseC?: boolean;
     starsPreflight?: { observation: StarsProviderObservation; verifyArtwork: (plan: SupervisedMockupifyPlan) => Promise<unknown> };
   }) {
     this.mode = options.mode ?? 'dry_run';
@@ -478,7 +479,7 @@ export class SupervisedMockupifyWriter {
 
   private async verifyPlanSource(plan: SupervisedMockupifyPlan, readSource?: () => Promise<SupervisedSourceRow[]>) {
     const { correlation, source } = plan;
-    readSource ??= plan.productionRow?.registrationScope === phaseCRegistrationScope ? this.options.readSource : undefined;
+    readSource ??= isScopedPhaseC(plan) ? this.options.readSource : undefined;
     if (correlation.spreadsheetId !== masterInput.spreadsheetId ||
       !isDeepStrictEqual(await this.verifySource({ ...correlation, garment: source.garment }, readSource), source)) {
       stop('MOCKUPIFY_SOURCE_CHANGED', 'The physical Master Input row or exact metadata changed after approval.');
@@ -587,21 +588,25 @@ export class SupervisedMockupifyWriter {
     if (!approval) stop('MOCKUPIFY_REGISTRATION_APPROVAL_REQUIRED', 'Supply separate owner approval for the exact local registration plan.');
     const reviewed = registrationApproval(approval, plan);
     const phaseC = plan.productionRow.registrationScope === phaseCRegistrationScope;
-    if (isRegistrationPilotSku(plan.correlation.productSku) !== phaseC || (phaseC && !revalidatePhaseC)) {
+    const general = plan.productionRow.registrationScope === generalPhaseCScope;
+    if (isRegistrationPilotSku(plan.correlation.productSku) !== phaseC || ((phaseC || general) && !revalidatePhaseC) ||
+        (general && !this.options.generalPhaseC)) {
       stop('PHASE_C_REGISTRATION_SCOPE', 'Revalidate the exact pilot plan through the current Phase C registration preview.');
     }
-    assertProductionRowPlan(plan, phaseC);
+    assertProductionRowPlan(plan, phaseC || general);
     assertProductionMockupPreview(plan, png);
     assertCurrentMockupHandoff(plan, this.options.env.TEES4_ARTWORK_UPLOAD_JOURNAL);
     if (!this.options.store.hasVerifiedMockupifyDurability()) {
       stop('MOCKUPIFY_DURABLE_STORAGE_REQUIRED', 'Verify durable SQLite journal and backup recovery before production registration.');
     }
     if (revalidatePhaseC) assertSameRegistrationPlan(await revalidatePhaseC(plan.correlation.productSku), plan);
-    await this.verifyPlanSource(plan, phaseC ? this.options.readSource : undefined);
+    await this.verifyPlanSource(plan, phaseC || general ? this.options.readSource : undefined);
     await this.verifyShop(plan);
     await this.verifyCatalog(plan);
     await this.confirmNewBatch(plan);
-    const duplicate = await inspectMockupifyShopifyDuplicates(plan, null, this.options.shopify, this.clock, withoutBatchStages);
+    const siblings = general ? await this.verifiedArtworkSiblings(plan.correlation.artworkSku,
+      plan.correlation.productSku, plan.review.shop) : undefined;
+    const duplicate = await inspectMockupifyShopifyDuplicates(plan, null, this.options.shopify, this.clock, withoutBatchStages, siblings);
     if (!duplicate.coverage.complete || duplicate.candidateCount) {
       stop('SHOPIFY_EXPORT_DUPLICATE_CANDIDATES', 'Fresh complete Shopify scan without product candidates is required to register a production-row batch.');
     }
@@ -615,15 +620,16 @@ export class SupervisedMockupifyWriter {
     }
     // Recheck the physical Master Input row before the local durable journal
     // reservation. No external writes, even when registration succeeds.
-    await this.verifyPlanSource(plan, phaseC ? this.options.readSource : undefined);
+    await this.verifyPlanSource(plan, phaseC || general ? this.options.readSource : undefined);
     assertCurrentMockupHandoff(plan, this.options.env.TEES4_ARTWORK_UPLOAD_JOURNAL);
+    if (general) this.options.guardDispatch?.();
     const now = this.clock();
-    return this.options.store.registerMockupifyPlan(plan, phaseC ? now : undefined, { ...reviewed, at: now });
+    return this.options.store.registerMockupifyPlan(plan, phaseC || general ? now : undefined, { ...reviewed, at: now });
   }
 
   private async verifyPhaseCOperationReview(id: string, evidence: unknown,
     verifyArtwork: (plan: SupervisedMockupifyPlan) => Promise<unknown>) {
-    if (this.mode !== 'production' || !this.options.phaseCSupervised) {
+    if (this.mode !== 'production' || !(this.options.phaseCSupervised || this.options.generalPhaseC)) {
       stop('PRODUCTION_ROLLOUT_DISABLED', 'Use the exact-SKU supervised Phase C review command.');
     }
     if (!this.options.store.hasVerifiedMockupifyDurability()) {
@@ -635,7 +641,9 @@ export class SupervisedMockupifyWriter {
     const stage = this.options.batchStage ?? withoutBatchStages;
     await this.verifyPlanSource(plan);
     await this.options.shopify.verifyExportPublicationAccess();
-    const duplicates = await inspectMockupifyShopifyDuplicates(plan, null, this.options.shopify, this.clock, stage);
+    const siblings = plan.productionRow?.registrationScope === generalPhaseCScope ?
+      await this.verifiedArtworkSiblings(plan.correlation.artworkSku, plan.correlation.productSku, plan.review.shop) : undefined;
+    const duplicates = await inspectMockupifyShopifyDuplicates(plan, null, this.options.shopify, this.clock, stage, siblings);
     if (!duplicates.coverage.complete || duplicates.candidateCount) {
       stop('SHOPIFY_EXPORT_DUPLICATE_CANDIDATES', 'Complete Shopify coverage without duplicate candidates is required for provider review.');
     }
@@ -722,7 +730,8 @@ export class SupervisedMockupifyWriter {
     };
     if (plan.stars) assertStarsPlan(plan);
     if (plan.productionRow) {
-      if (plan.productionRow.registrationScope === phaseCRegistrationScope && !this.options.phaseCSupervised) {
+      if (plan.productionRow.registrationScope === phaseCRegistrationScope && !this.options.phaseCSupervised ||
+          plan.productionRow.registrationScope === generalPhaseCScope && !this.options.generalPhaseC) {
         stop('PRODUCTION_ROLLOUT_DISABLED', 'Use the exact-SKU supervised Phase C command.');
       }
       assertProductionRowPlan(plan);

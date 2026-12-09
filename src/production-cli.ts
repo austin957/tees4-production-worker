@@ -1,3 +1,9 @@
+import { authenticatedCompletionValues } from './master-input-completion.js';
+import { isDeepStrictEqual } from 'node:util';
+import { generalCompletion, runGeneralProductCycle } from './production-general-cycle.js';
+import { generalProviderObservation, generalScopeDigest, readGeneralPolicy } from './production-general-policy.js';
+import { buildGeneralRegistration, generalMappingDigests, generalPreparationReader } from './production-general-preparation.js';
+import { generalPhaseCScope } from './mockupify-writer-model.js';
 import { advanceAuthorizedPhaseC, parseAuthorizedCyclePolicy } from './production-mockupify-authorized-cycle.js';
 import { verifyPipelineCompletion } from './production-pipeline-verification.js';
 import { assertSupervisedPhaseC, verifyRegisteredMockup } from './production-mockupify-supervised.js';
@@ -90,6 +96,11 @@ export const productionCommands = {
   'production-mockupify-registration-preview': { ...phaseCOptions, output: { type: 'string' } },
   'production-mockupify-batch-register': { ...phaseCOptions, plan: { type: 'string' }, png: { type: 'string' },
     register: { type: 'boolean' }, approval: { type: 'string' } },
+  'production-general-mapping-digests': { 'color-mappings': { type: 'string' } },
+  'production-general-complete': { 'header-row': { type: 'string' }, policy: { type: 'string' }, execute: { type: 'boolean' },
+    approval: { type: 'string' } },
+  'production-general-cycle': { config: { type: 'string' }, 'color-mappings': { type: 'string' }, 'header-row': { type: 'string' },
+    'garment-header': { type: 'string' }, policy: { type: 'string' }, observation: { type: 'string' }, execute: { type: 'boolean' } },
   'production-mockupify-authorized-cycle': { ...phaseCOptions, execute: { type: 'boolean' }, policy: { type: 'string' } },
   'production-mockupify-supervised-review': { ...phaseCOptions, review: { type: 'string' }, preview: { type: 'boolean' } },
   'production-mockupify-supervised-step': { ...phaseCOptions, operation: { type: 'string' }, observation: { type: 'string' },
@@ -674,6 +685,185 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
   }
 }
 
+async function generalCycle(values: Record<string, unknown>, queuePath: string, workerPath: string,
+  env: NodeJS.ProcessEnv, clock: () => number) {
+  const execute = values.execute === true;
+  if (execute && (env.TEES4_GENERAL_ADMISSION_ENABLED !== 'true' || env.TEES4_PIPELINE_UNATTENDED_ENABLED !== 'true')) {
+    throw new WorkerError('GENERAL_ADMISSION_DISABLED', 'Enable general admissions separately after the verified limited rollout.');
+  }
+  const policyPath = requiredText(values.policy, 'Owner general enrollment policy file');
+  const observationPath = values.observation === undefined && !execute ? undefined : requiredText(values.observation, 'Current provider observation file');
+  const journalPath = requiredText(env.TEES4_ARTWORK_UPLOAD_JOURNAL, 'Existing artwork upload journal path');
+  if (!isAbsolute(policyPath) || !isAbsolute(journalPath) || observationPath !== undefined && !isAbsolute(observationPath)) {
+    throw new WorkerError('GENERAL_POLICY_PATH', 'Use absolute approved policy, observation, and artwork journal paths.');
+  }
+  const policy = readGeneralPolicy(readJson(policyPath, 'General admission policy'), clock());
+  const policyDigest = mockupifyDigest(policy);
+  const configPath = requiredText(values.config ?? env.TEES4_PRODUCTION_ARTWORK_CONFIG, 'Reviewed artwork configuration');
+  const mappingsPath = requiredText(values['color-mappings'], 'Verified supplier-color crosswalk');
+  const artwork = readArtworkConfig(configPath);
+  const approved = readApprovedMockupifyConfig();
+  const supplier = readVerifiedSupplierColors(mappingsPath);
+  const shopify = new ShopifyReadonlyClient(shopifyExportReadConfig(env));
+  const provider = mockupifyReadOnly(env);
+  const readSource = readConfiguredSource(values);
+  const { exportMarginMinutes: margin = 0 } = settings(env);
+  const staged = generalPreparationReader({ policy, artwork, mappings: approved, supplier, journalPath, readSource,
+    readCatalog: provider.listProducts, clock });
+  const queue = new ProductionQueue(queuePath, true);
+  try {
+    const store = new Store(workerPath, { existing: true, readOnly: !execute });
+    let lock: string | undefined;
+    try {
+      if (execute) lock = store.productionPipeline.acquire();
+      const journal = (id: string) => {
+        try { return store.getMockupifyJournal(id); }
+        catch (error) { if (!(error instanceof WorkerError) || error.code !== 'MOCKUPIFY_JOURNAL_NOT_FOUND') throw error; }
+      };
+      const guard = () => {
+        if (lock) store.productionPipeline.guard(lock);
+        const mappings = generalMappingDigests(readApprovedMockupifyConfig(), readVerifiedSupplierColors(mappingsPath));
+        if (mockupifyDigest(readGeneralPolicy(readJson(policyPath, 'General admission policy'), clock())) !== policyDigest ||
+            mappings.colorMappingDigest !== policy.colorMappingDigest || mappings.templateMappingDigest !== policy.templateMappingDigest ||
+            !isDeepStrictEqual(readArtworkConfig(configPath), artwork)) {
+          throw new WorkerError('GENERAL_POLICY_CHANGED', 'The owner policy or authorization inputs changed during this cycle.');
+        }
+      };
+      const observe = (current: MockupifyJournal) => generalProviderObservation(
+        readJson(requiredText(observationPath, 'Current provider observation file'), 'Current independent provider observation'),
+        policy, current, clock(), margin);
+      const verifyCompletion = (id: string) => verifyPipelineCompletion(store, id, {
+        shopId: policy.shopId, shopify, readExport: provider.getExport,
+        readMasterInput: () => readMasterInputProductionRows(configuredSourceHeaders(values)[0]),
+        readPublicationProduct: gid => shopify.productForExport(gid),
+      });
+      const providerGuard = (observation?: ReturnType<typeof observe>) => {
+        guard();
+        if (observation) {
+          const current = journal(observation.correlationId);
+          if (!current || mockupifyDigest(observe(current)) !== mockupifyDigest(observation)) {
+            throw new WorkerError('GENERAL_PROVIDER_OBSERVATION_CHANGED', 'The independent observation changed before the provider request.');
+          }
+        }
+      };
+      const registry = () => readProductionRegistry(workerPath, policy.shopId, true);
+      const previous = new Map(store.productionPipeline.status().rows.map(entry => [entry.row.productSku, entry]));
+      return await runGeneralProductCycle({
+        snapshot: queue.snapshot(), rows: await readSource(), execute, policy, clock, margin, journal, guard,
+        existingGeneralJournals: registry().exports.map(entry => entry.journal)
+          .filter(entry => entry.plan.productionRow?.registrationScope === generalPhaseCScope),
+        previous: sku => previous.get(sku),
+        record: (row, evidence, issue, attempted) => store.productionPipeline.record(lock!, row, evidence, issue, clock(), attempted),
+        completion: verifyCompletion,
+        observation: observe,
+        art: async plan => verifyRegisteredMockup(plan, await staged(plan.correlation.productSku, plan.source), journalPath),
+        prepare: async (sku, rule) => {
+          let verified: Awaited<ReturnType<typeof staged>>['stagedMockup'];
+          const source = (await readSource()).filter(row => row.productSku === sku);
+          const siblings = source.length === 1 && source[0]?.artworkSku ?
+            await new SupervisedMockupifyWriter({ store, env, shopify })
+              .verifiedArtworkSiblings(source[0].artworkSku, sku, { id: policy.shopId, domain: policy.shopDomain }) : undefined;
+          const packet = await prepareProduction(sku, {
+            shopId: policy.shopId, shopify, mockupify: () => provider, readSource, readRegistry: registry,
+            readQueue: () => queue.snapshot(), approved, inputs: new Map(), exportMarginMinutes: margin, supervisedSiblings: siblings,
+            readStaged: async (productSku, source) => {
+              const result = await staged(productSku, source);
+              verified = result.stagedMockup;
+              return result;
+            },
+          }, clock);
+          if (!verified) throw new WorkerError('GENERAL_ARTWORK_NOT_APPROVED', 'The general admission path requires verified live artwork evidence.');
+          return { plan: buildGeneralRegistration(packet, verified, policy, rule), png: verified.png };
+        },
+        writer: observation => new SupervisedMockupifyWriter({
+          store, env, clock, readSource, shopify, mode: 'production', generalPhaseC: true, exportMarginMinutes: margin,
+          guardDispatch: () => providerGuard(observation), authorizeProductionRow: () => providerGuard(observation),
+          ...(observation ? { starsPreflight: { observation, verifyArtwork: async plan => {
+            verifyRegisteredMockup(plan, await staged(plan.correlation.productSku, plan.source), journalPath);
+          } } } : {}),
+        }),
+        verifyRollout: async () => {
+          if (!store.hasVerifiedMockupifyDurability()) throw new WorkerError('MOCKUPIFY_DURABLE_STORAGE_REQUIRED', 'Verify the existing SQLite journals.');
+          const identity = await shopify.verifyShop();
+          if (identity.id !== policy.shopId || identity.domain !== policy.shopDomain) {
+            throw new WorkerError('GENERAL_DISCOVERY_SHOP_MISMATCH', 'Verify the exact approved Shopify shop.');
+          }
+          for (const proof of policy.verifiedFollowUps) {
+            const id = mockupifyCorrelation(masterInput.spreadsheetId, proof.sku).correlationId;
+            const record = journal(id);
+            const verified = await verifyCompletion(id);
+            if (record?.plan.productionRow?.registrationScope !== phaseCRegistrationScope || record.exportId !== proof.exportId ||
+                !verified.hextomVerified || verified.assignment.productId !== proof.productGid) {
+              throw new WorkerError('GENERAL_LIMITED_ROLLOUT_REQUIRED', 'Verify all three prior reviewed follow-up products before expanding scope.');
+            }
+          }
+        },
+      });
+    } finally {
+      if (lock) store.productionPipeline.release(lock);
+      store.close();
+    }
+  } finally { queue.close(); }
+}
+
+async function completeGeneralProduct(sku: string, values: Record<string, unknown>, workerPath: string,
+  env: NodeJS.ProcessEnv, clock: () => number) {
+  const execute = values.execute === true;
+  if (execute !== (values.approval !== undefined) || execute && env.TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED !== 'true') {
+    throw new WorkerError('GENERAL_COMPLETION_DISABLED', 'Use separate owner approval and the explicit Master Input completion write switch.');
+  }
+  const policyPath = requiredText(values.policy, 'Current general admission policy');
+  if (!isAbsolute(policyPath)) throw new WorkerError('GENERAL_POLICY_PATH', 'Use an absolute owner policy path.');
+  const load = () => readGeneralPolicy(readJson(policyPath, 'General policy'), clock());
+  const policy = load();
+  const id = mockupifyCorrelation(masterInput.spreadsheetId, sku).correlationId;
+  const store = new Store(workerPath, { existing: true, readOnly: !execute });
+  let lock: string | undefined;
+  try {
+    if (execute) lock = store.productionPipeline.acquire();
+    const journal = store.getMockupifyJournal(id);
+    const rule = policy.products.find(item => item.garment === journal.plan.source.garment);
+    if (!rule || journal.plan.productionRow?.generalPolicyScopeDigest !== generalScopeDigest(policy, rule)) {
+      throw new WorkerError('GENERAL_SOURCE_OUTSIDE_SCOPE', 'The journal no longer matches the approved standing scope.');
+    }
+    const shopify = new ShopifyReadonlyClient(shopifyExportReadConfig(env));
+    const provider = mockupifyReadOnly(env);
+    const guard = () => {
+      if (lock) store.productionPipeline.guard(lock);
+      if (mockupifyDigest(load()) !== mockupifyDigest(policy)) throw new WorkerError('GENERAL_POLICY_CHANGED', 'The owner policy changed.');
+    };
+    const verify = () => verifyPipelineCompletion(store, id, {
+      shopId: policy.shopId, shopify, readExport: provider.getExport,
+      readMasterInput: () => readMasterInputProductionRows(configuredSourceHeaders(values)[0]),
+      readPublicationProduct: gid => shopify.productForExport(gid),
+    });
+    const result = await generalCompletion({ journal, verify, clock, guard,
+      ...(execute ? { approve: readJson(requiredText(values.approval, 'Exact completion approval'), 'Owner completion approval') } : {}),
+      claim: claim => {
+        const row = { productSku: sku, artworkSku: journal.plan.correlation.artworkSku,
+          row: journal.plan.correlation.sourceRow, sourceDigest: journal.plan.sourceEvidence! };
+        const entry = store.productionPipeline.record(lock!, row, { hextom_verified: claim.digest }, null, clock());
+        if (entry.issue) throw new WorkerError(entry.issue, 'Resolve the current source ledger before claiming completion.');
+        store.productionPipeline.claimCompletion(lock!, row, claim);
+      },
+      adapter: authenticatedCompletionValues,
+    });
+    if (execute && (result.status === 'marked_complete' || result.status === 'already_complete')) {
+      const confirmed = await verify();
+      guard();
+      if (!confirmed.hextomVerified || confirmed.source.completion !== 'Yes' || confirmed.digest !== result.digest) {
+        throw new WorkerError('GENERAL_COMPLETION_READBACK_CHANGED', 'Review the durable completion claim and current product and sheet state.');
+      }
+      store.productionPipeline.record(lock!, { productSku: sku, artworkSku: journal.plan.correlation.artworkSku,
+        row: journal.plan.correlation.sourceRow, sourceDigest: journal.plan.sourceEvidence! }, { completed: result.digest }, null, clock());
+    }
+    return { mode: execute ? 'owner_completion' : 'read_only', ...result };
+  } finally {
+    if (lock) store.productionPipeline.release(lock);
+    store.close();
+  }
+}
+
 export async function runProductionCommand(command: string, positionals: string[], values: Record<string, unknown>,
   env = process.env, clock = Date.now, electricianJournal?: MockupifyJournal, batchStage?: RunBatchStage,
   supervisedSiblings?: Parameters<typeof prepareProduction>[1]['supervisedSiblings']) {
@@ -681,11 +871,17 @@ export async function runProductionCommand(command: string, positionals: string[
     if (positionals.length !== 0) throw new WorkerError('CLI_USAGE', 'No positional arguments expected.');
     return previewIncomingArtwork();
   }
+  if (command === 'production-general-mapping-digests') {
+    if (positionals.length) throw new WorkerError('CLI_USAGE', 'Supply only the verified supplier-color crosswalk.');
+    return generalMappingDigests(readApprovedMockupifyConfig(),
+      readVerifiedSupplierColors(requiredText(values['color-mappings'], 'Verified supplier-color crosswalk')));
+  }
   const prepare = command === 'production-prepare';
+  const generalComplete = command === 'production-general-complete';
   const registrationPreview = command === 'production-mockupify-registration-preview';
   const supervised = command === 'production-mockupify-supervised-review' || command === 'production-mockupify-supervised-step' ||
     command === 'production-mockupify-supervised-reconcile';
-  if (positionals.length !== (prepare || registrationPreview || supervised ? 1 : 0)) {
+  if (positionals.length !== (prepare || registrationPreview || supervised || generalComplete ? 1 : 0)) {
     throw new WorkerError('CLI_USAGE', 'Wrong number of arguments. Run worker help for usage.');
   }
   if (command === 'production-artwork-approval-ui') {
@@ -756,6 +952,8 @@ export async function runProductionCommand(command: string, positionals: string[
   const configuredPath = resolve(requiredText(env.TEES4_PRODUCTION_QUEUE_DATABASE, 'TEES4_PRODUCTION_QUEUE_DATABASE'));
   const workerPath = resolve(requiredText(env.TEES4_DATABASE ?? '.tees4/worker.sqlite', 'TEES4_DATABASE'));
   const path = separateQueuePath(configuredPath, workerPath);
+  if (generalComplete) return completeGeneralProduct(requiredText(positionals[0], 'Exact Product SKU'), values, workerPath, env, clock);
+  if (command === 'production-general-cycle') return generalCycle(values, path, workerPath, env, clock);
   if (command === 'production-mockupify-authorized-cycle') return authorizedPhaseCCycle(values, path, workerPath, env, clock);
   if (supervised) return supervisedPhaseC(command, requiredText(positionals[0], 'Exact Product SKU'), values, path, workerPath, env, clock);
   if (command === 'production-artwork-run') return runArtworkOnly(values, env, clock, path, workerPath);

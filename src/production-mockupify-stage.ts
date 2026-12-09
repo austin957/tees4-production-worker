@@ -40,6 +40,29 @@ export function prepareMockupifyHandoffPng(original: Buffer, receipt: ArtworkUpl
   };
 }
 
+export async function readArtworkHandoffBytes(automatic: AutomaticArtworkConfig, receipt: ArtworkUploadHandoff,
+  drive: Drive, files?: Awaited<ReturnType<Drive['list']>>) {
+  const sku = receipt.artworkSku;
+  files ??= await drive.list(automatic.destination.id);
+  const expectedName = automatic.filenameTemplate === '{ArtworkSKU}.png' ?
+    sku + '.png' : sku + '-' + receipt.variation + '.png';
+  const found = files.filter(file => file.id === receipt.driveFileId || file.name === expectedName);
+  if (found.length !== 1 || found[0]?.id !== receipt.driveFileId || found[0].name !== expectedName ||
+      found[0].mimeType !== 'image/png' || found[0].size !== receipt.sizeBytes) {
+    throw new WorkerError('MOCKUPIFY_HANDOFF_DESTINATION_CONFLICT', 'Drive output is missing or conflicts with the verified upload.');
+  }
+  const before = await drive.stat(automatic.destination.id, found[0].id);
+  if (!isDeepStrictEqual(before, found[0])) {
+    throw new WorkerError('MOCKUPIFY_HANDOFF_SOURCE_CHANGED', 'Drive output metadata changed before download.');
+  }
+  const bytes = await drive.download(automatic.destination.id, before);
+  const after = await drive.stat(automatic.destination.id, before.id);
+  if (!isDeepStrictEqual(before, after)) {
+    throw new WorkerError('MOCKUPIFY_HANDOFF_SOURCE_CHANGED', 'Drive output metadata changed during download.');
+  }
+  return bytes;
+}
+
 /**
  * Read-only Drive handoff and local derivative staging. No Mockupify or Shopify writes.
  * After lossless attempts fail, a transparent resized/paletted preview may be staged
@@ -60,22 +83,7 @@ export async function stageMockupifyHandoff(options: {
   const files = await drive.list(automatic.destination.id);
   const prepared: { variation: string; fileName: string; result: StagedResult; driveFileId: string }[] = [];
   for (const receipt of matching) {
-    const expectedName = automatic.filenameTemplate === '{ArtworkSKU}.png' ?
-      sku + '.png' : sku + '-' + receipt.variation + '.png';
-    const found = files.filter(file => file.id === receipt.driveFileId || file.name === expectedName);
-    if (found.length !== 1 || found[0]?.id !== receipt.driveFileId || found[0].name !== expectedName ||
-        found[0].mimeType !== 'image/png' || found[0].size !== receipt.sizeBytes) {
-      throw new WorkerError('MOCKUPIFY_HANDOFF_DESTINATION_CONFLICT', 'Drive output is missing or conflicts with the verified upload.');
-    }
-    const before = await drive.stat(automatic.destination.id, found[0].id);
-    if (!isDeepStrictEqual(before, found[0])) {
-      throw new WorkerError('MOCKUPIFY_HANDOFF_SOURCE_CHANGED', 'Drive output metadata changed before download.');
-    }
-    const bytes = await drive.download(automatic.destination.id, before);
-    const after = await drive.stat(automatic.destination.id, before.id);
-    if (!isDeepStrictEqual(before, after)) {
-      throw new WorkerError('MOCKUPIFY_HANDOFF_SOURCE_CHANGED', 'Drive output metadata changed during download.');
-    }
+    const bytes = await readArtworkHandoffBytes(automatic, receipt, drive, files);
     const lossless = prepareMockupifyHandoffPng(bytes, receipt);
     const preview = lossless.candidate ? null : await prepareMockupifyPreview(bytes);
     const result = preview && preview.candidate ? {

@@ -109,3 +109,28 @@ test('Phase C scheduling is an explicit separate route and still requires activa
   assert.equal(liveArgs.status, 0, liveArgs.stderr);
   assert.match(liveArgs.stdout, /production-mockupify-authorized-cycle.*--execute.*--manifest/);
 });
+
+test('general scheduling stays disabled without its independent activation and named evidence', () => {
+  const env = { TEES4_GENERAL_POLICY_FILE: resolve('general-policy.json'),
+    TEES4_GENERAL_COLOR_MAPPINGS: resolve('colors.json'),
+    TEES4_GENERAL_OBSERVATION_FILE: resolve('observation.json'),
+    TEES4_PRODUCTION_ARTWORK_CONFIG: resolve('artwork.json'),
+    TEES4_MOCKUPIFY_EXPORT_MARGIN_MINUTES: '60',
+    TEES4_PIPELINE_UNATTENDED_ENABLED: 'true',
+    TEES4_GENERAL_ADMISSION_ENABLED: '',
+  };
+  const deny = cycle(['--general-admission', '--execute', '--dry-run'], env);
+  assert.notEqual(deny.status, 0);
+  assert.match(deny.stderr, /CYCLE_GENERAL_ACTIVATION_REQUIRED/);
+  const permit = { ...env, TEES4_GENERAL_ADMISSION_ENABLED: 'true' };
+  const preview = cycle(['--general-admission', '--dry-run'], permit);
+  assert.equal(preview.status, 0, preview.stderr);
+  const args = preview.stdout.trim().split('\n').map(line => JSON.parse(line).argv);
+  assert.equal(args[0][0], 'production-discover');
+  assert.equal(args[1][0], 'production-general-cycle');
+  assert.equal(args[1].includes('--execute'), false);
+  const armed = cycle(['--general-admission', '--execute', '--dry-run'], permit);
+  assert.equal(armed.status, 0, armed.stderr);
+  assert.match(armed.stdout, /production-general-cycle.*--execute.*--observation/);
+  assert.notEqual(cycle(['--general-admission', '--phase-c', '--dry-run'], permit).status, 0);
+});

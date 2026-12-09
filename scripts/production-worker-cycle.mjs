@@ -28,7 +28,9 @@ if (!Number.isSafeInteger(limit) || limit < 1 || limit > 25) {
 }
 const requestedLive = process.argv.includes('--execute');
 const phaseC = process.argv.includes('--phase-c');
-const allowedArgs = new Set(['--execute', '--dry-run', '--phase-c']);
+const general = process.argv.includes('--general-admission');
+const allowedArgs = new Set(['--execute', '--dry-run', '--phase-c', '--general-admission']);
+if (general && phaseC) throw new Error('CYCLE_USAGE');
 if (process.argv.slice(2).some(arg => !allowedArgs.has(arg))) throw new Error('CYCLE_USAGE');
 const dryRun = process.argv.includes('--dry-run');
 const active = process.env.TEES4_PIPELINE_UNATTENDED_ENABLED === 'true';
@@ -44,10 +46,10 @@ if (artworkSku && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(artworkSku)) {
   throw new Error('CYCLE_ARTWORK_SKU_INVALID');
 }
 
-if (!phaseC && requestedLive && (!active || !tickets || !isAbsolute(tickets))) {
+if (!general && !phaseC && requestedLive && (!active || !tickets || !isAbsolute(tickets))) {
   throw new Error('CYCLE_EXECUTION_POLICY_REQUIRED');
 }
-if (!phaseC && requestedLive && (!process.env.TEES4_PIPELINE_ROLLOUT_FILE ||
+if (!general && !phaseC && requestedLive && (!process.env.TEES4_PIPELINE_ROLLOUT_FILE ||
     !process.env.TEES4_MOCKUPIFY_EXPORT_MARGIN_MINUTES)) {
   throw new Error('CYCLE_ROLLOUT_OR_WINDOW_CONFIG_REQUIRED');
 }
@@ -70,7 +72,22 @@ function phaseCArguments() {
     ...manifests.flatMap(manifest => ['--manifest', manifest])];
 }
 
-const steps = phaseC ? [phaseCArguments()] : [
+function generalArguments() {
+  const policy = process.env.TEES4_GENERAL_POLICY_FILE;
+  const colors = process.env.TEES4_GENERAL_COLOR_MAPPINGS;
+  const observation = process.env.TEES4_GENERAL_OBSERVATION_FILE;
+  const margin = Number(process.env.TEES4_MOCKUPIFY_EXPORT_MARGIN_MINUTES);
+  if (![policy, colors, artworkConfig].every(path => path && isAbsolute(path))) throw new Error('CYCLE_GENERAL_CONFIGURATION_REQUIRED');
+  if (requestedLive && (!active || process.env.TEES4_GENERAL_ADMISSION_ENABLED !== 'true' || !observation ||
+      !isAbsolute(observation) || !Number.isSafeInteger(margin) || margin < 60)) throw new Error('CYCLE_GENERAL_ACTIVATION_REQUIRED');
+  return [workerScript, 'production-general-cycle', '--policy', policy, '--config', artworkConfig, '--color-mappings', colors,
+    ...(requestedLive ? ['--execute', '--observation', observation] : [])];
+}
+
+const steps = phaseC ? [phaseCArguments()] : general ? [
+  [workerScript, 'production-discover', '--summary'],
+  generalArguments(),
+] : [
   [workerScript, 'production-discover', '--summary'],
   ...(inventoryEnabled ? [[workerScript, 'production-artwork-inventory', '--config', artworkConfig, '--output', artworkOutput,
     ...(artworkSku ? ['--artwork-sku', artworkSku] : [])]] : []),
@@ -90,7 +107,7 @@ async function run(args) {
     });
     // Phase C owns stage deadlines and durable reconciliation. Let it release
     // its lock cleanly rather than killing a catalog read or journal commit.
-    const timeout = phaseC ? undefined : setTimeout(() => child.kill(), 10 * 60_000);
+    const timeout = phaseC || general ? undefined : setTimeout(() => child.kill(), 10 * 60_000);
     child.once('error', error => { clearTimeout(timeout); fail(error); });
     child.once('exit', (code, signal) => {
       clearTimeout(timeout);
