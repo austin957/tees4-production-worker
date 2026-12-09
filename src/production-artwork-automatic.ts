@@ -136,7 +136,11 @@ async function deliver(options: { plan: UploadPlan; drive: Drive; bytes: Buffer;
   let claim = journal.read(key);
   const verifyClaim = (current: ArtworkUploadClaim | undefined) => {
     const expectedId = current?.verifiedId ?? current?.reservedId;
-    if (current && current.operationId !== plan.operationId ||
+    // An already verified create may have an older operation ID when a Drive
+    // version changes without changing the approved source bytes. Reuse only
+    // after verifyDestination checks the exact file, name, and output checksum.
+    // An unfinished claim remains bound to its original operation ID.
+    if (current && current.operationId !== plan.operationId && !current.verifiedId ||
         knownOutput && (knownOutput.outputSha256 !== plan.outputSha256 || expectedId && expectedId !== knownOutput.driveFileId)) {
       stop('ARTWORK_UPLOAD_CLAIM_CONFLICT', 'A different approved source or output already claimed this finished filename.');
     }
@@ -144,7 +148,10 @@ async function deliver(options: { plan: UploadPlan; drive: Drive; bytes: Buffer;
   };
   const existing = await stage('DESTINATION_RECONCILIATION', () => verifyClaim(claim));
   if (existing) {
-    if (writer) await stage('JOURNAL_VERIFIED_OUTPUT_COMMIT', () => journal.verify(key, plan.operationId, existing));
+    // Preserve the successful historical operation receipt when reusing it.
+    if (writer && (!claim?.verifiedId || claim.operationId === plan.operationId)) {
+      await stage('JOURNAL_VERIFIED_OUTPUT_COMMIT', () => journal.verify(key, plan.operationId, existing));
+    }
     return { status: claim?.reservedId && !claim.verifiedId ? 'UPLOADED' : 'REUSED', driveFileId: existing };
   }
   if (!writer) return { status: 'READY' };
