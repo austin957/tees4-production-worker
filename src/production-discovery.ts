@@ -1,3 +1,5 @@
+import { discoveryHeartbeatMs } from './production-queue.js';
+import type { RunBatchStage } from './batch-stages.js';
 import { emptyCoverage, observeCatalog } from './production-catalog.js';
 import type { ProductObservation, ReadProduct } from './production-catalog.js';
 import { candidateConfidence, indexProductionSources } from './production-matching.js';
@@ -10,7 +12,7 @@ import { mockupifyCorrelation } from './mockupify-preparation.js';
 import { verifiedExport } from './mockupify-sku-replacement.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
 import type { SupervisedSourceRow } from './mockupify-writer-model.js';
-import { asWorkerError, WorkerError } from './model.js';
+import { WorkerError } from './model.js';
 import type { ProductBinding } from './product-bindings.js';
 import type { ShopifyReadonlyClient } from './shopify-readonly.js';
 import { masterInput } from './sheets.js';
@@ -328,8 +330,12 @@ function classifyAssignments(options: {
   return items;
 }
 
-export async function discoverProduction(queue: ProductionQueue, evidence: Evidence, clock = Date.now) {
-  const run = queue.begin(evidence.shopId);
+export async function discoverProduction(queue: ProductionQueue, evidence: Evidence, clock = Date.now, stage?: RunBatchStage) {
+  const run = queue.begin(evidence.shopId, clock());
+  const heartbeat = setInterval(() => {
+    try { queue.renew(run, clock()); }
+    catch { /* Retry on the next tick. Publication still requires the durable owner token. */ }
+  }, discoveryHeartbeatMs).unref();
   const coverage = emptyCoverage();
   try {
     const groups = groupRows(await evidence.readSource());
@@ -344,7 +350,7 @@ export async function discoverProduction(queue: ProductionQueue, evidence: Evide
     ]);
     const approvedIds = new Set(registry.bindings.filter(binding => binding.shopId === evidence.shopId && confirmed(binding))
       .map(binding => binding.productId));
-    const products = await observeCatalog(evidence.shopify, evidence.shopId, [...knownIds], approvedIds, coverage, clock);
+    const products = await observeCatalog(evidence.shopify, evidence.shopId, [...knownIds], approvedIds, coverage, clock, stage);
     const after = groupRows(await evidence.readSource());
     const digest = (value: typeof groups) => mockupifyDigest([...value].sort(([a], [b]) => (a ?? '').localeCompare(b ?? '')));
     if (digest(groups) !== digest(after)) {
@@ -372,7 +378,9 @@ export async function discoverProduction(queue: ProductionQueue, evidence: Evide
     queue.publish(run, items, clock(), coverage);
     return queue.snapshot();
   } catch (error) {
-    queue.fail(run, error, clock(), { ...coverage, complete: false, issue: asWorkerError(error).code });
+    queue.fail(run, error, clock(), coverage);
     throw error;
+  } finally {
+    clearInterval(heartbeat);
   }
 }

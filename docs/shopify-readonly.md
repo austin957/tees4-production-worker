@@ -1,6 +1,6 @@
 # Phase 6 Shopify read-only integration
 
-The worker uses Shopify's GraphQL Admin API to inspect products by their authoritative Shopify GIDs, page through variants, and compare them with an explicitly bound Master Input row. Shopify commands bypass the worker queue and the simulated writer adapters. They can run during the 4:20–9:10 PM America/Chicago protected window.
+The worker uses Shopify's GraphQL Admin API to inspect products by their authoritative Shopify GIDs, page through variants, and compare them with an explicitly bound Master Input row. Shopify commands bypass the worker queue and the simulated writer adapters. They can run during the 4:15–10:00 PM America/Chicago protected window.
 
 ## Authorize the first supervised connection
 
@@ -67,7 +67,7 @@ The output groups products into four mutually exclusive patterns and lists each 
 
 Tagged products with multiple variants sharing one SKU are possible pre-Hextom candidates. Tagged products with fully distinct SKUs are possible post-Hextom candidates. These labels describe patterns for review. They do not establish Hextom completion, Mockupify provenance, or a Master Input binding. Shopify's filter and the worker's case check say nothing about Hextom's own case-matching behavior. That requires checking Hextom's actual configured rule.
 
-The audit can run before, during, or after the **4:20–9:10 PM America/Chicago** protected window for exports and initial SKU writes. Compare snapshots by product GID without modifying tags, SKUs, or Hextom settings. Shopify data can change during a scan, so each snapshot reflects the observations made during that run.
+The audit can run before, during, or after the **4:15–10:00 PM America/Chicago** protected window for exports and initial SKU writes. Compare snapshots by product GID without modifying tags, SKUs, or Hextom settings. Shopify data can change during a scan, so each snapshot reflects the observations made during that run.
 
 ## Verify Hextom SKU completion
 
@@ -87,7 +87,7 @@ The verifier reads all variant pages and uses Shopify's configured option positi
 | `NEEDS_RECONCILIATION` | The caller did not supply a verified original base SKU |
 | `MANUAL_REVIEW` | A mismatch, duplicate, missing value or other ambiguity exists, including initial SKUs after the exact tag is absent |
 
-The verified Hextom configuration displays a daily 6:15 PM SKU transformation and a 9:00 PM tag removal in its local time. Its displayed timezone is still unverified against task history, and the verifier does not use those times to infer outcomes. `VERIFIED_COMPLETE` verifies the SKU result only. It does not prove which app performed the change, establish a Master Input binding, or mark a sheet row complete. Reads remain independent of the 4:20–9:10 PM America/Chicago protection for exports and initial SKU writes.
+The verified Hextom configuration displays a daily 6:15 PM SKU transformation and a 9:00 PM tag removal in its local time. Its displayed timezone is still unverified against task history, and the verifier does not use those times to infer outcomes. `VERIFIED_COMPLETE` verifies the SKU result only. It does not prove which app performed the change, establish a Master Input binding, or mark a sheet row complete. Reads remain independent of the 4:15–10:00 PM America/Chicago protection for exports and initial SKU writes.
 
 ## Audit the production stage
 
@@ -109,7 +109,7 @@ Use a [reviewed source record](shopify-reconciliation.md#verify-source-evidence)
 
 A supplied candidate SKU supports a comparison of the stored variant values. The report can show an `observedStage` of `SKU_PREPARATION_IN_PROGRESS` if some variants match the supplied SKU and others still have preparation exceptions. The audit status remains `NEEDS_RECONCILIATION` until the source is verified.
 
-The audit compares two complete Shopify reads, including the SKU, option and tag data. If a product changes during pagination or between snapshots, run a fresh audit. The command performs reads only. The existing daily **4:20 PM inclusive to 9:10 PM exclusive America/Chicago** protection for exports and initial SKU writes still applies.
+The audit compares two complete Shopify reads, including the SKU, option and tag data. If a product changes during pagination or between snapshots, run a fresh audit. The command performs reads only. The existing daily **4:15 PM inclusive to 10:00 PM exclusive America/Chicago** protection for exports and initial SKU writes still applies.
 
 ## Report post-Hextom exceptions
 
@@ -121,7 +121,7 @@ Use the same [registry database](product-bindings.md) that contains the binding.
 
 The command compares two complete Shopify reads. It builds each expected SKU from the binding's Product SKU and the variant's actual option values in Shopify positions 1 and 2. The exceptions include the variant GID, options, exact current SKU, expected value or candidate, and reasons such as missing SKU, conflicting base, incorrect suffix, duplicate value, or repeated option suffix. An absent `adjust` tag with no matching transformation evidence is `PROCESSING_UNCONFIRMED`. Pre-Hextom preparation and ordinary pending processing are reported separately from exceptions.
 
-Actionable findings receive local alert IDs. The same binding, variant, SKU values, and reasons reuse an alert ID and its original first-seen time across processes. Each result indicates whether an alert was newly recorded. Pre-Hextom preparation, ordinary pending processing, and changing Shopify snapshots create no alerts. The command writes alert records only to SQLite. It performs Shopify reads, leaves the binding unchanged, and does not send notifications or make corrections. The daily **4:20 PM inclusive to 9:10 PM exclusive America/Chicago** write protection still applies to the production workflow.
+Actionable findings receive local alert IDs. The same binding, variant, SKU values, and reasons reuse an alert ID and its original first-seen time across processes. Each result indicates whether an alert was newly recorded. Pre-Hextom preparation, ordinary pending processing, and changing Shopify snapshots create no alerts. The command writes alert records only to SQLite. It performs Shopify reads, leaves the binding unchanged, and does not send notifications or make corrections. The daily **4:15 PM inclusive to 10:00 PM exclusive America/Chicago** write protection still applies to the production workflow.
 
 ### Read-only completion and partial-result audit
 
@@ -144,7 +144,7 @@ This mode opens the existing registry read-only and skips local alert recording.
 
 The report checks Shopify state and the stored approval. Column I records readiness for Hextom and is not a completion signal. Cross-check the live physical row with `shopify-production-audit --verified-source ... --read-master-input` when needed. Check unresolved SKU dispatches before considering any recovery. The existing recovery planner is a separately supervised, allowlisted flow for a specific repeated-suffix pattern. A partial result does not authorize that planner or any SKU correction.
 
-The dated account evidence shows separate SKU transformation and tag removal schedules displayed at 6:15 PM and 9:00 PM. The archived Channel Availability task targeted Active products with `adjust` that were unpublished to selected channels, with a displayed 7:00 PM America/Chicago schedule. Two recorded run-history entries showed about 6:00 PM, with their display timezone unverified. Shopify credentials expose current product and publication data. The current Hextom task configuration, case matching, queue, timezone display, and earliest eligible run require independent Hextom evidence. The worker's fixed export protection is 4:20 PM inclusive through 9:10 PM exclusive in America/Chicago. Dispatch uses the larger of the configured margin and reviewed verification time before cutoff. [Archived Hextom observations](mockupify-pilot-row-9.md#hextom-publication-timing)
+The dated account evidence shows separate SKU transformation and tag removal schedules displayed at 6:15 PM and 9:00 PM. The archived Channel Availability task targeted Active products with `adjust` that were unpublished to selected channels, with a displayed 7:00 PM America/Chicago schedule. Two recorded run-history entries showed about 6:00 PM, with their display timezone unverified. Shopify credentials expose current product and publication data. The current Hextom task configuration, case matching, queue, timezone display, and earliest eligible run require independent Hextom evidence. The worker's fixed export protection is 4:15 PM inclusive through 10:00 PM exclusive in America/Chicago. Dispatch uses the larger of the configured margin and reviewed verification time before cutoff. [Archived Hextom observations](mockupify-pilot-row-9.md#hextom-publication-timing)
 
 ## Preview initial SKU assignments
 
@@ -160,7 +160,7 @@ Use `--diagnostic` in place of `--confirmations` to compare a supplied row and S
 
 The preview reads the complete Shopify product twice and suppresses the plan if the snapshots differ. Each variant row includes its GID, Color, Size, exact current SKU, proposed base SKU when applicable, and action. `WOULD_ASSIGN` applies only to blank SKUs on a verified, unambiguous product with the exact lowercase `adjust` tag and no detected Hextom transformation. `UNCHANGED` identifies a matching base or a verified final SKU. `NEEDS_REVIEW` identifies unexpected nonblank values and variants affected by blocked assignments. Any detected transformation of the expected base, including a repeated or suspect suffix, blocks assignments for the whole product.
 
-Before any future write, obtain explicit batch approval, re-read the binding, SKU and Hextom state, and check the daily **4:20 PM inclusive to 9:10 PM exclusive America/Chicago** protected window immediately before writing. A nonblank replacement additionally requires separate owner approval of the exact variant GID, current SKU, and intended replacement. The preview can run during the protected window and performs reads only.
+Before any future write, obtain explicit batch approval, re-read the binding, SKU and Hextom state, and check the daily **4:15 PM inclusive to 10:00 PM exclusive America/Chicago** protected window immediately before writing. A nonblank replacement additionally requires separate owner approval of the exact variant GID, current SKU, and intended replacement. The preview can run during the protected window and performs reads only.
 
 ## Compare a binding with Master Input
 

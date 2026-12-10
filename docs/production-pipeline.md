@@ -92,7 +92,7 @@ Review one ticket per row. For example, a private ticket file with one approved 
 }
 ```
 
-For first admission, supply `productSku` and `packet`. Add the returned `planDigest` only after owner review to register it in an explicit execution run. For a registered row, supply the next exact `operation` and fresh `observation`, run without `--execute` to obtain its approval digest, then add `approval` and execute within the verified window. One invocation attempts one step per selected row. A subsequent run reads back an acknowledged export and records a verified Shopify handoff when available. Bring an uncertain export to the explicit reconciliation command. Use a limit of 1 for the first supervised rollout after Row 15. Repeating a ticket cannot repeat the operation after the durable claim. `start_export` requires the current zero-publication and Hextom hold evidence and more than the configured margin before both the hold expiry and protected cutoff. The daily protected interval is 4:20 PM inclusive to 9:10 PM exclusive America/Chicago for new exports and initial Shopify SKU writes.
+For first admission, supply `productSku` and `packet`. Add the returned `planDigest` only after owner review to register it in an explicit execution run. For a registered row, supply the next exact `operation` and fresh `observation`, run without `--execute` to obtain its approval digest, then add `approval` and execute within the verified window. One invocation attempts one step per selected row. A subsequent run reads back an acknowledged export and records a verified Shopify handoff when available. Bring an uncertain export to the explicit reconciliation command. Use a limit of 1 for the first supervised rollout after Row 15. Repeating a ticket cannot repeat the operation after the durable claim. `start_export` requires the current zero-publication and Hextom hold evidence and more than the configured margin before both the hold expiry and protected cutoff. The daily protected interval is 4:15 PM inclusive to 10:00 PM exclusive America/Chicago for new exports and initial Shopify SKU writes.
 
 Before non-pilot production writes, point `TEES4_PIPELINE_ROLLOUT_FILE` at a reviewed JSON file containing `enabled: true`, `owner`, `evidence`, `shopId`, `pilotExportId`, `pilotProductGid`, `approvedAt` and `expiresAt` (Unix milliseconds). The journal and pipeline must first independently verify Row 15's export, exact base SKUs and final Hextom output. Review the rollout approval with the owner after that pilot. With no policy, continue read-only assessment.
 
@@ -108,7 +108,11 @@ For Issue #4 automatic base-SKU processing, enable the separately [authorized Sh
 
 ## Finish, pause and recover
 
-After Hextom completes, the worker checks the exact approved variant IDs, Shopify option positions, `ColumnH-Color-Size`, removal of `adjust`, and zero live or staged publications. Run the read-only-provider command to obtain the `completionDigest`. If the owner authorizes Column I, add `completionApproval` to the row ticket with `owner`, `evidence`, the exact `digest` and `expiresAt` in Unix milliseconds. Set `TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED=true` only for that separately authorized operator session. A completion claim is durable. If the readback is uncertain, inspect H:K and rerun a read-only-provider verification. The worker will only record completion when it sees the matching row and `Yes`, and preserves the existing claim when it cannot establish the outcome.
+After Hextom completes, use the [tracked completion procedure](unattended-production-rollout.md#complete-a-source-row-and-preserve-the-backlog).
+The worker verifies the final Shopify variants and the Pending Integrations
+record before it marks the header-identified Master Input completion cells.
+TeeInBlue and Flash Transfers remain pending and can be processed later
+using the saved artwork and Shopify identities.
 
 ```powershell
 node.exe .\scripts\production-pipeline.mjs pause

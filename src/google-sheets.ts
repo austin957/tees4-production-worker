@@ -1,4 +1,6 @@
+import { guardUnattendedRequest } from './production-schedule.js';
 import { GoogleAuth } from 'google-auth-library';
+import { artworkDeadline, ArtworkReadRetry, artworkRetryAfter, googleArtworkAuthOptions, retryArtworkRead } from './artwork-network.js';
 import { integer, object, onlyKeys, requiredText } from './config.js';
 import { WorkerError } from './model.js';
 import { masterInput, parseArtworkSelection, productionArtworkFromRows } from './sheets.js';
@@ -63,14 +65,16 @@ export function parseSheetPolicy(input: unknown): SheetEligibilityPolicy {
 type ReadValues = (url: URL) => Promise<unknown>;
 
 function authenticatedReader(): ReadValues {
-  const auth = new GoogleAuth({ scopes: [sheetsReadOnlyScope] });
+  const auth = new GoogleAuth({ scopes: [sheetsReadOnlyScope], clientOptions: googleArtworkAuthOptions });
   return async url => {
+    guardUnattendedRequest();
     let client;
     try {
       client = await auth.getClient();
     } catch {
       throw new WorkerError('GOOGLE_AUTH_UNAVAILABLE', 'Google Application Default Credentials could not be loaded.');
     }
+    guardUnattendedRequest();
     try {
       const response = await client.request({ url: url.toString(), method: 'GET', timeout: 15_000 });
       return response.data;
@@ -84,8 +88,45 @@ function authenticatedReader(): ReadValues {
   };
 }
 
+export function authenticatedSheetsReader(
+  auth: Pick<GoogleAuth, 'getClient'> = new GoogleAuth({ scopes: [sheetsReadOnlyScope], clientOptions: googleArtworkAuthOptions }),
+  timeoutMs = 20_000, sleep?: (delay: number) => Promise<void>,
+): ReadValues {
+  return url => retryArtworkRead(async () => {
+    let stage = 'AUTH';
+    try {
+      return await artworkDeadline(timeoutMs, new WorkerError('GOOGLE_SHEETS_TIMEOUT',
+        'Sheets authentication, headers, or response exceeded its deadline.', true), async signal => {
+        guardUnattendedRequest();
+        const client = await auth.getClient();
+        signal.throwIfAborted();
+        guardUnattendedRequest();
+        stage = 'READ';
+        const response = await client.request({ url: url.toString(), method: 'GET', timeout: timeoutMs, signal, retry: false });
+        return response.data;
+      });
+    } catch (error) {
+      if (error instanceof WorkerError) throw error;
+      const response = (error as { response?: { status?: number; headers?: Headers } } | undefined)?.response;
+      const status = response?.status;
+      if (status === 401 || status === 403 || status === 404) {
+        throw new WorkerError('GOOGLE_SHEETS_ACCESS', 'Check Sheets scopes, spreadsheet sharing, and API enablement.');
+      }
+      if (status === undefined || status === 408 || status === 429 || status >= 500) {
+        throw new ArtworkReadRetry(stage === 'AUTH' ? 'GOOGLE_AUTH_UNAVAILABLE' : 'GOOGLE_SHEETS_TRANSIENT',
+          'Sheets could not complete the authenticated read. Check the Google connection.',
+          artworkRetryAfter(response?.headers?.get?.('Retry-After') ?? null));
+      }
+      // Preserve the HTTP status and request phase for diagnostics without emitting
+      // credentials, full URLs, spreadsheet IDs, or response bodies.
+      throw new WorkerError('GOOGLE_SHEETS_READ',
+        `The Google Sheets values request failed (HTTP ${status ?? 'unknown'}, stage ${stage}).`);
+    }
+  }, 3, sleep);
+}
+
 async function readSheetRows(
-  source: typeof masterInput, start: string, end: string, headerRow: number,
+  source: { spreadsheetId: string; tab: string }, start: string, end: string, headerRow: number,
   expectedHeaders: [string, string | readonly string[]][], readValues: ReadValues,
 ) {
   const tab = `'${source.tab.replaceAll("'", "''")}'`;
@@ -175,20 +216,49 @@ export async function readMasterInputMockupifyRows(
 export async function readMasterInputSupervisedRows(
   headerRow = 1, garmentHeader = 'Product', readValues = authenticatedReader(),
 ): Promise<SupervisedSourceRow[]> {
+  return (await readMasterInputArtworkRows(headerRow, garmentHeader, readValues, false))
+    .map(({ notes: _notes, ...row }) => row);
+}
+
+export type ArtworkLedgerCredit = { artworkId: string | null; contributor: string | null; designer: string | null };
+export type MasterInputArtworkRow = SupervisedSourceRow & { notes: string | null; ledgerCredits?: ArtworkLedgerCredit[] };
+
+export async function readMasterInputArtworkCreditRows(headerRow = 1, garmentHeader = 'Product', readValues = authenticatedReader()) {
+  const [rows, ledger] = await Promise.all([
+    readMasterInputArtworkRows(headerRow, garmentHeader, readValues),
+    readSheetRows({ ...masterInput, tab: 'Artwork Production Ledger' }, 'A', 'G', 1,
+      [['B', 'Artwork ID'], ['D', 'Artwork SKU'], ['F', 'Contributor ID'], ['G', 'Designer Name']], readValues),
+  ]);
+  const bySku = new Map<string, ArtworkLedgerCredit[]>();
+  for (const { cells } of ledger) {
+    if (!Array.isArray(cells)) throw new WorkerError('INVALID_SHEET_ROW', 'The artwork ledger returned an invalid row.');
+    const sku = displayedText(cells[3]);
+    if (!sku) continue;
+    const credits = bySku.get(sku) ?? [];
+    credits.push({ artworkId: displayedText(cells[1]), contributor: displayedText(cells[5]), designer: displayedText(cells[6]) });
+    bySku.set(sku, credits);
+  }
+  return rows.map(row => ({ ...row, ledgerCredits: bySku.get(row.artworkSku ?? '') ?? [] }));
+}
+
+export async function readMasterInputArtworkRows(
+  headerRow = 1, garmentHeader = 'Product', readValues = authenticatedReader(), includeNotes = true,
+): Promise<MasterInputArtworkRow[]> {
   const headers: [string, string | readonly string[]][] = Object.entries({
     ...mappedHeaders,
     A: ['Artwork Name(From Google Drive)', mappedHeaders.A],
     E: garmentHeader,
     I: 'Tees-4 Completed',
   });
-  const rows = await readSheetRows(masterInput, 'A', 'K', headerRow, headers, readValues);
+  if (includeNotes) headers.push(['P', 'Notes']);
+  const rows = await readSheetRows(masterInput, 'A', includeNotes ? 'P' : 'K', headerRow, headers, readValues);
   return rows.map(({ rowNumber, cells }) => {
     if (!Array.isArray(cells)) throw new WorkerError('INVALID_SHEET_ROW', 'Sheets returned a data row with invalid cells.');
     return {
       sourceRow: rowNumber, sheetArtworkName: displayedText(cells[0]), title: displayedText(cells[1]),
       description: displayedText(cells[2]), vendor: displayedText(cells[3]), garment: displayedText(cells[4]),
       rawColors: displayedText(cells[5]), tags: displayedText(cells[6]), productSku: displayedText(cells[7]),
-      completion: displayedText(cells[8]), artworkSku: displayedText(cells[10]),
+      completion: displayedText(cells[8]), artworkSku: displayedText(cells[10]), notes: includeNotes ? displayedText(cells[15]) : null,
     };
   });
 }

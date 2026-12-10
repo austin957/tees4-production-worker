@@ -2,15 +2,16 @@ import { dirname, isAbsolute, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { integer, object, onlyKeys, readJson, requiredText } from '../dist/src/config.js';
 import { readMasterInputProductionRows, readMasterInputSupervisedRows } from '../dist/src/google-sheets.js';
-import { authenticatedCompletionValues, completeMasterInputRow } from '../dist/src/master-input-completion.js';
+import { authenticatedTrackedCompletionSheet } from '../dist/src/pending-integrations.js';
+import { completeTrackedProduction } from '../dist/src/pipeline-sheet-completion.js';
 import { mockupifyCorrelation } from '../dist/src/mockupify-preparation.js';
 import { mockupifyReadOnly } from '../dist/src/mockupify-readonly.js';
 import { recoveryEvidence } from '../dist/src/mockupify-writer-cli.js';
-import { mockupifyDigest } from '../dist/src/mockupify-writer-model.js';
+import { mockupifyDigest, requiresPhaseCReview } from '../dist/src/mockupify-writer-model.js';
 import { SupervisedMockupifyWriter } from '../dist/src/mockupify-writer.js';
 import { separateQueuePath } from '../dist/src/production-cli.js';
 import { eligiblePipelineRow, nextPipelineOperation, runPipelineRows } from '../dist/src/production-pipeline.js';
-import { verifyPipelineCompletion } from '../dist/src/production-pipeline-verification.js';
+import { verifyChristmasKittensHistoricalCompletion, verifyPipelineCompletion } from '../dist/src/production-pipeline-verification.js';
 import { discoveryIssue } from '../dist/src/production-preparation.js';
 import { ProductionQueue } from '../dist/src/production-queue.js';
 import { masterInput } from '../dist/src/sheets.js';
@@ -115,7 +116,8 @@ function journalStages(journal) {
 }
 
 function evidenceFor(shopify, mockupify, shopId) {
-  return { shopId, shopify, readExport: mockupify.getExport, readMasterInput: () => readMasterInputProductionRows(1),
+  return { shopId, shopify, readExport: mockupify.getExport, readSource: readMasterInputSupervisedRows,
+    readMasterInput: () => readMasterInputProductionRows(1),
     readPublicationProduct: id => shopify.productForExport(id) };
 }
 
@@ -163,6 +165,9 @@ async function advance(store, lock, entry, ticket, context, execute) {
   }
   if (journal.plan.sourceEvidence !== row.sourceDigest || journal.plan.review.shop.id !== context.shopId) return save({}, 'PIPELINE_SOURCE_CHANGED');
   const stages = journalStages(journal);
+  if (requiresPhaseCReview(journal.plan)) {
+    return save(stages, 'PHASE_C_EXACT_SKU_SUPERVISION_REQUIRED');
+  }
   save(stages);
   const action = nextPipelineOperation(journal);
   if (action) {
@@ -201,47 +206,55 @@ async function advance(store, lock, entry, ticket, context, execute) {
   stages.base_sku_verified = String(journal.skuHandoff.exportId);
   if (!verification.hextomVerified) return save(stages, 'PIPELINE_HEXTOM_PENDING');
   stages.hextom_verified = verification.digest;
-  if (verification.source.completion === 'Yes') return save({ ...stages, completed: verification.digest });
-  if (entry.completionClaim) return save(stages, 'PIPELINE_COMPLETION_RECONCILE');
+  if (journal.trackedCompletion?.completedAt !== undefined) return save({ ...stages, completed: verification.digest });
   const report = save(stages, 'PIPELINE_COMPLETION_APPROVAL_REQUIRED');
   if (!execute || !ticket?.row.completionApproval) return { ...report, completionDigest: verification.digest };
-  const approval = object(readJson(ticket.local('completionApproval'), 'Owner Column I approval'), 'Owner Column I approval');
-  onlyKeys(approval, ['owner', 'evidence', 'digest', 'expiresAt'], 'Owner Column I approval');
-  const owner = requiredText(approval.owner, 'Approving owner');
-  const reference = requiredText(approval.evidence, 'Owner approval for the exact physical row');
-  if (process.env.TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED !== 'true' || approval.digest !== verification.digest ||
-      !Number.isSafeInteger(approval.expiresAt) || approval.expiresAt <= Date.now()) fail('PIPELINE_COMPLETION_APPROVAL_REQUIRED');
+  const approve = completionAuthority(ticket.local('completionApproval'), verification.digest);
   if (row.productSku !== starsRow15.productSku) policyDigest = rollout(store, lock, context.shopId);
-  store.productionPipeline.claimCompletion(lock, row, { digest: approval.digest, owner, evidence: reference, at: Date.now() });
-  const values = authenticatedCompletionValues();
-  await completeMasterInputRow({ sourceRow: row.row, productSku: row.productSku, artworkSku: row.artworkSku,
-    shopifyProductGid: verification.assignment.productId, verificationReference: verification.digest,
-    verifiedVariants: verification.verifiedVariants, unpublished: true },
-  { get: values.get, put: async (range, value) => {
-    if (journal.plan.productionRow) authorizeRow(store, journal.plan);
-    else authorization();
-    if (approval.expiresAt <= Date.now()) fail('PIPELINE_COMPLETION_APPROVAL_EXPIRED');
-    const latest = await verifyPipelineCompletion(store, id, evidence);
-    if (latest.digest !== approval.digest || !latest.hextomVerified || latest.source.completion !== null) fail('PIPELINE_COMPLETION_CHANGED');
-    authorization();
-    if (approval.expiresAt <= Date.now()) fail('PIPELINE_COMPLETION_APPROVAL_EXPIRED');
-    await values.put(range, value);
-  } });
+  await completeTrackedProduction(store, id, {
+    verify: async () => {
+      const latest = await verifyPipelineCompletion(store, id, evidence);
+      if (latest.digest !== verification.digest) fail('PIPELINE_COMPLETION_CHANGED');
+      return latest;
+    },
+    guard: () => { authorization(); approve(); },
+    sheet: authenticatedTrackedCompletionSheet(), artworkJournal: process.env.TEES4_ARTWORK_UPLOAD_JOURNAL,
+  });
   return save({ ...stages, completed: verification.digest });
+}
+
+function completionAuthority(path, digest) {
+  const approval = object(readJson(path, 'Owner completion approval'), 'Owner completion approval');
+  onlyKeys(approval, ['owner', 'evidence', 'digest', 'expiresAt'], 'Owner completion approval');
+  requiredText(approval.owner, 'Approving owner');
+  requiredText(approval.evidence, 'Approval reference for the tracking record and source-row completion');
+  const check = () => {
+    if (process.env.TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED !== 'true' || approval.digest !== digest ||
+        !Number.isSafeInteger(approval.expiresAt) || approval.expiresAt <= Date.now()) fail('PIPELINE_COMPLETION_APPROVAL_REQUIRED');
+  };
+  check();
+  return check;
 }
 
 async function main() {
   const { positionals: [command, sku, ...extra], values } = parseArgs({ allowPositionals: true, options: {
     execute: { type: 'boolean' }, tickets: { type: 'string' }, limit: { type: 'string' },
-    proof: { type: 'string' }, 'stopped-evidence': { type: 'string' },
+    'min-row': { type: 'string' }, 'exclude-sku': { type: 'string', multiple: true },
+    proof: { type: 'string' }, 'completion-approval': { type: 'string' }, 'stopped-evidence': { type: 'string' },
   } });
-  const commands = new Set(['queue-preview', 'run-eligible', 'pause', 'resume', 'status', 'reconcile', 'fail-report', 'prices']);
-  if (!commands.has(command) || extra.length || (['reconcile', 'prices'].includes(command) && !sku) ||
+  const commands = new Set(['queue-preview', 'run-eligible', 'pause', 'resume', 'status', 'reconcile', 'fail-report', 'prices', 'verify-completion', 'verify-prior-pilot', 'complete']);
+  if (!commands.has(command) || extra.length || (['reconcile', 'prices', 'verify-completion', 'complete'].includes(command) && !sku) ||
+      (command === 'complete') !== !!values['completion-approval'] || (command === 'verify-prior-pilot' && sku !== undefined) ||
       (values.execute || values.tickets) && command !== 'run-eligible' || values.proof && command !== 'reconcile' ||
-      values['stopped-evidence'] && command !== 'resume') fail('PIPELINE_USAGE');
+      values['stopped-evidence'] && command !== 'resume' ||
+      (values['min-row'] !== undefined || values['exclude-sku'] !== undefined) && !['queue-preview', 'run-eligible'].includes(command)) fail('PIPELINE_USAGE');
+  const minRow = values['min-row'] === undefined ? 1 : integer(Number(values['min-row']), 'First allowed physical sheet row', 2, 1000000);
+  const excludedSkus = new Set(values['exclude-sku'] ?? []);
+  if ([...excludedSkus].some(value => typeof value !== 'string' || !value.trim())) fail('PIPELINE_USAGE');
+  const allowed = entry => entry.row.row >= minRow && !excludedSkus.has(entry.row.productSku);
   const path = requiredText(process.env.TEES4_DATABASE, 'Absolute authoritative SQLite path');
   if (!isAbsolute(path)) fail('PIPELINE_AUTHORITATIVE_DATABASE_REQUIRED');
-  const readOnly = ['queue-preview', 'status', 'fail-report', 'prices'].includes(command);
+  const readOnly = ['queue-preview', 'status', 'fail-report', 'prices', 'verify-completion', 'verify-prior-pilot'].includes(command);
   const store = new Store(path, { existing: true, readOnly });
   try {
     const ledger = store.productionPipeline;
@@ -257,7 +270,7 @@ async function main() {
       const issue = discoveryIssue(scan, Date.now());
       const skipped = scan.items.filter(item => !eligiblePipelineRow(item) && (sku === undefined || item.productSku === sku));
       return { executionAuthorized: false, scan: scan.scan, issue, rows: candidates(scan, store, issue).filter(entry =>
-        sku === undefined || sku === entry.row.productSku), skipped: skipped.length,
+        (sku === undefined || sku === entry.row.productSku) && allowed(entry)), skipped: skipped.length,
         ...(sku ? { skippedDetails: skipped.map(({ productSku, state, issues, exportAssessment }) =>
           ({ productSku, state, issues, exportAssessment })) } : {}) };
     }
@@ -265,7 +278,41 @@ async function main() {
     const shopify = new ShopifyReadonlyClient(config);
     const mockupify = mockupifyReadOnly();
     const identity = await shopify.verifyShop();
+    if (command === 'verify-prior-pilot') {
+      return await verifyChristmasKittensHistoricalCompletion(store, evidenceFor(shopify, mockupify, identity.id));
+    }
     const context = { shopify, mockupify, shopId: identity.id };
+    if (command === 'verify-completion' || command === 'complete') {
+      const journal = journalFor(store, sku);
+      if (!journal?.skuHandoff || journal.plan.review.shop.id !== identity.id ||
+          journal.plan.review.shop.domain !== identity.domain) fail('PIPELINE_EXPORT_UNVERIFIED');
+      const verify = () => verifyPipelineCompletion(store, correlation(sku), evidenceFor(shopify, mockupify, identity.id));
+      if (command === 'complete') {
+        const lock = ledger.acquire();
+        try {
+          const verified = await verify();
+          const approve = completionAuthority(values['completion-approval'], verified.digest);
+          return await completeTrackedProduction(store, correlation(sku), {
+            verify: async () => {
+              const latest = await verify();
+              if (latest.digest !== verified.digest) fail('PIPELINE_COMPLETION_CHANGED');
+              return latest;
+            },
+            guard: () => { ledger.guard(lock); approve(); },
+            sheet: authenticatedTrackedCompletionSheet(), artworkJournal: process.env.TEES4_ARTWORK_UPLOAD_JOURNAL,
+          });
+        } finally { ledger.release(lock); }
+      }
+      const verified = await verify();
+      return { executionAuthorized: false, sku, digest: verified.digest, productId: verified.assignment.productId, exportId: journal.exportId,
+        status: verified.hextomVerified ? 'VERIFIED_COMPLETE' : verified.baseVerified ? 'AWAITING_HEXTOM' : 'HELD_FOR_REVIEW',
+        scope: 'shopify_skus', expectedVariants: verified.verifiedVariants,
+        verifiedVariants: verified.baseVerified ? verified.verifiedVariants : 0, baseVerified: verified.baseVerified,
+        ...(verified.skuStage === 'held' ? { issue: 'PIPELINE_SHOPIFY_STAGE_UNVERIFIED' } :
+          !verified.baseReadbackRecorded ? { issue: 'PIPELINE_BASE_SKU_READBACK_REQUIRED' } : {}),
+        hextomVerified: verified.hextomVerified, columnI: verified.source.completion,
+        trackedCompletion: journal.trackedCompletion ?? null, rowCompletionAuthorized: false };
+    }
     if (command === 'prices') {
       const journal = journalFor(store, sku);
       if (!journal?.skuHandoff || journal.plan.review.shop.id !== identity.id ||
@@ -313,7 +360,7 @@ async function main() {
       const limit = values.limit === undefined ? 10 : integer(Number(values.limit), 'Bounded row limit', 1, 25);
       const work = tickets(values.tickets);
       const selected = candidates(scan, store, context.discovery).filter(entry =>
-        (sku === undefined || sku === entry.row.productSku) && !entry.stages.completed).slice(0, limit);
+        (sku === undefined || sku === entry.row.productSku) && allowed(entry) && !entry.stages.completed).slice(0, limit);
       const results = await runPipelineRows(ledger, lock, selected,
         entry => advance(store, lock, entry, work.get(entry.row.productSku), context, values.execute === true));
       return { mode: values.execute ? 'supervised' : 'read_only_providers', ...(values.execute ? {} : { executionAuthorized: false }), results };

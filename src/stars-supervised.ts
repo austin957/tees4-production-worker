@@ -1,10 +1,10 @@
 import { isDeepStrictEqual } from 'node:util';
 import { integer, object, onlyKeys, requiredText } from './config.js';
 import { mockupifyCorrelation, readApprovedMockupifyConfig } from './mockupify-preparation.js';
-import { mockupifyDigest, unresolvedMockupifyReview, usesRow15DispatchHold } from './mockupify-writer-model.js';
+import { mockupifyDigest, requiresPhaseCReview, standingRegistrationScope, unresolvedMockupifyReview, usesRow15DispatchHold } from './mockupify-writer-model.js';
 import type { MockupifyJournal, MockupifyOperation, MockupifyReview, StarsProviderObservation, SupervisedMockupifyPlan } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
-import { assertExportWindow, hasExportVerificationTime } from './production-schedule.js';
+import { assertExportWindow, assertProductionWindow, hasExportVerificationTime } from './production-schedule.js';
 import { masterInput } from './sheets.js';
 import { maxSkuBulkVariants } from './shopify-sku-write-adapter.js';
 
@@ -94,13 +94,51 @@ export function assertStarsPlan(plan: SupervisedMockupifyPlan) {
   }
 }
 
-export function assertProductionRowPlan(plan: SupervisedMockupifyPlan) {
+export function assertProductionRowPlan(plan: SupervisedMockupifyPlan, allowPhaseCRegistration = false) {
+  if (!plan?.correlation || !plan.source || !plan.review?.product || !plan.review.design || !plan.review.shop ||
+      !plan.artwork || !Array.isArray(plan.colors) || !Array.isArray(plan.catalogColors)) {
+    throw new WorkerError('PRODUCTION_ROW_SCOPE', 'Supply a complete Phase C production-row plan.');
+  }
   const row = plan.productionRow;
   const { correlation, source, review, artwork, colors, catalogColors } = plan;
   const mapping = readApprovedMockupifyConfig();
   const identity = mockupifyCorrelation(masterInput.spreadsheetId, correlation.productSku);
   const variants = review.product.variants;
-  const pairs = catalogColors.flatMap(color => color.sizes.map(Size => mockupifyDigest({ Color: color.name, Size }))).sort();
+  const phaseC = requiresPhaseCReview(plan);
+  const pending = phaseC && allowPhaseCRegistration;
+  if (row?.registrationScope === standingRegistrationScope &&
+      (!sha(row.standingPolicyDigest) || !row.mockupAsset?.originalVersion || source.sourceRow < 12 || source.sourceRow === 15)) {
+    throw new WorkerError('PRODUCTION_ROW_SCOPE', 'Standing registration requires a scoped policy and an unprotected row.');
+  }
+  if (pending && (review.product.title !== null || review.product.descriptionHtml !== null ||
+      review.publicationSafety !== null || review.exclusiveBatchControlEvidence !== null ||
+      review.shop.connectionEvidence !== '' || review.initialDescriptionEvidence !== undefined ||
+      review.expectedInitialDescription !== undefined || review.variantOptionsEvidence !== undefined ||
+      correlation.planFingerprint !== row?.phaseCPlanDigest)) {
+    throw new WorkerError('MOCKUPIFY_PENDING_REVIEW', 'This Phase C registration has unresolved operation review and is held from provider writes.');
+  }
+  if (phaseC && !pending && (!review.product.title?.trim() || !review.shop.connectionEvidence?.trim() ||
+      !review.publicationSafety || !review.initialDescriptionEvidence?.trim() ||
+      correlation.planFingerprint !== row?.phaseCPlanDigest)) {
+    throw new WorkerError('MOCKUPIFY_PENDING_REVIEW', 'Supply independent evidence for the exact Shopify output and provider connection.');
+  }
+  const mockupAsset = row?.mockupAsset;
+  if (mockupAsset && (mockupAsset.variation !== row?.variation ||
+      mockupAsset.mockupSha256 !== artwork.preparedSha256 ||
+      mockupAsset.mockupSha256 !== correlation.preparedArtworkSha256 ||
+      mockupAsset.policy !== 'mockup-only-resize-palette-v1' ||
+      mockupAsset.status !== 'MOCKUP_ASSET_METHOD_APPROVED' ||
+      !sha(mockupAsset.productionSha256) ||
+      !Number.isSafeInteger(mockupAsset.bytes) || mockupAsset.bytes < 8 ||
+      mockupAsset.bytes > 1_500_000 ||
+      !Number.isSafeInteger(mockupAsset.width) || mockupAsset.width < 1 || mockupAsset.width > 1800 ||
+      !Number.isSafeInteger(mockupAsset.height) || mockupAsset.height < 1 ||
+      !mockupAsset.driveFileId.trim())) {
+    throw new WorkerError('PRODUCTION_ROW_MOCKUP_POLICY', 'The mockup-only file proof must match exact prepared artwork and standing owner policy.');
+  }
+  const variantDigest = (options: Record<string, string>, price: string | null) =>
+    mockupifyDigest(phaseC ? { options, price } : options);
+  const pairs = catalogColors.flatMap(color => color.sizes.map(Size => variantDigest({ Color: color.name, Size }, color.price))).sort();
   if (!row || plan.stars || plan.electricianBatch || starsAssignments.some(item => item.productSku === correlation.productSku) ||
       ![row.phaseCPlanDigest, row.artworkApprovalDigest, row.exportEvidenceDigest, row.preparationEvidenceDigest].every(sha) ||
       !['Adult', 'Youth', 'Toddler', 'Infant'].includes(row.variation) ||
@@ -109,7 +147,7 @@ export function assertProductionRowPlan(plan: SupervisedMockupifyPlan) {
       !Number.isSafeInteger(source.sourceRow) || source.sourceRow < 2 || source.sourceRow !== correlation.sourceRow ||
       !source.artworkSku?.trim() || source.artworkSku !== correlation.artworkSku ||
       !source.productSku?.trim() || source.productSku !== correlation.productSku || source.completion !== null ||
-      !source.title?.trim() || source.title !== review.product.title || source.title !== review.design.title ||
+      !source.title?.trim() || (!phaseC && source.title !== review.product.title) || source.title !== review.design.title ||
       source.vendor !== review.product.vendor || source.vendor !== review.design.vendor ||
       plan.sourceEvidence !== mockupifyDigest([masterInput, [source]]) ||
       correlation.mappingFingerprint !== mapping.approval.fingerprint ||
@@ -122,9 +160,10 @@ export function assertProductionRowPlan(plan: SupervisedMockupifyPlan) {
       new Set(correlation.mockupifyColorIds).size !== colors.length ||
       (correlation.namedColors !== undefined && !isDeepStrictEqual(correlation.namedColors,
         colors.map(({ name, mockupifyColorId }) => ({ name, mockupifyColorId })))) ||
-      unresolvedMockupifyReview(review).length > 0 || review.product.status !== 'ACTIVE' || !review.product.tags.includes('adjust') ||
+      (!pending && unresolvedMockupifyReview(review).length > 0) || review.product.status !== 'ACTIVE' || !review.product.tags.includes('adjust') ||
       !variants || variants.some(variant => variant.price === null) || variants.length > maxSkuBulkVariants || new Set(pairs).size !== pairs.length ||
-      !isDeepStrictEqual(pairs, variants.map(variant => mockupifyDigest(variant.options)).sort())) {
+      !isDeepStrictEqual(pairs, variants.map(variant => variantDigest(variant.options, variant.price)).sort()) ||
+      (phaseC && (!review.designerAttribution.trim() || !review.design.description.includes(review.designerAttribution)))) {
     throw new WorkerError('PRODUCTION_ROW_SCOPE', 'Confirm the exact approved source, artwork, catalog and Shopify output for this physical row.');
   }
 }
@@ -132,7 +171,7 @@ export function assertProductionRowPlan(plan: SupervisedMockupifyPlan) {
 export function parseStarsObservation(value: unknown): StarsProviderObservation {
   const row = object(value, 'Current provider observation');
   onlyKeys(row, ['correlationId', 'shopId', 'shopDomain', 'batchId', 'designId', 'observedAt', 'connectionEvidence',
-    'exclusiveBatchControlEvidence', 'publication', 'hextom'], 'Current provider observation');
+    'exclusiveBatchControlEvidence', 'publication', 'hextom', 'creationIsolation'], 'Current provider observation');
   const when = (value: unknown, name: string) => integer(value, name, 1, Number.MAX_SAFE_INTEGER);
   let publication: StarsProviderObservation['publication'];
   if (row.publication !== undefined) {
@@ -155,6 +194,23 @@ export function parseStarsObservation(value: unknown): StarsProviderObservation 
       evidence: requiredText(hold.evidence, 'Independent Hextom observation reference'),
       verifiedBy: requiredText(hold.verifiedBy, 'Hextom reviewer'), paused: true, noPendingWork: true, noInFlightWork: true };
   }
+  let creationIsolation: StarsProviderObservation['creationIsolation'];
+  if (row.creationIsolation !== undefined) {
+    const isolation = object(row.creationIsolation, 'Standing creation isolation');
+    onlyKeys(isolation, ['verifiedAt', 'validUntil', 'evidence', 'verifiedBy', 'templateIds', 'publicationTasksExcluded',
+      'skuAndTagTasksExcluded', 'noPendingWork', 'noInFlightWork'], 'Standing creation isolation');
+    const ids = isolation.templateIds;
+    if (hextom || !Array.isArray(ids) || !ids.length || new Set(ids).size !== ids.length ||
+        isolation.publicationTasksExcluded !== true || isolation.skuAndTagTasksExcluded !== true ||
+        isolation.noPendingWork !== true || isolation.noInFlightWork !== true) {
+      throw new WorkerError('PHASE_C_CREATION_ISOLATION_REQUIRED', 'Verify that downstream tasks and queued work cannot reach newly exported products.');
+    }
+    creationIsolation = { verifiedAt: when(isolation.verifiedAt, 'Isolation verification time'),
+      validUntil: when(isolation.validUntil, 'Isolation expiration'), templateIds: ids.map(id => when(id, 'Isolated template ID')),
+      evidence: requiredText(isolation.evidence, 'Independent downstream isolation reference'),
+      verifiedBy: requiredText(isolation.verifiedBy, 'Isolation verifier'), publicationTasksExcluded: true,
+      skuAndTagTasksExcluded: true, noPendingWork: true, noInFlightWork: true };
+  }
   return {
     correlationId: requiredText(row.correlationId, 'Observed correlation ID'), shopId: requiredText(row.shopId, 'Observed shop GID'),
     shopDomain: requiredText(row.shopDomain, 'Observed shop domain'),
@@ -163,11 +219,20 @@ export function parseStarsObservation(value: unknown): StarsProviderObservation 
     observedAt: when(row.observedAt, 'Mockupify observation time'), connectionEvidence: requiredText(row.connectionEvidence, 'Observed Mockupify Shopify connection'),
     exclusiveBatchControlEvidence: requiredText(row.exclusiveBatchControlEvidence, 'Observed exclusive batch control'),
     ...(hextom ? { hextom } : {}),
+    ...(creationIsolation ? { creationIsolation } : {}),
     ...(publication ? { publication } : {}),
   };
 }
 
 export function starsSafety(observation: StarsProviderObservation): MockupifyReview['publicationSafety'] | undefined {
+  const window = observation.creationWindow;
+  if (window && observation.publication) return { evidence: window.evidence,
+    startsAt: Math.max(window.approvedAt, observation.observedAt, observation.publication.verifiedAt),
+    endsAt: window.expiresAt, minimumMinutes: starsMinimumMargin };
+  const isolation = observation.creationIsolation;
+  if (isolation && observation.publication) return { evidence: isolation.evidence,
+    startsAt: Math.max(isolation.verifiedAt, observation.observedAt, observation.publication.verifiedAt),
+    endsAt: isolation.validUntil, minimumMinutes: starsMinimumMargin };
   const hold = observation.hextom;
   if (!hold) return undefined;
   return { evidence: hold.evidence, startsAt: hold.verifiedAt, endsAt: hold.holdUntil, minimumMinutes: starsMinimumMargin,
@@ -177,11 +242,52 @@ export function starsSafety(observation: StarsProviderObservation): MockupifyRev
 export function assertStarsObservation(journal: MockupifyJournal, operation: MockupifyOperation,
   observation: StarsProviderObservation, now: number, margin?: number) {
   const { plan, batchId, designId } = journal;
+  const continuous = plan.productionRow?.registrationScope === standingRegistrationScope && plan.productionRow.continuousCreation === true;
+  const isolation = observation.creationIsolation;
   const validTime = (time: number) => Number.isSafeInteger(time) && time <= now && now - time <= freshnessMs;
   if (observation.correlationId !== plan.correlation.correlationId || observation.shopId !== plan.review.shop.id ||
       observation.shopDomain !== plan.review.shop.domain || observation.batchId !== batchId || observation.designId !== designId ||
-      !validTime(observation.observedAt) || !observation.connectionEvidence?.trim() || !observation.exclusiveBatchControlEvidence?.trim()) {
+      (!continuous && !validTime(observation.observedAt)) || !observation.connectionEvidence?.trim() || !observation.exclusiveBatchControlEvidence?.trim()) {
     throw new WorkerError('STARS_PROVIDER_OBSERVATION_REQUIRED', 'Refresh the exact Mockupify connection and exclusive batch observation.');
+  }
+  if (observation.creationWindow) {
+    const grant = observation.creationWindow;
+    const publication = observation.publication;
+    const safety = starsSafety(observation);
+    if (!continuous || isolation || observation.hextom || !publication || !safety ||
+        publication.livePublications !== 0 || publication.stagedPublications !== 0 || !publication.evidence.trim() ||
+        !grant.owner.trim() || !grant.evidence.trim() || !grant.templateIds.includes(plan.correlation.mockupifyTemplateId) ||
+        !hasExportVerificationTime(now, safety.startsAt, safety.endsAt, starsMinimumMargin)) {
+      throw new WorkerError('PHASE_C_CREATION_WINDOW_EVIDENCE_REQUIRED', 'Verify the owner grant and independent zero-publication evidence for this export route.');
+    }
+    if (operation === 'start_export') {
+      if (margin === undefined || margin < starsMinimumMargin || !hasExportVerificationTime(now, safety.startsAt, safety.endsAt, margin)) {
+        throw new WorkerError('STARS_EXPORT_MARGIN_REQUIRED', 'The owner grant must cover the configured export safety margin.');
+      }
+      assertExportWindow(now, margin);
+    } else {
+      assertProductionWindow(now, 30_000, 'MOCKUPIFY_WINDOW');
+    }
+    return;
+  }
+  if (continuous || isolation) {
+    const publication = observation.publication;
+    const safety = starsSafety(observation);
+    if (!continuous || !isolation || observation.hextom || !publication || !safety ||
+        publication.livePublications !== 0 || publication.stagedPublications !== 0 || !publication.evidence.trim() ||
+        !isolation.templateIds.includes(plan.correlation.mockupifyTemplateId) || !isolation.verifiedBy.trim() || !isolation.evidence.trim() ||
+        !isolation.publicationTasksExcluded || !isolation.skuAndTagTasksExcluded || !isolation.noPendingWork || !isolation.noInFlightWork ||
+        safety.endsAt - Math.min(isolation.verifiedAt, observation.observedAt, publication.verifiedAt) > 7 * 86_400_000 ||
+        !hasExportVerificationTime(now, safety.startsAt, safety.endsAt, starsMinimumMargin)) {
+      throw new WorkerError('PHASE_C_CREATION_ISOLATION_REQUIRED', 'Supply current independent isolation and zero-publication evidence for the installed template.');
+    }
+    if (operation === 'start_export') {
+      if (margin === undefined || margin < starsMinimumMargin || !hasExportVerificationTime(now, safety.startsAt, safety.endsAt, margin)) {
+        throw new WorkerError('STARS_EXPORT_MARGIN_REQUIRED', 'The standing isolation must cover the configured export safety margin.');
+      }
+      assertExportWindow(now, margin);
+    }
+    return;
   }
   if (operation !== 'start_export') return;
   if (margin === undefined || margin < starsMinimumMargin) {

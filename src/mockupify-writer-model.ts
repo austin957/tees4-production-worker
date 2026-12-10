@@ -117,7 +117,7 @@ export function unresolvedMockupifyReview(review: MockupifyReviewInput, operatio
 }
 
 export function assertMockupifyOperationReview(journal: MockupifyJournal, operation: MockupifyOperation, pilot?: ElectricianExportPilot): void {
-  assertMockupifyOperationScope(journal.plan, operation, pilot);
+  assertMockupifyOperationScope(journal, operation, pilot);
   if (operation === 'start_export' && pilot) {
     assertElectricianExportIdentity(journal);
     return;
@@ -133,7 +133,12 @@ export function assertMockupifyOperationReview(journal: MockupifyJournal, operat
   }
 }
 
-export function assertMockupifyOperationScope(plan: SupervisedMockupifyPlan, operation: MockupifyOperation, pilot?: ElectricianExportPilot): void {
+export function assertMockupifyOperationScope(journal: MockupifyJournal, operation: MockupifyOperation, pilot?: ElectricianExportPilot): void {
+  const { plan } = journal;
+  if (requiresPhaseCReview(plan) &&
+      (journal.registrationState !== 'finalized' || !journal.phaseCOperationReview)) {
+    throw new WorkerError('MOCKUPIFY_PENDING_REVIEW', 'Record independent Shopify output and provider review for this Phase C journal first.');
+  }
   if (pilot && (!plan.electricianBatch || operation !== 'start_export') || plan.electricianBatch && operation === 'start_export' && !pilot) {
     throw new WorkerError('MOCKUPIFY_ELECTRICIAN_BATCH_ONLY', 'The electrician journal does not authorize exports.');
   }
@@ -145,7 +150,21 @@ export interface StarsProviderObservation {
   publication?: { verifiedAt: number; evidence: string; livePublications: 0; stagedPublications: 0 };
   hextom?: { verifiedAt: number; holdUntil: number; evidence: string; verifiedBy: string;
     paused: true; noPendingWork: true; noInFlightWork: true };
+  creationWindow?: { approvedAt: number; expiresAt: number; owner: string; evidence: string; templateIds: number[] };
+  creationIsolation?: { verifiedAt: number; validUntil: number; evidence: string; verifiedBy: string; templateIds: number[];
+    publicationTasksExcluded: true; skuAndTagTasksExcluded: true; noPendingWork: true; noInFlightWork: true };
 }
+
+export const phaseCRegistrationScope = 'christmas-kittens-phase-c-v1';
+export const standingRegistrationScope = 'master-input-standing-phase-c-v1';
+
+export function requiresPhaseCReview(plan: SupervisedMockupifyPlan) {
+  const scope = plan.productionRow?.registrationScope;
+  return scope === phaseCRegistrationScope || scope === standingRegistrationScope;
+}
+export type ProductionRegistrationApproval = {
+  scope: 'local_registration_only'; planDigest: string; approvedBy: string; evidence: string;
+};
 
 export interface SupervisedMockupifyPlan {
   mode: 'simulate' | 'production';
@@ -154,7 +173,12 @@ export interface SupervisedMockupifyPlan {
     { namedColors?: { name: string; mockupifyColorId: number }[] };
   stars?: { phaseCPlanDigest: string; artworkApprovalDigest: string; exportEvidenceDigest: string; variation: string; namedColorEvidenceDigest?: string; ownerRetailReview?: true };
   productionRow?: { phaseCPlanDigest: string; artworkApprovalDigest: string; exportEvidenceDigest: string;
-    preparationEvidenceDigest: string; variation: string };
+    preparationEvidenceDigest: string; variation: string; registrationScope?: typeof phaseCRegistrationScope | typeof standingRegistrationScope;
+    standingPolicyDigest?: string; continuousCreation?: true; mockupAsset?: {
+      status: 'MOCKUP_ASSET_METHOD_APPROVED'; policy: 'mockup-only-resize-palette-v1';
+      mockupSha256: string; productionSha256: string; driveFileId: string;
+      variation: string; width: number; height: number; bytes: number; originalVersion?: string;
+    } };
   electricianBatch?: { phaseCPlanDigest: string; connectionObservedAt: number };
   source: SupervisedSourceRow;
   sourceEvidence?: string;
@@ -208,7 +232,10 @@ export interface PostExportSkuHandoff {
   variants: { variantId: string; color: string; size: string; currentSku: string; targetSku: string }[];
 }
 
+export type PhaseCOperationReview = { registeredPlanDigest: string; evidenceDigest: string; by: string; evidence: string; observedAt: number };
+
 export interface MockupifyJournal {
+  phaseCOperationReview?: PhaseCOperationReview;
   plan: SupervisedMockupifyPlan;
   registrationState?: 'pending_review' | 'finalized';
   revision: number;
@@ -220,7 +247,11 @@ export interface MockupifyJournal {
   observedProductGids: string[];
   shopifyProductGid: string | null;
   publicationObserved?: boolean;
+  creationQualityReview?: { productGid: string; issues: string[] };
   skuHandoff?: PostExportSkuHandoff;
+  trackedCompletion?: {
+    key: string; verificationDigest: string; firstVerifiedAt: number; backlogVerifiedAt: number; completedAt?: number;
+  };
   automaticSkuClaim?: { at: number; policyDigest: string; requestDigest: string; holdDigest: string;
     owner: string; approvalReference: string; pilotPlanId: string; installationId: string };
   claims: Partial<Record<MockupifyOperation, MockupifyClaim>>;

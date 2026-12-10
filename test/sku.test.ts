@@ -193,9 +193,9 @@ test('recovers a partial write and preserves a final SKU written between attempt
 
 test('rechecks protection at the write and reschedules without consuming a retry', async t => {
   const { store, artwork, adapter } = await setup(t);
-  const startsAt = Date.parse('2026-07-11T21:20:00Z');
-  const endsAt = Date.parse('2026-07-12T02:10:00Z');
-  let now = startsAt - 1;
+  const startsAt = Date.parse('2026-07-11T21:15:00Z');
+  const endsAt = Date.parse('2026-07-12T03:00:00Z');
+  let now = startsAt - 31_000;
   let calls = 0;
   const delayed = {
     ...adapter,

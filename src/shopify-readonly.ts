@@ -1,3 +1,4 @@
+import { guardUnattendedRequest } from './production-schedule.js';
 import { setTimeout as sleepFor } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { requiredText } from './config.js';
@@ -313,6 +314,7 @@ class ShopifyReadTransport {
         else await this.sleep(wait);
         waited += wait;
       }
+      guardUnattendedRequest();
       if (graphql) this.pacer.debit(queryKey, this.clock());
       delay = 250 * 2 ** Math.min(attempt, 5);
       code = 'SHOPIFY_TRANSIENT';

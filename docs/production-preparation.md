@@ -139,7 +139,7 @@ The evidence manifest supplies inputs for review. An artwork hash, attribution s
 - The command reads the existing binding, Mockupify journal and draft, and Shopify dispatch evidence. Existing claims, including completed recovery claims, retain their fences. Matching Mockupify batch names, design references, design titles, and export records require reconciliation. Any active export blocks preparation until its outcome is known.
 - The command rechecks both artwork files, then rereads the source, execution evidence, and queue before returning a plan. The digest covers the exact plan and Shopify evidence fingerprint. The current protected-window deferral and scan timing sit outside the plan digest, so unchanged evidence produces the same plan across repeated runs.
 
-A future supervised dispatch requires a fresh authoritative duplicate and journal check immediately before dispatch, independent shop linkage and publication evidence, confirmed title and attribution, an exclusive isolated batch, a durable one-time claim, and separate fresh owner approval. Apply the **4:20 PM inclusive to 9:10 PM exclusive America/Chicago** export protection and the configured export safety margin. Existing write commands and their admission controls remain separate from Phase C.
+A future supervised dispatch requires a fresh authoritative duplicate and journal check immediately before dispatch, independent shop linkage and publication evidence, confirmed title and attribution, an exclusive isolated batch, a durable one-time claim, and separate fresh owner approval. Apply the **4:15 PM inclusive to 10:00 PM exclusive America/Chicago** export protection and the configured export safety margin. Existing write commands and their admission controls remain separate from Phase C.
 
 Phase C reads the existing queue schema version 2 and the existing execution tables. The preparation commands neither initialize nor migrate either file.
 
@@ -151,3 +151,98 @@ The [Phase D artwork workflow](production-artwork.md) verifies reviewed Drive fi
 - Use an approved Google identity with read-only access limited to the authorized files or shared drives. Verify the file ID, revision or version, owner or shared-drive location, expected file type, and authorized download before accepting bytes.
 - Verify the downloaded original against an independently recorded checksum, verify the prepared PNG against its own checksum and size limit, and check the file version again after transfer. Hold files pending review when access changes or the version, digest, or authorship cannot be confirmed.
 - Record the source file ID, revision, hashes, attribution evidence, and owner verification in the review packet. Keep import provenance separate from product binding and dispatch approval.
+
+## Recover an interrupted discovery on PRINTHOST
+
+Run recovery from the original Windows worker host with the existing Phase C
+`TEES4_PRODUCTION_QUEUE_DATABASE` and `TEES4_DATABASE` values. Verify these
+point to the queue reporting the interrupted run and the existing worker
+registry. Keep the artwork scheduler registration and settings as they are.
+Use the updated checkout with `npm.cmd ci` and `npm.cmd run build` completed.
+Writable opens upgrade the queue schema in place. Older worker builds cannot
+open the upgraded queue. If another installation, including the artwork
+scheduler, uses that exact queue file, coordinate its code update before
+migrating the shared queue.
+
+Inspect the discovery first. For legacy run 41, confirm the original
+discovery and any custom discovery worker on the same queue have exited.
+The recovery command checks live Windows Node command lines and refuses
+recovery if it detects a discovery-capable worker or cannot verify process state.
+
+```powershell
+node.exe .\dist\src\cli.js production-coverage
+node.exe .\dist\src\cli.js production-recover-discovery --run 41 --legacy
+if ($LASTEXITCODE -ne 0) { throw 'Discovery recovery was refused. Review the reported blocker.' }
+node.exe .\dist\src\cli.js production-discover --summary
+if ($LASTEXITCODE -ne 0) { throw 'Fresh read-only Shopify discovery failed.' }
+$Coverage = node.exe .\dist\src\cli.js production-coverage | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or $Coverage.scan.run -le 41 -or $Coverage.scan.status -ne 'complete' -or $Coverage.coverage.complete -ne $true) {
+  throw 'A new complete discovery with verified Shopify coverage is required.'
+}
+```
+
+Recovery records the abandoned run as `failed` with
+`PRODUCTION_SCAN_INTERRUPTED`. Its catalog coverage is unavailable. Prior
+complete catalog evidence, observed source rows, and stored assignments
+remain in the queue. A fresh scan must read and reconcile the current catalog
+before normal duplicate and coverage checks can pass.
+
+For newer runs, supply the exact run number and omit `--legacy`. Recovery
+requires an expired heartbeat lease and verified absence of the recorded PID
+on its owner host. A reused PID still blocks recovery. If recovery reports an
+active worker, wait for it to exit and recheck. If its state cannot be
+verified, inspect it on the owner host before retrying.
+
+## Christmas Kittens with existing staged mockups
+
+The four December 8 pilot Product SKUs can use their existing approved
+Adult and Youth mockup staging manifests directly. Keep the exact PNGs,
+reviewed artwork configuration, and verified supplier-color crosswalk where
+they are. Use the existing worker and discovery databases and a complete
+Shopify discovery snapshot less than 24 hours old. The commands below open
+those databases read-only. The artwork scheduler can continue using its
+existing configuration and upload journal.
+
+```powershell
+$Evidence = @(
+  '--config', 'C:\path\reviewed-artwork-config.json',
+  '--manifest', 'C:\path\adult\mockupify-artwork-staging.json',
+  '--manifest', 'C:\path\youth\mockupify-artwork-staging.json',
+  '--color-mappings', 'C:\path\verified-supplier-colors.json'
+)
+node.exe .\dist\src\cli.js production-queue-plan --details @Evidence
+$Pilot = '7216454957-202LS', '2874528761-235', '2874528761-320Y', '7216454957-320'
+foreach ($Sku in $Pilot) {
+  node.exe .\dist\src\cli.js production-prepare $Sku @Evidence
+  if ($LASTEXITCODE -ne 0) { Write-Warning "Phase C is held for $Sku. See the blocker above." }
+}
+```
+
+To prepare only the final product after recovering run 41 and verifying fresh
+coverage, run `node.exe .\dist\src\cli.js production-prepare 7216454957-320 @Evidence`
+with the same `$Evidence` above.
+
+The default retail evidence is the [existing four-SKU approval](../config/production-retail-approved-2026-12-08.json).
+Every selected supplier color must still resolve through the verified crosswalk
+to a unique exact color in the approved live template, with its sizes and
+approved price. An unavailable color holds the complete product. The two
+remaining pilot products are outside the retail approval and remain held.
+
+The bridge matches current Master Input rows to the shared original and
+checks both Artwork SKU groups for conflicting Notes and designer records.
+Keep the current Drive ID references in Notes and the reviewed attribution in
+the artwork ledger, existing config, or exact designer credit in the sheet.
+The Drive adapter rereads the approved original's head revision and bytes.
+The local candidate must match the reviewed derivative hash, exact variation,
+indexed palette, dimensions and DPI. Phase C reports this proof as
+`artwork.mockupOnlyApproval`. General indexed artwork still requires its
+normal lossy approval receipt. This path records neither an upload receipt
+nor an export approval.
+
+A successful preparation is `AWAITING_OWNER_REVIEW` with
+`executionAuthorized: false` and the independently checked variant matrix.
+Four successful preparations should total 72 variants. Report held SKUs
+individually with their actual blocker. Stale discovery, duplicates, a
+changed Drive revision, an unverified attribution, and missing local files
+each remain actionable holds. Shopify title and other output metadata still
+need independent review before any separately authorized dispatch.

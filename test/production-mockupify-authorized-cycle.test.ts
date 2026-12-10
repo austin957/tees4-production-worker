@@ -1,0 +1,184 @@
+import assert from 'node:assert/strict';
+import { resolve } from 'node:path';
+import test from 'node:test';
+import { advanceAuthorizedPhaseC, continuousBacklog, parseAuthorizedCyclePolicy } from '../src/production-mockupify-authorized-cycle.js';
+import { mockupifyDigest, phaseCRegistrationScope, standingRegistrationScope, unclaimedMockupifyJournal } from '../src/mockupify-writer-model.js';
+import type { MockupifyClaim, MockupifyJournal, StarsProviderObservation, SupervisedMockupifyPlan } from '../src/mockupify-writer-model.js';
+import { WorkerError } from '../src/model.js';
+import { assertStarsObservation, parseStarsObservation } from '../src/stars-supervised.js';
+import { initialTime, review, shop } from './mockupify-writer-fixture.js';
+
+function fixture() {
+  const sku = '7216454957-202LS';
+  const plan = {
+    mode: 'production', review, productionRow: { registrationScope: phaseCRegistrationScope, mockupAsset: {} },
+    correlation: { correlationId: 'fixture', productSku: sku, batchName: 'fixture-batch', designReference: 'fixture-design' },
+  } as unknown as SupervisedMockupifyPlan;
+  const raw = { schemaVersion: 1, enabled: true, owner: 'Fixture owner', evidence: 'Fixture policy evidence',
+    shopId: shop.id, approvedAt: initialTime - 1000, expiresAt: initialTime + 5000,
+    pilot: { productSku: '7216454957-320', exportId: 20, productGid: 'gid://shopify/Product/10' },
+    targets: [{ productSku: sku, planDigest: mockupifyDigest(plan), observation: resolve('observation.json') }],
+  };
+  const policy = parseAuthorizedCyclePolicy(raw, initialTime);
+  const journal = { ...unclaimedMockupifyJournal(plan), registrationState: 'finalized' as const,
+    phaseCOperationReview: { registeredPlanDigest: 'fixture', evidenceDigest: 'fixture', by: 'Fixture', evidence: 'Fixture', observedAt: initialTime } };
+  const observation: StarsProviderObservation = {
+    correlationId: 'fixture', shopId: shop.id, shopDomain: shop.domain, batchId: null, designId: null,
+    observedAt: initialTime, connectionEvidence: 'Fixture current connection', exclusiveBatchControlEvidence: 'Fixture current isolation',
+  };
+  return { raw, policy, journal, observation, sku };
+}
+
+test('continuous creation rotates pre-export holds and fences unresolved exports ahead of new work', () => {
+  const { journal } = fixture();
+  const make = (sku: string, sourceRow: number) => ({ ...journal, plan: { ...journal.plan, source: { ...journal.plan.source, sourceRow },
+    correlation: { ...journal.plan.correlation, productSku: sku } } });
+  const held = make('fixture-pre-export-hold', 20);
+  const healthy = make('fixture-in-progress', 21);
+  const complete = { ...make('fixture-created-with-review', 19), creationQualityReview: { productGid: 'fixture', issues: ['TITLE'] } };
+  const attempts = new Map([[held.plan.correlation.productSku, { at: 10, issue: 'ARTWORK_SOURCE_APPROVAL_REQUIRED' }]]);
+  assert.deepEqual(continuousBacklog([complete, held], attempts), { priority: undefined, deferred: held });
+  assert.equal(continuousBacklog([complete, held, healthy], attempts).priority, healthy);
+  const ambiguous = { ...held, claims: { start_export: { state: 'uncertain' } as MockupifyClaim } };
+  assert.equal(continuousBacklog([complete, healthy, ambiguous], attempts).priority, ambiguous);
+  assert.deepEqual(continuousBacklog([complete], attempts), { priority: undefined, deferred: undefined });
+});
+
+test('creation isolation is exact, current and does not bypass the daily export window', () => {
+  const { journal, observation } = fixture();
+  const now = Date.parse('2026-12-10T17:00:00Z');
+  const checked: MockupifyJournal = { ...journal, plan: { ...journal.plan, correlation: { ...journal.plan.correlation, mockupifyTemplateId: 10681 },
+    productionRow: { ...journal.plan.productionRow!, registrationScope: standingRegistrationScope, continuousCreation: true as const } } };
+  const raw = { ...observation, observedAt: now - 86_400_000,
+    publication: { verifiedAt: now - 86_400_000, evidence: 'Fixture zero publications', livePublications: 0, stagedPublications: 0 },
+    creationIsolation: { verifiedAt: now - 86_400_000, validUntil: now + 12 * 60 * 60_000, templateIds: [10681],
+      evidence: 'Fixture independent conditions', verifiedBy: 'Fixture verifier', publicationTasksExcluded: true,
+      skuAndTagTasksExcluded: true, noPendingWork: true, noInFlightWork: true } };
+  const verified = parseStarsObservation(raw);
+  assert.doesNotThrow(() => assertStarsObservation(checked, 'start_export', verified, now, 60));
+  assert.throws(() => assertStarsObservation(checked, 'start_export', verified, Date.parse('2026-12-10T22:15:00Z'), 60),
+    { code: 'MOCKUPIFY_WINDOW' });
+  assert.throws(() => assertStarsObservation(checked, 'start_export', parseStarsObservation({ ...raw,
+    creationIsolation: { ...raw.creationIsolation, templateIds: [10682] } }), now, 60), { code: 'PHASE_C_CREATION_ISOLATION_REQUIRED' });
+  assert.throws(() => assertStarsObservation(checked, 'start_export', parseStarsObservation({ ...raw,
+    creationIsolation: { ...raw.creationIsolation, validUntil: now } }), now, 60), { code: 'PHASE_C_CREATION_ISOLATION_REQUIRED' });
+  assert.throws(() => parseStarsObservation({ ...raw, creationIsolation: { ...raw.creationIsolation, noInFlightWork: false } }),
+    { code: 'PHASE_C_CREATION_ISOLATION_REQUIRED' });
+});
+
+test('explicit v3 owner window needs no Hextom claim and enforces publication proof and export margin', () => {
+  const { journal, observation } = fixture();
+  const now = Date.parse('2026-12-10T17:00:00Z');
+  const { hextom: _hextom, creationIsolation: _isolation, ...base } = observation;
+  const checked: MockupifyJournal = { ...journal, plan: { ...journal.plan,
+    correlation: { ...journal.plan.correlation, mockupifyTemplateId: 10681 },
+    productionRow: { ...journal.plan.productionRow!, registrationScope: standingRegistrationScope, continuousCreation: true } } };
+  const proof = { ...base, observedAt: now - 86_400_000,
+    publication: { verifiedAt: now - 86_400_000, evidence: 'Fixture route evidence', livePublications: 0 as const, stagedPublications: 0 as const },
+    creationWindow: { approvedAt: now - 86_400_000, expiresAt: Number.MAX_SAFE_INTEGER, templateIds: [10681],
+      owner: 'Fixture owner', evidence: 'Owner-authorized daily window' } };
+  assert.doesNotThrow(() => assertStarsObservation(checked, 'start_export', proof, now, 60));
+  assert.throws(() => assertStarsObservation(checked, 'start_export', proof, Date.parse('2026-12-10T21:15:00Z'), 60),
+    { code: 'EXPORT_SAFETY_MARGIN' });
+  assert.throws(() => assertStarsObservation(checked, 'create_batch', proof, Date.parse('2026-12-10T22:15:00Z'), 60),
+    { code: 'MOCKUPIFY_WINDOW' });
+  const { publication: _publication, ...noPublication } = proof;
+  assert.throws(() => assertStarsObservation(checked, 'start_export', noPublication, now, 60),
+    { code: 'PHASE_C_CREATION_WINDOW_EVIDENCE_REQUIRED' });
+  assert.throws(() => parseStarsObservation(proof), { code: 'INVALID_INPUT' });
+});
+
+test('policy preview cannot dispatch and expiry, repeated SKUs and the first product fail closed', async () => {
+  const { raw, policy, journal } = fixture();
+  assert.throws(() => parseAuthorizedCyclePolicy(raw, raw.expiresAt), { code: 'INVALID_INPUT' });
+  assert.throws(() => parseAuthorizedCyclePolicy({ ...raw, enabled: false }, initialTime), { code: 'PHASE_C_POLICY_INVALID' });
+  assert.throws(() => parseAuthorizedCyclePolicy({ ...raw, targets: [raw.targets[0], raw.targets[0]] }, initialTime),
+    { code: 'PHASE_C_POLICY_INVALID' });
+  assert.throws(() => parseAuthorizedCyclePolicy({ ...raw, targets: [{ ...raw.targets[0], productSku: raw.pilot.productSku }] }, initialTime),
+    { code: 'PHASE_C_POLICY_INVALID' });
+  const unexpected = () => assert.fail('Preview tried to access the provider writer or approval evidence');
+  const result = await advanceAuthorizedPhaseC(journal, { execute: false, policy, clock: () => initialTime,
+    guard: unexpected, writer: unexpected, verifyPilot: unexpected, readObservation: unexpected,
+    verifyArtwork: unexpected, verifyCompletion: unexpected });
+  assert.equal(result.state, 'preview');
+  assert.equal('operation' in result && result.operation, 'create_batch');
+});
+
+test('authorized cycles bind the live pilot and reviewed plan and reconcile instead of replaying a claimed operation', async () => {
+  const { policy, journal, observation } = fixture();
+  let pilotVerified = false;
+  let revoked = false;
+  let posts = 0;
+  let reads = 0;
+  const options: Parameters<typeof advanceAuthorizedPhaseC>[1] = {
+    execute: true, policy, clock: () => initialTime,
+    guard: () => { if (revoked) throw new WorkerError('PHASE_C_POLICY_CHANGED', 'Fixture policy revoked'); },
+    verifyPilot: async () => {
+      if (!pilotVerified) throw new WorkerError('PHASE_C_SUPERVISED_PILOT_REQUIRED', 'Fixture pilot unverified');
+    },
+    readObservation: () => observation, verifyArtwork: () => assert.fail('Batch creation does not send artwork bytes'),
+    verifyCompletion: async () => ({ baseVerified: true, hextomVerified: true }),
+    writer: () => ({
+      async dispatch(id, operation, approval) {
+        posts++;
+        assert.equal(id, 'fixture');
+        assert.equal(operation, 'create_batch');
+        assert.equal(approval?.by, policy.owner);
+        assert.match(approval!.digest, /^[a-f0-9]{64}$/u);
+        return { ...journal, claims: { create_batch: { state: 'uncertain' } as MockupifyClaim } };
+      },
+      async reconcile() { reads++; return journal; },
+    }),
+  };
+  await assert.rejects(advanceAuthorizedPhaseC(journal, options), { code: 'PHASE_C_SUPERVISED_PILOT_REQUIRED' });
+  pilotVerified = true;
+  const edited = { ...journal, plan: { ...journal.plan, sourceEvidence: 'new revision' } };
+  assert.equal((await advanceAuthorizedPhaseC(edited, options)).issue, 'PHASE_C_POLICY_PLAN_MISMATCH');
+  const observed = options.readObservation;
+  options.readObservation = () => { revoked = true; return observed(); };
+  await assert.rejects(advanceAuthorizedPhaseC(journal, options), { code: 'PHASE_C_POLICY_CHANGED' });
+  assert.equal(posts, 0);
+  revoked = false;
+  options.readObservation = observed;
+  assert.equal((await advanceAuthorizedPhaseC(journal, options)).issue, 'PIPELINE_RECONCILE_REQUIRED');
+  const uncertain = { ...journal, claims: { create_batch: { state: 'uncertain' } as MockupifyClaim } };
+  assert.equal((await advanceAuthorizedPhaseC(uncertain, options)).issue, 'PIPELINE_RECONCILE_REQUIRED');
+  assert.equal(posts, 1);
+  assert.equal(reads, 1);
+  const completed = { ...journal, skuHandoff: {} as NonNullable<typeof journal.skuHandoff> };
+  assert.equal((await advanceAuthorizedPhaseC(completed, options)).state, 'ready_completion');
+  assert.equal(posts, 1);
+});
+
+test('a verified Shopify handoff reaches the automatic SKU writer only under live policy and never declares downstream complete', async () => {
+  const { policy, journal } = fixture();
+  const handoff = { ...journal, skuHandoff: {} as NonNullable<typeof journal.skuHandoff> };
+  let baseVerified = false;
+  let hextomVerified = false;
+  let writes = 0;
+  let authorized = false;
+  const unexpected = () => assert.fail('Shopify handoff tried to use a Mockupify write path');
+  const options: Parameters<typeof advanceAuthorizedPhaseC>[1] = {
+    execute: true, policy, clock: () => initialTime, writer: unexpected, readObservation: unexpected, verifyArtwork: unexpected,
+    guard: () => { if (!authorized) throw new WorkerError('PHASE_C_POLICY_CHANGED', 'Fixture policy revoked'); },
+    verifyPilot: async () => {},
+    verifyCompletion: async () => ({ baseVerified, hextomVerified }),
+    automaticSku: {
+      verifyAuthority: () => {},
+      advance: async () => {
+        writes++;
+        return { status: 'AWAITING_HEXTOM' };
+      },
+    },
+  };
+  assert.equal((await advanceAuthorizedPhaseC(handoff, { ...options, execute: false })).issue, 'PIPELINE_BASE_SKU_APPROVAL_REQUIRED');
+  await assert.rejects(advanceAuthorizedPhaseC(handoff, options), { code: 'PHASE_C_POLICY_CHANGED' });
+  assert.equal(writes, 0);
+  authorized = true;
+  assert.equal((await advanceAuthorizedPhaseC(handoff, options)).state, 'waiting_hextom');
+  baseVerified = true;
+  assert.equal((await advanceAuthorizedPhaseC(handoff, options)).state, 'waiting_hextom');
+  hextomVerified = true;
+  assert.equal((await advanceAuthorizedPhaseC(handoff, options)).issue, 'MASTER_INPUT_COMPLETION_APPROVAL_REQUIRED');
+  assert.equal(writes, 1);
+});

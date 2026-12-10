@@ -1,3 +1,4 @@
+import { artworkCycleOutcome } from './artwork-cycle-status.js';
 import { parseArgs } from 'node:util';
 import { writeSync } from 'node:fs';
 import { batchStages, isBatchStageTimeout } from './batch-stages.js';
@@ -15,7 +16,7 @@ import { runElectricianBatch, runElectricianUpload } from './electrician-batch-c
 import { planMockupifyExport, simulatedMockupifyExports } from './mockupify.js';
 import { asWorkerError, WorkerError } from './model.js';
 import { emptyCoverage, scanCatalog } from './production-catalog.js';
-import { observeWorkerProcess, reportWorkerStage } from './process-diagnostics.js';
+import { diagnostic, observeWorkerProcess, reportWorkerStage } from './process-diagnostics.js';
 import { productionCommands, runProductionCommand } from './production-cli.js';
 import { bindingCommands, runBindingCommand } from './product-binding-cli.js';
 import { readProductionArtwork, simulatedSheets } from './sheets.js';
@@ -41,6 +42,9 @@ const help = `Tees-4 Production Worker
   approve <job-id> <stage-id> --by <approver>
   effects
   production-incoming-artwork-preview  # read-only exact Drive-file matching for new sources
+  production-artwork-run [--config <file>] [--artwork-sku <sku>] [--upload] [--scheduled]
+  production-mockupify-artwork-stage --artwork-sku <sku> --output <new-directory> # verified local PNGs, no provider writes
+  production-recover-discovery --run <number> [--legacy]
   production-discover [--header-row <number>] [--garment-header <name>] [--summary]
   production-status [--summary]
   production-coverage
@@ -51,9 +55,29 @@ const help = `Tees-4 Production Worker
     [--blocker <code>] [--limit <count>] [--json] [--config <file>] [--artwork-output <directory>]
     [--artwork-inventory <inventory.json>] [--evidence <phase-c-file>] [--review <local-report>] [--header-row <number>] [--garment-header <name>]
   production-prepare <product-sku> [--evidence <file>] [--config <file>] [--header-row <number>] [--garment-header <name>]
+  production-prepare <product-sku> --manifest <staging-file> --color-mappings <file> [--retail-approvals <file>] --config <file>
+  production-mockupify-registration-preview <product-sku> --manifest <file> --color-mappings <file> --config <file> [--output <new-plan.json>]
+  production-mockupify-batch-register --plan <file> --png <file> [--register --approval <owner-approval.json>]
+    [--manifest <file> --color-mappings <file> --config <file>]
+  production-mockupify-template-evidence <file>
+  production-mockupify-template-readiness --policy <file> --color-mappings <file>
+  production-mockupify-authorized-cycle --policy <absolute-file> [--admit --candidate <sku>] [--execute --manifest <file> --color-mappings <file> --config <file>]
+    Manual Festive replacement only: --admit --candidate 7447331645-320 --execute --festive-recovery <absolute-owner-approval>
+  production-mockupify-supervised-review <product-sku> --review <file> --manifest <file> --color-mappings <file> --config <file> [--preview]
+  production-mockupify-supervised-step <product-sku> --operation <operation> --observation <file>
+    --manifest <file> --color-mappings <file> --config <file> [--execute --approval <file>]
+  production-mockupify-supervised-reconcile <product-sku> [--proof <file>]
+  production-mockupify-source-diagnose <product-sku> [--header-row <number>] [--garment-header <name>]
+  production-mockupify-workflow-status --product-sku <sku>
   production-preparation-status [--evidence <file>] [--config <file>] [--sku <product-sku>] [--limit <count>]
   production-artwork-discover [--config <file>] [--evidence <file>] [--output <directory>] [--limit <count>]
   production-artwork-status [--output <directory>] [--limit <count>]
+  production-artwork-approval-ui --operator <name> [--config <path>] [--journal <path>] [--port <port>]
+  production-artwork-source-queue [--artwork-sku <sku>] [--limit <count>]
+  production-artwork-source-rebaseline --artwork-sku <sku> [--config <file>] # read-only live verification by default
+    [--approve --expected-current-fingerprint <sha256> --approved-by <operator> --reason <rationale>]
+  production-artwork-standing-version-reconcile --file-id <id> [--config <file>]
+    [--approve --review-digest <sha256> --approved-by <operator> --reason <rationale>]
   production-artwork-source-reconcile --folder-id <id> [--config <file>] [--artwork-sku <sku>]... [--header-row <number>]
   production-artwork-diagnose --folder-id <id> [--config <file>] [--sample-limit <count>] [--list-files]
   production-artwork-inventory --output <inventory-directory> [--config <file>] [--artwork-sku <sku>]
@@ -98,6 +122,7 @@ const help = `Tees-4 Production Worker
   mockupify-batches
   mockupify-designs [batch-id]
   mockupify-products
+  mockupify-template-review <template-id>
   mockupify-exports
   mockupify-export <export-id>
   mockupify-writer-dry-run
@@ -244,7 +269,33 @@ async function main(): Promise<void> {
     return;
   }
   if (Object.hasOwn(productionCommands, command)) {
-    console.log(JSON.stringify(await runProductionCommand(command, positionals, values), null, 2));
+    if (command === 'production-artwork-run' && 'scheduled' in values && values.scheduled) {
+      // Keep this backstop armed until process exit, even if a provider leaves a socket alive after the result.
+      const budgetMs = 13 * 60_000;
+      diagnostic({ event: 'artwork_cycle', state: 'started', budgetMs });
+      setTimeout(() => {
+        diagnostic({ event: 'artwork_cycle', state: 'failed', code: 'ARTWORK_CYCLE_TIMEOUT', budgetMs });
+        process.exit(1);
+      }, budgetMs).unref();
+    }
+    const result = await runProductionCommand(command, positionals, values);
+    console.log(JSON.stringify(result, null, 2));
+    if (command === 'production-mockupify-supervised-step' && 'reconciliationRequired' in result && result.reconciliationRequired) {
+      process.exitCode = 1;
+    }
+    if (command === 'production-artwork-run') {
+      const scheduled = 'scheduled' in values && values.scheduled === true;
+      const outcome = artworkCycleOutcome(result, scheduled);
+      // An explicit single-SKU run still fails for every blocked item. During scheduled
+      // backlog processing, expected source/protection holds remain visible but do not
+      // stop unrelated approved artwork. Any unknown or upload failure still fails.
+      if (outcome.failed) process.exitCode = 1;
+      if (scheduled) {
+        diagnostic({ event: 'artwork_cycle', state: outcome.failed ? 'blocked' :
+          outcome.held ? 'completed_with_holds' : 'completed',
+          outputRecords: outcome.records, heldRecords: outcome.held });
+      }
+    }
     return;
   }
   if (Object.hasOwn(shopifyCommands, command)) {

@@ -1,0 +1,79 @@
+param(
+    [switch]$PhaseC,
+    [switch]$Execute,
+    [string]$ActivationFile,
+    [switch]$VerifyReadiness
+)
+
+$ErrorActionPreference = "Stop"
+$Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$Stamp = Get-Date -Format "yyyy-MM-dd"
+$LogDirectory = Join-Path $env:LOCALAPPDATA "Tees4-Production-Worker\logs"
+New-Item -ItemType Directory -Path $LogDirectory -Force | Out-Null
+$Log = Join-Path $LogDirectory "cycle-$Stamp.log"
+
+$Started = Get-Date
+try {
+    . (Join-Path $PSScriptRoot 'production-task-triggers.ps1')
+    if ($VerifyReadiness -and ($Execute -or -not $PhaseC -or -not $ActivationFile)) { throw "CYCLE_READINESS_ARGUMENTS" }
+    if (-not $VerifyReadiness -and -not (Test-Tees4UnattendedWindow)) {
+        ("[{0}] CYCLE_SKIPPED PRODUCTION_WINDOW workerStarted=false" -f $Started.ToString("o")) |
+            Out-File -FilePath $Log -Append
+        exit 0
+    }
+    if ($Execute -and -not $PhaseC) { throw "CYCLE_PHASE_C_REQUIRED" }
+    ("[{0}] CYCLE_START phaseC={1} execute={2}" -f $Started.ToString("o"), $PhaseC.IsPresent, $Execute.IsPresent) |
+        Out-File -FilePath $Log -Append
+    if ($ActivationFile) {
+        if (-not $PhaseC -or $ActivationFile -notmatch '^(?:[A-Za-z]:[\\/]|\\\\)') { throw "CYCLE_ACTIVATION_PATH_REQUIRED" }
+        $Activation = Get-Content -LiteralPath $ActivationFile -Raw | ConvertFrom-Json
+        $Paths = @{
+            policyFile = 'TEES4_PHASE_C_POLICY_FILE'
+            database = 'TEES4_DATABASE'
+            queueDatabase = 'TEES4_PRODUCTION_QUEUE_DATABASE'
+            artworkJournal = 'TEES4_ARTWORK_UPLOAD_JOURNAL'
+            artworkConfig = 'TEES4_PRODUCTION_ARTWORK_CONFIG'
+            colorMappings = 'TEES4_PHASE_C_COLOR_MAPPINGS'
+        }
+        $Margin = $Activation.exportMarginMinutes
+        if (($Margin -isnot [int] -and $Margin -isnot [long]) -or $Margin -lt 60) { throw "CYCLE_EXPORT_MARGIN_REQUIRED" }
+        foreach ($Name in $Paths.Keys) {
+            $Value = $Activation.$Name
+            if ($Value -isnot [string] -or $Value -notmatch '^(?:[A-Za-z]:[\\/]|\\\\)' -or
+                -not (Test-Path -LiteralPath $Value -PathType Leaf)) { throw "CYCLE_ACTIVATION_FILE_REQUIRED:$Name" }
+            Set-Item -Path ("Env:" + $Paths[$Name]) -Value $Value
+        }
+        $Policy = Get-Content -LiteralPath $env:TEES4_PHASE_C_POLICY_FILE -Raw | ConvertFrom-Json
+        if ($Policy.schemaVersion -ne 3 -or $Policy.creationMode -cne 'owner-authorized-window-v1' -or $Policy.enabled -isnot [bool] -or -not $Policy.enabled) { throw "CYCLE_CREATION_POLICY_REQUIRED" }
+        $env:TEES4_PHASE_C_GENERAL_ADMISSION = 'true'
+        $env:TEES4_MOCKUPIFY_EXPORT_MARGIN_MINUTES = [string]$Margin
+        $env:TEES4_PIPELINE_UNATTENDED_ENABLED = if ($Execute) { 'true' } else { 'false' }
+        $env:TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED = 'false'
+        $env:TEES4_ARTWORK_DRIVE_UPLOAD_ENABLED = 'false'
+        Remove-Item Env:TEES4_PHASE_C_CANDIDATE, Env:TEES4_PHASE_C_MANIFESTS -ErrorAction SilentlyContinue
+    }
+    # Task Scheduler doesn't automatically inherit interactive PowerShell vars.
+    if (-not $env:TEES4_DATABASE -or -not $env:TEES4_PRODUCTION_QUEUE_DATABASE) {
+        throw "CYCLE_DATABASE_ENV_REQUIRED"
+    }
+    Set-Location -LiteralPath $Root
+    if ($VerifyReadiness) {
+        $Report = & node.exe (Join-Path $Root 'dist\src\cli.js') production-mockupify-template-readiness `
+            --policy $env:TEES4_PHASE_C_POLICY_FILE --color-mappings $env:TEES4_PHASE_C_COLOR_MAPPINGS
+        if ($LASTEXITCODE -ne 0) { throw "CYCLE_READINESS_FAILED:$LASTEXITCODE" }
+        $Report | Write-Output
+        if (($Report | Out-String | ConvertFrom-Json).ready -ne $true) { throw "CYCLE_READINESS_BLOCKED" }
+        ("[{0}] CYCLE_READINESS_VERIFIED" -f (Get-Date -Format o)) | Out-File -FilePath $Log -Append
+        return
+    }
+    $CycleArguments = @()
+    if ($PhaseC) { $CycleArguments += '--phase-c' }
+    if ($Execute) { $CycleArguments += '--execute' }
+    & node.exe (Join-Path $Root "scripts\production-worker-cycle.mjs") @CycleArguments *>> $Log
+    if ($LASTEXITCODE -ne 0) { throw "CYCLE_EXECUTION_FAILED:$LASTEXITCODE" }
+    ("[{0}] CYCLE_COMPLETE elapsedSeconds={1}" -f (Get-Date -Format o), [Math]::Round(((Get-Date) - $Started).TotalSeconds, 1)) |
+        Out-File -FilePath $Log -Append
+} catch {
+    ("[{0}] {1}" -f (Get-Date -Format o), $_.Exception.Message) | Out-File -FilePath $Log -Append
+    exit 1
+}

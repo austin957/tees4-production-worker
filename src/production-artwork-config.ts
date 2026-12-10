@@ -25,11 +25,13 @@ export type ApprovedArtworkLink = {
 };
 export type ArtworkAttribution = { artworkSku: string; value: string; evidence: string; sheetVendor?: string };
 type Review = { approvedBy: string; evidence: string };
+export type StandingSourceApproval = Review & { policy: 'new-exact-originals-v1' | 'master-input-authorized-v1'; effectiveAt: string };
 export interface AutomaticArtworkConfig {
   sourceFolderId: string;
   destination: AuthorizedArtworkFolder;
   filenameTemplate: string;
   namingApproval: (Review & { filenameTemplate: string }) | null;
+  standingSourceApproval?: StandingSourceApproval;
 }
 export interface ArtworkConfig {
   folders: ArtworkFolder[];
@@ -64,21 +66,33 @@ function records(value: unknown, label: string) {
 function parseAutomaticProduction(value: unknown): AutomaticArtworkConfig | null {
   if (value === undefined) return null;
   const entry = object(value, 'Automatic artwork production');
-  onlyKeys(entry, ['sourceFolderId', 'destinationFolderId', 'sharedDriveId', 'filenameTemplate', 'namingApproval'], 'Automatic artwork production');
+  onlyKeys(entry, ['sourceFolderId', 'destinationFolderId', 'sharedDriveId', 'filenameTemplate', 'namingApproval', 'standingSourceApproval'], 'Automatic artwork production');
   const sourceFolderId = id(entry.sourceFolderId);
   const destination = { id: id(entry.destinationFolderId), driveId: id(entry.sharedDriveId) };
   if (sourceFolderId === destination.id) return invalid('Automatic production requires separate source and finished folders.');
   const filenameTemplate = requiredText(entry.filenameTemplate, 'Production filename template');
-  if (filenameTemplate.split('{ArtworkSKU}').length !== 2 || filenameTemplate.split('{Variation}').length !== 2 ||
+  if (filenameTemplate.split('{ArtworkSKU}').length !== 2 || !['{ArtworkSKU}.png', '{ArtworkSKU}-{Variation}.png'].includes(filenameTemplate) ||
       !/^[A-Za-z0-9][A-Za-z0-9._-]*\.png$/.test(filenameTemplate.replace('{ArtworkSKU}', 'sku').replace('{Variation}', 'Adult'))) {
-    return invalid('Use one {ArtworkSKU} and one {Variation} in a safe filename ending in .png.');
+    return invalid('Use the approved {ArtworkSKU}.png or legacy {ArtworkSKU}-{Variation}.png filename.');
   }
   const approval = entry.namingApproval == null ? null : object(entry.namingApproval, 'Production filename approval');
   if (approval) {
     onlyKeys(approval, ['filenameTemplate', 'approvedBy', 'evidence'], 'Production filename approval');
     if (approval.filenameTemplate !== filenameTemplate) return invalid('The naming approval must identify the exact filename template.');
   }
-  return { sourceFolderId, destination, filenameTemplate, namingApproval: approval && {
+  let standingSourceApproval: StandingSourceApproval | undefined;
+  if (entry.standingSourceApproval !== undefined) {
+    const policy = object(entry.standingSourceApproval, 'Standing source approval');
+    onlyKeys(policy, ['policy', 'effectiveAt', 'approvedBy', 'evidence'], 'Standing source approval');
+    const effectiveAt = requiredText(policy.effectiveAt, 'Standing approval effective time');
+    if (!['new-exact-originals-v1', 'master-input-authorized-v1'].includes(String(policy.policy)) || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(effectiveAt) ||
+        !Number.isFinite(Date.parse(effectiveAt)) || new Date(effectiveAt).toISOString() !== effectiveAt) {
+      return invalid('Record the exact standing approval policy and its UTC effective time in ISO 8601 format with milliseconds.');
+    }
+    standingSourceApproval = { policy: policy.policy as StandingSourceApproval['policy'], effectiveAt,
+      approvedBy: requiredText(policy.approvedBy, 'Standing approval owner'), evidence: requiredText(policy.evidence, 'Owner authorization reference') };
+  }
+  return { sourceFolderId, destination, filenameTemplate, ...(standingSourceApproval ? { standingSourceApproval } : {}), namingApproval: approval && {
     filenameTemplate,
     approvedBy: requiredText(approval.approvedBy, 'Filename convention approver'),
     evidence: requiredText(approval.evidence, 'Owner approval for this exact filename template'),

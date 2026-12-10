@@ -1,7 +1,10 @@
+import { randomUUID } from 'node:crypto';
+import { hostname } from 'node:os';
 import { closeSync, mkdirSync, openSync, statSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
+import { assertLegacyDiscoveryIdle, discoveryProcessAlive } from './discovery-process.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
 import type { SupervisedSourceRow } from './mockupify-writer-model.js';
 import { asWorkerError, WorkerError } from './model.js';
@@ -51,6 +54,27 @@ const catalogSchema = `
   ) STRICT;
 `;
 
+const discoverySchema = `
+  CREATE TABLE IF NOT EXISTS production_discovery_owner (
+    run INTEGER PRIMARY KEY,
+    host TEXT NOT NULL,
+    pid INTEGER NOT NULL CHECK (pid > 0),
+    token TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    lease_until INTEGER NOT NULL
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS production_discovery_recovery (
+    run INTEGER PRIMARY KEY,
+    recovered_at INTEGER NOT NULL,
+    recovery_host TEXT NOT NULL,
+    reason TEXT NOT NULL
+  ) STRICT;
+`;
+
+export const discoveryHeartbeatMs = 15_000;
+const leaseMs = 4 * discoveryHeartbeatMs;
+type QueueVersion = 1 | 2 | 3;
+
 export type SourceObservation = { digest: string; rows: SupervisedSourceRow[] };
 
 export function fileIdentity(path: string): string | undefined {
@@ -58,18 +82,18 @@ export function fileIdentity(path: string): string | undefined {
   return stat && `${stat.dev}:${stat.ino}`;
 }
 
-function queueVersion(db: DatabaseSync): 1 | 2 {
+function queueVersion(db: DatabaseSync): QueueVersion {
   const version = db.prepare('PRAGMA user_version').get()?.user_version;
-  if (db.prepare('PRAGMA application_id').get()?.application_id !== applicationId || (version !== 1 && version !== 2)) {
+  if (db.prepare('PRAGMA application_id').get()?.application_id !== applicationId || (version !== 1 && version !== 2 && version !== 3)) {
     throw new WorkerError('PRODUCTION_QUEUE_FILE', 'Use a dedicated production queue database or a fresh queue path.');
   }
   return version;
 }
 
-function validateQueueSchema(db: DatabaseSync, version: 1 | 2) {
+function validateQueueSchema(db: DatabaseSync, version: QueueVersion) {
   // SQLite strips IF NOT EXISTS from stored CREATE TABLE statements.
   const normalize = (sql: string) => sql.trim().replace(/\s+/gu, ' ');
-  const expected = (schema + (version === 2 ? catalogSchema : '')).split(';')
+  const expected = (schema + (version >= 2 ? catalogSchema : '') + (version >= 3 ? discoverySchema : '')).split(';')
     .map(statement => normalize(statement.replace('IF NOT EXISTS ', ''))).filter(Boolean).sort();
   const actual = db.prepare("SELECT sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'").all()
     .map(row => typeof row.sql === 'string' ? normalize(row.sql) : '').sort();
@@ -94,8 +118,9 @@ function validateMigrationData(db: DatabaseSync) {
 
 export class ProductionQueue {
   private readonly db: DatabaseSync;
+  private owner: { run: number; token: string } | undefined;
 
-  constructor(path: string, readOnly = false) {
+  constructor(path: string, readOnly = false, legacyRecoveryRun?: number) {
     const url = pathToFileURL(path);
     url.searchParams.set('mode', 'ro');
     if (readOnly) {
@@ -129,15 +154,23 @@ export class ProductionQueue {
       db.exec('PRAGMA synchronous = FULL');
       this.transaction(() => {
         if (created) {
-          db.exec(`${schema} ${catalogSchema} PRAGMA application_id = ${applicationId}; PRAGMA user_version = 2;`);
+          db.exec(`${schema} ${catalogSchema} ${discoverySchema} PRAGMA application_id = ${applicationId}; PRAGMA user_version = 3;`);
           return;
         }
         const version = queueVersion(db);
         validateQueueSchema(db, version);
-        if (version === 1) {
+        if (version < 3) {
+          const active = db.prepare("SELECT run FROM production_scan WHERE status = 'running'").get();
+          if (active) {
+            if (active.run !== legacyRecoveryRun) {
+              throw new WorkerError('PRODUCTION_SCAN_LEGACY_CONFIRMATION',
+                `Discovery run ${active.run} predates ownership tracking. Use production-recover-discovery with its exact run and --legacy on the original Windows host.`);
+            }
+            assertLegacyDiscoveryIdle();
+          }
           validateMigrationData(db);
-          db.exec(`${catalogSchema} PRAGMA user_version = 2;`);
-          validateQueueSchema(db, 2);
+          db.exec(`${version === 1 ? catalogSchema : ''} ${discoverySchema} PRAGMA user_version = 3;`);
+          validateQueueSchema(db, 3);
         }
       });
     } catch (error) {
@@ -160,20 +193,78 @@ export class ProductionQueue {
     }
   }
 
-  begin(shopId: string): number {
-    const row = this.db.prepare(`
-      INSERT INTO production_scan(singleton, shop_id, run, status) VALUES (1, ?, 1, 'running')
-      ON CONFLICT(singleton) DO UPDATE SET run = run + 1, status = 'running', finished_at = NULL, last_error = NULL
-      WHERE shop_id = excluded.shop_id RETURNING run
-    `).get(shopId);
-    if (!row) throw new WorkerError('PRODUCTION_QUEUE_SHOP', 'This queue belongs to a different Shopify shop.');
-    return row.run as number;
+  begin(shopId: string, now = Date.now()): number {
+    const token = randomUUID();
+    const run = this.transaction(() => {
+      const active = this.db.prepare('SELECT shop_id, run, status FROM production_scan').get();
+      if (active && active.shop_id !== shopId) {
+        throw new WorkerError('PRODUCTION_QUEUE_SHOP', 'This queue belongs to a different Shopify shop.');
+      }
+      if (active?.status === 'running') {
+        throw new WorkerError('PRODUCTION_SCAN_ALREADY_RUNNING',
+          `Discovery run ${active.run} still owns this queue. Wait for it to finish or use production-recover-discovery.`);
+      }
+      const next = active ? Number(active.run) + 1 : 1;
+      this.db.prepare(`INSERT INTO production_scan(singleton, shop_id, run, status) VALUES (1, ?, ?, 'running')
+        ON CONFLICT(singleton) DO UPDATE SET run = excluded.run, status = 'running', finished_at = NULL, last_error = NULL`).run(shopId, next);
+      this.db.prepare('INSERT INTO production_discovery_owner VALUES (?, ?, ?, ?, ?, ?)')
+        .run(next, hostname().toLowerCase(), process.pid, token, now, now + leaseMs);
+      return next;
+    });
+    this.owner = { run, token };
+    return run;
+  }
+
+  private owns(run: number) {
+    return this.owner?.run === run && !!this.db.prepare(`SELECT 1 FROM production_scan s
+      JOIN production_discovery_owner o ON o.run = s.run WHERE s.run = ? AND s.status = 'running' AND o.token = ?`)
+      .get(run, this.owner.token);
   }
 
   private assertCurrent(run: number) {
-    if (!this.db.prepare("SELECT 1 FROM production_scan WHERE run = ? AND status = 'running'").get(run)) {
-      throw new WorkerError('PRODUCTION_SCAN_SUPERSEDED', 'A newer production discovery run has started.');
+    if (!this.owns(run)) {
+      throw new WorkerError('PRODUCTION_SCAN_SUPERSEDED', 'This connection no longer owns an active discovery run.');
     }
+  }
+
+  renew(run: number, now: number) {
+    this.transaction(() => {
+      this.assertCurrent(run);
+      this.db.prepare('UPDATE production_discovery_owner SET lease_until = max(lease_until, ?) WHERE run = ?').run(now + leaseMs, run);
+    });
+  }
+
+  recoverAbandoned(run: number, now: number, legacy = false, inspectLegacy = assertLegacyDiscoveryIdle) {
+    return this.transaction(() => {
+      const active = this.db.prepare('SELECT run, status FROM production_scan').get();
+      if (active?.run !== run || active.status !== 'running') {
+        throw new WorkerError('PRODUCTION_SCAN_RECOVERY_MISMATCH', 'The specified run is not the current running discovery.');
+      }
+      const owner = this.db.prepare('SELECT host, pid, lease_until FROM production_discovery_owner WHERE run = ?').get(run);
+      const localHost = hostname().toLowerCase();
+      if (owner) {
+        if (owner.host !== localHost) {
+          throw new WorkerError('PRODUCTION_SCAN_OWNER_HOST', 'Recover discovery on the recorded owner host.');
+        }
+        if (Number(owner.lease_until) > now) {
+          throw new WorkerError('PRODUCTION_SCAN_LEASE_ACTIVE', 'The discovery heartbeat lease has not expired.');
+        }
+        if (discoveryProcessAlive(Number(owner.pid))) {
+          throw new WorkerError('PRODUCTION_SCAN_PROCESS_ACTIVE', 'The recorded process ID is still in use. Check the original discovery process before recovering.');
+        }
+      } else {
+        if (!legacy) {
+          throw new WorkerError('PRODUCTION_SCAN_LEGACY_CONFIRMATION',
+            'This run predates ownership tracking. From its original Windows host, use --legacy after checking the existing workers.');
+        }
+        inspectLegacy();
+      }
+      const reason = 'PRODUCTION_SCAN_INTERRUPTED';
+      this.db.prepare("UPDATE production_scan SET status = 'failed', finished_at = ?, last_error = ? WHERE run = ?").run(now, reason, run);
+      this.db.prepare('UPDATE production_catalog_scan SET coverage = NULL WHERE run = ?').run(run);
+      this.db.prepare('INSERT INTO production_discovery_recovery VALUES (?, ?, ?, ?)').run(run, now, localHost, reason);
+      return { run, status: 'failed', finishedAt: now, coverage: null, reason, ownerRecorded: !!owner };
+    });
   }
 
   captureSource(run: number, groups: Map<string | null, SupervisedSourceRow[]>, now: number) {
@@ -242,9 +333,11 @@ export class ProductionQueue {
 
   fail(run: number, error: unknown, now: number, coverage: CatalogCoverage) {
     this.transaction(() => {
-      const { changes } = this.db.prepare(`UPDATE production_scan SET status = 'failed', finished_at = ?, last_error = ?
-        WHERE run = ? AND status = 'running'`).run(now, asWorkerError(error).code, run);
-      if (changes) this.saveCoverage(run, coverage);
+      if (!this.owns(run)) return;
+      const issue = asWorkerError(error).code;
+      this.db.prepare("UPDATE production_scan SET status = 'failed', finished_at = ?, last_error = ? WHERE run = ?")
+        .run(now, issue, run);
+      this.saveCoverage(run, { ...coverage, complete: false, issue });
     });
   }
 
@@ -266,7 +359,7 @@ export class ProductionQueue {
         last_complete_at AS lastCompleteAt, last_error AS lastError FROM production_scan`).get();
       const items = this.db.prepare('SELECT body FROM production_queue ORDER BY id').all()
         .map(row => JSON.parse(row.body as string) as ProductionItem);
-      const catalog = scan && queueVersion(this.db) === 2 && this.db.prepare(
+      const catalog = scan && queueVersion(this.db) >= 2 && this.db.prepare(
         'SELECT coverage, unresolved_source_digest FROM production_catalog_scan WHERE run = ?',
       ).get(scan.run!);
       const coverage = catalog && catalog.coverage ? JSON.parse(catalog.coverage as string) as CatalogCoverage : null;

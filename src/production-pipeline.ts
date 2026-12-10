@@ -113,7 +113,7 @@ export class ProductionPipeline {
     });
   }
 
-  record(lock: string, row: PipelineRow, stages: PipelineEvidence, issue: string | null, at: number) {
+  record(lock: string, row: PipelineRow, stages: PipelineEvidence, issue: string | null, at: number, trackAttempt = false) {
     return this.transaction(() => {
       const { token } = this.control();
       if (token !== lock) throw new WorkerError('PIPELINE_PAUSED_OR_LOCK_LOST', 'The runner lost its exclusive lock.');
@@ -127,7 +127,11 @@ export class ProductionPipeline {
       const entry: PipelineEntry = { row, stages: { ...before?.stages, ...Object.fromEntries(Object.entries(stages).filter(([key]) =>
         before?.stages[key as Stage] === undefined)) }, issue, at,
         ...(before?.completionClaim ? { completionClaim: before.completionClaim } : {}) };
-      if (before && JSON.stringify({ ...before, at }) === JSON.stringify(entry)) return before;
+      if (before && JSON.stringify({ ...before, at }) === JSON.stringify(entry)) {
+        if (!trackAttempt || before.at === at) return before;
+        this.db.prepare('UPDATE production_pipeline_rows SET body = ? WHERE product_sku = ?').run(JSON.stringify(entry), row.productSku);
+        return entry;
+      }
       const body = JSON.stringify(entry);
       this.db.prepare(`INSERT INTO production_pipeline_rows VALUES (?, ?)
         ON CONFLICT(product_sku) DO UPDATE SET body = excluded.body`).run(row.productSku, body);

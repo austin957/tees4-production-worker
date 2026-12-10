@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { runMockupifyCommand } from '../src/mockupify-cli.js';
+import { templateCatalogDigest } from '../src/production-template-evidence.js';
+import { reviewedTemplateMetadata } from '../src/production-admission-policy.js';
+import { mockupifyDigest } from '../src/mockupify-writer-model.js';
 import { mockupifyReadOnly } from '../src/mockupify-readonly.js';
 
 const env = { TEES4_MOCKUPIFY_API_KEY: 'fixture-key' };
@@ -36,6 +40,79 @@ test('export catalog review exposes only the selected template metadata from the
   assert.equal(ambiguous.templateFields, null);
 });
 
+test('optional template detail read fills omitted fields only when the list and detail agree', async () => {
+  const reads: string[] = [];
+  const verify = (detail: () => Response) => mockupifyReadOnly(env, async (input, options) => {
+    assert.equal(options?.method, 'GET');
+    const path = new URL(String(input)).pathname;
+    reads.push(path);
+    if (path === '/api/products/') return page([{ ...product, tags: ['adjust'] }]);
+    assert.equal(path, `/api/products/${product.id}/`);
+    return detail();
+  }).listProductsForExportReview(product.id, true);
+  const live = await verify(() => Response.json({ ...product, description: '', tags: ['adjust'] }));
+  assert.equal(reviewedTemplateMetadata(live, product.id).description, '');
+  assert.deepEqual(reads, ['/api/products/', `/api/products/${product.id}/`]);
+  await assert.rejects(verify(() => Response.json({ ...product, description: '', tags: ['adjust', 'other'] })),
+    { code: 'MOCKUPIFY_TEMPLATE_METADATA_CONFLICT' });
+  await assert.rejects(verify(() => Response.json({ ...product, id: 100, description: '' })),
+    { code: 'MOCKUPIFY_TEMPLATE_METADATA_CONFLICT' });
+  assert.equal((await verify(() => new Response('', { status: 404 }))).templateFields?.description, null);
+});
+
+test('template review reports only the exact declaration using the read-only catalog adapter', async () => {
+  const target = { ...product, id: 10681, title: 'Hoodie', type: 'Unisex Hoodie' };
+  const declaredTags = ['320', 'Adult', 'hoodie', 'readytobuy'];
+  const read = (entries: unknown[]) => () => mockupifyReadOnly(env, async (input, options) => {
+    assert.equal(new URL(String(input)).pathname, '/api/products/');
+    assert.equal(options?.method, 'GET');
+    return page(entries);
+  });
+  const name = 'mockupify-template-review';
+  const noDescriptionOrTags = ['TEMPLATE_DESCRIPTION_NOT_VERIFIED_EMPTY', 'TEMPLATE_TAGS_NOT_VERIFIED'];
+  const installed = { ...target, description: '', tags: ['adjust', ...declaredTags] };
+  assert.deepEqual(await runMockupifyCommand(name, ['10681'], read([product, { ...target, tags: declaredTags }])), {
+    mode: 'read_only', templateId: 10681, matchCount: 1, catalogDigest: templateCatalogDigest(target),
+    template: { id: 10681, title: 'Hoodie', type: 'Unisex Hoodie', library: false },
+    providerFields: ['colors', 'id', 'library', 'tags', 'title', 'type'], declaredTags,
+    descriptionState: 'unavailable', standingMetadataBlockers: noDescriptionOrTags,
+  });
+  assert.deepEqual(await runMockupifyCommand(name, ['10681'], read([target])), {
+    mode: 'read_only', templateId: 10681, matchCount: 1, catalogDigest: templateCatalogDigest(target),
+    template: { id: 10681, title: 'Hoodie', type: 'Unisex Hoodie', library: false },
+    providerFields: ['colors', 'id', 'library', 'title', 'type'], declaredTags: null,
+    descriptionState: 'unavailable', standingMetadataBlockers: noDescriptionOrTags,
+  });
+  for (const entries of [[product], [target, { ...target, tags: declaredTags }]]) {
+    assert.deepEqual(await runMockupifyCommand(name, ['10681'], read(entries)), {
+      mode: 'read_only', templateId: 10681, matchCount: entries.length === 1 ? 0 : 2,
+      template: null, providerFields: [], declaredTags: null,
+      descriptionState: 'unavailable', standingMetadataBlockers: ['INSTALLED_TEMPLATE_REQUIRED', ...noDescriptionOrTags],
+    });
+  }
+  const good = await runMockupifyCommand(name, ['10681'], read([installed]));
+  assert.ok('descriptionState' in good);
+  assert.equal(good.descriptionState, 'empty');
+  assert.deepEqual(good.standingMetadataBlockers, []);
+  const metadata = { id: target.id, title: target.title, type: target.type, description: '', tags: [...installed.tags].sort() };
+  assert.deepEqual(good.standingMetadata, { ...metadata, digest: mockupifyDigest(metadata) });
+  const ready = await read([installed])().listProductsForExportReview(target.id);
+  assert.deepEqual(reviewedTemplateMetadata(ready, target.id), good.standingMetadata);
+
+  for (const entry of [target, { ...installed, description: null }, { ...installed, description: 'Custom copy' },
+    { ...installed, tags: ['adjust', 'adjust'] }, { ...installed, library: true }]) {
+    const report = await runMockupifyCommand(name, ['10681'], read([entry]));
+    assert.ok('standingMetadataBlockers' in report);
+    assert.ok(report.standingMetadataBlockers.length);
+    assert.ok(!('standingMetadata' in report));
+    const live = await read([entry])().listProductsForExportReview(target.id);
+    assert.throws(() => reviewedTemplateMetadata(live, target.id), { code: 'PHASE_C_TEMPLATE_METADATA_UNVERIFIED' });
+  }
+  await assert.rejects(runMockupifyCommand(name, [], () => assert.fail('Missing IDs must not read providers')), { code: 'CLI_USAGE' });
+  await assert.rejects(runMockupifyCommand(name, ['9007199254740992'], () => assert.fail('Invalid IDs must not read providers')),
+    { code: 'MOCKUPIFY_INVALID_ID' });
+});
+
 test('Mockupify requires a credential and handles 401 and 403 without leaking response bodies', async () => {
   assert.throws(() => mockupifyReadOnly({}), { code: 'MOCKUPIFY_MISSING_CREDENTIAL' });
   for (const status of [401, 403]) {
@@ -69,6 +146,39 @@ test('Mockupify paginates over HTTPS and preserves a design batch filter', async
     'https://mockupify.io/api/designs/?page_size=500&batch=1',
     'https://mockupify.io/api/designs/?page_size=500&batch=1&page=2',
   ]);
+});
+
+test('Mockupify keeps designs with null or omitted batch fields and preserves available collision identifiers', async () => {
+  const client = mockupifyReadOnly(env, async () => page([
+    { ...design, batch: null, batch_name: null },
+    { id: 5, title: 'Historical design', created },
+    { ...design, id: 6, batch_name: undefined },
+    { ...design, id: 7 },
+  ]));
+  assert.deepEqual(await client.listDesigns(), [
+    { id: 2, title: design.title, batchId: null, batchName: null, designReference: design.design_id, created },
+    { id: 5, title: 'Historical design', batchId: null, batchName: null, designReference: null, created },
+    { id: 6, title: design.title, batchId: 1, batchName: null, designReference: design.design_id, created },
+    { id: 7, title: design.title, batchId: 1, batchName: batch.name, designReference: design.design_id, created },
+  ]);
+});
+
+test('Mockupify rejects non-string batch names and malformed design identity fields', async () => {
+  for (const [fields, field] of [
+    [{ batch_name: 3 }, 'batch_name'],
+    [{ batch_name: {} }, 'batch_name'],
+    [{ batch: '1' }, 'batch'],
+    [{ id: null }, 'id'],
+    [{ title: null }, 'title'],
+    [{ design_id: 123 }, 'design_id'],
+    [{ created: null }, 'created'],
+  ] as const) {
+    const client = mockupifyReadOnly(env, async () => page([{ ...design, ...fields }]));
+    await assert.rejects(client.listDesigns(), {
+      code: 'MOCKUPIFY_INVALID_RESPONSE',
+      message: `Unexpected Mockupify response for design.${field}.`,
+    });
+  }
 });
 
 test('Mockupify rejects unsafe, cyclic or altered pagination links before a second request', async () => {

@@ -111,7 +111,7 @@ test('Stars observation requires fresh shop, batch, actual Hextom queue evidence
   assert.throws(() => parseStarsObservation({ ...observation, hextom: { ...hextom, noInFlightWork: false } }),
     { code: 'STARS_HEXTOM_HOLD_UNVERIFIED' });
   assert.throws(() => assertStarsObservation(journal, 'start_export', observation, initialTime, 59), { code: 'STARS_EXPORT_MARGIN_REQUIRED' });
-  for (const time of ['2026-01-02T21:20:00Z', '2026-07-02T21:20:00Z']) {
+  for (const time of ['2026-01-02T21:15:00Z', '2026-07-02T21:15:00Z']) {
     const now = Date.parse(time);
     const current = { ...observation, observedAt: now, hextom: { ...hextom!, verifiedAt: now, holdUntil: now + 120 * 60_000 } };
     assert.throws(() => assertStarsObservation(journal, 'start_export', current, now, 60),

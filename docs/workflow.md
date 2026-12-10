@@ -22,9 +22,13 @@ A publish stage requires a preceding product creation stage and an approval stag
 
 ## Protected production window
 
-Every day from **4:20 PM inclusive to 9:10 PM exclusive America/Chicago**, the worker defers new Mockupify exports and initial Shopify variant SKU writes. The check uses Central local time, including daylight saving time, and runs immediately before each protected write. Validation, read-only work, dry-run, and reuse of an existing export receipt remain available.
+The daily protected window starts at **4:15 PM America/Chicago**. Production resumes at **10:00 PM America/Chicago**, including across daylight saving transitions. Both the artwork-only and full production workers defer artwork generation and Drive uploads, Mockupify batch creation, design upload and export, and Shopify SKU writes. Read-only discovery, verification, reporting and reconciliation may continue. A dry run that would generate a PNG defers that step as well.
 
-Set `TEES4_MOCKUPIFY_EXPORT_MARGIN_MINUTES` to a positive whole number based on the time your exports need to complete safely. A new export starts only when more than that many minutes remain before the next 4:20 PM cutoff. At or past the margin boundary, the job waits until 9:10 PM. After 9:10 PM the margin is checked against the following day's cutoff. The worker assumes no duration. If the setting is absent, a job needing a new export stays queued for another check in one minute. No deferral consumes a retry attempt or resets completed checkpoints.
+The worker reserves time before cutoff for bounded production operations and their journal checkpoints. A request already sent to a provider can still settle after cutoff. The worker records and verifies its result with reads and reconciles uncertain outcomes through the existing journal before any retry. A schedule deferral preserves earlier verified artwork receipts. Reopening the window makes pending work eligible again under the same approvals, duplicate checks, Hextom safeguards and publication rules.
+
+Set `TEES4_MOCKUPIFY_EXPORT_MARGIN_MINUTES` to a positive whole number based on the time your exports need to complete safely. A new export needs more than that margin before the next 4:15 PM cutoff, and the reviewed verification interval can require a larger margin. Without the setting, a queued export waits for another check.
+
+The Windows installers keep the recurring tasks disabled. Once separately approved and enabled, their default quarter-hour cadence includes 10:00 PM Central in both seasons. Custom intervals that drift off the hour include a daily wake-up at 10:00 PM Central. Overlapping launches are skipped. An already-running cycle can proceed when its next write check finds the window open. Otherwise the next scheduled cycle picks up pending work.
 
 ## Exercise simulated recovery
 

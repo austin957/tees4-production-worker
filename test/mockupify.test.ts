@@ -181,8 +181,8 @@ test('lost responses and interrupted dispatches remain durable and cannot trigge
 
 test('checks the safety margin and protected window at the dispatch boundary', async t => {
   const { store, plan } = await setup(t);
-  const start = Date.parse('2026-07-11T21:20:00Z');
-  const end = Date.parse('2026-07-12T02:10:00Z');
+  const start = Date.parse('2026-07-11T21:15:00Z');
+  const end = Date.parse('2026-07-12T03:00:00Z');
   let now = start - 120_000;
   const job = store.queueExport(plan, 'simulate', now);
   const deferred = await runMockupifyExport(store, job.id, {

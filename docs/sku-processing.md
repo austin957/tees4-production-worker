@@ -24,7 +24,7 @@ Every blank variant of an unambiguously matched product receives the exact value
 
 The simulator checks the binding and current variant SKU inside a SQLite transaction before updating any blank variant. If a job stops partway through, the next attempt reads current values and continues with blank variants. The fixture importer is idempotent and preserves simulated updates when the original fixture is imported again.
 
-The initial write window is protected daily from **4:20 PM inclusive to 9:10 PM exclusive America/Chicago**, including Central daylight time. A blocked job becomes eligible at 9:10 PM Central without using its retry budget. Run the worker again after the reported retry time. Dry-run reports planned and preserved variants without mutating them.
+The initial write window is protected daily from **4:15 PM inclusive to 10:00 PM exclusive America/Chicago**, including Central daylight time. A blocked job becomes eligible at 10:00 PM Central without using its retry budget. Run the worker again after the reported retry time. Dry-run reports planned and preserved variants without mutating them.
 
 ## Plan post-Hextom SKU recovery for Bold Arrow Emblem
 
@@ -69,7 +69,7 @@ npm.cmd run --silent worker -- mockupify-durability-status
 
 An independent verifier must confirm a current product-specific Hextom hold, including no pending or in-flight work for this product. Point `TEES4_HEXTOM_SKU_PAUSE_FILE` to the access-controlled JSON record. Supply `shopId`, `productId`, `paused: true`, `noPendingWork: true`, `noInFlightWork: true`, `verifiedBy`, `source`, `verifiedAt`, and `holdUntil`. Use Unix epoch milliseconds and an interval of at most 15 minutes. The hold must have enough time for the mutation and readback and remain in force through both. The worker checks the recorded evidence and interval. It relies on the verifier for the actual Hextom state.
 
-After separate live authorization, use the current approval sequence. Dispatch is blocked daily **4:20 PM inclusive to 9:10 PM exclusive America/Chicago**.
+After separate live authorization, use the current approval sequence. Dispatch is blocked daily **4:15 PM inclusive to 10:00 PM exclusive America/Chicago**.
 
 ```powershell
 $env:TEES4_HEXTOM_SKU_PAUSE_FILE = $recoveryHoldEvidenceFile
@@ -125,7 +125,7 @@ After the existing export reconciliation verifies the product, inspect the hando
 node.exe .\dist\src\observed-worker.js mockupify-sku-replacement-handoff $correlationId
 ```
 
-The result supplies the exact binding assignment for owner review. Use the normal binding proposal and approval controls. With the binding approved, run the same read-only command to obtain the exact SKU plan and request. A separate expiring approval of that plan and explicit execution are still required. Before execution, refresh the verified product-specific Hextom pause evidence, including `noPendingWork: true` and `noInFlightWork: true`. Keep Hextom held until the SKU readback reports `AWAITING_HEXTOM`. The protected 4:20 PM–9:10 PM America/Chicago interval still applies.
+The result supplies the exact binding assignment for owner review. Use the normal binding proposal and approval controls. With the binding approved, run the same read-only command to obtain the exact SKU plan and request. A separate expiring approval of that plan and explicit execution are still required. Before execution, refresh the verified product-specific Hextom pause evidence, including `noPendingWork: true` and `noInFlightWork: true`. Keep Hextom held until the SKU readback reports `AWAITING_HEXTOM`. The protected 4:15 PM–10:00 PM America/Chicago interval still applies.
 
 The worker sends one SKU-only update with partial updates disabled. It requires the full set to fit in Shopify's 250-variant request limit and verifies every variant against a separate Shopify read. A durable claim is preserved on a timeout, interrupted request or ambiguous result. Follow the existing SKU reconciliation and exception-review procedure before taking any further action. The post-Hextom verifier is a separate read-only check of every `ProductSKU-Color-Size` and removal of the exact `adjust` tag.
 
@@ -138,7 +138,7 @@ Automatic mode is off when `TEES4_AUTOMATIC_SKU_POLICY_FILE` is unset. It applie
 1. Complete one separately approved, supervised live SKU update on the target shop and writer installation. Retain the SKU plan ID and its journal, including the live approval, provider acknowledgment, and `AWAITING_HEXTOM` readback with a verified Hextom pause. Keep the verified SQLite and backup configuration.
 2. The owner records a time-limited authorization in a JSON file with `enabled: true`, `shopId`, `installationId`, `owner`, `approvalReference`, `pilotPlanId`, `approvedAt`, and `expiresAt`. All timestamps are Unix milliseconds. Exports dispatched before approval are excluded. Restrict the file and its directory to owner-approved administrative writers and give the service read access. Keep approval references and files outside the repository.
 3. Obtain the actual shop-wide Hextom hold before the export. Review it against queued and running work and record the corresponding export review evidence. Maintain a separate JSON file with `shopId`, `paused: true`, `verifiedBy`, `source`, `heldSince`, `verifiedAt`, `holdUntil`, `noPendingWork: true`, and `noInFlightWork: true`. The hold must have been continuous since before the export. Refresh the dated provider observation as needed. The latest observation and its expiry must be within a 15-minute interval. These files record external verification. They cannot pause jobs or establish safety on their own.
-4. After owner authorization, configure the reconciler process with both file paths and the existing authorized Shopify writer credentials. Run the normal supervised export workflow. The reconciler uses header row 1 for the authoritative H/K lookup, applies the 4:20 PM–9:10 PM Central block, and checks approval and Hextom again immediately before sending.
+4. After owner authorization, configure the reconciler process with both file paths and the existing authorized Shopify writer credentials. Run the normal supervised export workflow. The reconciler uses header row 1 for the authoritative H/K lookup, applies the 4:15 PM–10:00 PM Central block, and checks approval and Hextom again immediately before sending.
 
 ```powershell
 $env:TEES4_AUTOMATIC_SKU_POLICY_FILE = $ownerApprovedPolicyPath

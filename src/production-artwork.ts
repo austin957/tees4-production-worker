@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { conflictingDriveCredit, verifyArtworkAttribution } from './artwork-attribution.js';
-import { artworkName, classifyArtwork } from './artwork-classification.js';
+import { artworkName, classifyArtwork, sourceArtworkName } from './artwork-classification.js';
 import type { ArtworkClassification } from './artwork-classification.js';
 import { inspectArtworkPng } from './artwork-png.js';
 import { isDriveArtworkEntry, maxArtworkBytes } from './google-drive-artwork.js';
@@ -165,6 +165,15 @@ function conflictingFileLinks(links: ApprovedArtworkLink[]) {
       new Set(links.map(link => link[field]).filter(value => value !== null)).size > 1);
 }
 
+export async function readStableArtwork(drive: Drive, folderId: string, file: DriveArtworkFile) {
+  const before = await drive.stat(folderId, file.id);
+  if (!isDeepStrictEqual(before, file)) throw new WorkerError('ARTWORK_REVISION_CHANGED', 'Drive file changed before download.');
+  const bytes = await drive.download(folderId, before);
+  const after = await drive.stat(folderId, file.id);
+  if (!isDeepStrictEqual(before, after)) throw new WorkerError('ARTWORK_REVISION_CHANGED', 'Drive file changed during download.');
+  return bytes;
+}
+
 async function inspectCandidate(candidate: Candidate, drive: Drive, clock: () => number) {
   const { file, folder } = candidate;
   if (!file.version && !file.revisionId) {
@@ -172,11 +181,7 @@ async function inspectCandidate(candidate: Candidate, drive: Drive, clock: () =>
     return null;
   }
   try {
-    const before = await drive.stat(folder.id, file.id);
-    if (!isDeepStrictEqual(before, file)) throw new WorkerError('ARTWORK_REVISION_CHANGED', 'Drive file changed before download.');
-    const bytes = await drive.download(folder.id, before);
-    const after = await drive.stat(folder.id, file.id);
-    if (!isDeepStrictEqual(before, after)) throw new WorkerError('ARTWORK_REVISION_CHANGED', 'Drive file changed during download.');
+    const bytes = await readStableArtwork(drive, folder.id, file);
     candidate.sha256 = createHash('sha256').update(bytes).digest('hex');
     candidate.verifiedAt = new Date(clock()).toISOString();
     if (file.mimeType !== 'image/png') {
@@ -224,8 +229,11 @@ export function artworkSourceDigest(row: SupervisedSourceRow) {
 }
 
 export async function verifyLocalArtworkSource(request: LocalArtworkRequest, config: ArtworkConfig, drive: Drive,
-  readSource: () => Promise<SupervisedSourceRow[]>, clock: () => number) {
+  readSource: () => Promise<SupervisedSourceRow[]>, clock: () => number, options?: { verifyCredit: () => boolean }) {
   const { rowNumber, productSku, artworkSku, fileId, sourceName, attribution, variation } = request;
+  const matchName = config.automaticProduction && config.approvedLinks.some(pin => pin.artworkSku === artworkSku &&
+    pin.slot === 'original' && pin.folderId === config.automaticProduction?.sourceFolderId && pin.fileId === fileId) ?
+    sourceArtworkName : artworkName;
   const verifyRow = (rows: SupervisedSourceRow[]) => {
     const matches = rows.filter(row => row.productSku === productSku);
     const row = matches[0];
@@ -237,13 +245,13 @@ export async function verifyLocalArtworkSource(request: LocalArtworkRequest, con
     }
     const verification = verifyArtworkAttribution({ artworkSku, records: config.attributions, rows: [row],
       companyRows: rows, expectedCredit: attribution, exactDescription: true, allowUnconfiguredCredit: true });
-    if (verification.status !== 'verified') {
+    if (!(options ? options.verifyCredit() : verification.status === 'verified')) {
       const code = verification.attribution?.sheetVendor ? 'CONFLICTING_DESIGNER_ATTRIBUTION' : 'ARTWORK_LOCAL_SOURCE_UNVERIFIED';
       throw new WorkerError(code, 'Verify the reviewed attribution against Master Input for this artwork.');
     }
-    const sheetArtworkStem = artworkName(row.sheetArtworkName);
+    const sheetArtworkStem = matchName(row.sheetArtworkName);
     if (rows.some(other => other.artworkSku === artworkSku && other.sheetArtworkName !== null &&
-        artworkName(other.sheetArtworkName) !== sheetArtworkStem)) {
+        matchName(other.sheetArtworkName) !== sheetArtworkStem)) {
       throw new WorkerError('CONFLICTING_SHEET_ARTWORK_NAMES', 'Master Input has conflicting artwork names for this Artwork SKU.');
     }
     return { sourceDigest: mockupifyDigest([masterInput, [row]]), artworkDigest: artworkSourceDigest(row), sheetArtworkStem };
@@ -264,7 +272,7 @@ export async function verifyLocalArtworkSource(request: LocalArtworkRequest, con
   const naming = mixed ? { filenameTemplate: '{ArtworkSKU}-{Variation}.png' } : automatic;
   const name = naming && productionArtworkName(naming, artworkSku, variation);
   if ((!mixed && (folder.role !== 'original' || folder.id !== automatic?.sourceFolderId)) ||
-      !name || name !== `${artworkSku}-${variation}.png`) {
+      !name || (name !== `${artworkSku}-${variation}.png` && name !== `${artworkSku}.png`)) {
     throw new WorkerError('ARTWORK_CONFIGURATION', 'Use an authorized mixed folder or the automatic original folder with the standard local filename.');
   }
   const sharedSkus = new Set(filePins.map(link => link.artworkSku));
@@ -275,10 +283,10 @@ export async function verifyLocalArtworkSource(request: LocalArtworkRequest, con
   }
   const token = skuToken(artworkSku);
   // Both names can reveal competing files. Only the exact approved Drive pin identifies the original.
-  const relatedStems = new Set([artworkName(sourceName), sheetArtworkStem]);
+  const relatedStems = new Set([matchName(sourceName), sheetArtworkStem]);
   const competingOriginal = (entry: DriveArtworkFile) => {
     if (entry.id === fileId) return false;
-    const stem = artworkName(entry.name);
+    const stem = matchName(entry.name);
     if (relatedStems.has(stem)) return true;
     const usesRelatedName = folder.classificationRules.some(({ nameSuffix }) =>
       nameSuffix && stem.endsWith(nameSuffix) && relatedStems.has(stem.slice(0, -nameSuffix.length)));
@@ -329,7 +337,7 @@ export async function verifyLocalArtworkSource(request: LocalArtworkRequest, con
 
 export async function reviewProductionArtwork(...args: Parameters<typeof verifyLocalArtworkSource>) {
   const { originalBytes, assertCurrentSource, upscaleApproval, originalPin: _originalPin, ...evidence } = await verifyLocalArtworkSource(...args);
-  const { bytes, ...generated } = await resizeProductionArtwork(originalBytes, args[0].variation, !!upscaleApproval);
+  const { bytes, ...generated } = await resizeProductionArtwork(originalBytes, args[0].variation, !!upscaleApproval, args[4]);
   await assertCurrentSource();
   return { bytes, ...evidence, generated, upscaleApproval: generated.upscaled ? upscaleApproval : null };
 }
@@ -351,7 +359,7 @@ function selectEvidence(matches: Candidate[], pins: ApprovedArtworkLink[], issue
 async function generateProductionArtwork(options: {
   config: AutomaticArtworkConfig; original: Candidate; attribution: ArtworkAttribution; candidates: Candidate[]; variation: ArtworkVariation;
   pins: ApprovedArtworkLink[]; names: Map<string, number>; destinationFiles: Map<string, DriveArtworkFile[]>;
-  readStaged: (path: string) => Promise<Buffer>; stage: (digest: string, bytes: Buffer) => Promise<string>;
+  clock: () => number; readStaged: (path: string) => Promise<Buffer>; stage: (digest: string, bytes: Buffer) => Promise<string>;
 }): Promise<ArtworkProductionResult> {
   const { config, original, attribution, candidates, variation, pins, names, destinationFiles, readStaged, stage } = options;
   const source = await readStaged(original.stagedPath!);
@@ -381,7 +389,7 @@ async function generateProductionArtwork(options: {
 
   let resized: Awaited<ReturnType<typeof resizeProductionArtwork>>;
   try {
-    resized = await resizeProductionArtwork(source, variation, !!upscaleApproval);
+    resized = await resizeProductionArtwork(source, variation, !!upscaleApproval, options.clock);
   } catch (error) {
     if (!(error instanceof WorkerError)) throw error;
     issues.push(error.code);
@@ -686,7 +694,7 @@ export async function discoverProductionArtwork(options: DiscoveryOptions) {
         !results.get(sku)?.some(result => result.variation === variation)) {
       if (!options.readStaged) throw new WorkerError('ARTWORK_STAGED_SOURCE_UNAVAILABLE', 'Automatic production requires access to the staged original.');
       const result = await generateProductionArtwork({ config: automatic, original, attribution: attribution!, candidates: all, pins,
-        variation, names, destinationFiles, readStaged: options.readStaged, stage: stage! });
+        variation, names, destinationFiles, clock, readStaged: options.readStaged, stage: stage! });
       results.set(sku, [...(results.get(sku) ?? []), result]);
     }
     const generated = !prepared && sku ? results.get(sku)?.find(result => result.variation === variation) : undefined;

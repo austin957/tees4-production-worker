@@ -4,7 +4,6 @@ import { mockupifyCorrelation } from './mockupify-preparation.js';
 import { handoffSnapshotDigest, readUnpublishedSkuProduct, verifiedExport, verifySkuSource } from './mockupify-sku-replacement.js';
 import type { SkuReplacementEvidence } from './mockupify-sku-replacement.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
-import { authenticatedCompletionValues, completeMasterInputRow, finalShopifyCompletionEvidence } from './master-input-completion.js';
 import type { MockupifyJournal } from './mockupify-writer-model.js';
 import type { parseExportDetail } from './mockupify-readonly.js';
 import { WorkerError } from './model.js';
@@ -23,7 +22,7 @@ type AutomaticEvidence = SkuReplacementEvidence & {
   guard?: () => void;
 };
 
-function readAuthority(store: Store, evidence: AutomaticEvidence, now: number) {
+export function verifyAutomaticSkuAuthority(store: Store, evidence: Pick<AutomaticEvidence, 'shopId' | 'readPolicy'>, now: number) {
   const value = object(evidence.readPolicy(), 'Automatic SKU policy');
   onlyKeys(value, ['enabled', 'shopId', 'installationId', 'owner', 'approvalReference', 'pilotPlanId', 'approvedAt', 'expiresAt'], 'Automatic SKU policy');
   const approvedAt = integer(value.approvedAt, 'Approval time', 1, Number.MAX_SAFE_INTEGER);
@@ -86,7 +85,7 @@ export async function processAutomaticSku(store: Store, initial: MockupifyJourna
   let current = initial;
   let sent = false;
   try {
-    const authority = readAuthority(store, evidence, clock());
+    const authority = verifyAutomaticSkuAuthority(store, evidence, clock());
     assertSkuWindow(clock());
     const { assignment, variants } = handoff;
     const exportStarted = initial.claims.start_export?.claimedAt;
@@ -122,7 +121,7 @@ export async function processAutomaticSku(store: Store, initial: MockupifyJourna
     const guard = () => {
       evidence.guard?.();
       assertSkuWindow(clock());
-      if (authority.digest !== readAuthority(store, evidence, clock()).digest || holdDigest !== currentHold(evidence, initial, clock)) {
+      if (authority.digest !== verifyAutomaticSkuAuthority(store, evidence, clock()).digest || holdDigest !== currentHold(evidence, initial, clock)) {
         throw new WorkerError('AUTOMATIC_SKU_AUTHORIZATION_CHANGED', 'The owner authorization or Hextom hold changed during preflight.');
       }
     };
@@ -149,26 +148,6 @@ export async function processAutomaticSku(store: Store, initial: MockupifyJourna
       throw new WorkerError('AUTOMATIC_SKU_READBACK_HELD', 'The independently read product, SKUs, or Hextom hold changed.');
     }
     store.updateMockupifyJournal(current, { event: 'automatic_sku_readback', at: clock(), status: 'AWAITING_HEXTOM', verifiedCount });
-    // The export handoff is not completion. Only the final independently read
-    // Shopify SKUs qualify; owner opt-in is required for any Sheets mutation.
-    if (!initial.plan.stars && !initial.plan.productionRow && process.env.TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED === 'true') {
-      const completion = finalShopifyCompletionEvidence({
-        sourceRow: assignment.rowNumber, productSku: assignment.productSku, artworkSku: assignment.artworkSku,
-        verificationReference: mockupifyDigest({
-          productId: assignment.productId, exportId: handoff.exportId, source,
-          verifiedVariantIds: readback.variants.map(variant => variant.id),
-        }),
-      }, readback);
-      try {
-        await completeMasterInputRow(completion, authenticatedCompletionValues());
-      } catch (error) {
-        const issue = error instanceof WorkerError ? error.code : 'MASTER_INPUT_COMPLETION_WRITE_FAILED';
-        store.updateMockupifyJournal(store.getMockupifyJournal(id), {
-          event: 'master_input_completion_held', at: clock(), issue, sourceRow: assignment.rowNumber,
-        });
-        return { status: 'AWAITING_HEXTOM', verifiedCount, completion: 'WRITE_FAILED', completionIssue: issue };
-      }
-    }
     return { status: 'AWAITING_HEXTOM', verifiedCount };
   } catch (error) {
     const issue = error instanceof WorkerError ? error.code : 'AUTOMATIC_SKU_IO_ERROR';

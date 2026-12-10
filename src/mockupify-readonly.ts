@@ -1,4 +1,6 @@
+import { guardUnattendedRequest } from './production-schedule.js';
 import { WorkerError } from './model.js';
+import { isDeepStrictEqual } from 'node:util';
 
 export const mockupifyOrigin = 'https://mockupify.io';
 const pageSize = '500';
@@ -6,13 +8,13 @@ const maxPages = 1000;
 const maxAttempts = 4;
 const maxRetryDelay = 30_000;
 type ListPath = '/api/batches/' | '/api/designs/' | '/api/products/' | '/api/exports/';
-type ReadPath = ListPath | `/api/exports/${number}/`;
+type ReadPath = ListPath | `/api/exports/${number}/` | `/api/products/${number}/`;
 
 interface Batch { id: number; name: string; designsCount: number }
 interface ProductRef { id: number; title: string }
 interface Color { id: number; name: string; price: string; sizes: string[] }
 interface Product extends ProductRef { type: string; library: boolean; colors: Color[] }
-interface Design extends ProductRef { batchId: number | null; batchName: string; designReference: string | null; created: string }
+interface Design extends ProductRef { batchId: number | null; batchName: string | null; designReference: string | null; created: string }
 interface ExportSummary {
   id: number;
   status: 'generating_images' | 'exporting' | 'finished' | 'failed';
@@ -93,7 +95,8 @@ function parseDesign(value: unknown): Design {
   return {
     ...parseRef(raw, 'design'),
     batchId: raw.batch == null ? null : integer(raw.batch, 'design.batch'),
-    batchName: string(raw.batch_name, 'design.batch_name'),
+    // The live list can return designs without a batch name. Preserve any other identifiers.
+    batchName: raw.batch_name == null ? null : string(raw.batch_name, 'design.batch_name'),
     designReference: raw.design_id == null ? null : string(raw.design_id, 'design.design_id'),
     created: timestamp(raw.created, 'design.created'),
   };
@@ -117,6 +120,13 @@ function parseProduct(value: unknown): Product {
       };
     }),
   };
+}
+
+function templateFields(value: unknown) {
+  const raw = record(value, 'product');
+  return { fields: Object.keys(raw).sort(), description: typeof raw.description === 'string' ? raw.description : null,
+    tags: typeof raw.tags === 'string' ? raw.tags.split(',').map(tag => tag.trim()).filter(Boolean) :
+      Array.isArray(raw.tags) && raw.tags.every(tag => typeof tag === 'string') ? raw.tags as string[] : null };
 }
 
 function parseExportSummary(raw: Record<string, unknown>): ExportSummary {
@@ -224,12 +234,13 @@ export function mockupifyReadOnly(
     const url = new URL(path, mockupifyOrigin);
     if (query) url.search = query.toString();
     for (let attempt = 0; ; attempt++) {
+      guardUnattendedRequest();
       let response: Response;
       try {
         response = await fetcher(url, {
           method: 'GET',
           headers: { Authorization: `Bearer ${key}`, Accept: 'application/json',
-            ...(path === '/api/products/' ? { 'Cache-Control': 'no-cache', Pragma: 'no-cache' } : {}) },
+            ...(path.startsWith('/api/products/') ? { 'Cache-Control': 'no-cache', Pragma: 'no-cache' } : {}) },
           redirect: 'error',
           signal: AbortSignal.timeout(15_000),
         });
@@ -289,23 +300,39 @@ export function mockupifyReadOnly(
     listDesigns: (batchId?: number) => list('/api/designs/', parseDesign, batchId),
     listDesignEvidence: (batchId: number) => list('/api/designs/', parseDesignEvidence, batchId),
     listProducts: () => list('/api/products/', parseProduct),
-    async listProductsForExportReview(templateId: number) {
+    async listProductsForExportReview(templateId: number, checkDetail = false) {
       requestedId(templateId);
-      const matches: { fields: string[]; description: string | null; tags: string[] | null }[] = [];
+      const matches: ReturnType<typeof templateFields>[] = [];
       const catalog = await list('/api/products/', value => {
         const product = parseProduct(value);
-        if (product.id === templateId) {
-          const raw = record(value, 'product');
-          matches.push({
-            fields: Object.keys(raw).sort(),
-            description: typeof raw.description === 'string' ? raw.description : null,
-            tags: typeof raw.tags === 'string' ? raw.tags.split(',').map(tag => tag.trim()).filter(Boolean) :
-              Array.isArray(raw.tags) && raw.tags.every(tag => typeof tag === 'string') ? raw.tags as string[] : null,
-          });
-        }
+        if (product.id === templateId) matches.push(templateFields(value));
         return product;
       });
-      return { catalog, templateFields: matches.length === 1 ? matches[0]! : null };
+      const listed = matches.length === 1 ? matches[0]! : null;
+      const exact = catalog.find(product => product.id === templateId);
+      if (!checkDetail || !listed || !exact || exact.library || listed.fields.includes('description') && listed.fields.includes('tags')) {
+        return { catalog, templateFields: listed };
+      }
+      let value: unknown;
+      try { value = await read(`/api/products/${templateId}/`); }
+      catch (error) {
+        if (!(error instanceof WorkerError) || error.code !== 'MOCKUPIFY_HTTP_ERROR' ||
+            !/^Mockupify returned HTTP (404|405)\.$/u.test(error.message)) throw error;
+        return { catalog, templateFields: listed };
+      }
+      const detail = parseProduct(value);
+      const declared = templateFields(value);
+      const normalize = (product: Product) => ({ ...product,
+        colors: product.colors.map(color => ({ ...color, sizes: [...color.sizes].sort() })).sort((a, b) => a.id - b.id) });
+      if (!isDeepStrictEqual(normalize(detail), normalize(exact)) ||
+          listed.fields.includes('description') && declared.fields.includes('description') && listed.description !== declared.description ||
+          listed.fields.includes('tags') && declared.fields.includes('tags') &&
+            !isDeepStrictEqual(listed.tags && [...listed.tags].sort(), declared.tags && [...declared.tags].sort())) {
+        throw new WorkerError('MOCKUPIFY_TEMPLATE_METADATA_CONFLICT', 'Installed template list and detail evidence disagree.');
+      }
+      return { catalog, templateFields: { fields: [...new Set([...listed.fields, ...declared.fields])].sort(),
+        description: listed.fields.includes('description') ? listed.description : declared.description,
+        tags: listed.fields.includes('tags') ? listed.tags : declared.tags } };
     },
     listExports: () => list('/api/exports/', value => parseExportSummary(record(value, 'export'))),
     async getExport(id: number) {

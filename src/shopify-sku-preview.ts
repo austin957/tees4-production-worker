@@ -1,5 +1,5 @@
 import { WorkerError } from './model.js';
-import { protectedUntil } from './production-schedule.js';
+import { skuWriteDeferredUntil } from './production-schedule.js';
 import { verifyHextom } from './shopify-hextom.js';
 import { sharesOwnerAssignment } from './shopify-matching.js';
 import type { OwnerConfirmation } from './shopify-matching.js';
@@ -44,7 +44,7 @@ export async function previewShopifySkus(
   const bindingIssues = checkBinding(binding, evidence);
   const bindingVerified = bindingIssues.length === 0;
   const product = await readStableShopifyProduct(client, binding.productId);
-  const protectedWriteUntil = protectedUntil(Date.now());
+  const protectedWriteUntil = skuWriteDeferredUntil(Date.now());
   const context = {
     binding, bindingVerified, diagnosticOnly: evidence === undefined,
     futureWritesProtectedUntil: protectedWriteUntil === undefined ? null : new Date(protectedWriteUntil).toISOString(),

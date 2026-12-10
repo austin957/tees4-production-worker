@@ -7,12 +7,12 @@ import { integer, object, onlyKeys } from './config.js';
 import { databaseIdentity, durabilityStatus, sqliteBackupTo, verifyDurability } from './mockupify-durability.js';
 import type { GarmentCompletionTarget, SheetsCompletionAdapter } from './garment-completion.js';
 import type { MockupifyPreparationRecord } from './mockupify-preparation.js';
-import { assertMockupifyOperationReview, supervisedBatch, mockupifyDigest, unclaimedMockupifyJournal, unresolvedMockupifyReview } from './mockupify-writer-model.js';
-import type { MockupifyClaim, MockupifyJournal, PostExportSkuHandoff, SupervisedMockupifyPlan } from './mockupify-writer-model.js';
+import { assertMockupifyOperationReview, requiresPhaseCReview, supervisedBatch, mockupifyDigest, unclaimedMockupifyJournal, unresolvedMockupifyReview } from './mockupify-writer-model.js';
+import type { MockupifyClaim, MockupifyJournal, PhaseCOperationReview, PostExportSkuHandoff, ProductionRegistrationApproval, SupervisedMockupifyPlan } from './mockupify-writer-model.js';
 import { parseExportEvidence } from './mockupify.js';
 import type { ExportJob, ExportPlan } from './mockupify.js';
 import { completionAction, isProduction, WorkerError } from './model.js';
-import { ProductionPipeline } from './production-pipeline.js';
+import { pipelineSchema, ProductionPipeline } from './production-pipeline.js';
 import { assertExportWindow, assertSkuWindow, ProductionWriteDeferred } from './production-schedule.js';
 import type { BindingAssignment, BindingEvent, BindingReviewEvent, ProductBinding } from './product-bindings.js';
 import type { ProductRead } from './shopify-readonly.js';
@@ -129,6 +129,9 @@ export class Store {
   }
 
   verifyMockupifyDurability(directory: string) {
+    // Include the dispatcher lock in the tested schema so the first supervised
+    // claim does not invalidate a durability receipt by installing it.
+    this.transaction(() => this.db.exec(pipelineSchema));
     return verifyDurability(this.db, this.path, this.openedIdentity, directory, path => this.backupTo(path));
   }
 
@@ -157,7 +160,7 @@ export class Store {
     };
   }
 
-  registerMockupifyPlan(plan: SupervisedMockupifyPlan, pendingAt?: number): MockupifyJournal {
+  registerMockupifyPlan(plan: SupervisedMockupifyPlan, pendingAt?: number, approval?: ProductionRegistrationApproval & { at: number }): MockupifyJournal {
     return this.transaction(() => {
       const { correlationId, productSku } = plan.correlation;
       this.assertMockupifyBindingClear(plan);
@@ -168,6 +171,10 @@ export class Store {
         ON CONFLICT(correlation_id) DO NOTHING
       `).run(correlationId, productSku, JSON.stringify(journal));
       if (result.changes === 1) {
+        if (approval) {
+          this.db.prepare('INSERT INTO mockupify_writer_events (correlation_id, body) VALUES (?, ?)')
+            .run(correlationId, JSON.stringify({ event: 'production_local_registration_approved', ...approval }));
+        }
         if (pendingAt !== undefined) {
           this.db.prepare('INSERT INTO mockupify_writer_events (correlation_id, body) VALUES (?, ?)')
             .run(correlationId, JSON.stringify({ event: 'pending_review_registered', at: pendingAt,
@@ -204,7 +211,7 @@ export class Store {
     });
   }
 
-  finalizeMockupifyPlan(plan: SupervisedMockupifyPlan, at: number, revision: number): MockupifyJournal {
+  finalizeMockupifyPlan(plan: SupervisedMockupifyPlan, at: number, revision: number, phaseCOperationReview?: PhaseCOperationReview): MockupifyJournal {
     return this.transaction(() => {
       const current = this.getMockupifyJournal(plan.correlation.correlationId);
       if (current.revision !== revision || current.registrationState !== 'pending_review' || current.claims.start_export ||
@@ -217,7 +224,20 @@ export class Store {
       if (unresolvedMockupifyReview(plan.review).length) {
         throw new WorkerError('MOCKUPIFY_FINALIZATION_EVIDENCE', 'Finalization requires all outstanding review evidence.');
       }
+      const phaseC = requiresPhaseCReview(current.plan);
+      if (phaseC !== !!phaseCOperationReview || phaseCOperationReview &&
+          (phaseCOperationReview.registeredPlanDigest !== mockupifyDigest(current.plan) || current.batchId !== null ||
+            current.designId !== null || Object.keys(current.claims).length || !this.inspectMockupifyJournal(plan.correlation.correlationId).history
+              .some(event => typeof event === 'object' && event !== null && 'event' in event &&
+                event.event === 'production_local_registration_approved' && 'planDigest' in event &&
+                event.planDigest === phaseCOperationReview.registeredPlanDigest))) {
+        throw new WorkerError('MOCKUPIFY_FINALIZATION_CONFLICT', 'The Phase C review must bind the original, locally approved and unclaimed registration.');
+      }
       const expected = structuredClone(current.plan);
+      if (phaseC) {
+        expected.review.shop.connectionEvidence = plan.review.shop.connectionEvidence;
+        expected.review.product.tags = plan.review.product.tags;
+      }
       expected.review.product.descriptionHtml ??= plan.review.product.descriptionHtml;
       expected.review.product.title ??= plan.review.product.title;
       expected.review.product.variants ??= plan.review.product.variants;
@@ -236,8 +256,9 @@ export class Store {
         throw new WorkerError('MOCKUPIFY_FINALIZATION_CONFLICT', 'Finalization changed recorded source, artwork, catalog or review values.');
       }
       this.assertMockupifyBindingClear(plan);
-      return this.saveMockupifyJournal({ ...current, plan, registrationState: 'finalized' },
-        { event: 'plan_finalized', at, resolved: unresolvedMockupifyReview(current.plan.review) });
+      return this.saveMockupifyJournal({ ...current, plan, registrationState: 'finalized', ...(phaseCOperationReview ? { phaseCOperationReview } : {}) },
+        { event: 'plan_finalized', at, resolved: unresolvedMockupifyReview(current.plan.review),
+          ...(phaseCOperationReview ? { phaseCOperationReview } : {}) });
     });
   }
 
@@ -300,6 +321,15 @@ export class Store {
     });
   }
 
+  assertContinuousPublicationClear(shopId: string): void {
+    if (this.db.prepare(`SELECT 1 FROM mockupify_writer_journal
+      WHERE json_extract(body, '$.plan.productionRow.continuousCreation') IS 1
+        AND json_extract(body, '$.plan.review.shop.id') = ?
+        AND json_extract(body, '$.publicationObserved') IS 1 LIMIT 1`).get(shopId)) {
+      throw new WorkerError('PHASE_C_UNEXPECTED_PUBLICATION', 'An unattended export was unexpectedly published. Review the existing journal before creating more products.');
+    }
+  }
+
   holdMockupifyPublication(id: string, event: unknown): MockupifyJournal {
     return this.transaction(() => {
       const journal = this.getMockupifyJournal(id);
@@ -340,6 +370,7 @@ export class Store {
     if (current.revision !== journal.revision || current.claims[operation]) {
       throw new WorkerError('MOCKUPIFY_ALREADY_CLAIMED', 'An existing claim or journal change requires inspection before dispatch.');
     }
+    if (current.plan.productionRow?.continuousCreation) this.assertContinuousPublicationClear(current.plan.review.shop.id);
     assertMockupifyOperationReview(current, operation, pilot);
     if (!!supervisedBatch(current.plan) !== hasStarsObservation) {
       throw new WorkerError('STARS_PREFLIGHT_REQUIRED', 'A Stars claim requires the exact provider observation.');
@@ -353,7 +384,13 @@ export class Store {
         WHERE correlation_id <> ? AND (json_type(body, '$.plan.stars') IS NOT NULL OR json_type(body, '$.plan.productionRow') IS NOT NULL)
           AND json_type(body, '$.claims.start_export') IS NOT NULL AND
           (json_extract(body, '$.exportStatus') IS NOT 'validated_for_binding_review' OR json_extract(body, '$.publicationObserved') = 1)
-      `).get(current.plan.correlation.correlationId)) {
+          AND NOT (? = 1 AND json_extract(body, '$.publicationObserved') IS NOT 1 AND
+            json_extract(body, '$.plan.productionRow.continuousCreation') IS 1 AND json_extract(body, '$.exportTerminal') IS 1 AND
+            export_id IS NOT NULL AND json_extract(body, '$.claims.start_export.state') IN ('acknowledged', 'recovered') AND
+            json_array_length(body, '$.observedProductGids') = 1 AND
+            json_extract(body, '$.creationQualityReview.productGid') IS json_extract(body, '$.observedProductGids[0]') AND
+            COALESCE(json_array_length(body, '$.creationQualityReview.issues'), 0) > 0)
+      `).get(current.plan.correlation.correlationId, current.plan.productionRow?.continuousCreation === true ? 1 : 0)) {
         throw new WorkerError('STARS_PRIOR_EXPORT_REVIEW_REQUIRED', 'Verify the preceding Stars export before starting another one.');
       }
       const active = this.db.prepare(`

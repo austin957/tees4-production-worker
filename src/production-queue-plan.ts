@@ -31,6 +31,7 @@ type Input = {
   preparation: Map<string, PreparationEvidence>;
   approved: Parameters<typeof preparationEligibility>[4];
   reviews: Review[];
+  stagedIssues?: ReadonlyMap<string, string> | undefined;
   diagnostics: { input: string; code: string }[];
   now: number;
 };
@@ -267,10 +268,31 @@ async function assessAssignment(input: Input, item: ProductionItem, scanIssue: s
   const row = sourceRow(item, sources);
   const existing = nearbyEvidence(item, registry ?? { bindings: [], exports: [], dispatches: [] });
   const artwork = assessArtwork(input, item, row, snapshotDigest);
-  const primary = queueFinding(item, row, scanIssue, registry, existing) ?? await artworkFinding(input, item, row!, artwork);
+  const entry = artwork.entry;
+  const staged = entry?.stagedMockup;
+  const issue = item.productSku ? input.stagedIssues?.get(item.productSku) : undefined;
+  const general = queueFinding(item, row, scanIssue, registry, existing);
+  let primary = general;
+  if (!primary && row && staged && !artwork.candidateConflict && registry) {
+    const readiness = preparationEligibility(item, input.snapshot, registry, entry, input.approved, input.now, row);
+    if (readiness.state === 'READY_FOR_PREPARATION') {
+      primary = finding('READY_FOR_PHASE_C', `Run production-prepare ${item.productSku} with the existing staging manifests for a read-only review.`,
+        [], ['REVIEW_PHASE_C_PLAN_BEFORE_ANY_DISPATCH']);
+      Object.assign(artwork.evidence, {
+        variation: staged.variation, approvalStatus: 'current', originalMissing: false, variationMissing: false, oversized: false,
+        phaseC: { status: 'connected', preparedSha256: staged.preparedSha256, originalSha256: staged.originalSha256,
+          originalRef: staged.originalRef, sizeBytes: staged.png.length,
+          provenance: { scope: staged.scope, policy: staged.policy, executionAuthorized: false, ...staged.provenance } },
+      });
+    } else primary = finding('PHASE_C_EVIDENCE_REQUIRED', 'Resolve the current Phase C evidence.', [readiness.reason]);
+  }
+  if (!primary) {
+    primary = await artworkFinding(input, item, row!, artwork);
+    if (issue) primary.blockers.push(issue);
+  }
   const blockers = primary.status === 'COMPLETED' ? [] :
     [...new Set([...primary.blockers, ...item.issues,
-      ...(artwork.evidence.inventoried ? artwork.issues.filter(issue => !artwork.currentReviews.length ||
+      ...(artwork.evidence.inventoried && !(staged && primary.status === 'READY_FOR_PHASE_C') ? artwork.issues.filter(issue => !artwork.currentReviews.length ||
         !['MISSING_ORIGINAL_ARTWORK', 'MISSING_PRODUCTION_ARTWORK', 'MISSING_ORIGINAL_PROVENANCE', 'MISSING_PRODUCTION_PROVENANCE',
           'MISSING_DESIGNER_ATTRIBUTION', 'ARTWORK_VARIATION_FOLDER_REQUIRED', 'ARTWORK_ORIGINAL_FOLDER_REQUIRED'].includes(issue)) : []),
       ...(artwork.evidence.oversized ? ['MOCKUPIFY_ARTWORK_TOO_LARGE'] : []),
