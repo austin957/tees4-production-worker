@@ -845,8 +845,65 @@ if (Test-Path -LiteralPath $Activation) {
 ```
 
 Continuous creation reads the authoritative artwork journal without writing it.
-A missing verified receipt holds the affected row while the separate artwork
-workflow can finish. Existing handoff snapshots remain in place.
+If a row lacks a verified production receipt, the worker checks the complete
+authorized source folder against the Master Input references and existing
+source pins. `ARTWORK_ORIGINAL_NOT_FOUND` identifies an absent original.
+`PHASE_C_ARTWORK_RECEIPT_REQUIRED` identifies a missing verified output when
+the original is present. The cycle records those issues and checks up to five
+candidates, advancing at most one product. Later cycles try less recently
+attempted rows first and recheck the original and receipt so that corrected
+rows become eligible automatically. The existing pipeline event history and
+artwork journal are retained.
+
+### Verify all six installed templates
+
+Keep the task disabled. The scheduled v3 path requires the following exact
+pairs carried by the existing approved mapping. The Master Input spelling for
+the long-sleeve garment is `Adult LongSleeve Shirt`.
+
+| Master Input garment | Tultex style | Mockupify template |
+|---|---|---|
+| Adult Shirt | 202 | `10679` |
+| Adult Sweatshirt | 320 | `10681` |
+| Women's Shirt | 213 | `10684` |
+| Adult LongSleeve Shirt | 202LS | `10683` |
+| Youth Shirt | 235 | `10680` |
+| Youth Sweatshirt | 320Y | `10682` |
+
+Run the launcher under the existing task account using its installed
+credentials and proxy. Use the existing `tees4-verified-tultex-colors-v1.json`
+as `colorMappings` in `continuous-phase-c-activation.json`. Point the Hoodie
+rule's `metadataEvidence` to the existing `hoodie-10681-template-evidence-v1.json`
+and keep its verified metadata digest. The other template rules require their
+own verified metadata and owner-approved standing retail. The four recorded
+pilot price approvals in the repository apply to those exact product SKUs.
+
+```powershell
+$Review = Join-Path $env:LOCALAPPDATA 'Tees4-Production-Worker\phase-c-isolated-discovery'
+$Activation = Join-Path $Review 'continuous-phase-c-activation.json'
+& powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass `
+    -File .\scripts\invoke-production-cycle.ps1 -PhaseC -ActivationFile $Activation -VerifyReadiness
+if ($LASTEXITCODE -ne 0) { throw 'Six-template readiness is blocked. Leave the task disabled.' }
+```
+
+This read-only verification lists the six catalog identities, live retail
+and color names, the supplier codes from the verified crosswalk, and any
+evidence blockers. It tries the authenticated detail endpoint when the list
+omits description or tags and stops on contradictions. A catalog price or
+metadata digest in the report is an observation. Use only prices authorized
+for standing production and pin only the independently verified metadata
+digest. For omitted metadata, retain the existing owner-reviewed evidence
+format with actual dashboard observations and a matching, already verified
+Shopify export reference. Leave a rule blocked if the evidence is missing.
+The checker requires at least one currently available verified supplier code
+at the approved retail for each template. The worker still checks every
+selected code, exact price, and size on each product. An unavailable or
+unmapped code blocks that product.
+
+Require `ready: true`, six rows with empty `blockers`, and a verified export
+margin of at least 60 minutes. Readiness uses provider GETs and the existing
+read-only journal. It does not create products or change task state. A
+`MOCKUPIFY_AUTH_FAILED` or other provider error keeps activation blocked.
 
 ### Update and start the existing task
 
@@ -884,6 +941,9 @@ credential mechanism if Task Scheduler requires it when saving the action.
 $Settings = Get-Content -LiteralPath $Activation -Raw | ConvertFrom-Json
 $env:TEES4_DATABASE = $Settings.database
 node.exe .\dist\src\cli.js mockupify-durability-status
+& powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass `
+    -File .\scripts\invoke-production-cycle.ps1 -PhaseC -ActivationFile $Activation -VerifyReadiness
+if ($LASTEXITCODE -ne 0) { throw 'Six-template readiness is blocked. Leave the task disabled.' }
 .\scripts\invoke-production-cycle.ps1 -PhaseC -ActivationFile $Activation
 $Invoke = (Resolve-Path .\scripts\invoke-production-cycle.ps1).Path
 $Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $Invoke +

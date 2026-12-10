@@ -9,6 +9,9 @@ import { shopifyGid } from './shopify-readonly.js';
 import { starsRow15 } from './stars-supervised.js';
 
 type Reader = ReturnType<typeof import('./mockupify-readonly.js').mockupifyReadOnly>;
+export const standingTultexStyles: ReadonlyMap<number, string> = new Map([
+  [10679, '202'], [10681, '320'], [10684, '213'], [10683, '202LS'], [10680, '235'], [10682, '320Y'],
+]);
 
 export function admissionHold(code: string, message: string): never {
   throw new WorkerError(code, message);
@@ -29,7 +32,7 @@ export function parseAdmissionPolicy(value: unknown, now: number) {
   const observation = requiredText(row.observation, 'Independent shop observation path');
   if ((!continuous && row.schemaVersion !== 2) || row.enabled !== true || row.spreadsheetId !== masterInput.spreadsheetId ||
       !/^[a-z0-9-]+\.myshopify\.com$/u.test(shopDomain) || !isAbsolute(observation) ||
-      !Array.isArray(row.templates) || !row.templates.length || row.templates.length > 5) {
+      !Array.isArray(row.templates) || !row.templates.length || row.templates.length > (continuous ? 6 : 5)) {
     admissionHold('PHASE_C_POLICY_INVALID', 'Enable a bounded standing policy for the exact shop, Master Input spreadsheet, and reviewed templates.');
   }
   const templates = row.templates.map(value => {
@@ -70,7 +73,8 @@ export function admissionTemplate(policy: AdmissionPolicy, source: SupervisedSou
       !/^[A-Za-z0-9_-]+$/u.test(productSku) || !/^[A-Za-z0-9_-]+$/u.test(artworkSku) ||
       !productSku.startsWith(artworkSku + '-') || !source.title?.trim() || !source.description?.trim() ||
       !source.vendor?.trim() || !source.sheetArtworkName?.trim()) return undefined;
-  return policy.templates.find(template => template.garment === source.garment);
+  return policy.templates.find(template => template.garment === source.garment && (!policy.creationWindow ||
+    standingTultexStyles.has(template.id) && productSku === `${artworkSku}-${standingTultexStyles.get(template.id)}`));
 }
 
 export function assertStandingAdmissionPlan(policy: AdmissionPolicy, plan: SupervisedMockupifyPlan) {

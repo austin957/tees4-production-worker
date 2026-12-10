@@ -142,3 +142,16 @@ test('unattended read retries stop before the Chicago cutoff and resume after re
   assert.deepEqual(await read(), []);
   assert.equal(calls, 2);
 });
+
+test('scheduled admission and export reserve the Chicago cutoff in both seasons', async () => {
+  const { unattendedDeferredUntil } = await import('../src/production-schedule.js');
+  for (const [cutoff, reopen] of [
+    ['2026-12-10T22:15:00Z', '2026-12-11T04:00:00Z'], ['2026-07-10T21:15:00Z', '2026-07-11T03:00:00Z'],
+  ].map(pair => pair.map(Date.parse))) {
+    assert.equal(unattendedDeferredUntil(cutoff! - 2 * minute - 1), undefined);
+    assert.equal(unattendedDeferredUntil(cutoff! - 2 * minute), reopen);
+    assert.equal(unattendedDeferredUntil(reopen! - 1), reopen);
+    assert.equal(unattendedDeferredUntil(reopen!), undefined);
+    assert.throws(() => assertExportWindow(cutoff! - 60 * minute, 60), { code: 'EXPORT_SAFETY_MARGIN', retryAt: reopen });
+  }
+});

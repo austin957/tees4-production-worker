@@ -7,7 +7,7 @@ import type { SupervisedMockupifyWriter } from './mockupify-writer.js';
 import { WorkerError } from './model.js';
 import { nextProductionMockupifyOperation } from './production-mockupify-operation-sequencer.js';
 import { isRegistrationPilotSku } from './production-mockupify-registration.js';
-import type { StarsProviderObservation } from './mockupify-writer-model.js';
+import type { StarsProviderObservation, SupervisedSourceRow } from './mockupify-writer-model.js';
 import type { PipelineEntry } from './production-pipeline.js';
 
 const firstPilotSku = '7216454957-320';
@@ -49,6 +49,15 @@ export function parseAuthorizedCyclePolicy(value: unknown, now: number) {
 }
 
 export type AuthorizedCyclePolicy = ReturnType<typeof parseAuthorizedCyclePolicy>;
+
+export function isSkippableArtworkIssue(issue: string | null) {
+  return issue === 'ARTWORK_ORIGINAL_NOT_FOUND' || issue === 'PHASE_C_ARTWORK_RECEIPT_REQUIRED';
+}
+
+export function orderStandingCandidates(rows: SupervisedSourceRow[], attempts: ReadonlyMap<string, Pick<PipelineEntry, 'at'>>) {
+  return [...rows].sort((a, b) => (attempts.get(a.productSku!)?.at ?? 0) - (attempts.get(b.productSku!)?.at ?? 0) ||
+    a.sourceRow - b.sourceRow);
+}
 
 export function continuousBacklog(journals: MockupifyJournal[], attempts: ReadonlyMap<string, Pick<PipelineEntry, 'issue' | 'at'>>) {
   const unfinished = journals.filter(journal => !journal.skuHandoff && !journal.creationQualityReview)

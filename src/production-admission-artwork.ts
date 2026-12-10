@@ -10,6 +10,7 @@ import { resolveMasterInputArtworkCredit } from './master-input-artwork-credit.j
 import { readArtworkUploadHandoffs } from './production-artwork-handoff.js';
 import { checkArtworkLink, readStableArtwork } from './production-artwork.js';
 import { parseArtworkSourceNotes } from './production-artwork-source.js';
+import { locateArtworkOriginal } from './production-artwork-intake.js';
 import { prepareMockupifyPreview } from './production-mockupify-preview.js';
 import { standingMockupPreviewDecision, standingMockupPreviewPolicy } from './production-mockupify-standing-policy.js';
 import { assertProductionMockupPreview } from './production-mockupify-upload-policy.js';
@@ -38,10 +39,51 @@ export function originalFromPlan(plan: SupervisedMockupifyPlan): OriginalArtwork
   return { fileId: reference[1]!, revisionId: reference[2]!, version, sha256: plan.artwork.originalSha256 };
 }
 
-export async function standingArtwork(row: SupervisedSourceRow, original: OriginalArtworkPin, options: {
+type StandingArtworkOptions = {
   config: ArtworkConfig; journalPath: string; drive: ReturnType<typeof googleDriveArtwork>;
-  readRows: () => Promise<MasterInputArtworkRow[]>; clock: () => number; stagingDirectory?: string;
-}, existing?: SupervisedMockupifyPlan, dryRun = false): Promise<VerifiedStagedPhaseCArtwork> {
+  readRows: () => Promise<MasterInputArtworkRow[]>; clock: () => number; stagingDirectory?: string; reportMissingOriginal?: boolean;
+};
+
+function assertArtworkRow(row: SupervisedSourceRow, rows: MasterInputArtworkRow[]) {
+  const matches = rows.filter(candidate => candidate.productSku === row.productSku);
+  const { notes: _notes, ledgerCredits: _credits, ...source } = matches[0] ?? {} as MasterInputArtworkRow;
+  const sourceDigest = mockupifyDigest([masterInput, [row]]);
+  if (matches.length !== 1 || rows.filter(candidate => candidate.sourceRow === row.sourceRow).length !== 1 ||
+      mockupifyDigest([masterInput, [source]]) !== sourceDigest) {
+    admissionHold('PREPARATION_SOURCE_CHANGED', 'The current artwork assignment differs from the discovery row.');
+  }
+  return sourceDigest;
+}
+
+/** A complete authorized inventory distinguishes a missing original from a missing receipt. */
+export function standingOriginalProbe(options: StandingArtworkOptions) {
+  const { config, drive, journalPath, readRows } = options;
+  const scope = config.automaticProduction;
+  let inventory: Promise<Awaited<ReturnType<typeof drive.list>>> | undefined;
+  let input: Promise<MasterInputArtworkRow[]> | undefined;
+  return async (row: SupervisedSourceRow) => {
+    if (!scope || !row.artworkSku) admissionHold('PHASE_C_ARTWORK_SOURCE_REQUIRED', 'Verify the exact source folder and Artwork SKU.');
+    const artworkSku = row.artworkSku;
+    const rows = await (input ??= readRows());
+    assertArtworkRow(row, rows);
+    const configured = config.approvedLinks.filter(pin => pin.artworkSku === artworkSku && pin.slot === 'original');
+    if (configured.length > 1) admissionHold('ARTWORK_SOURCE_APPROVAL_REQUIRED', 'Resolve conflicting original artwork pins.');
+    const journal = new ArtworkUploadJournal(journalPath, true);
+    const pin = (() => {
+      try {
+        const standing = journal.standingSourceApproval(scope.sourceFolderId, artworkSku);
+        return configured[0] ?? journal.visualSourcePin(scope.sourceFolderId, artworkSku) ??
+          (scope.standingSourceApproval && standing?.authorization === mockupifyDigest(scope.standingSourceApproval) ? standing.pin : undefined);
+      } finally { journal.close(); }
+    })();
+    const result = locateArtworkOriginal(artworkSku, rows.filter(candidate => candidate.artworkSku === artworkSku),
+      await (inventory ??= drive.list(scope.sourceFolderId)), pin);
+    if (result.issue) admissionHold(result.issue, 'Review the original artwork finding from the authorized folder.');
+  };
+}
+
+export async function standingArtwork(row: SupervisedSourceRow, original: OriginalArtworkPin, options: StandingArtworkOptions,
+  existing?: SupervisedMockupifyPlan, dryRun = false): Promise<VerifiedStagedPhaseCArtwork> {
   const { config, drive, journalPath } = options;
   const scope = config.automaticProduction;
   const variation = config.garmentVariations.get(row.garment ?? '');
@@ -55,17 +97,11 @@ export async function standingArtwork(row: SupervisedSourceRow, original: Origin
   }
   const receipt = receipts[0]!;
   const rows = await options.readRows();
-  const matches = rows.filter(candidate => candidate.productSku === row.productSku);
-  const current = matches[0];
-  const { notes: _notes, ledgerCredits: _credits, ...source } = current ?? {} as MasterInputArtworkRow;
-  const sourceDigest = mockupifyDigest([masterInput, [row]]);
-  if (matches.length !== 1 || rows.filter(candidate => candidate.sourceRow === row.sourceRow).length !== 1 ||
-      mockupifyDigest([masterInput, [source]]) !== sourceDigest) {
-    admissionHold('PREPARATION_SOURCE_CHANGED', 'The current artwork assignment differs from the discovery row.');
-  }
+  const sourceDigest = assertArtworkRow(row, rows);
   const originals = await drive.list(scope.sourceFolderId);
   if (!originals.some(entry => entry.id === original.fileId)) {
-    admissionHold('DRIVE_ARTWORK_UNAUTHORIZED_FILE', 'The pinned original is absent from the authorized Drive folder listing.');
+    admissionHold(options.reportMissingOriginal ? 'ARTWORK_ORIGINAL_NOT_FOUND' : 'DRIVE_ARTWORK_UNAUTHORIZED_FILE',
+      'The pinned original is absent from the authorized Drive folder listing.');
   }
   const file = await drive.stat(scope.sourceFolderId, original.fileId);
   const configured = config.approvedLinks.filter(pin => pin.artworkSku === artworkSku && pin.slot === 'original');

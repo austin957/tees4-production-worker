@@ -1,7 +1,8 @@
 param(
     [switch]$PhaseC,
     [switch]$Execute,
-    [string]$ActivationFile
+    [string]$ActivationFile,
+    [switch]$VerifyReadiness
 )
 
 $ErrorActionPreference = "Stop"
@@ -14,7 +15,8 @@ $Log = Join-Path $LogDirectory "cycle-$Stamp.log"
 $Started = Get-Date
 try {
     . (Join-Path $PSScriptRoot 'production-task-triggers.ps1')
-    if (-not (Test-Tees4UnattendedWindow)) {
+    if ($VerifyReadiness -and ($Execute -or -not $PhaseC -or -not $ActivationFile)) { throw "CYCLE_READINESS_ARGUMENTS" }
+    if (-not $VerifyReadiness -and -not (Test-Tees4UnattendedWindow)) {
         ("[{0}] CYCLE_SKIPPED PRODUCTION_WINDOW workerStarted=false" -f $Started.ToString("o")) |
             Out-File -FilePath $Log -Append
         exit 0
@@ -55,6 +57,15 @@ try {
         throw "CYCLE_DATABASE_ENV_REQUIRED"
     }
     Set-Location -LiteralPath $Root
+    if ($VerifyReadiness) {
+        $Report = & node.exe (Join-Path $Root 'dist\src\cli.js') production-mockupify-template-readiness `
+            --policy $env:TEES4_PHASE_C_POLICY_FILE --color-mappings $env:TEES4_PHASE_C_COLOR_MAPPINGS
+        if ($LASTEXITCODE -ne 0) { throw "CYCLE_READINESS_FAILED:$LASTEXITCODE" }
+        $Report | Write-Output
+        if (($Report | Out-String | ConvertFrom-Json).ready -ne $true) { throw "CYCLE_READINESS_BLOCKED" }
+        ("[{0}] CYCLE_READINESS_VERIFIED" -f (Get-Date -Format o)) | Out-File -FilePath $Log -Append
+        return
+    }
     $CycleArguments = @()
     if ($PhaseC) { $CycleArguments += '--phase-c' }
     if ($Execute) { $CycleArguments += '--execute' }

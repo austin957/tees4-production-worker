@@ -8,7 +8,8 @@ import { Readable } from 'node:stream';
 import { test } from 'node:test';
 import sharp from 'sharp';
 import type { ArtworkProgress } from '../src/artwork-progress.js';
-import { standingArtwork } from '../src/production-admission-artwork.js';
+import { standingArtwork, standingOriginalProbe } from '../src/production-admission-artwork.js';
+import { isSkippableArtworkIssue, orderStandingCandidates } from '../src/production-mockupify-authorized-cycle.js';
 import { standingVersionFingerprint } from '../src/artwork-standing-version.js';
 import { ArtworkUploadJournal } from '../src/artwork-upload-journal.js';
 import { googleDriveArtwork } from '../src/google-drive-artwork.js';
@@ -25,6 +26,7 @@ import { parseArtworkConfig } from '../src/production-artwork-config.js';
 import { runProductionCommand } from '../src/production-cli.js';
 import type { ProductionItem } from '../src/production-discovery.js';
 import { masterInput } from '../src/sheets.js';
+import { Store } from '../src/store.js';
 
 const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const sourceBytes = await sharp({ create: { width: 3300, height: 120, channels: 4, background: '#bc6542aa' } }).png().toBuffer();
@@ -100,6 +102,7 @@ function setup(path: string) {
   const registry = { bindings: [], exports: [], dispatches: [] };
   return {
     rows, snapshot, config, files, writer, sends, drive,
+    probe: () => standingOriginalProbe({ config, journalPath: path, drive, readRows: async () => rows, clock: () => now }),
     reviews: () => journal.sourceReviews(null, 100),
     recordVisual: (decision: Parameters<ArtworkUploadJournal['recordVisualDecisions']>[0][number]) =>
       journal.recordVisualDecisions([decision], () => {}),
@@ -144,6 +147,40 @@ function setup(path: string) {
     close() { journal.close(); },
   };
 }
+
+test('standing creation logs a missing original, moves on, and rechecks the original in a later cycle', async () => fixture(async f => {
+  const [first, second] = f.rows;
+  Object.assign(second!, { artworkSku: 'fixture-Other', sheetArtworkName: 'Other Artwork' });
+  const original = f.files.get('fixture-original-id')!;
+  f.files.delete(original.file.id);
+  f.files.set('fixture-other', { file: driveFile('fixture-other', 'Other Artwork.png', 'originals', sourceBytes), bytes: sourceBytes });
+  const rows = [first!, second!].map(({ notes: _notes, ...source }) => source);
+  const pipeline = new Store(':memory:');
+  try {
+    const lock = pipeline.productionPipeline.acquire();
+    const attempts = () => new Map(pipeline.productionPipeline.status().rows.map(entry => [entry.row.productSku, entry]));
+    const ordered = () => orderStandingCandidates(rows, attempts());
+    const record = (row: typeof rows[number], issue: string | null, at: number) => pipeline.productionPipeline.record(lock,
+      { productSku: row.productSku!, artworkSku: row.artworkSku!, row: row.sourceRow, sourceDigest: mockupifyDigest(row) }, {}, issue, at, true);
+    const probe = f.probe();
+    assert.equal(ordered()[0], rows[0]);
+    await assert.rejects(probe(rows[0]!), { code: 'ARTWORK_ORIGINAL_NOT_FOUND' });
+    const blocked = record(rows[0]!, 'ARTWORK_ORIGINAL_NOT_FOUND', time);
+    assert.ok(isSkippableArtworkIssue(blocked.issue));
+    assert.equal(ordered()[0], rows[1]);
+    await assert.doesNotReject(probe(rows[1]!));
+    assert.equal(attempts().get(first!.productSku!)?.issue, 'ARTWORK_ORIGINAL_NOT_FOUND');
+    assert.equal(record(rows[0]!, blocked.issue, time + 1).at, time + 1);
+    record(rows[1]!, null, time + 2);
+    f.files.set(original.file.id, original);
+    assert.equal(ordered()[0], rows[0]);
+    await assert.doesNotReject(f.probe()(rows[0]!));
+    record(rows[0]!, null, time + 3);
+    assert.equal(attempts().get(first!.productSku!)?.issue, null);
+    assert.equal(f.downloads(), 0);
+    assert.deepEqual(f.sends, []);
+  } finally { pipeline.close(); }
+}));
 
 test('artwork stops at the cutoff, resumes with its reserved ID, and retains verified handoffs', async () => fixture(async f => {
   const cutoff = Date.parse('2026-12-06T22:15:00Z');

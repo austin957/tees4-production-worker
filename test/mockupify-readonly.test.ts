@@ -40,6 +40,26 @@ test('export catalog review exposes only the selected template metadata from the
   assert.equal(ambiguous.templateFields, null);
 });
 
+test('optional template detail read fills omitted fields only when the list and detail agree', async () => {
+  const reads: string[] = [];
+  const verify = (detail: () => Response) => mockupifyReadOnly(env, async (input, options) => {
+    assert.equal(options?.method, 'GET');
+    const path = new URL(String(input)).pathname;
+    reads.push(path);
+    if (path === '/api/products/') return page([{ ...product, tags: ['adjust'] }]);
+    assert.equal(path, `/api/products/${product.id}/`);
+    return detail();
+  }).listProductsForExportReview(product.id, true);
+  const live = await verify(() => Response.json({ ...product, description: '', tags: ['adjust'] }));
+  assert.equal(reviewedTemplateMetadata(live, product.id).description, '');
+  assert.deepEqual(reads, ['/api/products/', `/api/products/${product.id}/`]);
+  await assert.rejects(verify(() => Response.json({ ...product, description: '', tags: ['adjust', 'other'] })),
+    { code: 'MOCKUPIFY_TEMPLATE_METADATA_CONFLICT' });
+  await assert.rejects(verify(() => Response.json({ ...product, id: 100, description: '' })),
+    { code: 'MOCKUPIFY_TEMPLATE_METADATA_CONFLICT' });
+  assert.equal((await verify(() => new Response('', { status: 404 }))).templateFields?.description, null);
+});
+
 test('template review reports only the exact declaration using the read-only catalog adapter', async () => {
   const target = { ...product, id: 10681, title: 'Hoodie', type: 'Unisex Hoodie' };
   const declaredTags = ['320', 'Adult', 'hoodie', 'readytobuy'];
