@@ -7,33 +7,48 @@ import { masterInput } from './sheets.js';
 import type { MockupifyJournal, SupervisedSourceRow } from './mockupify-writer-model.js';
 import type { parseExportDetail } from './mockupify-readonly.js';
 import { WorkerError } from './model.js';
+import { pendingIntegrationKey } from './pending-integrations.js';
 import { verifyHextom } from './shopify-hextom.js';
-import { adjustTag } from './shopify-readonly.js';
+import { adjustTag, readStableShopifyProduct } from './shopify-readonly.js';
 import type { ProductRead } from './shopify-readonly.js';
 import type { Store } from './store.js';
 
-type Evidence = Omit<SkuReplacementEvidence, 'readMasterInput'> & {
+type Evidence = Pick<SkuReplacementEvidence, 'shopId' | 'readPublicationProduct'> & {
   readSource: () => Promise<SupervisedSourceRow[]>;
   readExport: (id: number) => Promise<ReturnType<typeof parseExportDetail>>;
 };
 
-function baseVerified(store: Store, journal: MockupifyJournal, history: unknown[]) {
+export const christmasKittensPilot = {
+  productSku: '7216454957-320', exportId: 20216, productGid: 'gid://shopify/Product/10504471642403',
+} as const;
+
+function supervisedBaseReadback(store: Store, journal: MockupifyJournal, historical = false) {
   const handoff = journal.skuHandoff!;
-  if (journal.automaticSkuClaim && history.some(event => event && typeof event === 'object' &&
-      'event' in event && event.event === 'automatic_sku_readback' && 'status' in event && event.status === 'AWAITING_HEXTOM' &&
-      'verifiedCount' in event && event.verifiedCount === handoff.variants.length)) return true;
   const dispatch = store.shopifySkuJournal.dispatchForProduct(handoff.assignment.shopId, handoff.assignment.productId);
-  if (!dispatch) return false;
-  const { plan, events } = store.shopifySkuJournal.inspect(dispatch.planId);
-  return plan.shopId === handoff.assignment.shopId && plan.productId === handoff.assignment.productId &&
+  if (!dispatch) return undefined;
+  const { plan, approvals, events } = store.shopifySkuJournal.inspect(dispatch.planId);
+  if (historical && (plan.provenance.batchId !== journal.batchId || plan.provenance.designId !== journal.designId ||
+      !approvals.some(approval => approval.sequence === dispatch.approvalSequence && approval.forLive &&
+        approval.approvedAt <= dispatch.claimedAt && approval.expiresAt > dispatch.claimedAt) ||
+      !events.some(event => event.event === 'claimed' && event.dispatchId === dispatch.id && event.live &&
+        event.at === dispatch.claimedAt && event.approvalSequence === dispatch.approvalSequence))) return undefined;
+  if (!(plan.shopId === handoff.assignment.shopId && plan.productId === handoff.assignment.productId &&
     plan.rowNumber === handoff.assignment.rowNumber && plan.productSku === handoff.assignment.productSku &&
     plan.artworkSku === handoff.assignment.artworkSku && plan.provenance.exportId === handoff.exportId &&
     plan.provenance.correlationId === journal.plan.correlation.correlationId &&
-    isDeepStrictEqual([...plan.variants].sort((a, b) => a.variantId.localeCompare(b.variantId)), handoff.variants) &&
-    events.some(event => event.event === 'readback' && event.dispatchId === dispatch.id && event.status === 'AWAITING_HEXTOM' &&
+    isDeepStrictEqual([...plan.variants].sort((a, b) => a.variantId.localeCompare(b.variantId)), handoff.variants))) return undefined;
+  return events.find(event => event.event === 'readback' && event.dispatchId === dispatch.id && event.status === 'AWAITING_HEXTOM' &&
+      (!historical || (Number.isSafeInteger(event.at) && event.at >= dispatch.claimedAt)) &&
       event.hextomPauseVerified === true && event.variants.length === plan.variants.length &&
       plan.variants.every(variant => event.variants.some(row => row.variantId === variant.variantId &&
         row.status === 'AT_TARGET' && row.observedSku === variant.targetSku)));
+}
+
+function baseVerified(store: Store, journal: MockupifyJournal, history: unknown[]) {
+  return !!(journal.automaticSkuClaim && history.some(event => event && typeof event === 'object' &&
+    'event' in event && event.event === 'automatic_sku_readback' && 'status' in event && event.status === 'AWAITING_HEXTOM' &&
+    'verifiedCount' in event && event.verifiedCount === journal.skuHandoff!.variants.length)) ||
+    !!supervisedBaseReadback(store, journal);
 }
 
 function assignedSource(rows: SupervisedSourceRow[], journal: MockupifyJournal) {
@@ -89,7 +104,8 @@ export function pipelineSkuStage(product: ProductRead, handoff: NonNullable<Mock
   return 'held';
 }
 
-export async function verifyPipelineCompletion(store: Store, id: string, evidence: Evidence) {
+async function readCompletionEvidence(store: Store, id: string, evidence: Evidence,
+  readProduct: (evidence: Evidence, productId: string) => Promise<ProductRead>) {
   const record = store.inspectMockupifyJournal(id);
   const { journal, history } = record;
   const handoff = journal.skuHandoff;
@@ -103,15 +119,65 @@ export async function verifyPipelineCompletion(store: Store, id: string, evidenc
     throw new WorkerError('PIPELINE_EXPORT_UNVERIFIED', 'The provider export must still match the journal and Shopify Product GID.');
   }
   const source = assignedSource(await evidence.readSource(), journal);
-  const product = await readUnpublishedSkuProduct(evidence, assignment.productId);
+  const product = await readProduct(evidence, assignment.productId);
   if (!isDeepStrictEqual(source, assignedSource(await evidence.readSource(), journal)) ||
       journal.revision !== store.getMockupifyJournal(id).revision) {
     throw new WorkerError('PIPELINE_VERIFICATION_CHANGED', 'The source or export journal changed during verification.');
   }
   store.assertPostExportSkuAssignment(id, handoff);
+  return { journal, history, handoff, assignment, source, product };
+}
+
+export async function verifyPipelineCompletion(store: Store, id: string, evidence: Evidence) {
+  const { journal, history, handoff, assignment, source, product } = await readCompletionEvidence(store, id, evidence, readUnpublishedSkuProduct);
   const base = baseVerified(store, journal, history);
   const skuStage = pipelineSkuStage(product, handoff);
   const digest = mockupifyDigest({ assignment, exportId: handoff.exportId, snapshot: handoffSnapshotDigest(product) });
   return { source, product, assignment, verifiedVariants: handoff.variants.length, digest, skuStage, baseReadbackRecorded: base,
     baseVerified: base && skuStage !== 'held', hextomVerified: base && skuStage === 'hextom' };
+}
+
+/** Replay the pre-publication digest for the one known pilot using its existing completion journal. */
+export async function verifyChristmasKittensHistoricalCompletion(store: Store, evidence: Evidence, now = Date.now()) {
+  const { productSku, productGid, exportId } = christmasKittensPilot;
+  const { correlationId } = mockupifyCorrelation(masterInput.spreadsheetId, productSku);
+  const { journal, history, handoff, assignment, product } = await readCompletionEvidence(store, correlationId, evidence,
+    async ({ readPublicationProduct }, id) => {
+      if (id !== productGid || !readPublicationProduct) historicalHold();
+      const result = await readStableShopifyProduct({ product: readPublicationProduct }, id);
+      if (!result || result.id !== productGid || result.hasSalesChannelPublication !== true) historicalHold();
+      return result;
+    });
+  if (assignment.shopId !== 'gid://shopify/Shop/76973965603' || assignment.rowNumber !== 192 || assignment.artworkSku !== '7216454957' ||
+      assignment.productSku !== productSku || assignment.productId !== productGid || handoff.exportId !== exportId ||
+      journal.exportId !== exportId || journal.batchId !== 6156 || journal.designId !== 70333 ||
+      journal.plan.correlation.mockupifyTemplateId !== 10681 || !journal.phaseCOperationReview ||
+      journal.plan.review.shop.domain !== '64c645.myshopify.com' || journal.plan.source.garment !== 'Adult Sweatshirt' ||
+      journal.registrationState !== 'finalized' || handoff.variants.length !== 18) historicalHold();
+
+  const base = supervisedBaseReadback(store, journal, true);
+  const receipt = journal.trackedCompletion;
+  if (!base || !receipt || receipt.key !== pendingIntegrationKey(assignment) || !Number.isSafeInteger(receipt.firstVerifiedAt) ||
+      base.at < (journal.claims.start_export?.claimedAt ?? Infinity) ||
+      !Number.isSafeInteger(receipt.backlogVerifiedAt) || receipt.firstVerifiedAt < base.at ||
+      receipt.backlogVerifiedAt < receipt.firstVerifiedAt || receipt.backlogVerifiedAt > now ||
+      (product.publishedAt !== null && !(Date.parse(product.publishedAt) > receipt.firstVerifiedAt)) ||
+      !history.some(event => isDeepStrictEqual(event, {
+        event: 'pending_integrations_readback', key: receipt.key, verificationDigest: receipt.verificationDigest,
+        firstVerifiedAt: receipt.firstVerifiedAt, backlogVerifiedAt: receipt.backlogVerifiedAt, sourceRow: assignment.rowNumber,
+        artworkSku: assignment.artworkSku, productSku, productGid,
+      }))) historicalHold();
+
+  // The live read supplies current variant identities and SKUs. The historical
+  // publication state comes only from matching the digest written by the strict
+  // verifier before it permitted the Pending Integrations readback.
+  const unpublishedShape = { ...product, publishedAt: null, hasSalesChannelPublication: false };
+  const digest = mockupifyDigest({ assignment, exportId, snapshot: handoffSnapshotDigest(unpublishedShape) });
+  if (digest !== receipt.verificationDigest || pipelineSkuStage(unpublishedShape, handoff) !== 'hextom') historicalHold();
+  return { executionAuthorized: false, status: 'VERIFIED_HISTORICAL_COMPLETION', assignment, exportId, correlationId,
+    verifiedVariants: handoff.variants.length, verifiedUnpublishedAt: receipt.firstVerifiedAt, digest };
+}
+
+function historicalHold(): never {
+  throw new WorkerError('PHASE_C_PILOT_HISTORY_REQUIRED', 'Require the exact pilot and its original unpublished completion digest, Pending Integrations readback event, and all 18 verified SKUs.');
 }

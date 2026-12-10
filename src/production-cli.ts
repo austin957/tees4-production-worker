@@ -12,7 +12,7 @@ import { object, onlyKeys } from './config.js';
 import type { ArtworkVariation } from './production-artwork-config.js';
 import { diagnoseRegisteredMockupifySource } from './mockupify-source-diagnostic.js';
 import { advanceAuthorizedPhaseC, parseAuthorizedCyclePolicy } from './production-mockupify-authorized-cycle.js';
-import { verifyPipelineCompletion } from './production-pipeline-verification.js';
+import { christmasKittensPilot, verifyChristmasKittensHistoricalCompletion, verifyPipelineCompletion } from './production-pipeline-verification.js';
 import { processAutomaticSku, reconcileAutomaticSku, verifyAutomaticSkuAuthority } from './shopify-sku-automatic.js';
 import { shopifySkuWriter } from './shopify-sku-write-adapter.js';
 import { assertSupervisedPhaseC, verifyRegisteredMockup } from './production-mockupify-supervised.js';
@@ -879,9 +879,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
       readPolicy: () => readJson(skuPolicy, 'Owner automatic SKU policy'),
       readShopHold: () => readJson(skuHold, 'Current independent Hextom shop hold'),
     } : undefined;
-    const pilotIdentity = 'pilot' in policy ? policy.pilot : {
-      productSku: '7216454957-320', exportId: 20216, productGid: 'gid://shopify/Product/10504471642403',
-    };
+    const pilotIdentity = 'pilot' in policy ? policy.pilot : christmasKittensPilot;
     let pilotVerified = false;
     const verifyPilot = async () => {
       if (pilotVerified) return;
@@ -891,7 +889,12 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
           !pilot.claims.start_export || pilot.exportStatus !== 'validated_for_binding_review') {
         admissionHold('PHASE_C_SUPERVISED_PILOT_REQUIRED', 'A verified supervised pilot is required before policy dispatch.');
       }
-      const result = await verify(pilotIdentity.productSku);
+      const result = await verify(pilotIdentity.productSku).catch(async error => {
+        if (!standing || !(error instanceof WorkerError) || error.code !== 'SKU_REPLACEMENT_PUBLICATION_REQUIRED') throw error;
+        const historical = await verifyChristmasKittensHistoricalCompletion(store, { ...evidence, readSource }, clock());
+        diagnostic({ event: 'phase_c_historical_pilot_verified', ...historical });
+        return { ...historical, hextomVerified: true };
+      });
       if (pilot.exportId !== pilotIdentity.exportId || result.assignment.productId !== pilotIdentity.productGid ||
           !result.hextomVerified || result.verifiedVariants !== 18) {
         admissionHold('PHASE_C_SUPERVISED_PILOT_REQUIRED', 'Verify the first unpublished Adult Hoodie export and completed SKU processing.');

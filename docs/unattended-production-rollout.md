@@ -488,3 +488,124 @@ outcome is ambiguous, inspect the same journal and reconcile instead of
 restarting the operation. When the Shopify handoff and final SKU readback
 succeed, use the tracked completion procedure, then make two observed
 repeat cycles and confirm all provider IDs and the tracking key are stable.
+
+## Festive single-product pilot and Hextom hold
+
+The Festive preview reported SKU `7447331645-320`, template `10681`,
+18 variants, Drive original `11QE5HiFd_Jtw_01gpO-BF6sP7jpf_OeM`, and
+plan digest `3a6d7c098352889d4274361c7b0e4d193c67a3fdebe8fd324d5b281eeb6bc019`.
+Keep the scheduled task disabled and use the existing authoritative SQLite
+files. From the reviewed PR #19 checkout on PRINTHOST, build and check the
+prior pilot using authenticated read credentials:
+
+```powershell
+npm.cmd run build
+$Review = Join-Path $env:LOCALAPPDATA 'Tees4-Production-Worker\phase-c-isolated-discovery'
+$env:TEES4_DATABASE = Join-Path $Review 'registration-worker.sqlite'
+$env:TEES4_PRODUCTION_QUEUE_DATABASE = Join-Path $Review 'christmas-kittens-queue.sqlite'
+$env:TEES4_ARTWORK_UPLOAD_JOURNAL = Join-Path $Review 'artwork-upload-handoff-copy.sqlite'
+$env:TEES4_PIPELINE_UNATTENDED_ENABLED = 'false'
+$env:TEES4_ARTWORK_DRIVE_UPLOAD_ENABLED = 'false'
+$env:TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED = 'false'
+node.exe .\scripts\production-pipeline.mjs verify-prior-pilot
+```
+
+Require `VERIFIED_HISTORICAL_COMPLETION` and `verifiedVariants: 18`.
+This check is confined to Christmas Kittens, export `20216`, batch `6156`,
+design `70333` and Shopify product `10504471642403`. It checks the settled
+export claims and the authenticated Mockupify result, the separate supervised
+SKU write journal, and an independent stable read of all 18 final SKUs.
+It also requires the original `pending_integrations_readback` event and its
+matching `trackedCompletion.verificationDigest`. That digest was written
+only after the strict completion verifier checked the final Hextom matrix
+and zero live or staged publications. If Shopify gives a publication
+timestamp, it must follow that verification. The earlier export snapshot,
+base-SKU readback, today's publication state, a current Pending Integrations
+row or a manually recorded completion are insufficient on their own.
+If the check holds, inspect the original isolated SQLite and verified backups
+read-only for the actual event and receipt. Preserve the originals. If they
+are absent or the digest no longer agrees, stop for evidence review. Never
+backfill the event, synthesize a digest, or change Christmas Kittens.
+
+### Pause and verify Hextom before any live cycle
+
+1. Obtain owner authorization for the exact Festive pilot and the Hextom changes.
+   In the installed Hextom account for `64c645.myshopify.com`, capture the task
+   IDs, exact filters, schedules, configured timezone, status and next runs
+   for the publication task (`Active` plus exact tag `adjust`), the SKU
+   transformation and any separate `adjust` removal task. Check for other
+   tasks or integrations that can publish or mutate this product. Save the
+   original settings and history privately. A schedule is insufficient evidence.
+2. Use Hextom's supported pause or disable action on the publication rule and
+   applicable SKU/tag tasks. Confirm the task state again after reloading, then
+   check activity and queue views for scheduled or queued runs and running jobs.
+   Verify no pending or in-flight work can affect the pilot. If the installed
+   UI cannot verify this, obtain confirmation from Hextom support before
+   proceeding. Keep the hold continuous from before export through the complete
+   Shopify base-SKU readback. Keep the publication rule paused through final
+   Hextom verification. Stop if any relevant rule or queue status is uncertain.
+3. Record the independent Hextom observation with the actual verifier, evidence
+   reference and Unix-millisecond timestamps in the protected standing
+   observation file and the automatic SKU shop-hold file. The standing
+   observation needs fresh account connection, exclusive batch control, and
+   zero live/staged **output settings for the new export**, plus `hextom` fields
+   `verifiedAt`, `holdUntil`, `evidence`, `verifiedBy`, `paused: true`,
+   `noPendingWork: true` and `noInFlightWork: true`. Its hold must cover more
+   than the configured export margin at dispatch. The separate shop-hold file
+   uses `shopId`, `heldSince`, `verifiedAt`, `holdUntil`, `source`, `verifiedBy`
+   and the same three booleans. Its observation interval is at most 15 minutes.
+   Refresh it from the provider while continuously held and retain the original
+   `heldSince`. If the hold breaks, withdraw the evidence and stop. Reconcile
+   any claimed operation before considering another send.
+4. After the history check and independent safety checks pass, rerun the
+   `setup-festive-phase-c-policy.ps1 -Mode Assess` preview. Confirm the exact
+   SKU, matrix, digest, artwork and complete duplicate scan. Use the reviewed
+   enabled v2 grant capped at one product and the separately authorized
+   Shopify writer. Set the protected absolute file paths for
+   `TEES4_PHASE_C_POLICY_FILE`, `TEES4_AUTOMATIC_SKU_POLICY_FILE`,
+   `TEES4_AUTOMATIC_SKU_HEXTOM_FILE`, `TEES4_PRODUCTION_ARTWORK_CONFIG` and
+   `TEES4_PHASE_C_COLOR_MAPPINGS` in the monitored shell. Keep artwork uploads
+   and sheet writes disabled for the pilot. Set the reviewed export margin
+   (at least 60 minutes) and operate outside 4:15 PM–10:00 PM Central.
+
+```powershell
+$env:TEES4_PHASE_C_GENERAL_ADMISSION = 'true'
+$env:TEES4_PHASE_C_CANDIDATE = '7447331645-320'
+# Owner-authorized monitored session only. Leave the Windows task disabled.
+$env:TEES4_PIPELINE_UNATTENDED_ENABLED = 'true'
+try {
+    node.exe .\scripts\production-worker-cycle.mjs --phase-c --execute
+} finally {
+    $env:TEES4_PIPELINE_UNATTENDED_ENABLED = 'false'
+}
+```
+
+Review the result after each bounded invocation. Repeat only against the
+same journal as each stage is independently confirmed. An uncertain write
+requires reconciliation, and an unexpected publication requires a hold.
+
+### Release SKU processing and restore Hextom
+
+1. After the exact Festive product GID shows `AWAITING_HEXTOM` with 18 base
+   SKU confirmations and zero live or staged publications, stop live cycles.
+   With owner authorization, release only SKU processing for that product while
+   the publication rule stays paused. Use a supported product-specific scope
+   that demonstrably excludes Christmas Kittens and other products. If the
+   installed task cannot be restricted safely, leave it paused and obtain
+   an owner-reviewed scoped route from Hextom. Verify the intended transform
+   and its output before permitting a separately scoped `adjust` removal task.
+2. Verify the final 18 `ProductSKU-Color-Size` values, exact original variant
+   GIDs, absence of lowercase `adjust`, and zero live or staged publications:
+
+```powershell
+node.exe .\scripts\production-pipeline.mjs verify-completion 7447331645-320
+```
+
+3. Before restoring any rule, compare its exact settings and scope with the
+   saved configuration. Check for catch-up, pending or running work and confirm
+   neither pilot can be affected by restoration. Restore only under owner
+   authorization, verify the resulting settings and next run, and repeat the
+   Festive read-only publication and SKU check. If you cannot establish those
+   conditions, leave the affected rule paused. Publication of Festive remains
+   separate. Use the existing tracked Pending Integrations and Master Input
+   completion route only with its separate authorization.

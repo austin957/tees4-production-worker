@@ -11,7 +11,7 @@ import { mockupifyDigest, requiresPhaseCReview } from '../dist/src/mockupify-wri
 import { SupervisedMockupifyWriter } from '../dist/src/mockupify-writer.js';
 import { separateQueuePath } from '../dist/src/production-cli.js';
 import { eligiblePipelineRow, nextPipelineOperation, runPipelineRows } from '../dist/src/production-pipeline.js';
-import { verifyPipelineCompletion } from '../dist/src/production-pipeline-verification.js';
+import { verifyChristmasKittensHistoricalCompletion, verifyPipelineCompletion } from '../dist/src/production-pipeline-verification.js';
 import { discoveryIssue } from '../dist/src/production-preparation.js';
 import { ProductionQueue } from '../dist/src/production-queue.js';
 import { masterInput } from '../dist/src/sheets.js';
@@ -242,9 +242,9 @@ async function main() {
     'min-row': { type: 'string' }, 'exclude-sku': { type: 'string', multiple: true },
     proof: { type: 'string' }, 'completion-approval': { type: 'string' }, 'stopped-evidence': { type: 'string' },
   } });
-  const commands = new Set(['queue-preview', 'run-eligible', 'pause', 'resume', 'status', 'reconcile', 'fail-report', 'prices', 'verify-completion', 'complete']);
+  const commands = new Set(['queue-preview', 'run-eligible', 'pause', 'resume', 'status', 'reconcile', 'fail-report', 'prices', 'verify-completion', 'verify-prior-pilot', 'complete']);
   if (!commands.has(command) || extra.length || (['reconcile', 'prices', 'verify-completion', 'complete'].includes(command) && !sku) ||
-      (command === 'complete') !== !!values['completion-approval'] ||
+      (command === 'complete') !== !!values['completion-approval'] || (command === 'verify-prior-pilot' && sku !== undefined) ||
       (values.execute || values.tickets) && command !== 'run-eligible' || values.proof && command !== 'reconcile' ||
       values['stopped-evidence'] && command !== 'resume' ||
       (values['min-row'] !== undefined || values['exclude-sku'] !== undefined) && !['queue-preview', 'run-eligible'].includes(command)) fail('PIPELINE_USAGE');
@@ -254,7 +254,7 @@ async function main() {
   const allowed = entry => entry.row.row >= minRow && !excludedSkus.has(entry.row.productSku);
   const path = requiredText(process.env.TEES4_DATABASE, 'Absolute authoritative SQLite path');
   if (!isAbsolute(path)) fail('PIPELINE_AUTHORITATIVE_DATABASE_REQUIRED');
-  const readOnly = ['queue-preview', 'status', 'fail-report', 'prices', 'verify-completion'].includes(command);
+  const readOnly = ['queue-preview', 'status', 'fail-report', 'prices', 'verify-completion', 'verify-prior-pilot'].includes(command);
   const store = new Store(path, { existing: true, readOnly });
   try {
     const ledger = store.productionPipeline;
@@ -278,6 +278,9 @@ async function main() {
     const shopify = new ShopifyReadonlyClient(config);
     const mockupify = mockupifyReadOnly();
     const identity = await shopify.verifyShop();
+    if (command === 'verify-prior-pilot') {
+      return await verifyChristmasKittensHistoricalCompletion(store, evidenceFor(shopify, mockupify, identity.id));
+    }
     const context = { shopify, mockupify, shopId: identity.id };
     if (command === 'verify-completion' || command === 'complete') {
       const journal = journalFor(store, sku);
