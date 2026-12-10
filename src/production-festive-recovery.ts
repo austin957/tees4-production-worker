@@ -29,7 +29,7 @@ export function parseFestiveRecovery(value: unknown, policy: AdmissionPolicy, da
   const approvedBy = requiredText(row.approvedBy, 'Approving owner');
   if (row.schemaVersion !== 1 || row.scope !== scope || row.productSku !== festiveRecoverySku || row.database !== database ||
       !/^[a-f0-9]{64}$/u.test(planDigest) || approvedBy !== policy.owner || policy.shopId !== shopId ||
-      policy.shopDomain !== '64c645.myshopify.com' || policy.maxProducts !== 1 || policy.templates.length !== 1 ||
+      policy.shopDomain !== '64c645.myshopify.com' || policy.continuous || policy.maxProducts !== 1 || policy.templates.length !== 1 ||
       policy.templates[0]?.id !== 10681 || policy.templates[0].garment !== 'Adult Sweatshirt' || policy.templates[0].price !== '33.99') {
     hold('FESTIVE_RECOVERY_AUTHORIZATION', 'Require exact owner approval for the current Festive plan, shop, price and existing isolated SQLite file.');
   }

@@ -150,6 +150,8 @@ export interface StarsProviderObservation {
   publication?: { verifiedAt: number; evidence: string; livePublications: 0; stagedPublications: 0 };
   hextom?: { verifiedAt: number; holdUntil: number; evidence: string; verifiedBy: string;
     paused: true; noPendingWork: true; noInFlightWork: true };
+  creationIsolation?: { verifiedAt: number; validUntil: number; evidence: string; verifiedBy: string; templateIds: number[];
+    publicationTasksExcluded: true; skuAndTagTasksExcluded: true; noPendingWork: true; noInFlightWork: true };
 }
 
 export const phaseCRegistrationScope = 'christmas-kittens-phase-c-v1';
@@ -170,7 +172,8 @@ export interface SupervisedMockupifyPlan {
     { namedColors?: { name: string; mockupifyColorId: number }[] };
   stars?: { phaseCPlanDigest: string; artworkApprovalDigest: string; exportEvidenceDigest: string; variation: string; namedColorEvidenceDigest?: string; ownerRetailReview?: true };
   productionRow?: { phaseCPlanDigest: string; artworkApprovalDigest: string; exportEvidenceDigest: string;
-    preparationEvidenceDigest: string; variation: string; registrationScope?: typeof phaseCRegistrationScope | typeof standingRegistrationScope; standingPolicyDigest?: string; mockupAsset?: {
+    preparationEvidenceDigest: string; variation: string; registrationScope?: typeof phaseCRegistrationScope | typeof standingRegistrationScope;
+    standingPolicyDigest?: string; continuousCreation?: true; mockupAsset?: {
       status: 'MOCKUP_ASSET_METHOD_APPROVED'; policy: 'mockup-only-resize-palette-v1';
       mockupSha256: string; productionSha256: string; driveFileId: string;
       variation: string; width: number; height: number; bytes: number; originalVersion?: string;
@@ -243,6 +246,7 @@ export interface MockupifyJournal {
   observedProductGids: string[];
   shopifyProductGid: string | null;
   publicationObserved?: boolean;
+  creationQualityReview?: { productGid: string; issues: string[] };
   skuHandoff?: PostExportSkuHandoff;
   trackedCompletion?: {
     key: string; verificationDigest: string; firstVerifiedAt: number; backlogVerifiedAt: number; completedAt?: number;

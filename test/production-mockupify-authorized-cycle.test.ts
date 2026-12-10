@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 import test from 'node:test';
-import { advanceAuthorizedPhaseC, parseAuthorizedCyclePolicy } from '../src/production-mockupify-authorized-cycle.js';
-import { mockupifyDigest, phaseCRegistrationScope, unclaimedMockupifyJournal } from '../src/mockupify-writer-model.js';
-import type { MockupifyClaim, StarsProviderObservation, SupervisedMockupifyPlan } from '../src/mockupify-writer-model.js';
+import { advanceAuthorizedPhaseC, continuousBacklog, parseAuthorizedCyclePolicy } from '../src/production-mockupify-authorized-cycle.js';
+import { mockupifyDigest, phaseCRegistrationScope, standingRegistrationScope, unclaimedMockupifyJournal } from '../src/mockupify-writer-model.js';
+import type { MockupifyClaim, MockupifyJournal, StarsProviderObservation, SupervisedMockupifyPlan } from '../src/mockupify-writer-model.js';
 import { WorkerError } from '../src/model.js';
+import { assertStarsObservation, parseStarsObservation } from '../src/stars-supervised.js';
 import { initialTime, review, shop } from './mockupify-writer-fixture.js';
 
 function fixture() {
@@ -27,6 +28,43 @@ function fixture() {
   };
   return { raw, policy, journal, observation, sku };
 }
+
+test('continuous creation rotates pre-export holds and fences unresolved exports ahead of new work', () => {
+  const { journal } = fixture();
+  const make = (sku: string, sourceRow: number) => ({ ...journal, plan: { ...journal.plan, source: { ...journal.plan.source, sourceRow },
+    correlation: { ...journal.plan.correlation, productSku: sku } } });
+  const held = make('fixture-pre-export-hold', 20);
+  const healthy = make('fixture-in-progress', 21);
+  const complete = { ...make('fixture-created-with-review', 19), creationQualityReview: { productGid: 'fixture', issues: ['TITLE'] } };
+  const attempts = new Map([[held.plan.correlation.productSku, { at: 10, issue: 'ARTWORK_SOURCE_APPROVAL_REQUIRED' }]]);
+  assert.deepEqual(continuousBacklog([complete, held], attempts), { priority: undefined, deferred: held });
+  assert.equal(continuousBacklog([complete, held, healthy], attempts).priority, healthy);
+  const ambiguous = { ...held, claims: { start_export: { state: 'uncertain' } as MockupifyClaim } };
+  assert.equal(continuousBacklog([complete, healthy, ambiguous], attempts).priority, ambiguous);
+  assert.deepEqual(continuousBacklog([complete], attempts), { priority: undefined, deferred: undefined });
+});
+
+test('creation isolation is exact, current and does not bypass the daily export window', () => {
+  const { journal, observation } = fixture();
+  const now = Date.parse('2026-12-10T17:00:00Z');
+  const checked: MockupifyJournal = { ...journal, plan: { ...journal.plan, correlation: { ...journal.plan.correlation, mockupifyTemplateId: 10681 },
+    productionRow: { ...journal.plan.productionRow!, registrationScope: standingRegistrationScope, continuousCreation: true as const } } };
+  const raw = { ...observation, observedAt: now - 86_400_000,
+    publication: { verifiedAt: now - 86_400_000, evidence: 'Fixture zero publications', livePublications: 0, stagedPublications: 0 },
+    creationIsolation: { verifiedAt: now - 86_400_000, validUntil: now + 12 * 60 * 60_000, templateIds: [10681],
+      evidence: 'Fixture independent conditions', verifiedBy: 'Fixture verifier', publicationTasksExcluded: true,
+      skuAndTagTasksExcluded: true, noPendingWork: true, noInFlightWork: true } };
+  const verified = parseStarsObservation(raw);
+  assert.doesNotThrow(() => assertStarsObservation(checked, 'start_export', verified, now, 60));
+  assert.throws(() => assertStarsObservation(checked, 'start_export', verified, Date.parse('2026-12-10T22:15:00Z'), 60),
+    { code: 'MOCKUPIFY_WINDOW' });
+  assert.throws(() => assertStarsObservation(checked, 'start_export', parseStarsObservation({ ...raw,
+    creationIsolation: { ...raw.creationIsolation, templateIds: [10682] } }), now, 60), { code: 'PHASE_C_CREATION_ISOLATION_REQUIRED' });
+  assert.throws(() => assertStarsObservation(checked, 'start_export', parseStarsObservation({ ...raw,
+    creationIsolation: { ...raw.creationIsolation, validUntil: now } }), now, 60), { code: 'PHASE_C_CREATION_ISOLATION_REQUIRED' });
+  assert.throws(() => parseStarsObservation({ ...raw, creationIsolation: { ...raw.creationIsolation, noInFlightWork: false } }),
+    { code: 'PHASE_C_CREATION_ISOLATION_REQUIRED' });
+});
 
 test('policy preview cannot dispatch and expiry, repeated SKUs and the first product fail closed', async () => {
   const { raw, policy, journal } = fixture();

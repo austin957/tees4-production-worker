@@ -23,7 +23,7 @@ export function isRegistrationPilotSku(sku: string) {
 }
 
 export async function previewPhaseCRegistration(productSku: string, evidence: Parameters<typeof prepareProduction>[1],
-  journalPath: string | undefined, clock = Date.now, standing?: { digest: string; price: string; readOnly?: true }) {
+  journalPath: string | undefined, clock = Date.now, standing?: { digest: string; price: string; readOnly?: true; continuous?: boolean }) {
   if (isRegistrationPilotSku(productSku) === !!standing) {
     throw new WorkerError('PHASE_C_REGISTRATION_SKU', 'Supply an exact Product SKU from the four-product Christmas Kittens registration pilot.');
   }
@@ -86,6 +86,7 @@ export async function previewPhaseCRegistration(productSku: string, evidence: Pa
     productionRow: {
       registrationScope: standing ? standingRegistrationScope : phaseCRegistrationScope,
       ...(standing ? { standingPolicyDigest: standing.digest } : {}),
+      ...(standing?.continuous ? { continuousCreation: true as const } : {}),
       phaseCPlanDigest: packet.planDigest,
       artworkApprovalDigest: mockupifyDigest({ originalRef, originalSha256, preparedSha256, mockupOnlyApproval }),
       exportEvidenceDigest: mockupifyDigest({ catalog: phaseC.catalogEvidenceDigest, shop: expectedShopify.shopId, discoveryRun: packet.discoveryRun }),

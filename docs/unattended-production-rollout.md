@@ -1,5 +1,8 @@
 # Unattended product rollout
 
+For current PRINTHOST activation, use [continuous creation from Master Input](#continuous-creation-from-master-input).
+The supervised and replacement-pilot procedures below remain available for their own journals.
+
 The December 9 supervised Christmas Kittens Adult Hoodie pilot reached
 `AWAITING_HEXTOM`. Shopify product `10504471642403`, Mockupify batch
 `6156`, design `70333`, and export `20216` already exist. The supervised
@@ -746,3 +749,163 @@ Restore Hextom only under [the reviewed restoration procedure](#release-sku-proc
 Later standing-policy products still require full prior-pilot verification.
 Once Festive is tracked as complete, that check may use Festive's own settled
 export, supervised journal and independent unpublished final SKU verification.
+
+## Continuous creation from Master Input
+
+Use schema version 3 to authorize continuous creation for the existing shop,
+Master Input spreadsheet and approved template/retail rules. This mode advances
+one bounded cycle at a time with no lifetime product quota. It needs no past
+pilot completion, individual approval, SKU-write credential or Hextom run.
+An exact, independently verified Shopify product with zero live or staged
+channel availability is a completed creation. SKU assignment, Hextom,
+publication and sheet completion remain downstream. Existing journals and
+provider IDs remain authoritative. Records waiting for downstream work do not
+occupy the creation queue.
+
+### Prepare the protected configuration
+
+1. On PRINTHOST, use the current worker task's account, existing checkout,
+   database, discovery queue, artwork journal and credentials. Verify the
+   existing SQLite backup/durability receipt with `mockupify-durability-status`.
+   Preserve the original artwork scheduler and use its verified Drive receipts.
+2. Copy the owner's reviewed v2 policy to a new protected file named
+   `continuous-phase-c-policy-v3.json`. Change `schemaVersion` to `3`, remove
+   `maxProducts`, use the new observation file below, and record the real
+   owner grant, approval time and expiry. Retain the exact shop, spreadsheet,
+   approved templates, retail and current template evidence. Set `enabled`
+   to `true` only under the standing authorization. The grant can run for
+   up to seven days. Renew it and any associated reviewed template evidence
+   before expiry. Renewal for the same shop retains ownership of existing
+   continuous journals. Price and template changes still require review.
+3. Independently verify that the installed Mockupify account exports to the
+   correct Shopify shop with zero live or staged channel availability. Verify
+   that no automatic publication, SKU or tag task and no queued or running job
+   can act on new output for the authorized templates before downstream
+   release. This includes any Hextom rule selecting `adjust`. If that rule
+   still matches new output, obtain an actual owner-authorized exclusion or
+   disable the rule before activation. Capture the task IDs, scope and queue
+   evidence. Keep the isolation in effect for the entire attested interval.
+
+Save the independent observation at the policy's `observation` path. Replace
+the references and Unix-millisecond placeholders with observed values. The
+example template list is for Hoodie only. Use the exact full list of approved
+templates and verify the isolation across that list. `validUntil` cannot
+exceed grant expiry or extend more than seven days from the oldest observation.
+
+```json
+{
+  "shopId": "gid://shopify/Shop/76973965603",
+  "shopDomain": "64c645.myshopify.com",
+  "observedAt": 0,
+  "connectionEvidence": "<independent installed Mockupify and Shopify connection record>",
+  "exclusiveBatchControlEvidence": "<independent account and batch control record>",
+  "publication": {
+    "verifiedAt": 0, "evidence": "<observed zero-channel export settings>",
+    "livePublications": 0, "stagedPublications": 0
+  },
+  "creationIsolation": {
+    "verifiedAt": 0, "validUntil": 0, "evidence": "<task exclusions and empty-queue evidence>",
+    "verifiedBy": "<independent verifier>", "templateIds": [10681],
+    "publicationTasksExcluded": true, "skuAndTagTasksExcluded": true,
+    "noPendingWork": true, "noInFlightWork": true
+  }
+}
+```
+
+Create `continuous-phase-c-activation.json` in the same protected directory,
+using the existing absolute paths. This file contains settings only. Retain
+the credentials already provided to the task's account.
+
+```powershell
+$Review = Join-Path $env:LOCALAPPDATA 'Tees4-Production-Worker\phase-c-isolated-discovery'
+$Activation = Join-Path $Review 'continuous-phase-c-activation.json'
+$Settings = [ordered]@{
+    policyFile = Join-Path $Review 'continuous-phase-c-policy-v3.json'
+    database = Join-Path $Review 'registration-worker.sqlite'
+    queueDatabase = Join-Path $Review 'christmas-kittens-queue.sqlite'
+    artworkJournal = Join-Path $Review 'artwork-upload-handoff-copy.sqlite'
+    artworkConfig = $env:TEES4_PRODUCTION_ARTWORK_CONFIG
+    colorMappings = $env:TEES4_PHASE_C_COLOR_MAPPINGS
+    exportMarginMinutes = 60
+}
+if (Test-Path -LiteralPath $Activation) { throw 'Review and update the existing activation file deliberately.' }
+[IO.File]::WriteAllText($Activation, ($Settings | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
+```
+
+### Update and start the existing task
+
+From the current worker checkout, disable the existing task and confirm the
+current run has exited. If needed, identify the exact current `TaskPath` with
+`Get-ScheduledTask -TaskName 'Tees4 Production Worker'`. Keep its principal,
+trigger and `IgnoreNew` settings. Fast-forward to the reviewed PR #19 commit
+and build with Node 24 using `npm.cmd ci` and `npm.cmd run build`.
+
+```powershell
+$TaskName = 'Tees4 Production Worker'
+$Task = Get-ScheduledTask -TaskName $TaskName
+if (@($Task).Count -ne 1 -or $Task.Settings.MultipleInstances -ne 'IgnoreNew') { throw 'Verify the single existing worker task and its overlap protection.' }
+$TaskPath = $Task.TaskPath
+$PriorAction = $Task.Actions
+Disable-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath
+```
+
+After reviewing the grant and provider isolation, run the following as the
+task identity. The first invocation reads the providers and writes a log.
+Review it before changing the task action. Use the task's existing approved
+credential mechanism if Task Scheduler requires it when saving the action.
+
+```powershell
+$env:TEES4_DATABASE = $Settings.database
+node.exe .\dist\src\cli.js mockupify-durability-status
+.\scripts\invoke-production-cycle.ps1 -PhaseC -ActivationFile $Activation
+$Invoke = (Resolve-Path .\scripts\invoke-production-cycle.ps1).Path
+$Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $Invoke +
+    '" -PhaseC -Execute -ActivationFile "' + $Activation + '"'
+$Action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $Arguments -WorkingDirectory (Get-Location).Path
+Set-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -Action $Action
+Enable-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath
+Get-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath
+Get-ScheduledTaskInfo -TaskName $TaskName -TaskPath $TaskPath
+```
+
+The `-Execute` action enables unattended creation for that process using the
+activation file. Keep `TEES4_DATABASE` set to `$Settings.database` in the
+monitoring shell for the status and pause commands. If the pipeline is paused,
+check that the previous dispatcher is stopped before running `resume`. The
+worker defers writes from 4:15 PM through 10:00 PM Central and requires the
+export margin before cutoff. After the task's next run, inspect:
+
+```powershell
+$env:TEES4_DATABASE = $Settings.database
+Get-Content (Join-Path (Split-Path $Review) ('logs\cycle-' + (Get-Date -Format yyyy-MM-dd) + '.log')) -Tail 100
+node.exe .\scripts\production-pipeline.mjs status
+node.exe .\scripts\production-pipeline.mjs fail-report
+```
+
+Expect `continuous_creation` and, over successive invocations, a stable
+batch, design, export and Shopify GID for each product. `created_needs_review`
+records that exact GID and the recoverable presentation or retail issues in
+SQLite. Keep that product on the downstream review list. Correct it through
+the authorized downstream workflow. The worker continues to another eligible
+row. Ambiguous export or product identity, an incomplete variant matrix,
+unexpected initial SKUs and any observed publication remain holds. Reconcile
+the existing claim before any retry. A row with a pre-export blocker is
+retried behind less recently attempted work.
+
+### Stop or roll back
+
+```powershell
+Disable-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath
+$env:TEES4_DATABASE = $Settings.database
+node.exe .\scripts\production-pipeline.mjs pause
+Move-Item -LiteralPath $Settings.policyFile -Destination ($Settings.policyFile + '.withdrawn')
+Get-ScheduledTaskInfo -TaskName $TaskName -TaskPath $TaskPath
+node.exe .\scripts\production-pipeline.mjs status
+```
+
+Pause fences new dispatches. Inspect any already-sent operation and wait for
+the dispatcher to exit. After reconciliation, restore the previous task action
+with `Set-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -Action $PriorAction`
+while the task is disabled. Retain the same database and all claims. Restore the
+reviewed policy, then use `node.exe .\scripts\production-pipeline.mjs resume`
+and enable the task only after re-verifying the isolation and grant.

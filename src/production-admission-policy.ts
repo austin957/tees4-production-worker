@@ -16,13 +16,14 @@ export function admissionHold(code: string, message: string): never {
 
 export function parseAdmissionPolicy(value: unknown, now: number) {
   const row = object(value, 'Owner standing admission policy');
+  const continuous = row.schemaVersion === 3;
   onlyKeys(row, ['schemaVersion', 'enabled', 'owner', 'evidence', 'shopId', 'shopDomain', 'spreadsheetId',
-    'observation', 'approvedAt', 'expiresAt', 'maxProducts', 'templates'], 'Owner standing admission policy');
+    'observation', 'approvedAt', 'expiresAt', ...(continuous ? [] : ['maxProducts']), 'templates'], 'Owner standing admission policy');
   const approvedAt = integer(row.approvedAt, 'Policy approval time', 1, now);
   const expiresAt = integer(row.expiresAt, 'Policy expiration', now + 1, approvedAt + 7 * 86_400_000);
   const shopDomain = requiredText(row.shopDomain, 'Connected Shopify domain');
   const observation = requiredText(row.observation, 'Independent shop observation path');
-  if (row.schemaVersion !== 2 || row.enabled !== true || row.spreadsheetId !== masterInput.spreadsheetId ||
+  if ((!continuous && row.schemaVersion !== 2) || row.enabled !== true || row.spreadsheetId !== masterInput.spreadsheetId ||
       !/^[a-z0-9-]+\.myshopify\.com$/u.test(shopDomain) || !isAbsolute(observation) ||
       !Array.isArray(row.templates) || !row.templates.length || row.templates.length > 5) {
     admissionHold('PHASE_C_POLICY_INVALID', 'Enable a bounded standing policy for the exact shop, Master Input spreadsheet, and reviewed templates.');
@@ -45,13 +46,15 @@ export function parseAdmissionPolicy(value: unknown, now: number) {
       new Set(templates.map(template => template.id)).size !== templates.length) {
     admissionHold('PHASE_C_POLICY_INVALID', 'Standing template assignments must be unique.');
   }
-  const grant = { shopId: shopifyGid(row.shopId, 'Shop'), shopDomain, spreadsheetId: masterInput.spreadsheetId,
+  const scope = { shopId: shopifyGid(row.shopId, 'Shop'), shopDomain, spreadsheetId: masterInput.spreadsheetId };
+  const grant = { ...scope,
     owner: requiredText(row.owner, 'Approving owner'), evidence: requiredText(row.evidence, 'Authorization reference'),
-    maxProducts: integer(row.maxProducts, 'Total newly admitted products for this policy', 1, 3), templates };
+    maxProducts: continuous ? 1 : integer(row.maxProducts, 'Total newly admitted products for this policy', 1, 3), templates };
   // Renewal keeps the admission count and existing journals under the same grant.
   const quotaScope = templates.map(({ metadataEvidence, metadataDigest, ...rule }) => metadataEvidence ?
     { ...rule, metadataSource: 'reviewed_evidence' } : { ...rule, metadataDigest });
-  return { ...grant, approvedAt, expiresAt, observation, digest: mockupifyDigest({ ...grant, templates: quotaScope }) };
+  return { ...grant, continuous, approvedAt, expiresAt, observation, digest: continuous ? mockupifyDigest({ ...scope, schemaVersion: 3 }) :
+    mockupifyDigest({ ...grant, templates: quotaScope }) };
 }
 
 export type AdmissionPolicy = ReturnType<typeof parseAdmissionPolicy>;
@@ -69,6 +72,7 @@ export function admissionTemplate(policy: AdmissionPolicy, source: SupervisedSou
 export function assertStandingAdmissionPlan(policy: AdmissionPolicy, plan: SupervisedMockupifyPlan) {
   const template = admissionTemplate(policy, plan.source);
   if (!template || plan.productionRow?.registrationScope !== standingRegistrationScope ||
+      (plan.productionRow.continuousCreation === true) !== policy.continuous ||
       plan.productionRow.standingPolicyDigest !== policy.digest || template.id !== plan.correlation.mockupifyTemplateId ||
       plan.review.shop.id !== policy.shopId || plan.review.shop.domain !== policy.shopDomain ||
       !plan.catalogColors.length || plan.catalogColors.some(color => color.price !== template.price)) {

@@ -282,6 +282,24 @@ function productReadbackIssues(product: ProductRead | null, gid: string, plan: S
   return [...new Set(issues)];
 }
 
+// Relax presentation checks only for a separately reported creation-quality result.
+// The original snapshot is retained and never used to authorize a SKU handoff.
+export function creationQualityIssues(product: ProductRead, gid: string, plan: SupervisedMockupifyPlan,
+  designId: number, createdAt: string, descriptionMatches: boolean) {
+  const expected = plan.review.product;
+  const prices = new Map(expected.variants?.map(variant => [mockupifyDigest(variant.options), variant.price ?? undefined]));
+  const variants = product.variants.map(variant => ({ ...variant,
+    price: prices.get(mockupifyDigest(Object.fromEntries(variant.selectedOptions.map(option => [option.name, option.value])))) ?? '' }));
+  if (!expected.title || !checkProduct({ ...product, title: expected.title, tags: expected.tags, vendor: expected.vendor, variants },
+    gid, plan, designId, createdAt, true)) return [];
+  const issues = productReadbackIssues(product, gid, plan, designId, createdAt, descriptionMatches, true);
+  if (variants.some((variant, index) => {
+    const actual = product.variants[index]!.price;
+    return !actual || !/^\d+(?:\.\d{1,2})?$/u.test(actual) || decimal(actual) !== decimal(variant.price);
+  })) issues.push('RETAIL_PRICE');
+  return issues.every(issue => ['TITLE', 'DESCRIPTION', 'VENDOR', 'TAGS', 'RETAIL_PRICE'].includes(issue)) ? issues : [];
+}
+
 function relatedProduct(entry: ExportEvidence['products'][number], journal: MockupifyJournal) {
   const { correlation } = journal.plan;
   return entry.design.id === journal.designId && entry.design.designReference === correlation.designReference &&
@@ -940,6 +958,9 @@ export class SupervisedMockupifyWriter {
       if (plan.productionRow && this.mode === 'production') this.options.authorizeProductionRow!();
       if (plan.productionRow?.registrationScope === standingRegistrationScope) this.authorizeStandingPlan(plan);
       checkWindow();
+      if (plan.productionRow?.continuousCreation && starsObservation) {
+        assertStarsObservation(journal, operation, starsObservation, this.clock(), this.options.exportMarginMinutes);
+      }
       checkElectricianPlan();
       assertApproval(reviewedApproval, operation, preview.approvalDigest, this.clock());
     };
@@ -956,6 +977,9 @@ export class SupervisedMockupifyWriter {
       if (plan.productionRow && this.mode === 'production') this.options.authorizeProductionRow!();
       if (plan.productionRow?.registrationScope === standingRegistrationScope) this.authorizeStandingPlan(plan);
       checkWindow();
+      if (plan.productionRow?.continuousCreation && starsObservation) {
+        assertStarsObservation(journal, operation, starsObservation, this.clock(), this.options.exportMarginMinutes);
+      }
       checkElectricianPlan();
       assertApproval(reviewedApproval, operation, preview.approvalDigest, this.clock());
     } catch (error) {
@@ -1189,9 +1213,10 @@ export class SupervisedMockupifyWriter {
     const gid = entry?.shopifyProductGid;
     const now = this.clock();
     const withinWindow = windowContains(observedAt) && windowContains(now);
-    const matches = withinWindow && !publicationObserved && authoritative && detail.status === 'finished' && detail.errors.length === 0 &&
+    const linkedProduct = withinWindow && !publicationObserved && authoritative && detail.status === 'finished' && detail.errors.length === 0 &&
       entry?.status === 'created' && sameColors(entry.colorIds, selected) && !!gid && gids.length === 1 &&
-      verified.length === 1 && verified[0]!.gid === gid && verified[0]!.metadataMatches;
+      verified.length === 1 && verified[0]!.gid === gid;
+    const matches = linkedProduct && verified[0]!.metadataMatches;
     const ready = !pilot && matches;
     const event = { event: 'shopify_reconciliation', at: now, shop, verified, withinPublicationWindow: withinWindow,
       ...(!withinWindow ? { issue: 'MOCKUPIFY_PUBLICATION_WINDOW' } : {}), publicationObserved, ready,
@@ -1204,6 +1229,13 @@ export class SupervisedMockupifyWriter {
       ...observed, shopifyProductGid: ready ? gid : null,
       exportStatus: ready ? 'validated_for_binding_review' : 'held',
     };
+    const readback = verified[0];
+    if (!ready && linkedProduct && journal.plan.productionRow?.continuousCreation && gid && entry && readback?.snapshot) {
+      const issues = creationQualityIssues(readback.snapshot, gid, journal.plan, entry.design.id, detail.created,
+        readback.initialDescriptionMatches === true);
+      if (issues.length) return this.options.store.updateMockupifyJournal({ ...result,
+        creationQualityReview: { productGid: gid, issues } }, { ...event, creationQualityReview: { productGid: gid, issues } });
+    }
     if (!ready || !verified[0]?.snapshot) return this.options.store.updateMockupifyJournal(result,
       !pilot && terminal ? { ...event, skuHandoffStatus: 'HELD_FOR_REVIEW', skuHandoffIssue: 'SKU_HANDOFF_EXPORT_READBACK_UNVERIFIED' } : event);
     let handoff;
@@ -1215,6 +1247,7 @@ export class SupervisedMockupifyWriter {
       return this.options.store.updateMockupifyJournal({ ...result, shopifyProductGid: null, exportStatus: 'held' },
         { ...event, skuHandoffStatus: 'HELD_FOR_REVIEW', skuHandoffIssue: error instanceof WorkerError ? error.code : 'SKU_HANDOFF_READ_FAILED' });
     }
+    delete result.creationQualityReview;
     return this.options.store.recordPostExportSkuHandoff(result, handoff, event);
   }
 }

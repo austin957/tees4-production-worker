@@ -1271,7 +1271,10 @@ test('registration output and databases are fenced to the isolated review direct
   assert.throws(() => writeRegistrationPreview(join(root, 'outside.json'), env, plan), { code: 'PHASE_C_ISOLATED_PATH' });
 });
 
-test('a new Master Input SKU admits under a standing grant and never resends an interrupted batch create', async t => {
+for (const scenario of ['supervised', 'unattended', 'unattended quality review'] as const) {
+test(`a new Master Input SKU admits under ${scenario} and never resends an interrupted batch create`, async t => {
+  const continuous = scenario !== 'supervised';
+  const quality = scenario === 'unattended quality review';
   const { parseAdmissionPolicy, assertStandingAdmissionPlan } = await import('../src/production-admission-policy.js');
   const { advanceAuthorizedPhaseC } = await import('../src/production-mockupify-authorized-cycle.js');
   const { mockupifyDigest, standingRegistrationScope } = await import('../src/mockupify-writer-model.js');
@@ -1296,9 +1299,9 @@ test('a new Master Input SKU admits under a standing grant and never resends an 
   api.catalog.find(entry => entry.id === 10681)!.colors = [{ id: 959, name: 'Black', price, sizes: ['M'] }];
   source.rawColors = '50';
   await discover();
-  const policy = parseAdmissionPolicy({ schemaVersion: 2, enabled: true, owner: 'Fixture owner', evidence: 'Standing authorization',
+  const policy = parseAdmissionPolicy({ schemaVersion: continuous ? 3 : 2, enabled: true, owner: 'Fixture owner', evidence: 'Standing authorization',
     shopId: shop.id, shopDomain: shop.domain, spreadsheetId: masterInput.spreadsheetId, observation: join(root, 'hold.json'),
-    approvedAt: state.now - 1000, expiresAt: state.now + 3 * 3600_000, maxProducts: 1,
+    approvedAt: state.now - 1000, expiresAt: state.now + 3 * 3600_000, ...(continuous ? {} : { maxProducts: 1 }),
     templates: [{ id: 10681, garment: source.garment, price, metadataDigest: '1'.repeat(64) }] }, state.now);
   const preview = (readOnly = false) => previewPhaseCRegistration(source.productSku, { ...evidence, inputs: new Map(), readStaged: async () => ({
     artworkSku: source.artworkSku, sheetArtworkName: source.sheetArtworkName!, designerAttribution: 'Fixture Designer',
@@ -1311,7 +1314,7 @@ test('a new Master Input SKU admits under a standing grant and never resends an 
       realizedSource: { folderId: 'fixture-folder', revisionId: 'verified', version: '1' },
       provenance: { designId: 'fixture', designer: 'Fixture Designer', productionDriveFileId: 'fixture-production',
         productionSha256: sha, mockupifySha256: sha, originalDriveFileId: 'fixture', originalSha256: sha } },
-  }) }, journalPath, () => state.now, { digest: policy.digest, price, ...(readOnly ? { readOnly: true } : {}) });
+  }) }, journalPath, () => state.now, { digest: policy.digest, price, continuous, ...(readOnly ? { readOnly: true } : {}) });
   const { plan, planDigest } = await preview();
   assert.equal(plan.productionRow?.registrationScope, standingRegistrationScope);
   const before = readFileSync(workerPath);
@@ -1367,10 +1370,15 @@ test('a new Master Input SKU admits under a standing grant and never resends an 
       const execute = () => advanceAuthorizedPhaseC(store.getMockupifyJournal(id), {
         execute: true, policy: { ...policy, pilot: { productSku: 'pilot', productGid, exportId: 1 },
           targets: [{ productSku: source.productSku, planDigest: mockupifyDigest(journal.plan), observation: policy.observation }] },
-        guard, clock: () => state.now, verifyPilot: async () => {}, writer, verifyArtwork: async () => png,
+        guard, clock: () => state.now, verifyPilot: async () => { if (continuous) assert.fail('Unattended creation read a pilot'); },
+        writer, verifyArtwork: async () => png,
         exportMarginMinutes: 60,
-        verifyCompletion: async () => ({ baseVerified, hextomVerified: false }),
+        verifyCompletion: async () => {
+          if (continuous) assert.fail('Unattended creation attempted downstream processing');
+          return { baseVerified, hextomVerified: false };
+        },
         automaticSku: { verifyAuthority: () => {}, advance: async () => {
+          if (continuous) assert.fail('Unattended creation attempted SKU writes');
           baseVerified = true;
           return { status: 'AWAITING_HEXTOM' };
         } },
@@ -1380,8 +1388,11 @@ test('a new Master Input SKU admits under a standing grant and never resends an 
             batchId: current.batchId, designId: current.designId, observedAt: state.now, connectionEvidence: 'Fixture account',
             exclusiveBatchControlEvidence: 'Fixture lock',
             publication: { verifiedAt: state.now, evidence: 'Fixture zero publications', livePublications: 0, stagedPublications: 0 },
-            hextom: { verifiedAt: state.now, holdUntil: state.now + 180 * 60_000,
-              evidence: 'Fixture Hextom hold', verifiedBy: policy.owner, paused: true, noPendingWork: true, noInFlightWork: true } };
+            ...(continuous ? { creationIsolation: { verifiedAt: state.now - 86_400_000, validUntil: state.now + 180 * 60_000,
+              evidence: 'Fixture independently verified isolation', verifiedBy: policy.owner, templateIds: [10681],
+              publicationTasksExcluded: true as const, skuAndTagTasksExcluded: true as const, noPendingWork: true as const, noInFlightWork: true as const } } :
+              { hextom: { verifiedAt: state.now, holdUntil: state.now + 180 * 60_000, evidence: 'Fixture Hextom hold',
+                verifiedBy: policy.owner, paused: true as const, noPendingWork: true as const, noInFlightWork: true as const } }) };
         },
       });
       api.afterPost = async () => { throw new Error('Fixture lost batch response after create'); };
@@ -1398,20 +1409,40 @@ test('a new Master Input SKU admits under a standing grant and never resends an 
       assert.equal((await execute()).state, 'advanced');
       api.finish([959]);
       publishedProduct = {
-        id: productGid, title: journal.plan.review.product.title!, descriptionHtml, vendor: source.vendor!,
+        id: productGid, title: quality ? 'Fixture altered title' : journal.plan.review.product.title!, descriptionHtml, vendor: source.vendor!,
         status: 'ACTIVE', handle: 'fixture-standing', productType: 'Tank Top', tags: journal.plan.review.product.tags,
         publishedAt: null, hasSalesChannelPublication: false, createdAt: new Date(state.now).toISOString(),
         updatedAt: new Date(state.now).toISOString(), options: [
           { id: 'gid://shopify/ProductOption/1', name: 'Color', position: 1, values: ['Black'] },
           { id: 'gid://shopify/ProductOption/2', name: 'Size', position: 2, values: ['M'] },
         ],
-        variants: [{ id: 'gid://shopify/ProductVariant/999', sku: api.designId + '-Black-M', price,
+        variants: [{ id: 'gid://shopify/ProductVariant/999', sku: api.designId + '-Black-M', price: quality ? '5.01' : price,
           selectedOptions: [{ name: 'Color', value: 'Black' }, { name: 'Size', value: 'M' }] }],
       };
-      assert.equal((await execute()).state, 'created');
-      assert.equal(store.getMockupifyJournal(id).skuHandoff?.assignment.productId, productGid);
-      for (let index = 0; index < 3; index++) assert.equal((await execute()).state, 'waiting_hextom');
+      const creation = quality ? 'created_needs_review' : 'created';
+      assert.equal((await execute()).state, creation);
+      const current = store.getMockupifyJournal(id);
+      if (quality) {
+        assert.deepEqual(current.creationQualityReview, { productGid, issues: ['TITLE', 'RETAIL_PRICE'] });
+        assert.equal(current.skuHandoff, undefined);
+        const next = structuredClone(journal.plan);
+        next.correlation = { ...next.correlation, correlationId: 'fixture-next', productSku: '1234567891-320', sourceRow: 32 };
+        next.source = { ...next.source, productSku: next.correlation.productSku, sourceRow: 32 };
+        const registered = store.registerMockupifyPlan(next, state.now, { ...approval, planDigest: mockupifyDigest(next), at: state.now });
+        const finalized = store.finalizeMockupifyPlan(next, state.now, registered.revision,
+          { ...journal.phaseCOperationReview!, registeredPlanDigest: mockupifyDigest(next) });
+        const nextJournal = store.updateMockupifyJournal({ ...finalized, batchId: 999, designId: 998,
+          claims: { create_batch: current.claims.create_batch!, upload_design: current.claims.upload_design! } }, { event: 'fixture_other_product' });
+        assert.doesNotThrow(() => store.checkMockupifyOperationClaim(nextJournal, 'start_export', [], true));
+        store.holdMockupifyPublication(id, { event: 'fixture_publication_incident' });
+        assert.throws(() => store.checkMockupifyOperationClaim(nextJournal, 'start_export', [], true),
+          { code: 'STARS_PRIOR_EXPORT_REVIEW_REQUIRED' });
+      } else {
+        assert.equal(current.skuHandoff?.assignment.productId, productGid);
+        for (let index = 0; index < 3; index++) assert.equal((await execute()).state, continuous ? 'created' : 'waiting_hextom');
+      }
       assert.deepEqual(api.posts, ['/api/batches/', '/api/designs/', '/api/exports/']);
     } finally { store.productionPipeline.release(lock); }
   } finally { store.close(); }
 });
+}

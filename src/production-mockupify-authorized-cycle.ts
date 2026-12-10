@@ -8,6 +8,7 @@ import { WorkerError } from './model.js';
 import { nextProductionMockupifyOperation } from './production-mockupify-operation-sequencer.js';
 import { isRegistrationPilotSku } from './production-mockupify-registration.js';
 import type { StarsProviderObservation } from './mockupify-writer-model.js';
+import type { PipelineEntry } from './production-pipeline.js';
 
 const firstPilotSku = '7216454957-320';
 const week = 7 * 24 * 60 * 60_000;
@@ -49,9 +50,17 @@ export function parseAuthorizedCyclePolicy(value: unknown, now: number) {
 
 export type AuthorizedCyclePolicy = ReturnType<typeof parseAuthorizedCyclePolicy>;
 
+export function continuousBacklog(journals: MockupifyJournal[], attempts: ReadonlyMap<string, Pick<PipelineEntry, 'issue' | 'at'>>) {
+  const unfinished = journals.filter(journal => !journal.skuHandoff && !journal.creationQualityReview)
+    .sort((a, b) => (attempts.get(a.plan.correlation.productSku)?.at ?? 0) - (attempts.get(b.plan.correlation.productSku)?.at ?? 0) ||
+      a.plan.source.sourceRow - b.plan.source.sourceRow);
+  return { priority: unfinished.find(journal => journal.claims.start_export) ??
+    unfinished.find(journal => !attempts.get(journal.plan.correlation.productSku)?.issue), deferred: unfinished[0] };
+}
+
 export async function advanceAuthorizedPhaseC(journal: MockupifyJournal, options: {
   execute: boolean;
-  policy: AuthorizedCyclePolicy;
+  policy: Omit<AuthorizedCyclePolicy, 'pilot'> & Partial<Pick<AuthorizedCyclePolicy, 'pilot'>>;
   guard: () => void;
   verifyPilot: () => Promise<void>;
   readObservation: () => StarsProviderObservation;
@@ -79,7 +88,11 @@ export async function advanceAuthorizedPhaseC(journal: MockupifyJournal, options
   }
   const next = nextProductionMockupifyOperation(journal);
   if (journal.publicationObserved) return report('held', 'SHOPIFY_EXPORT_REQUIRES_RECONCILIATION');
+  if (plan.productionRow?.continuousCreation && journal.creationQualityReview) {
+    return { ...report('created_needs_review', 'SHOPIFY_CREATION_QUALITY_REVIEW'), ...journal.creationQualityReview };
+  }
   if (journal.skuHandoff) {
+    if (plan.productionRow?.continuousCreation) return { ...report('created'), productGid: journal.skuHandoff.assignment.productId };
     if (journal.trackedCompletion?.completedAt !== undefined) return report('complete');
     const result = await options.verifyCompletion();
     if (result.hextomVerified) {
@@ -103,12 +116,15 @@ export async function advanceAuthorizedPhaseC(journal: MockupifyJournal, options
     const holdUntil = journal.claims.start_export?.starsObservation?.hextom?.holdUntil;
     if (holdUntil !== undefined && options.clock() >= holdUntil) return report('held', 'MOCKUPIFY_PUBLICATION_WINDOW');
     const result = await options.writer().reconcile(id);
-    return result.skuHandoff ? report('created') : result.exportStatus === 'pending' ? report('pending') :
+    if (plan.productionRow?.continuousCreation && result.creationQualityReview) {
+      return { ...report('created_needs_review', 'SHOPIFY_CREATION_QUALITY_REVIEW'), ...result.creationQualityReview };
+    }
+    return result.skuHandoff ? { ...report('created'), productGid: result.skuHandoff.assignment.productId } : result.exportStatus === 'pending' ? report('pending') :
       report('held', 'PIPELINE_RECONCILE_REQUIRED');
   }
   if (!next.operation || next.stage === 'HOLD') return report('held', next.blockers[0] ?? 'PIPELINE_RECONCILE_REQUIRED');
 
-  await options.verifyPilot();
+  if (!plan.productionRow?.continuousCreation) await options.verifyPilot();
   const observation = options.readObservation();
   const operation = next.operation;
   if (operation === 'start_export') options.automaticSku?.verifyAuthority();

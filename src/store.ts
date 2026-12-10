@@ -374,7 +374,13 @@ export class Store {
         WHERE correlation_id <> ? AND (json_type(body, '$.plan.stars') IS NOT NULL OR json_type(body, '$.plan.productionRow') IS NOT NULL)
           AND json_type(body, '$.claims.start_export') IS NOT NULL AND
           (json_extract(body, '$.exportStatus') IS NOT 'validated_for_binding_review' OR json_extract(body, '$.publicationObserved') = 1)
-      `).get(current.plan.correlation.correlationId)) {
+          AND NOT (? = 1 AND json_extract(body, '$.publicationObserved') IS NOT 1 AND
+            json_extract(body, '$.plan.productionRow.continuousCreation') IS 1 AND json_extract(body, '$.exportTerminal') IS 1 AND
+            export_id IS NOT NULL AND json_extract(body, '$.claims.start_export.state') IN ('acknowledged', 'recovered') AND
+            json_array_length(body, '$.observedProductGids') = 1 AND
+            json_extract(body, '$.creationQualityReview.productGid') IS json_extract(body, '$.observedProductGids[0]') AND
+            COALESCE(json_array_length(body, '$.creationQualityReview.issues'), 0) > 0)
+      `).get(current.plan.correlation.correlationId, current.plan.productionRow?.continuousCreation === true ? 1 : 0)) {
         throw new WorkerError('STARS_PRIOR_EXPORT_REVIEW_REQUIRED', 'Verify the preceding Stars export before starting another one.');
       }
       const active = this.db.prepare(`
