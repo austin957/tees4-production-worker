@@ -491,6 +491,10 @@ repeat cycles and confirm all provider IDs and the tracking key are stable.
 
 ## Festive single-product pilot and Hextom hold
 
+For Festive dispatch, use the [one-time replacement pilot procedure](#one-time-festive-replacement-pilot).
+The prior-pilot check and standing-cycle example below describe the original
+route. The Hextom pause and restoration steps still apply to the replacement.
+
 The Festive preview reported SKU `7447331645-320`, template `10681`,
 18 variants, Drive original `11QE5HiFd_Jtw_01gpO-BF6sP7jpf_OeM`, and
 plan digest `3a6d7c098352889d4274361c7b0e4d193c67a3fdebe8fd324d5b281eeb6bc019`.
