@@ -12,7 +12,10 @@ import { object, onlyKeys } from './config.js';
 import type { ArtworkVariation } from './production-artwork-config.js';
 import { diagnoseRegisteredMockupifySource } from './mockupify-source-diagnostic.js';
 import { advanceAuthorizedPhaseC, parseAuthorizedCyclePolicy } from './production-mockupify-authorized-cycle.js';
-import { christmasKittensPilot, verifyChristmasKittensHistoricalCompletion, verifyPipelineCompletion } from './production-pipeline-verification.js';
+import { christmasKittensPilot, verifyPipelineCompletion } from './production-pipeline-verification.js';
+import { assertFestiveRecovery, assertFestiveRecoveryHold, festiveRecoveryDatabase, festiveRecoveryReceipt, festiveRecoverySku,
+  festiveRegistrationEvidence, parseFestiveRecovery } from './production-festive-recovery.js';
+import type { FestiveRecovery } from './production-festive-recovery.js';
 import { processAutomaticSku, reconcileAutomaticSku, verifyAutomaticSkuAuthority } from './shopify-sku-automatic.js';
 import { shopifySkuWriter } from './shopify-sku-write-adapter.js';
 import { assertSupervisedPhaseC, verifyRegisteredMockup } from './production-mockupify-supervised.js';
@@ -106,7 +109,8 @@ export const productionCommands = {
   'production-mockupify-batch-register': { ...phaseCOptions, plan: { type: 'string' }, png: { type: 'string' },
     register: { type: 'boolean' }, approval: { type: 'string' } },
   'production-mockupify-template-evidence': {},
-  'production-mockupify-authorized-cycle': { ...phaseCOptions, admit: { type: 'boolean' }, candidate: { type: 'string' }, execute: { type: 'boolean' }, policy: { type: 'string' } },
+  'production-mockupify-authorized-cycle': { ...phaseCOptions, admit: { type: 'boolean' }, candidate: { type: 'string' }, execute: { type: 'boolean' },
+    policy: { type: 'string' }, 'festive-recovery': { type: 'string' } },
   'production-mockupify-supervised-review': { ...phaseCOptions, review: { type: 'string' }, preview: { type: 'boolean' } },
   'production-mockupify-supervised-step': { ...phaseCOptions, operation: { type: 'string' }, observation: { type: 'string' },
     execute: { type: 'boolean' }, approval: { type: 'string' } },
@@ -704,6 +708,7 @@ async function admitStandingRow(options: {
   store: Store; shopify: ShopifyReadonlyClient; approved: ReturnType<typeof readApprovedMockupifyConfig>;
   readSource: ReturnType<typeof readConfiguredSource>; source: SupervisedSourceRow; policy: AdmissionPolicy;
   guard: () => void; verifyPilot: () => Promise<void>; skuEvidence?: Parameters<typeof verifyAutomaticSkuAuthority>[1];
+  recovery?: FestiveRecovery;
 }) {
   const { values, env, clock, queuePath, workerPath, journalPath, store, shopify, approved, readSource, source, policy, guard } = options;
   const sku = source.productSku!;
@@ -733,10 +738,20 @@ async function admitStandingRow(options: {
   const verifyCatalog = standingCatalogReader(env, values['color-mappings'], policy, rule, store, clock);
   await stage('STANDING_TEMPLATE_EVIDENCE', () => verifyCatalog(source));
   guard();
-  const artworkRun = await stage('STANDING_ARTWORK_PRODUCTION', () => runArtworkOnly({ ...values, 'artwork-sku': source.artworkSku,
-    upload: env.TEES4_ARTWORK_DRIVE_UPLOAD_ENABLED === 'true' }, env, clock, queuePath, workerPath, { variation, guard }));
-  if (!('results' in artworkRun)) admissionHold('ARTWORK_SHOPIFY_SCAN_INCOMPLETE', 'Refresh complete artwork discovery.');
-  const pin = originalFromRun(artworkRun, source.artworkSku!, variation, sku);
+  const pin = await stage('STANDING_ARTWORK_PRODUCTION', async () => {
+    if (options.recovery) {
+      const handoffs = readArtworkUploadHandoffs(journalPath, true).filter(item =>
+        item.artworkSku === source.artworkSku && item.variation === variation);
+      if (handoffs.length !== 1 || !handoffs[0]?.sourcePin) {
+        admissionHold('PHASE_C_ARTWORK_RECEIPT_REQUIRED', 'Use the existing verified Festive production artwork receipt and exact original pin.');
+      }
+      return handoffs[0].sourcePin;
+    }
+    const artworkRun = await runArtworkOnly({ ...values, 'artwork-sku': source.artworkSku,
+      upload: env.TEES4_ARTWORK_DRIVE_UPLOAD_ENABLED === 'true' }, env, clock, queuePath, workerPath, { variation, guard });
+    if (!('results' in artworkRun)) admissionHold('ARTWORK_SHOPIFY_SCAN_INCOMPLETE', 'Refresh complete artwork discovery.');
+    return originalFromRun(artworkRun, source.artworkSku!, variation, sku);
+  });
   const queue = new ProductionQueue(queuePath, true);
   let candidate: Awaited<ReturnType<typeof standingArtwork>> | undefined;
   try {
@@ -755,6 +770,7 @@ async function admitStandingRow(options: {
       },
     }, journalPath, clock, { digest: policy.digest, price: rule.price });
     const { plan, planDigest } = await preview();
+    if (options.recovery) assertFestiveRecovery(options.recovery, plan);
     const writer = new SupervisedMockupifyWriter({ store, env, clock, readSource, shopify,
       mode: 'production', phaseCSupervised: true, batchStage: stage, authorizeStandingPlan: plan => {
         guard();
@@ -762,7 +778,7 @@ async function admitStandingRow(options: {
       } });
     return await writer.registerProductionRow(plan, candidate!.png, {
       scope: 'local_registration_only', planDigest, approvedBy: policy.owner,
-      evidence: `${policy.evidence} (standing grant ${policy.digest})`,
+      evidence: options.recovery ? festiveRegistrationEvidence(options.recovery) : `${policy.evidence} (standing grant ${policy.digest})`,
     }, async () => (await preview()).plan);
   } finally { queue.close(); }
 }
@@ -813,7 +829,8 @@ async function previewStandingRow(options: {
           })), expectedShopifyTitle: null };
       },
     }, journalPath, clock, { digest: policy.digest, price: rule.price, readOnly: true });
-    return { ...summary, issue: null, artwork: report.plan.artwork, planDigest: report.planDigest,
+  return { ...summary, issue: null, artwork: report.plan.artwork, planDigest: report.planDigest,
+      ...(sku === festiveRecoverySku ? { recoveryDatabase: festiveRecoveryDatabase(workerPath) } : {}),
       coverage: report.coverage, writeDeferral: report.writeDeferral, unresolvedReview: report.unresolvedReview };
   } finally { queue.close(); }
 }
@@ -821,7 +838,13 @@ async function previewStandingRow(options: {
 async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath: string, workerPath: string,
   env: NodeJS.ProcessEnv, clock: () => number) {
   const execute = values.execute === true;
-  if (execute && env.TEES4_PIPELINE_UNATTENDED_ENABLED !== 'true') {
+  const recoveryPath = values['festive-recovery'] === undefined ? undefined : requiredText(values['festive-recovery'], 'Festive recovery approval path');
+  if (recoveryPath && (!isAbsolute(recoveryPath) || !execute || values.admit !== true || values.candidate !== festiveRecoverySku ||
+      env.TEES4_PIPELINE_UNATTENDED_ENABLED !== 'false' || env.TEES4_ARTWORK_DRIVE_UPLOAD_ENABLED === 'true' ||
+      env.TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED === 'true')) {
+    admissionHold('FESTIVE_RECOVERY_AUTHORIZATION', 'Use a manual exact-SKU cycle with unattended production, artwork uploads and sheet writes disabled.');
+  }
+  if (execute && !recoveryPath && env.TEES4_PIPELINE_UNATTENDED_ENABLED !== 'true') {
     throw new WorkerError('PHASE_C_AUTOMATION_DISABLED', 'Enable the product runner separately after a verified supervised pilot.');
   }
   const policyPath = requiredText(values.policy, 'Owner Phase C automation policy path');
@@ -846,6 +869,12 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
   if (standing && values.manifest !== undefined) admissionHold('PHASE_C_POLICY_INVALID', 'Standing admission uses automatic artwork evidence, not a per-row manifest.');
   const readStaged = standing ? undefined : stagedPhaseCReader(values, env);
   const { exportMarginMinutes } = settings(env);
+  const loadRecovery = recoveryPath && standing ? () => parseFestiveRecovery(readJson(recoveryPath, 'Owner Festive recovery approval'),
+    standing, festiveRecoveryDatabase(workerPath), clock()) : undefined;
+  const recovery = loadRecovery?.();
+  if (recovery && (exportMarginMinutes === undefined || exportMarginMinutes < 60)) {
+    admissionHold('STARS_EXPORT_MARGIN_REQUIRED', 'Configure a reviewed export margin of at least 60 minutes.');
+  }
   const shopify = new ShopifyReadonlyClient(shopifyExportReadConfig(env));
   const store = new Store(workerPath, { existing: true, readOnly: !execute });
   const id = (sku: string) => mockupifyCorrelation(masterInput.spreadsheetId, sku).correlationId;
@@ -853,6 +882,16 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
   let operationObservationDigest: string | undefined;
   try {
     if (execute) lock = store.productionPipeline.acquire();
+    const inspectIfPresent = (sku: string) => {
+      try { return store.inspectMockupifyJournal(id(sku)); }
+      catch (error) {
+        if (!(error instanceof WorkerError) || error.code !== 'MOCKUPIFY_JOURNAL_NOT_FOUND') throw error;
+        return undefined;
+      }
+    };
+    const originalRecoveryRecord = recovery ? inspectIfPresent(festiveRecoverySku) : undefined;
+    if (recovery && originalRecoveryRecord) assertFestiveRecovery(recovery, originalRecoveryRecord.journal.plan, originalRecoveryRecord);
+    const recoveryObservation = recovery && standing ? readJson(standing.observation, 'Independent Festive provider observation') : undefined;
     const guard = () => {
       if (lock) store.productionPipeline.guard(lock);
       if (mockupifyDigest(loadPolicy()) !== policyDigest) {
@@ -861,6 +900,26 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
       if (standing && operationObservationDigest &&
           mockupifyDigest(readJson(standing.observation, 'Independent standing provider observation')) !== operationObservationDigest) {
         admissionHold('PHASE_C_PROVIDER_OBSERVATION_CHANGED', 'The independent shop observation changed. Re-evaluate the operation before dispatch.');
+      }
+      if (recovery && standing) {
+        const now = clock();
+        if (mockupifyDigest(loadRecovery!()) !== mockupifyDigest(recovery) ||
+            mockupifyDigest(readJson(standing.observation, 'Independent Festive provider observation')) !== mockupifyDigest(recoveryObservation)) {
+          admissionHold('FESTIVE_RECOVERY_AUTHORIZATION', 'The owner approval or independent observation changed during the manual cycle.');
+        }
+        const record = inspectIfPresent(festiveRecoverySku);
+        const receipt = record && assertFestiveRecovery(recovery, record.journal.plan, record);
+        const observation = standingObservation(standing, { batchId: record?.journal.batchId ?? null,
+          designId: record?.journal.designId ?? null, plan: { correlation: { correlationId: id(festiveRecoverySku) } } }, recoveryObservation);
+        if (!observation.publication || observation.publication.verifiedAt > now || now - observation.publication.verifiedAt > 30 * 60_000 ||
+            !observation.hextom || observation.hextom.verifiedAt > now || now - observation.hextom.verifiedAt > 30 * 60_000 ||
+            observation.hextom.holdUntil <= now) {
+          admissionHold('STARS_HEXTOM_HOLD_UNVERIFIED', 'Refresh the independent zero-publication and Hextom hold evidence.');
+        }
+        const holdPath = requiredText(env.TEES4_AUTOMATIC_SKU_HEXTOM_FILE, 'Independent Hextom shop hold path');
+        if (!isAbsolute(holdPath)) admissionHold('SKU_EXECUTION_HEXTOM_HOLD', 'Use the protected absolute Hextom shop-hold path.');
+        assertFestiveRecoveryHold(readJson(holdPath, 'Current independent Hextom shop hold'), clock, receipt?.at ?? now);
+        if (!record) assertExportWindow(now, exportMarginMinutes);
       }
     };
     const evidence = {
@@ -879,9 +938,17 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
       readPolicy: () => readJson(skuPolicy, 'Owner automatic SKU policy'),
       readShopHold: () => readJson(skuHold, 'Current independent Hextom shop hold'),
     } : undefined;
-    const pilotIdentity = 'pilot' in policy ? policy.pilot : christmasKittensPilot;
+    const replacement = standing && !recovery ? inspectIfPresent(festiveRecoverySku) : undefined;
+    const completedReplacement = replacement?.journal.trackedCompletion;
+    const replacementHandoff = replacement?.journal.skuHandoff;
+    const priorReplacement = replacement && completedReplacement?.completedAt !== undefined && replacementHandoff &&
+      festiveRecoveryReceipt(replacement) ? {
+        productSku: festiveRecoverySku, exportId: replacementHandoff.exportId, productGid: replacementHandoff.assignment.productId,
+      } : undefined;
+    const pilotIdentity = 'pilot' in policy ? policy.pilot : priorReplacement ?? christmasKittensPilot;
     let pilotVerified = false;
     const verifyPilot = async () => {
+      if (recovery) { guard(); return; }
       if (pilotVerified) return;
       const pilot = store.getMockupifyJournal(id(pilotIdentity.productSku));
       assertSupervisedPhaseC(pilot.plan);
@@ -889,14 +956,14 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
           !pilot.claims.start_export || pilot.exportStatus !== 'validated_for_binding_review') {
         admissionHold('PHASE_C_SUPERVISED_PILOT_REQUIRED', 'A verified supervised pilot is required before policy dispatch.');
       }
-      const result = await verify(pilotIdentity.productSku).catch(async error => {
-        if (!standing || !(error instanceof WorkerError) || error.code !== 'SKU_REPLACEMENT_PUBLICATION_REQUIRED') throw error;
-        const historical = await verifyChristmasKittensHistoricalCompletion(store, { ...evidence, readSource }, clock());
-        diagnostic({ event: 'phase_c_historical_pilot_verified', ...historical });
-        return { ...historical, hextomVerified: true };
-      });
+      const result = await verify(pilotIdentity.productSku);
       if (pilot.exportId !== pilotIdentity.exportId || result.assignment.productId !== pilotIdentity.productGid ||
-          !result.hextomVerified || result.verifiedVariants !== 18) {
+          !result.hextomVerified || result.verifiedVariants !== 18 ||
+          (priorReplacement && (result.digest !== completedReplacement?.verificationDigest ||
+            !replacement!.history.some(event => typeof event === 'object' && event !== null && 'event' in event &&
+              event.event === 'tracked_master_input_completion' && 'verificationDigest' in event && event.verificationDigest === result.digest &&
+              'productGid' in event && event.productGid === result.assignment.productId && 'completedAt' in event &&
+              event.completedAt === completedReplacement?.completedAt)))) {
         admissionHold('PHASE_C_SUPERVISED_PILOT_REQUIRED', 'Verify the first unpublished Adult Hoodie export and completed SKU processing.');
       }
       pilotVerified = true;
@@ -933,7 +1000,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
         const queue = new ProductionQueue(queuePath, !execute);
         try {
           const registry = () => readProductionRegistry(workerPath, standing.shopId, true);
-          const snapshot = execute ? await discoverProduction(queue, {
+          const snapshot = execute && !recovery ? await discoverProduction(queue, {
             shopId: standing.shopId, shopify, readSource, readRegistry: registry,
           }, clock, batchStages()) : queue.snapshot();
           const issue = discoveryIssue(snapshot, clock());
@@ -980,7 +1047,11 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
         let journal = pendingSource && standing ? await admitStandingRow({
           values, env, clock, queuePath, workerPath, journalPath, store, shopify, approved, readSource,
           source: pendingSource, policy: standing, guard, verifyPilot, ...(skuEvidence ? { skuEvidence } : {}),
+          ...(recovery ? { recovery } : {}),
         }) : store.getMockupifyJournal(id(sku));
+        if (execute && sku === festiveRecoverySku && !recovery && festiveRecoveryReceipt(store.inspectMockupifyJournal(id(sku)))) {
+          admissionHold('FESTIVE_RECOVERY_AUTHORIZATION', 'Advance the replacement pilot only through its original one-time approval.');
+        }
         observedJournal = journal;
         assertSupervisedPhaseC(journal.plan);
         if (standing) assertStandingAdmissionPlan(standing, journal.plan);
@@ -1019,6 +1090,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
         }
         operationObservationDigest = undefined;
         const cyclePolicy = 'targets' in policy ? policy : { ...policy, pilot: pilotIdentity,
+          ...(recovery ? { evidence: recovery.evidence, expiresAt: recovery.expiresAt } : {}),
           targets: [{ ...target, planDigest: mockupifyDigest(journal.plan) }] };
         if (standing && execute && !skuEvidence && !journal.skuHandoff) {
           admissionHold('PHASE_C_SKU_POLICY_REQUIRED', 'Configure the separately authorized Shopify SKU writer and independent Hextom hold.');
@@ -1051,7 +1123,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
           ...(skuEvidence ? { automaticSku: {
             verifyAuthority: () => {
               const authority = verifyAutomaticSkuAuthority(store, skuEvidence, clock());
-              if (authority.expiresAt <= clock() + (exportMarginMinutes ?? 60) * 60_000) {
+              if (Math.min(authority.expiresAt, recovery?.expiresAt ?? Infinity) <= clock() + (exportMarginMinutes ?? 60) * 60_000) {
                 throw new WorkerError('PHASE_C_SKU_POLICY_EXPIRING', 'The SKU policy must cover the export and verification margin.');
               }
             },

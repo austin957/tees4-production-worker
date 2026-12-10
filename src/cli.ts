@@ -61,6 +61,7 @@ const help = `Tees-4 Production Worker
     [--manifest <file> --color-mappings <file> --config <file>]
   production-mockupify-template-evidence <file>
   production-mockupify-authorized-cycle --policy <absolute-file> [--admit --candidate <sku>] [--execute --manifest <file> --color-mappings <file> --config <file>]
+    Manual Festive replacement only: --admit --candidate 7447331645-320 --execute --festive-recovery <absolute-owner-approval>
   production-mockupify-supervised-review <product-sku> --review <file> --manifest <file> --color-mappings <file> --config <file> [--preview]
   production-mockupify-supervised-step <product-sku> --operation <operation> --observation <file>
     --manifest <file> --color-mappings <file> --config <file> [--execute --approval <file>]

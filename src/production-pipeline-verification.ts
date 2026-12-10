@@ -12,6 +12,7 @@ import { verifyHextom } from './shopify-hextom.js';
 import { adjustTag, readStableShopifyProduct } from './shopify-readonly.js';
 import type { ProductRead } from './shopify-readonly.js';
 import type { Store } from './store.js';
+import { festiveRecoverySku } from './production-festive-recovery.js';
 
 type Evidence = Pick<SkuReplacementEvidence, 'shopId' | 'readPublicationProduct'> & {
   readSource: () => Promise<SupervisedSourceRow[]>;
@@ -130,6 +131,9 @@ async function readCompletionEvidence(store: Store, id: string, evidence: Eviden
 
 export async function verifyPipelineCompletion(store: Store, id: string, evidence: Evidence) {
   const { journal, history, handoff, assignment, source, product } = await readCompletionEvidence(store, id, evidence, readUnpublishedSkuProduct);
+  if (assignment.productSku === festiveRecoverySku && handoff.variants.length !== 18) {
+    throw new WorkerError('FESTIVE_RECOVERY_PLAN', 'Require independent readback of all 18 Festive variants before completion.');
+  }
   const base = baseVerified(store, journal, history);
   const skuStage = pipelineSkuStage(product, handoff);
   const digest = mockupifyDigest({ assignment, exportId: handoff.exportId, snapshot: handoffSnapshotDigest(product) });

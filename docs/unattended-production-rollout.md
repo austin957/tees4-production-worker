@@ -609,3 +609,136 @@ node.exe .\scripts\production-pipeline.mjs verify-completion 7447331645-320
    conditions, leave the affected rule paused. Publication of Festive remains
    separate. Use the existing tracked Pending Integrations and Master Input
    completion route only with its separate authorization.
+
+## One-time Festive replacement pilot
+
+PRINTHOST's inspected worker databases and registration backups lack the
+Christmas Kittens `pending_integrations_readback` event. Preserve that
+product and its existing journals. The procedure below requires separate
+owner authorization and uses only Festive SKU `7447331645-320`, template
+`10681`, retail `$33.99`, and the existing 18-variant plan and Drive receipt.
+Keep the Windows task disabled. Use a manual PRINTHOST shell on the reviewed
+PR #19 checkout and retain the same isolated worker, artwork and queue files.
+
+### Prepare and authorize
+
+1. Build with Node 24 and `npm.cmd run build`. Use the existing approved
+   artwork configuration, color mappings, shop observation and v2 policy
+   (one slot, one template). Set the absolute paths to the independently
+   approved Shopify SKU policy and current Hextom shop-hold file. The SKU
+   policy still requires the existing supervised live SKU write/readback
+   for the authorized writer installation. It does not require the missing
+   Christmas Kittens final Hextom receipt.
+2. With authenticated read credentials, refresh discovery if needed, then
+   run the isolated preview. Capture `planDigest` and `recoveryDatabase` from
+   the result for `7447331645-320`, along with `variantCount: 18` and
+   `executionAuthorized: false`. The approved digest includes the discovery
+   run. If discovery changes or expires before registration, refresh, rerun
+   the preview and get approval for that new digest. Never copy a SQLite
+   backup over the authorized worker file to re-run this pilot.
+
+```powershell
+.\scripts\setup-festive-phase-c-policy.ps1 -Mode Assess `
+    -ArtworkConfig $env:TEES4_PRODUCTION_ARTWORK_CONFIG `
+    -ColorMappings $env:TEES4_PHASE_C_COLOR_MAPPINGS
+```
+
+3. Independently verify the installed Mockupify connection, exclusive batch
+   control, current approved catalog and retail, complete Shopify duplicate
+   coverage, and zero live or staged publications for **new exports**.
+   Follow [the Hextom pause instructions](#pause-and-verify-hextom-before-any-live-cycle)
+   for the actual hold, empty pending and running queues, and both protected
+   observation files. Use a continuous hold beginning before local
+   registration, and retain the actual `heldSince` during refreshes.
+   Recheck the shop hold between invocations and retain the publication pause
+   through final SKU verification. Choose a hold and approval expiry with
+   enough time for all steps and the configured export margin. If evidence
+   expires or the hold breaks, stop and inspect any existing claims.
+4. Under explicit owner approval, save the following in the protected review
+   directory as `festive-replacement-authorization.json`, substituting only
+   exact observed or approved values. `approvedAt` and `expiresAt` are Unix
+   milliseconds inside the existing v2 policy interval. Save as UTF-8.
+
+```json
+{
+  "schemaVersion": 1,
+  "scope": "festive_replacement_pilot",
+  "productSku": "7447331645-320",
+  "planDigest": "<exact planDigest from assessment>",
+  "database": "<exact recoveryDatabase from the same assessment>",
+  "approvedBy": "<owner as named in the v2 policy>",
+  "evidence": "<record of the owner's separate exact-SKU approval>",
+  "approvedAt": 0,
+  "expiresAt": 0
+}
+```
+
+### Run and resume the exact SKU
+
+Make an owner-approved enabled copy of the existing v2 policy in the protected
+review directory named `festive-replacement-policy-v2.json`. Retain its
+reviewed grant, template, retail and observation settings. Keep the original
+draft disabled. Configure `TEES4_AUTOMATIC_SKU_POLICY_FILE` and
+`TEES4_AUTOMATIC_SKU_HEXTOM_FILE` to the absolute protected paths from the
+verification above, and set `TEES4_MOCKUPIFY_EXPORT_MARGIN_MINUTES` to the
+reviewed value of at least 60. Run outside 4:15 PM–10:00 PM Central, with more
+than the export margin remaining before cutoff:
+
+```powershell
+$Review = Join-Path $env:LOCALAPPDATA 'Tees4-Production-Worker\phase-c-isolated-discovery'
+$env:TEES4_DATABASE = Join-Path $Review 'registration-worker.sqlite'
+$env:TEES4_PRODUCTION_QUEUE_DATABASE = Join-Path $Review 'christmas-kittens-queue.sqlite'
+$env:TEES4_ARTWORK_UPLOAD_JOURNAL = Join-Path $Review 'artwork-upload-handoff-copy.sqlite'
+$env:TEES4_PIPELINE_UNATTENDED_ENABLED = 'false'
+$env:TEES4_ARTWORK_DRIVE_UPLOAD_ENABLED = 'false'
+$env:TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED = 'false'
+$Policy = Join-Path $Review 'festive-replacement-policy-v2.json'
+$Approval = Join-Path $Review 'festive-replacement-authorization.json'
+node.exe .\dist\src\cli.js production-mockupify-authorized-cycle `
+    --admit --candidate 7447331645-320 --execute --policy $Policy `
+    --festive-recovery $Approval --config $env:TEES4_PRODUCTION_ARTWORK_CONFIG `
+    --color-mappings $env:TEES4_PHASE_C_COLOR_MAPPINGS
+```
+
+Review each result before repeating the same command. SQLite consumes the
+approval atomically at first registration. Later calls with the original
+approval advance only that registration. An interrupted or ambiguous send
+routes the existing claim to reconciliation. Never replace the authorization,
+register again, or retry a claimed POST manually. To stop future advances,
+withdraw the approval file and inspect the current journal. A request already
+sent must be reconciled. A withdrawn or expired approval cannot authorize
+further writes. Retain the journal, approval archive and provider readbacks.
+
+### Verify and finish
+
+Stop the manual write cycles at `AWAITING_HEXTOM`. After separately authorized
+and product-scoped Hextom processing, verify the exact final Festive product
+readback and keep it unpublished:
+
+```powershell
+node.exe .\scripts\production-pipeline.mjs verify-completion 7447331645-320
+```
+
+Require `VERIFIED_COMPLETE`, 18 verified variants, and `hextomVerified: true`.
+With distinct owner approval of that verification digest, enable only the
+completion flag in the monitored shell and run the existing tracked completion
+command. It records Pending Integrations and verifies Master Input, creating
+new durable proof while Festive remains unpublished. Keep provider publication,
+TeeInBlue, Flash Transfers and the scheduler out of this step.
+
+```powershell
+$Completion = Join-Path $Review 'festive-completion-approval.json'
+$env:TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED = 'true'
+try {
+    node.exe .\scripts\production-pipeline.mjs complete 7447331645-320 --completion-approval $Completion
+} finally {
+    $env:TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED = 'false'
+}
+```
+
+The completion approval uses `owner`, `evidence`, the independently verified
+completion `digest`, and an owner-authorized Unix-millisecond `expiresAt`.
+Restore Hextom only under [the reviewed restoration procedure](#release-sku-processing-and-restore-hextom).
+Later standing-policy products still require full prior-pilot verification.
+Once Festive is tracked as complete, that check may use Festive's own settled
+export, supervised journal and independent unpublished final SKU verification.
