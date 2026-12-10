@@ -1,7 +1,12 @@
+import type { GoogleAuthOptions } from 'google-auth-library';
+import { guardUnattendedRequest } from './production-schedule.js';
 import { setTimeout as wait } from 'node:timers/promises';
 import { WorkerError } from './model.js';
 
-export const googleArtworkAuthOptions = { transporterOptions: { timeout: 15_000, retryConfig: { retry: 1 } } };
+export const googleArtworkAuthOptions = { transporterOptions: {
+  timeout: 15_000, retryConfig: { retry: 1 },
+  adapter: (options, send) => { guardUnattendedRequest(); return send(options); },
+} } satisfies NonNullable<GoogleAuthOptions['clientOptions']>;
 
 export async function artworkDeadline<T>(timeoutMs: number, error: WorkerError, work: (signal: AbortSignal) => T | Promise<T>) {
   const controller = new AbortController();

@@ -15,6 +15,14 @@ export function nextProductionMockupifyOperation(journal: MockupifyJournal | nul
     return { stage: 'HOLD' as const, operation: null,
       blockers: ['GENERAL_PRODUCTION_ROW_PLAN_REQUIRED'], executionAuthorized: false };
   }
+  if (plan.productionRow.continuousCreation && journal.publicationObserved) return {
+    stage: 'HOLD' as const, operation: null,
+    blockers: ['PHASE_C_UNEXPECTED_PUBLICATION'], executionAuthorized: false,
+  };
+  if (plan.productionRow.continuousCreation && journal.creationQualityReview) return {
+    stage: 'CREATED_NEEDS_REVIEW' as const, operation: null,
+    blockers: ['SHOPIFY_CREATION_QUALITY_REVIEW'], ...journal.creationQualityReview, executionAuthorized: false,
+  };
   const unsettled = (Object.keys(claims) as MockupifyOperation[]).find(key =>
     claims[key] && claims[key]!.state !== 'acknowledged' && claims[key]!.state !== 'recovered');
   if (unsettled) return {
@@ -56,7 +64,8 @@ export function nextProductionMockupifyOperation(journal: MockupifyJournal | nul
     blockers: ['EXPORT_CLAIM_ACK_WITHOUT_EXPORT_ID'], executionAuthorized: false,
   };
   return { stage: 'EXPORT_WINDOW_PREFLIGHT' as const, operation: 'start_export' as const,
-    blockers: ['CURRENT_HEXTOM_SAFE_INTERVAL', 'FRESH_SHOPIFY_DUPLICATE_SCAN',
+    blockers: [plan.productionRow.continuousCreation ? 'CURRENT_CREATION_WINDOW_AND_PUBLICATION_EVIDENCE' : 'CURRENT_HEXTOM_SAFE_INTERVAL',
+      'FRESH_SHOPIFY_DUPLICATE_SCAN',
       'VERIFY_PRICE_VARIANTS_PUBLICATION_AND_OPERATION_APPROVAL'],
     executionAuthorized: false,
   };

@@ -11,6 +11,7 @@
 import { spawn } from 'node:child_process';
 import { isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { unattendedDeferredUntil } from '../dist/src/production-schedule.js';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const workerScript = resolve(root, 'dist/src/cli.js');
@@ -88,9 +89,14 @@ async function run(args) {
     process.stdout.write(JSON.stringify({ mode: 'preview', script, argv }) + '\n');
     return;
   }
+  const retryAt = unattendedDeferredUntil(Date.now());
+  if (retryAt !== undefined) {
+    process.stdout.write(JSON.stringify({ state: 'deferred', issue: 'PRODUCTION_WINDOW', retryAt, workerStarted: false }) + '\n');
+    return false;
+  }
   await new Promise((ok, fail) => {
     const child = spawn(process.execPath, [script, ...argv], {
-      cwd: root, env: process.env, stdio: 'inherit', windowsHide: true,
+      cwd: root, env: { ...process.env, TEES4_SCHEDULED_PRODUCT_CYCLE: 'true' }, stdio: 'inherit', windowsHide: true,
     });
     // Phase C owns stage deadlines and durable reconciliation. Let it release
     // its lock cleanly rather than killing a catalog read or journal commit.
@@ -104,7 +110,7 @@ async function run(args) {
   });
 }
 try {
-  for (const step of steps) await run(step);
+  for (const step of steps) if (await run(step) === false) break;
 } catch (error) {
   console.error(JSON.stringify({ state: 'BLOCKED', issue: error.message }));
   process.exitCode = 1;

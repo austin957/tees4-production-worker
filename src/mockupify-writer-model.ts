@@ -150,6 +150,7 @@ export interface StarsProviderObservation {
   publication?: { verifiedAt: number; evidence: string; livePublications: 0; stagedPublications: 0 };
   hextom?: { verifiedAt: number; holdUntil: number; evidence: string; verifiedBy: string;
     paused: true; noPendingWork: true; noInFlightWork: true };
+  creationWindow?: { approvedAt: number; expiresAt: number; owner: string; evidence: string; templateIds: number[] };
   creationIsolation?: { verifiedAt: number; validUntil: number; evidence: string; verifiedBy: string; templateIds: number[];
     publicationTasksExcluded: true; skuAndTagTasksExcluded: true; noPendingWork: true; noInFlightWork: true };
 }

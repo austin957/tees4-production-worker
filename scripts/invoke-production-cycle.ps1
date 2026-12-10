@@ -13,6 +13,12 @@ $Log = Join-Path $LogDirectory "cycle-$Stamp.log"
 
 $Started = Get-Date
 try {
+    . (Join-Path $PSScriptRoot 'production-task-triggers.ps1')
+    if (-not (Test-Tees4UnattendedWindow)) {
+        ("[{0}] CYCLE_SKIPPED PRODUCTION_WINDOW workerStarted=false" -f $Started.ToString("o")) |
+            Out-File -FilePath $Log -Append
+        exit 0
+    }
     if ($Execute -and -not $PhaseC) { throw "CYCLE_PHASE_C_REQUIRED" }
     ("[{0}] CYCLE_START phaseC={1} execute={2}" -f $Started.ToString("o"), $PhaseC.IsPresent, $Execute.IsPresent) |
         Out-File -FilePath $Log -Append
@@ -36,7 +42,7 @@ try {
             Set-Item -Path ("Env:" + $Paths[$Name]) -Value $Value
         }
         $Policy = Get-Content -LiteralPath $env:TEES4_PHASE_C_POLICY_FILE -Raw | ConvertFrom-Json
-        if ($Policy.schemaVersion -ne 3 -or $Policy.enabled -isnot [bool] -or -not $Policy.enabled) { throw "CYCLE_CREATION_POLICY_REQUIRED" }
+        if ($Policy.schemaVersion -ne 3 -or $Policy.creationMode -cne 'owner-authorized-window-v1' -or $Policy.enabled -isnot [bool] -or -not $Policy.enabled) { throw "CYCLE_CREATION_POLICY_REQUIRED" }
         $env:TEES4_PHASE_C_GENERAL_ADMISSION = 'true'
         $env:TEES4_MOCKUPIFY_EXPORT_MARGIN_MINUTES = [string]$Margin
         $env:TEES4_PIPELINE_UNATTENDED_ENABLED = if ($Execute) { 'true' } else { 'false' }

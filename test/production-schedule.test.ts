@@ -119,3 +119,26 @@ test('pending exports wait for configuration while an existing export receipt re
   assert.equal(reused.results[4]?.outcome, 'reused');
   assert.equal(store.effectCounts()['mockupify.generate'], 1);
 });
+
+
+test('unattended read retries stop before the Chicago cutoff and resume after reopening', async () => {
+  const { mockupifyReadOnly } = await import('../src/mockupify-readonly.js');
+  const { runInUnattendedWindow } = await import('../src/production-schedule.js');
+  const cutoff = Date.parse('2026-12-10T22:15:00Z');
+  const reopen = Date.parse('2026-12-11T04:00:00Z');
+  let now = cutoff - 3 * 60_000;
+  let calls = 0;
+  const provider = mockupifyReadOnly({ TEES4_MOCKUPIFY_API_KEY: 'fixture' }, async () => {
+    calls++;
+    if (calls === 1) return new Response('', { status: 429 });
+    return Response.json({ count: 0, next: null, results: [] });
+  }, async () => { now = cutoff - 120_000; });
+  const read = () => runInUnattendedWindow(() => now, provider.listBatches);
+  await assert.rejects(read, { code: 'PRODUCTION_WINDOW', retryAt: reopen });
+  now = reopen - 1;
+  await assert.rejects(read, { code: 'PRODUCTION_WINDOW', retryAt: reopen });
+  assert.equal(calls, 1);
+  now = reopen;
+  assert.deepEqual(await read(), []);
+  assert.equal(calls, 2);
+});

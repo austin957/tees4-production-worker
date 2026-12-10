@@ -136,3 +136,16 @@ test('an exact standing candidate is passed to the non-executing worker with its
     env.TEES4_PHASE_C_POLICY_FILE, '--admit', '--candidate', '123-320', '--config',
     env.TEES4_PRODUCTION_ARTWORK_CONFIG, '--color-mappings', env.TEES4_PHASE_C_COLOR_MAPPINGS]);
 });
+
+test('the scheduled entry point spawns no worker during protected hours', () => {
+  for (const time of ['2026-03-08T21:15:00Z', '2026-11-02T03:59:59Z']) {
+    const clock = 'data:text/javascript,' + encodeURIComponent('Date.now = () => ' + Date.parse(time));
+    const output = spawnSync(process.execPath, ['--import', clock, script, '--phase-c'], {
+      cwd: resolve('.'), encoding: 'utf8', timeout: 5000,
+      env: { ...process.env, TEES4_PHASE_C_POLICY_FILE: resolve('nonexistent-policy.json'),
+        TEES4_PHASE_C_GENERAL_ADMISSION: 'false', TEES4_PHASE_C_CANDIDATE: '' },
+    });
+    assert.equal(output.status, 0, output.stderr);
+    assert.partialDeepStrictEqual(JSON.parse(output.stdout), { issue: 'PRODUCTION_WINDOW', workerStarted: false });
+  }
+});

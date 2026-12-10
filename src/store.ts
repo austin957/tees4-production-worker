@@ -321,6 +321,15 @@ export class Store {
     });
   }
 
+  assertContinuousPublicationClear(shopId: string): void {
+    if (this.db.prepare(`SELECT 1 FROM mockupify_writer_journal
+      WHERE json_extract(body, '$.plan.productionRow.continuousCreation') IS 1
+        AND json_extract(body, '$.plan.review.shop.id') = ?
+        AND json_extract(body, '$.publicationObserved') IS 1 LIMIT 1`).get(shopId)) {
+      throw new WorkerError('PHASE_C_UNEXPECTED_PUBLICATION', 'An unattended export was unexpectedly published. Review the existing journal before creating more products.');
+    }
+  }
+
   holdMockupifyPublication(id: string, event: unknown): MockupifyJournal {
     return this.transaction(() => {
       const journal = this.getMockupifyJournal(id);
@@ -361,6 +370,7 @@ export class Store {
     if (current.revision !== journal.revision || current.claims[operation]) {
       throw new WorkerError('MOCKUPIFY_ALREADY_CLAIMED', 'An existing claim or journal change requires inspection before dispatch.');
     }
+    if (current.plan.productionRow?.continuousCreation) this.assertContinuousPublicationClear(current.plan.review.shop.id);
     assertMockupifyOperationReview(current, operation, pilot);
     if (!!supervisedBatch(current.plan) !== hasStarsObservation) {
       throw new WorkerError('STARS_PREFLIGHT_REQUIRED', 'A Stars claim requires the exact provider observation.');

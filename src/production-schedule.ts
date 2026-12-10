@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { WorkerError } from './model.js';
 
 const minuteMs = 60_000;
@@ -96,4 +97,22 @@ export function assertExportWindow(now: number, marginMinutes: number | undefine
       resume,
     );
   }
+}
+
+// Reserve room for bounded authentication, a request, and its durable checkpoint.
+export const unattendedCheckpointReserveMs = 120_000;
+
+export function unattendedDeferredUntil(now: number) {
+  return writeDeferredUntil(now, unattendedCheckpointReserveMs);
+}
+
+const unattendedClock = new AsyncLocalStorage<() => number>();
+
+export function runInUnattendedWindow<T>(clock: () => number, work: () => T): T {
+  return unattendedClock.run(clock, work);
+}
+
+export function guardUnattendedRequest(): void {
+  const clock = unattendedClock.getStore();
+  if (clock) assertProductionWindow(clock(), unattendedCheckpointReserveMs);
 }

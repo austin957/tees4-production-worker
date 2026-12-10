@@ -40,7 +40,7 @@ export function originalFromPlan(plan: SupervisedMockupifyPlan): OriginalArtwork
 
 export async function standingArtwork(row: SupervisedSourceRow, original: OriginalArtworkPin, options: {
   config: ArtworkConfig; journalPath: string; drive: ReturnType<typeof googleDriveArtwork>;
-  readRows: () => Promise<MasterInputArtworkRow[]>; clock: () => number;
+  readRows: () => Promise<MasterInputArtworkRow[]>; clock: () => number; stagingDirectory?: string;
 }, existing?: SupervisedMockupifyPlan, dryRun = false): Promise<VerifiedStagedPhaseCArtwork> {
   const { config, drive, journalPath } = options;
   const scope = config.automaticProduction;
@@ -112,9 +112,9 @@ export async function standingArtwork(row: SupervisedSourceRow, original: Origin
   if (!preview.candidate || !preview.candidateSha256 || decision.reviewRequired) {
     admissionHold('MOCKUP_ASSET_REVIEW_REQUIRED', 'A mockup within the existing standing image policy is required.');
   }
-  const preparedPath = dryRun ? null : join(dirname(journalPath), preview.candidateSha256 + '-mockupify.png');
+  const preparedPath = dryRun ? null : join(options.stagingDirectory ?? dirname(journalPath), preview.candidateSha256 + '-mockupify.png');
   if (preparedPath && !existsSync(preparedPath)) {
-    const staging = mkdtempSync(join(dirname(journalPath), '.mockupify-stage-'));
+    const staging = mkdtempSync(join(dirname(preparedPath), '.mockupify-stage-'));
     try {
       const file = join(staging, 'asset.png');
       writeFileSync(file, preview.candidate, { flag: 'wx', mode: 0o600 });

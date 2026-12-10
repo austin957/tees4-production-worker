@@ -1271,10 +1271,11 @@ test('registration output and databases are fenced to the isolated review direct
   assert.throws(() => writeRegistrationPreview(join(root, 'outside.json'), env, plan), { code: 'PHASE_C_ISOLATED_PATH' });
 });
 
-for (const scenario of ['supervised', 'unattended', 'unattended quality review'] as const) {
+for (const scenario of ['supervised', 'unattended', 'unattended quality review', 'unattended published'] as const) {
 test(`a new Master Input SKU admits under ${scenario} and never resends an interrupted batch create`, async t => {
   const continuous = scenario !== 'supervised';
   const quality = scenario === 'unattended quality review';
+  const published = scenario === 'unattended published';
   const { parseAdmissionPolicy, assertStandingAdmissionPlan } = await import('../src/production-admission-policy.js');
   const { advanceAuthorizedPhaseC } = await import('../src/production-mockupify-authorized-cycle.js');
   const { mockupifyDigest, standingRegistrationScope } = await import('../src/mockupify-writer-model.js');
@@ -1301,7 +1302,7 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
   await discover();
   const policy = parseAdmissionPolicy({ schemaVersion: continuous ? 3 : 2, enabled: true, owner: 'Fixture owner', evidence: 'Standing authorization',
     shopId: shop.id, shopDomain: shop.domain, spreadsheetId: masterInput.spreadsheetId, observation: join(root, 'hold.json'),
-    approvedAt: state.now - 1000, expiresAt: state.now + 3 * 3600_000, ...(continuous ? {} : { maxProducts: 1 }),
+    approvedAt: state.now - 1000, expiresAt: state.now + 3 * 3600_000, ...(continuous ? { creationMode: 'owner-authorized-window-v1' } : { maxProducts: 1 }),
     templates: [{ id: 10681, garment: source.garment, price, metadataDigest: '1'.repeat(64) }] }, state.now);
   const preview = (readOnly = false) => previewPhaseCRegistration(source.productSku, { ...evidence, inputs: new Map(), readStaged: async () => ({
     artworkSku: source.artworkSku, sheetArtworkName: source.sheetArtworkName!, designerAttribution: 'Fixture Designer',
@@ -1388,9 +1389,8 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
             batchId: current.batchId, designId: current.designId, observedAt: state.now, connectionEvidence: 'Fixture account',
             exclusiveBatchControlEvidence: 'Fixture lock',
             publication: { verifiedAt: state.now, evidence: 'Fixture zero publications', livePublications: 0, stagedPublications: 0 },
-            ...(continuous ? { creationIsolation: { verifiedAt: state.now - 86_400_000, validUntil: state.now + 180 * 60_000,
-              evidence: 'Fixture independently verified isolation', verifiedBy: policy.owner, templateIds: [10681],
-              publicationTasksExcluded: true as const, skuAndTagTasksExcluded: true as const, noPendingWork: true as const, noInFlightWork: true as const } } :
+            ...(continuous ? { creationWindow: { approvedAt: policy.approvedAt, expiresAt: policy.expiresAt,
+              evidence: policy.evidence, owner: policy.owner, templateIds: [10681] } } :
               { hextom: { verifiedAt: state.now, holdUntil: state.now + 180 * 60_000, evidence: 'Fixture Hextom hold',
                 verifiedBy: policy.owner, paused: true as const, noPendingWork: true as const, noInFlightWork: true as const } }) };
         },
@@ -1411,7 +1411,7 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
       publishedProduct = {
         id: productGid, title: quality ? 'Fixture altered title' : journal.plan.review.product.title!, descriptionHtml, vendor: source.vendor!,
         status: 'ACTIVE', handle: 'fixture-standing', productType: 'Tank Top', tags: journal.plan.review.product.tags,
-        publishedAt: null, hasSalesChannelPublication: false, createdAt: new Date(state.now).toISOString(),
+        publishedAt: published ? new Date(state.now).toISOString() : null, hasSalesChannelPublication: published, createdAt: new Date(state.now).toISOString(),
         updatedAt: new Date(state.now).toISOString(), options: [
           { id: 'gid://shopify/ProductOption/1', name: 'Color', position: 1, values: ['Black'] },
           { id: 'gid://shopify/ProductOption/2', name: 'Size', position: 2, values: ['M'] },
@@ -1419,10 +1419,14 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
         variants: [{ id: 'gid://shopify/ProductVariant/999', sku: api.designId + '-Black-M', price: quality ? '5.01' : price,
           selectedOptions: [{ name: 'Color', value: 'Black' }, { name: 'Size', value: 'M' }] }],
       };
-      const creation = quality ? 'created_needs_review' : 'created';
+      const creation = published ? 'held' : quality ? 'created_needs_review' : 'created';
       assert.equal((await execute()).state, creation);
       const current = store.getMockupifyJournal(id);
-      if (quality) {
+      if (published) {
+        assert.equal(current.publicationObserved, true);
+        assert.equal(current.skuHandoff, undefined);
+        assert.throws(() => store.assertContinuousPublicationClear(shop.id), { code: 'PHASE_C_UNEXPECTED_PUBLICATION' });
+      } else if (quality) {
         assert.deepEqual(current.creationQualityReview, { productGid, issues: ['TITLE', 'RETAIL_PRICE'] });
         assert.equal(current.skuHandoff, undefined);
         const next = structuredClone(journal.plan);
@@ -1436,7 +1440,7 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
         assert.doesNotThrow(() => store.checkMockupifyOperationClaim(nextJournal, 'start_export', [], true));
         store.holdMockupifyPublication(id, { event: 'fixture_publication_incident' });
         assert.throws(() => store.checkMockupifyOperationClaim(nextJournal, 'start_export', [], true),
-          { code: 'STARS_PRIOR_EXPORT_REVIEW_REQUIRED' });
+          { code: 'PHASE_C_UNEXPECTED_PUBLICATION' });
       } else {
         assert.equal(current.skuHandoff?.assignment.productId, productGid);
         for (let index = 0; index < 3; index++) assert.equal((await execute()).state, continuous ? 'created' : 'waiting_hextom');

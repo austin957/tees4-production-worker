@@ -66,6 +66,28 @@ test('creation isolation is exact, current and does not bypass the daily export 
     { code: 'PHASE_C_CREATION_ISOLATION_REQUIRED' });
 });
 
+test('explicit v3 owner window needs no Hextom claim and enforces publication proof and export margin', () => {
+  const { journal, observation } = fixture();
+  const now = Date.parse('2026-12-10T17:00:00Z');
+  const { hextom: _hextom, creationIsolation: _isolation, ...base } = observation;
+  const checked: MockupifyJournal = { ...journal, plan: { ...journal.plan,
+    correlation: { ...journal.plan.correlation, mockupifyTemplateId: 10681 },
+    productionRow: { ...journal.plan.productionRow!, registrationScope: standingRegistrationScope, continuousCreation: true } } };
+  const proof = { ...base, observedAt: now - 86_400_000,
+    publication: { verifiedAt: now - 86_400_000, evidence: 'Fixture route evidence', livePublications: 0 as const, stagedPublications: 0 as const },
+    creationWindow: { approvedAt: now - 86_400_000, expiresAt: Number.MAX_SAFE_INTEGER, templateIds: [10681],
+      owner: 'Fixture owner', evidence: 'Owner-authorized daily window' } };
+  assert.doesNotThrow(() => assertStarsObservation(checked, 'start_export', proof, now, 60));
+  assert.throws(() => assertStarsObservation(checked, 'start_export', proof, Date.parse('2026-12-10T21:15:00Z'), 60),
+    { code: 'EXPORT_SAFETY_MARGIN' });
+  assert.throws(() => assertStarsObservation(checked, 'create_batch', proof, Date.parse('2026-12-10T22:15:00Z'), 60),
+    { code: 'MOCKUPIFY_WINDOW' });
+  const { publication: _publication, ...noPublication } = proof;
+  assert.throws(() => assertStarsObservation(checked, 'start_export', noPublication, now, 60),
+    { code: 'PHASE_C_CREATION_WINDOW_EVIDENCE_REQUIRED' });
+  assert.throws(() => parseStarsObservation(proof), { code: 'INVALID_INPUT' });
+});
+
 test('policy preview cannot dispatch and expiry, repeated SKUs and the first product fail closed', async () => {
   const { raw, policy, journal } = fixture();
   assert.throws(() => parseAuthorizedCyclePolicy(raw, raw.expiresAt), { code: 'INVALID_INPUT' });

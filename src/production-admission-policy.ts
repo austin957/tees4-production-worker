@@ -17,10 +17,14 @@ export function admissionHold(code: string, message: string): never {
 export function parseAdmissionPolicy(value: unknown, now: number) {
   const row = object(value, 'Owner standing admission policy');
   const continuous = row.schemaVersion === 3;
+  const creationWindow = continuous && row.creationMode === 'owner-authorized-window-v1';
+  if (row.creationMode !== undefined && !creationWindow) admissionHold('PHASE_C_POLICY_INVALID', 'Use the explicit v3 owner-authorized creation window.');
+
   onlyKeys(row, ['schemaVersion', 'enabled', 'owner', 'evidence', 'shopId', 'shopDomain', 'spreadsheetId',
-    'observation', 'approvedAt', 'expiresAt', ...(continuous ? [] : ['maxProducts']), 'templates'], 'Owner standing admission policy');
+    'observation', 'approvedAt', 'expiresAt', ...(continuous ? ['creationMode'] : ['maxProducts']), 'templates'], 'Owner standing admission policy');
   const approvedAt = integer(row.approvedAt, 'Policy approval time', 1, now);
-  const expiresAt = integer(row.expiresAt, 'Policy expiration', now + 1, approvedAt + 7 * 86_400_000);
+  const expiresAt = creationWindow && row.expiresAt === undefined ? Number.MAX_SAFE_INTEGER :
+    integer(row.expiresAt, 'Policy expiration', now + 1, creationWindow ? Number.MAX_SAFE_INTEGER : approvedAt + 7 * 86_400_000);
   const shopDomain = requiredText(row.shopDomain, 'Connected Shopify domain');
   const observation = requiredText(row.observation, 'Independent shop observation path');
   if ((!continuous && row.schemaVersion !== 2) || row.enabled !== true || row.spreadsheetId !== masterInput.spreadsheetId ||
@@ -53,7 +57,7 @@ export function parseAdmissionPolicy(value: unknown, now: number) {
   // Renewal keeps the admission count and existing journals under the same grant.
   const quotaScope = templates.map(({ metadataEvidence, metadataDigest, ...rule }) => metadataEvidence ?
     { ...rule, metadataSource: 'reviewed_evidence' } : { ...rule, metadataDigest });
-  return { ...grant, continuous, approvedAt, expiresAt, observation, digest: continuous ? mockupifyDigest({ ...scope, schemaVersion: 3 }) :
+  return { ...grant, continuous, creationWindow, approvedAt, expiresAt, observation, digest: continuous ? mockupifyDigest({ ...scope, schemaVersion: 3 }) :
     mockupifyDigest({ ...grant, templates: quotaScope }) };
 }
 

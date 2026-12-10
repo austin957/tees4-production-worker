@@ -27,7 +27,7 @@ export function templateCatalogDigest(template: TemplateReview['catalog'][number
   });
 }
 
-export function readTemplateEvidence(path: string, now: number) {
+export function readTemplateEvidence(path: string, now: number, standingWindow = false) {
   const row = object(readJson(path, 'Owner-reviewed template evidence'), 'Owner-reviewed template evidence');
   onlyKeys(row, ['schemaVersion', 'shopId', 'shopDomain', 'templateId', 'garment', 'title', 'type', 'description', 'tags',
     'titleProjection', 'catalogDigest', 'grantApprovedAt', 'dashboard', 'review', 'reference'], 'Owner-reviewed template evidence');
@@ -57,7 +57,7 @@ export function readTemplateEvidence(path: string, now: number) {
     description: '', tags: [...row.tags as string[]].sort(), titleProjection: row.titleProjection, catalogDigest, grantApprovedAt,
     dashboard: { observedAt, reference: requiredText(dashboard.reference, 'Dashboard evidence reference') },
     review: { by: requiredText(review.by, 'Reviewer'), evidence: requiredText(review.evidence, 'Owner approval reference'),
-      reviewedAt, expiresAt: integer(review.expiresAt, 'Template review expiry', now + 1, observedAt + week) },
+      reviewedAt, expiresAt: integer(review.expiresAt, 'Template review expiry', standingWindow ? reviewedAt + 1 : now + 1, observedAt + week) },
     reference: { productSku: requiredText(reference.productSku, 'Reference Product SKU'),
       exportId: integer(reference.exportId, 'Reference export ID', 1, Number.MAX_SAFE_INTEGER),
       batchId: integer(reference.batchId, 'Reference batch ID', 1, Number.MAX_SAFE_INTEGER),
@@ -71,7 +71,8 @@ export type TemplateEvidence = ReturnType<typeof readTemplateEvidence>;
 
 export function assertTemplateEvidenceGrant(evidence: TemplateEvidence, policy: AdmissionPolicy, rule: AdmissionPolicy['templates'][number]) {
   if (evidence.shopId !== policy.shopId || evidence.shopDomain !== policy.shopDomain ||
-      evidence.grantApprovedAt !== policy.approvedAt || evidence.review.expiresAt > policy.expiresAt ||
+      (policy.creationWindow ? evidence.review.reviewedAt > policy.approvedAt :
+        evidence.grantApprovedAt !== policy.approvedAt || evidence.review.expiresAt > policy.expiresAt) ||
       evidence.templateId !== rule.id || evidence.garment !== rule.garment || evidence.digest !== rule.metadataDigest) {
     hold('The template evidence must match the exact standing grant, expiry, mapping and approved digest.');
   }

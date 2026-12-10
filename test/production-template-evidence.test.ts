@@ -50,6 +50,17 @@ test('reusable template evidence pins catalog and grant while rejecting explicit
   assert.equal(renewed.digest, policy.digest);
   assert.throws(() => assertTemplateEvidenceGrant(evidence, renewed, renewed.templates[0]!),
     { code: 'PHASE_C_TEMPLATE_EVIDENCE_INVALID' });
+  const later = now + 86_400_000;
+  const { maxProducts: _quota, expiresAt: _expiry, ...originalGrant } = rawPolicy;
+  const standing = parseAdmissionPolicy({ ...originalGrant, schemaVersion: 3,
+    approvedAt: later, creationMode: 'owner-authorized-window-v1' }, later);
+  assert.equal(standing.expiresAt, Number.MAX_SAFE_INTEGER);
+  read();
+  assert.throws(() => readTemplateEvidence(path, later));
+  const priorEvidence = readTemplateEvidence(path, later, standing.creationWindow);
+  assert.doesNotThrow(() => assertTemplateEvidenceGrant(priorEvidence, standing, rule));
+  assert.throws(() => assertTemplateEvidenceGrant(priorEvidence, standing, { ...rule, metadataDigest: 'a'.repeat(64) }),
+    { code: 'PHASE_C_TEMPLATE_EVIDENCE_INVALID' });
   assert.doesNotThrow(() => verifyTemplateCatalog(evidence, omitted));
   assert.doesNotThrow(() => verifyTemplateCatalog(evidence, { ...omitted,
     templateFields: { fields: ['description', 'tags'], description: '', tags: ['adjust', 'hoodie'] } }));

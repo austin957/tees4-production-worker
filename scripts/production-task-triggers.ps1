@@ -21,3 +21,12 @@ function New-Tees4ProductionTriggers([int]$EveryMinutes, [datetime]$UtcNow = [da
         }
     }
 }
+
+
+function Test-Tees4UnattendedWindow([datetime]$UtcNow = [datetime]::UtcNow) {
+    # Windows' Central Standard Time zone follows America/Chicago DST rules.
+    $Zone = [TimeZoneInfo]::FindSystemTimeZoneById('Central Standard Time')
+    $Central = [TimeZoneInfo]::ConvertTimeFromUtc($UtcNow, $Zone).TimeOfDay
+    # The Node worker reserves the same two minutes for requests and a checkpoint.
+    return ($Central -lt (New-TimeSpan -Hours 16 -Minutes 13) -or $Central -ge (New-TimeSpan -Hours 22))
+}

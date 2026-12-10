@@ -166,10 +166,21 @@ function isolatedFile(path: string | undefined, env: NodeJS.ProcessEnv, name: st
   return resolve(file);
 }
 
-export function isolatedRegistrationPaths(queue: string, worker: string, env: NodeJS.ProcessEnv) {
+function verifiedArtworkJournalPath(value: string | undefined) {
+  const path = requiredText(value, 'Existing verified artwork upload journal');
+  const info = isAbsolute(path) && lstatSync(path, { throwIfNoEntry: false });
+  if (!info || !info.isFile() || info.nlink !== 1) {
+    throw new WorkerError('PHASE_C_ISOLATED_PATH', 'Use the existing standalone artwork upload journal by absolute path.');
+  }
+  return realpathSync(path);
+}
+
+export function isolatedRegistrationPaths(queue: string, worker: string, env: NodeJS.ProcessEnv, liveArtworkReadOnly = false) {
   const discovery = isolatedFile(queue, env, 'the isolated Christmas Kittens discovery database');
   const registry = isolatedFile(worker, env, 'the isolated worker registry copy');
-  const journal = isolatedFile(env.TEES4_ARTWORK_UPLOAD_JOURNAL, env, 'the isolated artwork handoff journal copy');
+  const journalPath = env.TEES4_ARTWORK_UPLOAD_JOURNAL;
+  const journal = liveArtworkReadOnly ? verifiedArtworkJournalPath(journalPath) :
+    isolatedFile(journalPath, env, 'the isolated artwork handoff journal copy');
   if (basename(discovery) !== 'christmas-kittens-queue.sqlite' || new Set([discovery, registry, journal].map(path =>
     process.platform === 'win32' ? path.toLowerCase() : path)).size !== 3) {
     throw new WorkerError('PHASE_C_ISOLATED_PATH', 'Use the named isolated Christmas Kittens queue and distinct registry and artwork journal copies.');

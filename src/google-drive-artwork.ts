@@ -1,3 +1,4 @@
+import { guardUnattendedRequest } from './production-schedule.js';
 import { GoogleAuth } from 'google-auth-library';
 import { Readable } from 'node:stream';
 import { artworkDeadline, ArtworkReadRetry, artworkRetryAfter, googleArtworkAuthOptions, retryArtworkRead } from './artwork-network.js';
@@ -109,8 +110,10 @@ export function authenticatedArtworkRead(options: {
     try {
       return await artworkDeadline(timeoutMs, new WorkerError('DRIVE_ARTWORK_TIMEOUT',
         'Drive authentication, headers, or response exceeded its deadline.', true), async signal => {
+        guardUnattendedRequest();
         const authenticated = await headers(url);
         signal.throwIfAborted();
+        guardUnattendedRequest();
         stage = 'READ';
         const response = await fetcher(url, { headers: authenticated, method: 'GET', redirect: 'error', signal });
         if (response.ok) {

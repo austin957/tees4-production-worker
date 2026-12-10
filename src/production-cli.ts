@@ -78,7 +78,7 @@ import { readPreparationEvidence } from './production-preparation-input.js';
 import { discoveryIssue, preparationEligibility, preparationDetailLimit, preparationStatus, prepareProduction } from './production-preparation.js';
 import { fileIdentity, ProductionQueue } from './production-queue.js';
 import { readProductionRegistry } from './production-registry.js';
-import { assertExportWindow, ProductionWriteDeferred, protectedUntil, skuWriteDeferredUntil } from './production-schedule.js';
+import { assertExportWindow, ProductionWriteDeferred, protectedUntil, skuWriteDeferredUntil, guardUnattendedRequest, runInUnattendedWindow, unattendedDeferredUntil } from './production-schedule.js';
 import { ShopifyReadonlyClient, shopifyReadConfig } from './shopify-readonly.js';
 
 const stagedPhaseCOptions = {
@@ -618,11 +618,11 @@ async function supervisedPhaseC(command: string, sku: string, values: Record<str
   } finally { store.close(); }
 }
 
-function standingArtworkOptions(values: Record<string, unknown>, env: NodeJS.ProcessEnv, journalPath: string, clock: () => number) {
+function standingArtworkOptions(values: Record<string, unknown>, env: NodeJS.ProcessEnv, journalPath: string, clock: () => number, stagingDirectory: string) {
   const config = readArtworkConfig(requiredText(values.config ?? env.TEES4_PRODUCTION_ARTWORK_CONFIG, 'Reviewed artwork configuration'));
   const scope = config.automaticProduction;
   if (!scope) admissionHold('ARTWORK_AUTOMATIC_CONFIGURATION', 'Configure the approved original and finished artwork folders.');
-  return { config, journalPath, clock, drive: googleDriveArtwork([
+  return { config, journalPath, clock, stagingDirectory, drive: googleDriveArtwork([
     { id: scope.sourceFolderId, driveId: scope.destination.driveId }, scope.destination,
   ]), readRows: () => readMasterInputArtworkCreditRows(...configuredSourceHeaders(values)) };
 }
@@ -632,17 +632,19 @@ function standingObservation(policy: AdmissionPolicy, journal: Pick<MockupifyJou
 }, evidence: unknown = readJson(policy.observation, 'Independent standing provider observation')) {
   const raw = object(evidence, 'Independent standing provider observation');
   onlyKeys(raw, ['shopId', 'shopDomain', 'observedAt', 'connectionEvidence', 'exclusiveBatchControlEvidence', 'publication',
-    policy.continuous ? 'creationIsolation' : 'hextom'],
+    ...(policy.creationWindow ? [] : [policy.continuous ? 'creationIsolation' : 'hextom'])],
     'Independent standing provider observation');
   const observation = parseStarsObservation({ ...raw, correlationId: journal.plan.correlation.correlationId,
     batchId: journal.batchId, designId: journal.designId });
   if (observation.shopId !== policy.shopId || observation.shopDomain !== policy.shopDomain) {
     admissionHold('MOCKUPIFY_WRONG_SHOP', 'The independent provider observation must describe the authorized shop.');
   }
-  if (policy.continuous && (!observation.creationIsolation || observation.creationIsolation.validUntil > policy.expiresAt ||
+  if (policy.continuous && !policy.creationWindow && (!observation.creationIsolation || observation.creationIsolation.validUntil > policy.expiresAt ||
       !isDeepStrictEqual([...observation.creationIsolation.templateIds].sort((a, b) => a - b), policy.templates.map(rule => rule.id).sort((a, b) => a - b)))) {
     admissionHold('PHASE_C_CREATION_ISOLATION_REQUIRED', 'The independent isolation must cover the exact authorized templates and grant interval.');
   }
+  if (policy.creationWindow) return { ...observation, creationWindow: { approvedAt: policy.approvedAt,
+    expiresAt: policy.expiresAt, owner: policy.owner, evidence: policy.evidence, templateIds: policy.templates.map(rule => rule.id) } };
   return observation;
 }
 
@@ -650,7 +652,7 @@ async function standingTemplateMetadata(live: TemplateReview,
   policy: AdmissionPolicy, rule: AdmissionPolicy['templates'][number], store: Store,
   client: ReturnType<typeof mockupifyReadOnly>, now: number) {
   if (rule.metadataEvidence) {
-    const evidence = readTemplateEvidence(rule.metadataEvidence, now);
+    const evidence = readTemplateEvidence(rule.metadataEvidence, now, policy.creationWindow);
     assertTemplateEvidenceGrant(evidence, policy, rule);
     verifyTemplateCatalog(evidence, live);
     await verifyTemplateReference(evidence, store, client);
@@ -739,18 +741,18 @@ async function admitStandingRow(options: {
   }
   const stage = batchStages(event => diagnostic({ ...event, event: 'phase_c_admission_stage', sku }),
     name => name === 'REGISTRATION_PHASE_C' ? 24 * 60_000 : name === 'SHOPIFY_PRODUCT_DETAILS' ? 15 * 60_000 : 180_000);
-  const artwork = standingArtworkOptions(values, env, journalPath, clock);
+  const artwork = standingArtworkOptions(values, env, journalPath, clock, dirname(workerPath));
   const variation = artwork.config.garmentVariations.get(source.garment ?? '');
   if (!variation) admissionHold('ARTWORK_GARMENT_MAPPING_REQUIRED', 'Configure the verified production artwork variation.');
   const verifyCatalog = standingCatalogReader(env, values['color-mappings'], policy, rule, store, clock);
   await stage('STANDING_TEMPLATE_EVIDENCE', () => verifyCatalog(source));
   guard();
   const pin = await stage('STANDING_ARTWORK_PRODUCTION', async () => {
-    if (options.recovery) {
+    if (options.recovery || policy.creationWindow) {
       const handoffs = readArtworkUploadHandoffs(journalPath, true).filter(item =>
         item.artworkSku === source.artworkSku && item.variation === variation);
       if (handoffs.length !== 1 || !handoffs[0]?.sourcePin) {
-        admissionHold('PHASE_C_ARTWORK_RECEIPT_REQUIRED', 'Use the existing verified Festive production artwork receipt and exact original pin.');
+        admissionHold('PHASE_C_ARTWORK_RECEIPT_REQUIRED', 'Use the existing verified production artwork receipt and exact original pin.');
       }
       return handoffs[0].sourcePin;
     }
@@ -801,7 +803,7 @@ async function previewStandingRow(options: {
   if (!rule || !approved.config.mappings.some(entry => entry.garment === source.garment && entry.templateId === rule.id)) {
     admissionHold('PREPARATION_GARMENT_UNMAPPED', 'Match the standing template to the approved garment mapping.');
   }
-  const artwork = standingArtworkOptions(values, env, journalPath, clock);
+  const artwork = standingArtworkOptions(values, env, journalPath, clock, dirname(workerPath));
   const variation = artwork.config.garmentVariations.get(source.garment ?? '');
   if (!variation) admissionHold('ARTWORK_GARMENT_MAPPING_REQUIRED', 'Configure the verified artwork variation.');
   const stage = batchStages(event => diagnostic({ ...event, event: 'phase_c_preview_stage', sku }));
@@ -872,15 +874,16 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
   };
   const policy = loadPolicy();
   const policyDigest = mockupifyDigest(policy);
-  const journalPath = isolatedRegistrationPaths(queuePath, workerPath, env);
+  const journalPath = isolatedRegistrationPaths(queuePath, workerPath, env, 'creationWindow' in policy && policy.creationWindow);
   const readSource = readConfiguredSource(values);
   const standing = 'templates' in policy ? policy : undefined;
   const selectedSku = values.candidate === undefined ? undefined : requiredText(values.candidate, 'Exact candidate Product SKU');
   if (selectedSku && !standing) admissionHold('CLI_USAGE', 'Candidate selection requires the standing admission policy.');
-  if (execute && standing?.continuous && (selectedSku || env.TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED === 'true')) {
-    admissionHold('PHASE_C_CREATION_SCOPE', 'Continuous creation selects eligible rows and requires sheet completion writes to be disabled.');
+  if (execute && standing?.continuous && (selectedSku || env.TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED === 'true' ||
+      env.TEES4_ARTWORK_DRIVE_UPLOAD_ENABLED === 'true')) {
+    admissionHold('PHASE_C_CREATION_SCOPE', 'Continuous creation selects eligible rows, reuses verified artwork and requires sheet completion writes to be disabled.');
   }
-  const deferredUntil = execute && standing?.continuous ? protectedUntil(clock()) : undefined;
+  const deferredUntil = standing?.continuous && (execute || env.TEES4_SCHEDULED_PRODUCT_CYCLE === 'true') ? unattendedDeferredUntil(clock()) : undefined;
   if (deferredUntil !== undefined) return { mode: 'continuous_creation', summary: { deferred: 1 },
     results: [{ sku: null, state: 'deferred', issue: 'PRODUCTION_WINDOW', retryAt: deferredUntil }] };
 
@@ -901,6 +904,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
   let lock: string | undefined;
   try {
     if (execute) lock = store.productionPipeline.acquire();
+    if (execute && standing?.continuous) store.assertContinuousPublicationClear(standing.shopId);
     const inspectIfPresent = (sku: string) => {
       try { return store.inspectMockupifyJournal(id(sku)); }
       catch (error) {
@@ -912,7 +916,9 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
     if (recovery && originalRecoveryRecord) assertFestiveRecovery(recovery, originalRecoveryRecord.journal.plan, originalRecoveryRecord);
     const recoveryObservation = recovery && standing ? readJson(standing.observation, 'Independent Festive provider observation') : undefined;
     const guard = () => {
+      guardUnattendedRequest();
       if (lock) store.productionPipeline.guard(lock);
+      if (execute && standing?.continuous) store.assertContinuousPublicationClear(standing.shopId);
       if (mockupifyDigest(loadPolicy()) !== policyDigest) {
         throw new WorkerError('PHASE_C_POLICY_CHANGED', 'The owner authorization changed during the cycle.');
       }
@@ -1096,7 +1102,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
                 !isDeepStrictEqual([...product.tags].sort(), projectedTemplateTags(design.search_tags, metadata.tags)))) {
               admissionHold('PHASE_C_TEMPLATE_METADATA_CHANGED', 'The refreshed template projection differs from the finalized journal.');
             }
-            return (await standingArtwork(plan.source, originalFromPlan(plan), standingArtworkOptions(values, env, journalPath, clock), plan)).png;
+            return (await standingArtwork(plan.source, originalFromPlan(plan), standingArtworkOptions(values, env, journalPath, clock, dirname(workerPath)), plan)).png;
           }
           if (!readStaged) throw new WorkerError('MOCKUPIFY_DISPATCH_MANIFEST_REQUIRED', 'Supply the verified Phase C staging evidence.');
           return verifyRegisteredMockup(plan, await readStaged(sku, plan.source), journalPath);
@@ -1297,7 +1303,16 @@ export async function runProductionCommand(command: string, positionals: string[
   const configuredPath = resolve(requiredText(env.TEES4_PRODUCTION_QUEUE_DATABASE, 'TEES4_PRODUCTION_QUEUE_DATABASE'));
   const workerPath = resolve(requiredText(env.TEES4_DATABASE ?? '.tees4/worker.sqlite', 'TEES4_DATABASE'));
   const path = separateQueuePath(configuredPath, workerPath);
-  if (command === 'production-mockupify-authorized-cycle') return authorizedPhaseCCycle(values, path, workerPath, env, clock);
+  if (command === 'production-mockupify-authorized-cycle') {
+    const cycle = () => authorizedPhaseCCycle(values, path, workerPath, env, clock);
+    if (env.TEES4_SCHEDULED_PRODUCT_CYCLE === 'true' || values.execute === true && values.admit === true && values['festive-recovery'] === undefined) {
+      const retryAt = unattendedDeferredUntil(clock());
+      if (retryAt !== undefined) return { mode: 'unattended', summary: { deferred: 1 },
+        results: [{ sku: null, state: 'deferred', issue: 'PRODUCTION_WINDOW', retryAt }] };
+      return runInUnattendedWindow(clock, cycle);
+    }
+    return cycle();
+  }
   if (supervised) return supervisedPhaseC(command, requiredText(positionals[0], 'Exact Product SKU'), values, path, workerPath, env, clock);
   if (command === 'production-artwork-run') return runArtworkOnly(values, env, clock, path, workerPath);
   const queueIdentity = fileIdentity(path);

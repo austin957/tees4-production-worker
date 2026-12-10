@@ -4,7 +4,7 @@ import { mockupifyCorrelation, readApprovedMockupifyConfig } from './mockupify-p
 import { mockupifyDigest, requiresPhaseCReview, standingRegistrationScope, unresolvedMockupifyReview, usesRow15DispatchHold } from './mockupify-writer-model.js';
 import type { MockupifyJournal, MockupifyOperation, MockupifyReview, StarsProviderObservation, SupervisedMockupifyPlan } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
-import { assertExportWindow, hasExportVerificationTime } from './production-schedule.js';
+import { assertExportWindow, assertProductionWindow, hasExportVerificationTime } from './production-schedule.js';
 import { masterInput } from './sheets.js';
 import { maxSkuBulkVariants } from './shopify-sku-write-adapter.js';
 
@@ -225,6 +225,10 @@ export function parseStarsObservation(value: unknown): StarsProviderObservation 
 }
 
 export function starsSafety(observation: StarsProviderObservation): MockupifyReview['publicationSafety'] | undefined {
+  const window = observation.creationWindow;
+  if (window && observation.publication) return { evidence: window.evidence,
+    startsAt: Math.max(window.approvedAt, observation.observedAt, observation.publication.verifiedAt),
+    endsAt: window.expiresAt, minimumMinutes: starsMinimumMargin };
   const isolation = observation.creationIsolation;
   if (isolation && observation.publication) return { evidence: isolation.evidence,
     startsAt: Math.max(isolation.verifiedAt, observation.observedAt, observation.publication.verifiedAt),
@@ -245,6 +249,26 @@ export function assertStarsObservation(journal: MockupifyJournal, operation: Moc
       observation.shopDomain !== plan.review.shop.domain || observation.batchId !== batchId || observation.designId !== designId ||
       (!continuous && !validTime(observation.observedAt)) || !observation.connectionEvidence?.trim() || !observation.exclusiveBatchControlEvidence?.trim()) {
     throw new WorkerError('STARS_PROVIDER_OBSERVATION_REQUIRED', 'Refresh the exact Mockupify connection and exclusive batch observation.');
+  }
+  if (observation.creationWindow) {
+    const grant = observation.creationWindow;
+    const publication = observation.publication;
+    const safety = starsSafety(observation);
+    if (!continuous || isolation || observation.hextom || !publication || !safety ||
+        publication.livePublications !== 0 || publication.stagedPublications !== 0 || !publication.evidence.trim() ||
+        !grant.owner.trim() || !grant.evidence.trim() || !grant.templateIds.includes(plan.correlation.mockupifyTemplateId) ||
+        !hasExportVerificationTime(now, safety.startsAt, safety.endsAt, starsMinimumMargin)) {
+      throw new WorkerError('PHASE_C_CREATION_WINDOW_EVIDENCE_REQUIRED', 'Verify the owner grant and independent zero-publication evidence for this export route.');
+    }
+    if (operation === 'start_export') {
+      if (margin === undefined || margin < starsMinimumMargin || !hasExportVerificationTime(now, safety.startsAt, safety.endsAt, margin)) {
+        throw new WorkerError('STARS_EXPORT_MARGIN_REQUIRED', 'The owner grant must cover the configured export safety margin.');
+      }
+      assertExportWindow(now, margin);
+    } else {
+      assertProductionWindow(now, 30_000, 'MOCKUPIFY_WINDOW');
+    }
+    return;
   }
   if (continuous || isolation) {
     const publication = observation.publication;

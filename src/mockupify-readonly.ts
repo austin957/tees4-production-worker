@@ -1,3 +1,4 @@
+import { guardUnattendedRequest } from './production-schedule.js';
 import { WorkerError } from './model.js';
 
 export const mockupifyOrigin = 'https://mockupify.io';
@@ -225,6 +226,7 @@ export function mockupifyReadOnly(
     const url = new URL(path, mockupifyOrigin);
     if (query) url.search = query.toString();
     for (let attempt = 0; ; attempt++) {
+      guardUnattendedRequest();
       let response: Response;
       try {
         response = await fetcher(url, {

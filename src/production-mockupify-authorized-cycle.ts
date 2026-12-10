@@ -116,6 +116,7 @@ export async function advanceAuthorizedPhaseC(journal: MockupifyJournal, options
     const holdUntil = journal.claims.start_export?.starsObservation?.hextom?.holdUntil;
     if (holdUntil !== undefined && options.clock() >= holdUntil) return report('held', 'MOCKUPIFY_PUBLICATION_WINDOW');
     const result = await options.writer().reconcile(id);
+    if (plan.productionRow?.continuousCreation && result.publicationObserved) return report('held', 'PHASE_C_UNEXPECTED_PUBLICATION');
     if (plan.productionRow?.continuousCreation && result.creationQualityReview) {
       return { ...report('created_needs_review', 'SHOPIFY_CREATION_QUALITY_REVIEW'), ...result.creationQualityReview };
     }

@@ -30,7 +30,7 @@ import type {
   MockupifyReviewInput, ProductionRegistrationApproval, StarsProviderObservation, SupervisedMockupifyPlan, SupervisedSourceRow,
 } from './mockupify-writer-model.js';
 import { pipelineSkuStage } from './production-pipeline-verification.js';
-import { assertExportWindow, assertProductionWindow, exportVerificationMargin, hasExportVerificationTime } from './production-schedule.js';
+import { assertExportWindow, assertProductionWindow, exportVerificationMargin, hasExportVerificationTime, guardUnattendedRequest } from './production-schedule.js';
 import type { CatalogReader } from './production-catalog.js';
 import { readStableShopifyProduct, shopifyGid } from './shopify-readonly.js';
 import type { ProductRead, ShopifyReadonlyClient } from './shopify-readonly.js';
@@ -990,6 +990,7 @@ export class SupervisedMockupifyWriter {
       const raw: unknown = await stage('POST', async signal => {
         const post = this.makePost(claim.request, bytes);
         if (starsObservation || (plan.electricianBatch && this.options.batchStage) || operation === 'start_export' && this.mode === 'production') post.signal = signal;
+        guardUnattendedRequest();
         const response = await this.transport(new URL(claim.request.path, this.origin), post);
         if (response.status === 429) this.recordRateLimit(response);
         if (response.status !== (operation === 'start_export' ? 202 : 201)) {

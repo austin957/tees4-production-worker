@@ -1,3 +1,4 @@
+import { guardUnattendedRequest } from './production-schedule.js';
 import { GoogleAuth } from 'google-auth-library';
 import { artworkDeadline, ArtworkReadRetry, artworkRetryAfter, googleArtworkAuthOptions, retryArtworkRead } from './artwork-network.js';
 import { integer, object, onlyKeys, requiredText } from './config.js';
@@ -64,14 +65,16 @@ export function parseSheetPolicy(input: unknown): SheetEligibilityPolicy {
 type ReadValues = (url: URL) => Promise<unknown>;
 
 function authenticatedReader(): ReadValues {
-  const auth = new GoogleAuth({ scopes: [sheetsReadOnlyScope] });
+  const auth = new GoogleAuth({ scopes: [sheetsReadOnlyScope], clientOptions: googleArtworkAuthOptions });
   return async url => {
+    guardUnattendedRequest();
     let client;
     try {
       client = await auth.getClient();
     } catch {
       throw new WorkerError('GOOGLE_AUTH_UNAVAILABLE', 'Google Application Default Credentials could not be loaded.');
     }
+    guardUnattendedRequest();
     try {
       const response = await client.request({ url: url.toString(), method: 'GET', timeout: 15_000 });
       return response.data;
@@ -94,8 +97,10 @@ export function authenticatedSheetsReader(
     try {
       return await artworkDeadline(timeoutMs, new WorkerError('GOOGLE_SHEETS_TIMEOUT',
         'Sheets authentication, headers, or response exceeded its deadline.', true), async signal => {
+        guardUnattendedRequest();
         const client = await auth.getClient();
         signal.throwIfAborted();
+        guardUnattendedRequest();
         stage = 'READ';
         const response = await client.request({ url: url.toString(), method: 'GET', timeout: timeoutMs, signal, retry: false });
         return response.data;

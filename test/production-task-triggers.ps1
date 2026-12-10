@@ -27,3 +27,12 @@ foreach ($now in @([datetime]'2026-03-08T02:47:30', [datetime]'2026-11-01T03:58:
     }
 }
 Write-Output 'Tees-4 task scheduling checks passed.'
+
+foreach ($entry in @(
+    @('2026-03-08T21:12:59Z', $true), @('2026-03-08T21:13:00Z', $false),
+    @('2026-03-08T21:15:00Z', $false), @('2026-03-09T02:59:59Z', $false), @('2026-03-09T03:00:00Z', $true),
+    @('2026-11-01T22:15:00Z', $false), @('2026-11-02T03:59:59Z', $false), @('2026-11-02T04:00:00Z', $true)
+)) {
+    $utc = ([DateTimeOffset]::Parse($entry[0])).UtcDateTime
+    if ((Test-Tees4UnattendedWindow $utc) -ne $entry[1]) { throw "Unexpected unattended window at $utc" }
+}
