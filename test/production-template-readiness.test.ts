@@ -14,6 +14,7 @@ const mapping = readApprovedMockupifyConfig().config.mappings.filter(item => ite
 const catalog = mapping.map(entry => ({ id: entry.templateId, title: entry.templateTitle, type: entry.templateType,
   library: false, colors: [{ id: 5000 + entry.templateId, name: 'Fixture White', price: '9.99', sizes: ['M'] }] }));
 const rules = mapping.map(entry => ({ id: entry.templateId, garment: entry.garment, price: '9.99',
+  metadataEvidence: resolve(`fixture-template-${entry.templateId}.json`),
   metadataDigest: mockupifyDigest({ id: entry.templateId, title: entry.templateTitle, type: entry.templateType, description: '', tags: ['adjust'] }) }));
 const raw = { schemaVersion: 3, creationMode: 'owner-authorized-window-v1', enabled: true, owner: 'Fixture owner',
   evidence: 'Fixture standing approval', shopId: 'gid://shopify/Shop/1', shopDomain: 'fixture.myshopify.com',

@@ -3,13 +3,13 @@ import { readApprovedMockupifyConfig } from './mockupify-preparation.js';
 import { inspectStandingTemplateMetadata, standingTultexStyles } from './production-admission-policy.js';
 import type { AdmissionPolicy } from './production-admission-policy.js';
 import type { VerifiedSupplierColors } from './production-supplier-color-mapping.js';
-import { templateCatalogDigest } from './production-template-evidence.js';
+import { templateCatalogDigest, templateSupplierMappingsDigest } from './production-template-evidence.js';
 import type { TemplateReview } from './production-template-evidence.js';
 
 export function assertScheduledTemplateSet(policy: AdmissionPolicy) {
   const approved = readApprovedMockupifyConfig().config.mappings;
   if (!policy.creationWindow || policy.templates.length !== standingTultexStyles.size || policy.templates.some(rule =>
-    !standingTultexStyles.has(rule.id) || !approved.some(mapping => mapping.templateId === rule.id && mapping.garment === rule.garment))) {
+    !rule.metadataEvidence || !standingTultexStyles.has(rule.id) || !approved.some(mapping => mapping.templateId === rule.id && mapping.garment === rule.garment))) {
     throw new WorkerError('PHASE_C_SIX_TEMPLATE_POLICY_REQUIRED', 'Authorize all six exact Tultex garment and installed template pairs before scheduling.');
   }
 }
@@ -27,7 +27,9 @@ export async function reviewTemplateReadiness(policy: AdmissionPolicy, colors: V
     const mapping = approved.find(entry => entry.templateId === id)!;
     const rule = policy.templates.find(entry => entry.id === id && entry.garment === mapping.garment);
     const blockers: string[] = rule ? [] : ['PHASE_C_TEMPLATE_RULE_REQUIRED'];
-    const base = { templateId: id, style, garment: mapping.garment, approvedRetail: rule?.price ?? null, blockers };
+    if (rule && !rule.metadataEvidence) blockers.push('PHASE_C_TEMPLATE_APPROVAL_REQUIRED');
+    const base = { templateId: id, style, garment: mapping.garment, approvedRetail: rule?.price ?? null, blockers,
+      supplierColorMappingsDigest: templateSupplierMappingsDigest(id, colors) };
     try {
       const live = await options.read(id);
       const { template, providerFields, descriptionState, standingMetadata, standingMetadataBlockers } = inspectStandingTemplateMetadata(live, id);

@@ -1225,6 +1225,7 @@ test('four staged assignments bridge Phase C to supervised creation with duplica
         reference: { productSku: sku, batchId: held.batchId, designId: held.designId, exportId: held.exportId, productGid },
       }));
       const reference = readTemplateEvidence(templateFile, api.now);
+      assert.equal(reference.schemaVersion, 1);
       const referenceProvider = evidence.mockupify();
       await verifyTemplateReference(reference, store, referenceProvider);
       await assert.rejects(verifyTemplateReference({ ...reference, tags: ['adjust', 'unrelated'] }, store, referenceProvider),

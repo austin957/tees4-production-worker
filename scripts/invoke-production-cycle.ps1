@@ -45,6 +45,12 @@ try {
         }
         $Policy = Get-Content -LiteralPath $env:TEES4_PHASE_C_POLICY_FILE -Raw | ConvertFrom-Json
         if ($Policy.schemaVersion -ne 3 -or $Policy.creationMode -cne 'owner-authorized-window-v1' -or $Policy.enabled -isnot [bool] -or -not $Policy.enabled) { throw "CYCLE_CREATION_POLICY_REQUIRED" }
+        if ($Execute -or $VerifyReadiness) {
+            $Backup = $Activation.durabilityBackupDirectory
+            if ($Backup -isnot [string] -or $Backup -notmatch '^(?:[A-Za-z]:[\\/]|\\\\)' -or
+                -not (Test-Path -LiteralPath $Backup -PathType Container)) { throw "CYCLE_DURABILITY_BACKUP_DIRECTORY_REQUIRED" }
+            $env:TEES4_MOCKUPIFY_DURABILITY_BACKUP_DIRECTORY = $Backup
+        }
         $env:TEES4_PHASE_C_GENERAL_ADMISSION = 'true'
         $env:TEES4_MOCKUPIFY_EXPORT_MARGIN_MINUTES = [string]$Margin
         $env:TEES4_PIPELINE_UNATTENDED_ENABLED = if ($Execute) { 'true' } else { 'false' }

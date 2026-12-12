@@ -778,12 +778,11 @@ remain separate workflows.
    that file. Preserve any historical observations in the existing journal.
    The worker continues to verify Shopify publications on the actual newly
    exported product, including staged publications.
-4. The standing grant pins the reviewed template evidence by digest, with
-   live checks of the installed catalog and reference export per eligible
-   row. Existing reviewed template evidence can be pinned even after its
-   old pilot-review period. Review a new digest before authorizing any
-   changed template, catalog or price. Keep the actual dashboard evidence
-   and original approval record.
+4. The standing grant pins each reviewed template evidence file by digest.
+   Template `10681` keeps its verified-export proof and existing pilot-review
+   semantics. For the other five templates, use the dashboard authorization
+   below. Review new evidence for any changed catalog, metadata, retail, or
+   supplier mapping.
 
 The worker starts no unattended provider request or child cycle during the
 4:15 PM–10:00 PM America/Chicago window. It stops admitting requests two
@@ -834,11 +833,13 @@ $Settings = [ordered]@{
     artworkJournal = $ArtworkTaskProfile.Environment['TEES4_ARTWORK_UPLOAD_JOURNAL']
     artworkConfig = $env:TEES4_PRODUCTION_ARTWORK_CONFIG
     colorMappings = $env:TEES4_PHASE_C_COLOR_MAPPINGS
+    durabilityBackupDirectory = Read-Host 'Existing directory used for successful SQLite durability verification'
     exportMarginMinutes = 60
 }
 if (Test-Path -LiteralPath $Activation) {
     $PriorSettings = Get-Content -LiteralPath $Activation -Raw | ConvertFrom-Json
     $PriorSettings.artworkJournal = $Settings.artworkJournal
+    $PriorSettings | Add-Member -NotePropertyName durabilityBackupDirectory -NotePropertyValue $Settings.durabilityBackupDirectory -Force
     $Settings = $PriorSettings
 }
 [IO.File]::WriteAllText($Activation, ($Settings | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
@@ -892,9 +893,57 @@ evidence blockers. It tries the authenticated detail endpoint when the list
 omits description or tags and stops on contradictions. A catalog price or
 metadata digest in the report is an observation. Use only prices authorized
 for standing production and pin only the independently verified metadata
-digest. For omitted metadata, retain the existing owner-reviewed evidence
-format with actual dashboard observations and a matching, already verified
-Shopify export reference. Leave a rule blocked if the evidence is missing.
+digest. For the five templates without a verified export, prepare a separate
+version 2 dashboard authorization file for each. Capture the installed
+Mockupify dashboard's exact title, type, empty description, tag set (including
+`adjust`), and zero live and staged publication settings. An independently
+named verifier records the observation and its evidence reference. Use the
+`catalogDigest` and `supplierColorMappingsDigest` reported for that template.
+The standing policy owner approves the exact metadata, retail and crosswalk
+before adding the resulting `metadataDigest` to their standing grant. Use
+this shape, filling all example values from actual evidence:
+
+```json
+{
+  "schemaVersion": 2,
+  "shopId": "<exact Shopify Shop GID>",
+  "shopDomain": "<exact Shopify domain>",
+  "templateId": 10679,
+  "garment": "Adult Shirt",
+  "title": "<installed dashboard title>",
+  "type": "<installed dashboard type>",
+  "description": "",
+  "tags": ["<exact observed tags including adjust>"],
+  "titleProjection": "design_title_then_template_title",
+  "catalogDigest": "<authenticated catalog SHA-256>",
+  "retailPrice": "<owner-approved standing retail>",
+  "supplierColorMappingsDigest": "<verified supplier entries SHA-256>",
+  "dashboard": {
+    "observedAt": 0, "verifiedBy": "<independent verifier>", "reference": "<captured dashboard evidence>",
+    "livePublications": 0, "stagedPublications": 0
+  },
+  "review": {
+    "by": "<standing policy owner>", "evidence": "<owner's exact-template approval>", "reviewedAt": 0, "expiresAt": 0
+  }
+}
+```
+
+Dates are Unix milliseconds. The dashboard review must be current and its
+expiry must be within seven days of observation and within the standing
+grant. The grant's `approvedAt` must be at or after the template review.
+Run the following for each completed dashboard file to get the verified
+`metadataDigest`. Pin it together with the absolute `metadataEvidence` path
+and the exact approved `price` in the existing policy. Keep the Hoodie
+version 1 proof in place. Refresh expired dashboard reviews and pin the
+new digests before resuming. Leave a rule blocked if evidence is missing.
+
+```powershell
+$Settings = Get-Content -LiteralPath $Activation -Raw | ConvertFrom-Json
+$env:TEES4_DATABASE = $Settings.database
+node.exe .\dist\src\cli.js production-mockupify-template-evidence `
+    (Join-Path $Review 'tee-10679-template-evidence-v2.json') --color-mappings $Settings.colorMappings
+```
+
 The checker requires at least one currently available verified supplier code
 at the approved retail for each template. The worker still checks every
 selected code, exact price, and size on each product. An unavailable or
@@ -904,6 +953,27 @@ Require `ready: true`, six rows with empty `blockers`, and a verified export
 margin of at least 60 minutes. Readiness uses provider GETs and the existing
 read-only journal. It does not create products or change task state. A
 `MOCKUPIFY_AUTH_FAILED` or other provider error keeps activation blocked.
+
+### Verify SQLite backup and renewal
+
+Set `durabilityBackupDirectory` in the activation file to the existing
+directory used by `mockupify-durability-verify`. If readiness reports a
+missing or expired receipt, verify it locally with the task disabled before
+rerunning readiness:
+
+```powershell
+$Settings = Get-Content -LiteralPath $Activation -Raw | ConvertFrom-Json
+$env:TEES4_DATABASE = $Settings.database
+node.exe .\dist\src\cli.js mockupify-durability-verify $Settings.durabilityBackupDirectory
+```
+
+The scheduled cycle uses the same backup, restoration and crash-recovery
+checks to renew an intact receipt within two hours of expiry or after expiry.
+It uses the existing directory and retains old artifacts. Renewal requires
+at least five minutes before cutoff and runs under the existing dispatcher
+lock. A failed artifact check or failed renewal blocks provider work and
+requires investigation before re-verification. Read-only readiness leaves
+the database unchanged and requires a current admitted receipt.
 
 ### Update and start the existing task
 

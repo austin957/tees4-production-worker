@@ -10,6 +10,8 @@ import type { ProductRead } from './shopify-readonly.js';
 import type { mockupifyReadOnly } from './mockupify-readonly.js';
 import type { Store } from './store.js';
 import type { AdmissionPolicy } from './production-admission-policy.js';
+import { standingTultexStyles } from './production-admission-policy.js';
+import type { VerifiedSupplierColors } from './production-supplier-color-mapping.js';
 import { masterInput } from './sheets.js';
 
 type Reader = ReturnType<typeof mockupifyReadOnly>;
@@ -29,42 +31,58 @@ export function templateCatalogDigest(template: TemplateReview['catalog'][number
 
 export function readTemplateEvidence(path: string, now: number, standingWindow = false) {
   const row = object(readJson(path, 'Owner-reviewed template evidence'), 'Owner-reviewed template evidence');
+  const dashboardOnly = row.schemaVersion === 2;
   onlyKeys(row, ['schemaVersion', 'shopId', 'shopDomain', 'templateId', 'garment', 'title', 'type', 'description', 'tags',
-    'titleProjection', 'catalogDigest', 'grantApprovedAt', 'dashboard', 'review', 'reference'], 'Owner-reviewed template evidence');
-  const grantApprovedAt = integer(row.grantApprovedAt, 'Standing grant approval time', 1, now);
+    'titleProjection', 'catalogDigest', 'dashboard', 'review',
+    ...(dashboardOnly ? ['retailPrice', 'supplierColorMappingsDigest'] : ['reference', 'grantApprovedAt'])], 'Owner-reviewed template evidence');
+  const grantApprovedAt = dashboardOnly ? 1 : integer(row.grantApprovedAt, 'Standing grant approval time', 1, now);
   const dashboard = object(row.dashboard, 'Template dashboard observation');
-  onlyKeys(dashboard, ['observedAt', 'reference'], 'Template dashboard observation');
+  onlyKeys(dashboard, ['observedAt', 'reference', ...(dashboardOnly ? ['verifiedBy', 'livePublications', 'stagedPublications'] : [])], 'Template dashboard observation');
   const observedAt = integer(dashboard.observedAt, 'Template dashboard observation time', grantApprovedAt, now);
   const review = object(row.review, 'Template owner review');
   onlyKeys(review, ['by', 'evidence', 'reviewedAt', 'expiresAt'], 'Template owner review');
   const reviewedAt = integer(review.reviewedAt, 'Template review time', observedAt, now);
-  const reference = object(row.reference, 'Independently verified export');
-  onlyKeys(reference, ['productSku', 'exportId', 'batchId', 'designId', 'productGid'], 'Independently verified export');
   const shopDomain = requiredText(row.shopDomain, 'Shopify domain');
   const catalogDigest = requiredText(row.catalogDigest, 'Reviewed template catalog digest');
-  if (row.schemaVersion !== 1 || row.description !== '' || row.titleProjection !== 'design_title_then_template_title' ||
+  if ((row.schemaVersion !== 1 && !dashboardOnly) || row.description !== '' || row.titleProjection !== 'design_title_then_template_title' ||
       !/^[a-z0-9-]+\.myshopify\.com$/u.test(shopDomain) || !/^[a-f0-9]{64}$/u.test(catalogDigest) ||
       !Array.isArray(row.tags) || !row.tags.includes('adjust') || new Set(row.tags).size !== row.tags.length ||
       row.tags.some(tag => typeof tag !== 'string' || !tag || tag.trim() !== tag || tag.includes(','))) {
     hold('Require an exact template declaration, catalog digest and supported title projection.');
   }
   const record = {
-    schemaVersion: 1,
     shopId: shopifyGid(row.shopId, 'Shop'), shopDomain,
     templateId: integer(row.templateId, 'Template ID', 1, Number.MAX_SAFE_INTEGER),
     garment: requiredText(row.garment, 'Approved garment mapping'),
     title: requiredText(row.title, 'Observed template title'), type: requiredText(row.type, 'Observed template type'),
-    description: '', tags: [...row.tags as string[]].sort(), titleProjection: row.titleProjection, catalogDigest, grantApprovedAt,
+    description: '', tags: [...row.tags as string[]].sort(), titleProjection: row.titleProjection, catalogDigest,
     dashboard: { observedAt, reference: requiredText(dashboard.reference, 'Dashboard evidence reference') },
     review: { by: requiredText(review.by, 'Reviewer'), evidence: requiredText(review.evidence, 'Owner approval reference'),
-      reviewedAt, expiresAt: integer(review.expiresAt, 'Template review expiry', standingWindow ? reviewedAt + 1 : now + 1, observedAt + week) },
+      reviewedAt, expiresAt: integer(review.expiresAt, 'Template review expiry', standingWindow && !dashboardOnly ? reviewedAt + 1 : now + 1, observedAt + week) },
+  };
+  if (dashboardOnly) {
+    const retailPrice = requiredText(row.retailPrice, 'Owner-approved standing retail');
+    const supplierColorMappingsDigest = requiredText(row.supplierColorMappingsDigest, 'Verified supplier mappings SHA-256');
+    if (!standingTultexStyles.has(record.templateId) || record.templateId === 10681 ||
+        !/^(?:0|[1-9]\d{0,6})\.\d{2}$/u.test(retailPrice) || retailPrice === '0.00' ||
+        !/^[a-f0-9]{64}$/u.test(supplierColorMappingsDigest) || dashboard.livePublications !== 0 || dashboard.stagedPublications !== 0) {
+      hold('Require the exact dashboard-only template, approved retail, supplier digest and zero live and staged publications.');
+    }
+    const authorization = { ...record, schemaVersion: 2 as const, retailPrice, supplierColorMappingsDigest,
+      dashboard: { ...record.dashboard, verifiedBy: requiredText(dashboard.verifiedBy, 'Independent dashboard verifier'),
+        livePublications: 0, stagedPublications: 0 } };
+    return { ...authorization, digest: mockupifyDigest(authorization) };
+  }
+  const reference = object(row.reference, 'Independently verified export');
+  onlyKeys(reference, ['productSku', 'exportId', 'batchId', 'designId', 'productGid'], 'Independently verified export');
+  const authorization = { ...record, schemaVersion: 1 as const, grantApprovedAt,
     reference: { productSku: requiredText(reference.productSku, 'Reference Product SKU'),
       exportId: integer(reference.exportId, 'Reference export ID', 1, Number.MAX_SAFE_INTEGER),
       batchId: integer(reference.batchId, 'Reference batch ID', 1, Number.MAX_SAFE_INTEGER),
       designId: integer(reference.designId, 'Reference design ID', 1, Number.MAX_SAFE_INTEGER),
       productGid: shopifyGid(reference.productGid, 'Product') },
   };
-  return { ...record, digest: mockupifyDigest(record) };
+  return { ...authorization, digest: mockupifyDigest(authorization) };
 }
 
 export type TemplateEvidence = ReturnType<typeof readTemplateEvidence>;
@@ -72,9 +90,24 @@ export type TemplateEvidence = ReturnType<typeof readTemplateEvidence>;
 export function assertTemplateEvidenceGrant(evidence: TemplateEvidence, policy: AdmissionPolicy, rule: AdmissionPolicy['templates'][number]) {
   if (evidence.shopId !== policy.shopId || evidence.shopDomain !== policy.shopDomain ||
       (policy.creationWindow ? evidence.review.reviewedAt > policy.approvedAt :
-        evidence.grantApprovedAt !== policy.approvedAt || evidence.review.expiresAt > policy.expiresAt) ||
+        evidence.schemaVersion !== 1 || evidence.grantApprovedAt !== policy.approvedAt || evidence.review.expiresAt > policy.expiresAt) ||
       evidence.templateId !== rule.id || evidence.garment !== rule.garment || evidence.digest !== rule.metadataDigest) {
     hold('The template evidence must match the exact standing grant, expiry, mapping and approved digest.');
+  }
+  if (evidence.schemaVersion === 2 && (!policy.creationWindow || evidence.review.by !== policy.owner ||
+      evidence.retailPrice !== rule.price || evidence.review.expiresAt > policy.expiresAt)) {
+    hold('Require template-level approval by the standing policy owner for the same retail and authorization interval.');
+  }
+}
+
+export function templateSupplierMappingsDigest(templateId: number, colors: VerifiedSupplierColors) {
+  const entries = [...colors.values()].filter(color => color.templateId === templateId).sort((a, b) => a.code.localeCompare(b.code));
+  return entries.length ? mockupifyDigest(entries) : null;
+}
+
+export function verifyTemplateSupplierEvidence(evidence: Extract<TemplateEvidence, { schemaVersion: 2 }>, colors?: VerifiedSupplierColors) {
+  if (!colors || templateSupplierMappingsDigest(evidence.templateId, colors) !== evidence.supplierColorMappingsDigest) {
+    hold('The template authorization must pin the exact separately approved supplier-color entries.');
   }
 }
 
@@ -95,7 +128,7 @@ export function verifyTemplateCatalog(evidence: TemplateEvidence, live: Template
   }
 }
 
-export async function verifyTemplateReference(evidence: TemplateEvidence, store: Pick<Store, 'inspectMockupifyJournal'>,
+export async function verifyTemplateReference(evidence: Extract<TemplateEvidence, { schemaVersion: 1 }>, store: Pick<Store, 'inspectMockupifyJournal'>,
   client: Pick<Reader, 'getExport'>) {
   const ids = evidence.reference;
   const identity = mockupifyCorrelation(masterInput.spreadsheetId, ids.productSku);

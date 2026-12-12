@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Store } from '../src/store.js';
+import { WorkerError } from '../src/model.js';
 import { FakeMockupify, prepare } from './mockupify-writer-fixture.js';
 
 function paths(t: TestContext) {
@@ -142,3 +143,37 @@ function blockedReason(store: Store): string {
   assert.equal(status.admitted, false);
   return status.reason;
 }
+
+test('automatic renewal skips fresh evidence and fully verifies an expired but intact receipt in the same directory', async t => {
+  const { directory, path } = paths(t);
+  using opened = new DisposableStack();
+  const store = opened.adopt(new Store(path), value => value.close());
+  const original = await store.verifyMockupifyDurability(directory);
+  const fresh = await store.renewMockupifyDurability(directory, () => assert.fail('Fresh receipt must not start renewal'));
+  assert.equal(fresh.renewed, false);
+  assert.equal(fresh.backupPath, original.backupPath);
+  const time = t.mock.method(Date, 'now', () => original.expiresAt);
+  assert.equal(store.hasVerifiedMockupifyDurability(), false);
+  const stop = () => { throw new WorkerError('PRODUCTION_WINDOW', 'Fixture cutoff'); };
+  await assert.rejects(store.renewMockupifyDurability(directory, stop), { code: 'PRODUCTION_WINDOW' });
+  assert.equal(store.hasVerifiedMockupifyDurability(), false);
+  const renewed = await store.renewMockupifyDurability(directory, () => {});
+  assert.equal(renewed.renewed, true);
+  assert.notEqual(renewed.backupPath, original.backupPath);
+  assert.notEqual(renewed.recoveryPath, original.recoveryPath);
+  assert.ok(existsSync(original.backupPath));
+  assert.equal(store.hasVerifiedMockupifyDurability(), true);
+  time.mock.restore();
+});
+
+test('automatic renewal cannot replace corrupt artifacts or bless a different backup directory', async t => {
+  const { directory, path } = paths(t);
+  using opened = new DisposableStack();
+  const store = opened.adopt(new Store(path), value => value.close());
+  const verified = await store.verifyMockupifyDurability(directory);
+  await assert.rejects(store.renewMockupifyDurability(join(directory, 'elsewhere'), () => {}), { code: 'MOCKUPIFY_DURABILITY_VERIFICATION' });
+  writeFileSync(verified.recoveryPath, 'damaged');
+  await assert.rejects(store.renewMockupifyDurability(directory, () => assert.fail('Damaged receipt must not start renewal')),
+    { code: 'MOCKUPIFY_DURABILITY_VERIFICATION' });
+  assert.equal(store.hasVerifiedMockupifyDurability(), false);
+});

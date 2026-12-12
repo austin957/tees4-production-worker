@@ -4,8 +4,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { parseAdmissionPolicy } from '../src/production-admission-policy.js';
-import { assertTemplateEvidenceGrant, readTemplateEvidence, templateCatalogDigest, verifyTemplateCatalog } from '../src/production-template-evidence.js';
+import { assertTemplateEvidenceGrant, readTemplateEvidence, templateCatalogDigest, templateSupplierMappingsDigest, verifyTemplateCatalog, verifyTemplateSupplierEvidence } from '../src/production-template-evidence.js';
 import { masterInput } from '../src/sheets.js';
+import { readApprovedMockupifyConfig } from '../src/mockupify-preparation.js';
+import { parseVerifiedSupplierColors } from '../src/production-supplier-color-mapping.js';
 
 const now = Date.parse('2026-01-01T00:10:00Z');
 const shopId = 'gid://shopify/Shop/100';
@@ -76,5 +78,51 @@ test('reusable template evidence pins catalog and grant while rejecting explicit
   const changed = { ...template, colors: [{ ...template.colors[0]!, price: '35.99' }] };
   for (const catalog of [[], [template, template], [{ ...template, title: 'Changed' }], [changed]]) {
     assert.throws(() => verifyTemplateCatalog(evidence, { ...omitted, catalog }), { code: 'PHASE_C_TEMPLATE_EVIDENCE_INVALID' });
+  }
+});
+
+test('dashboard-only standing approval pins the five templates without needing an export reference', t => {
+  const root = mkdtempSync(join(tmpdir(), 'tees4-dashboard-evidence-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, 'template.json');
+  const approved = readApprovedMockupifyConfig().config.mappings.filter(entry => [10679, 10684, 10683, 10680, 10682].includes(entry.templateId));
+  assert.equal(approved.length, 5);
+  for (const mapping of approved) {
+    const id = mapping.templateId;
+    const liveTemplate = { ...template, id, title: mapping.templateTitle, type: mapping.templateType };
+    const live = { ...omitted, catalog: [liveTemplate] };
+    const colors = parseVerifiedSupplierColors({ schemaVersion: 1,
+      entries: [{ templateId: id, code: '00', mockupifyColorName: 'Fixture', approvedBy: 'Fixture owner', evidence: 'Fixture crosswalk' }] });
+    const input = { schemaVersion: 2, shopId, shopDomain, templateId: id, garment: mapping.garment,
+      title: mapping.templateTitle, type: mapping.templateType, description: '', tags: ['fixture', 'adjust'],
+      titleProjection: 'design_title_then_template_title', catalogDigest: templateCatalogDigest(liveTemplate), retailPrice: '33.99',
+      supplierColorMappingsDigest: templateSupplierMappingsDigest(id, colors),
+      dashboard: { observedAt: now - 400, verifiedBy: 'Fixture verifier', reference: 'Fixture dashboard record', livePublications: 0, stagedPublications: 0 },
+      review: { by: 'Fixture owner', reviewedAt: now - 300, evidence: 'Fixture owner approval', expiresAt: now + 400 } };
+    const read = (value: unknown = input, at = now) => {
+      writeFileSync(path, JSON.stringify(value));
+      return readTemplateEvidence(path, at, true);
+    };
+    const evidence = read();
+    assert.equal(evidence.schemaVersion, 2);
+    assert.equal('reference' in evidence, false);
+    const rule = { id, garment: mapping.garment, price: '33.99', metadataDigest: evidence.digest, metadataEvidence: path };
+    const policy = parseAdmissionPolicy({ schemaVersion: 3, enabled: true, creationMode: 'owner-authorized-window-v1', owner: 'Fixture owner',
+      evidence: 'Fixture grant', shopId, shopDomain, spreadsheetId: masterInput.spreadsheetId, approvedAt: now - 200,
+      observation: join(root, 'shop.json'), templates: [rule] }, now);
+    assert.doesNotThrow(() => assertTemplateEvidenceGrant(evidence, policy, rule));
+    assert.doesNotThrow(() => verifyTemplateCatalog(evidence, live));
+    assert.doesNotThrow(() => verifyTemplateSupplierEvidence(evidence, colors));
+    assert.throws(() => verifyTemplateSupplierEvidence(evidence, new Map()), { code: 'PHASE_C_TEMPLATE_EVIDENCE_INVALID' });
+    assert.throws(() => verifyTemplateCatalog(evidence, { ...live, templateFields: { fields: ['tags'], description: null, tags: ['adjust'] } }),
+      { code: 'PHASE_C_TEMPLATE_EVIDENCE_INVALID' });
+    assert.throws(() => verifyTemplateCatalog(evidence, { ...live, catalog: [{ ...liveTemplate, colors: [{ ...template.colors[0]!, sizes: ['S'] }] }] }),
+      { code: 'PHASE_C_TEMPLATE_EVIDENCE_INVALID' });
+    assert.throws(() => assertTemplateEvidenceGrant(evidence, policy, { ...rule, price: '31.99' }), { code: 'PHASE_C_TEMPLATE_EVIDENCE_INVALID' });
+    assert.throws(() => assertTemplateEvidenceGrant(evidence, { ...policy, owner: 'Someone else' }, rule), { code: 'PHASE_C_TEMPLATE_EVIDENCE_INVALID' });
+    assert.throws(() => read(input, input.review.expiresAt));
+    assert.throws(() => read({ ...input, dashboard: { ...input.dashboard, stagedPublications: 1 } }));
+    assert.throws(() => read({ ...input, dashboard: { ...input.dashboard, verifiedBy: '' } }));
+    assert.throws(() => read({ ...input, templateId: 10681 }));
   }
 });

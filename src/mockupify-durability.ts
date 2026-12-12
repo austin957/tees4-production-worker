@@ -13,6 +13,7 @@ import type { MockupifyClaim } from './mockupify-writer-model.js';
 import { shopifyRecoverySchema, shopifySkuSchema, workerSchema } from './store-schema.js';
 
 const evidenceLifetime = 24 * 60 * 60 * 1000;
+const renewalLeadTime = 2 * 60 * 60 * 1000;
 const evidenceVersion = 1;
 const evidenceSchema = `
   CREATE TABLE IF NOT EXISTS mockupify_durability (
@@ -191,50 +192,79 @@ function recoverProbe(path: string, nonce: string, startedAt: number) {
   }
 }
 
+function checkedDurability(db: DatabaseSync, path: string, identity: string | null, forRenewal = false) {
+  checkDatabase(db, path, identity);
+  checkSchema(db);
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'mockupify_durability'").get()) {
+    fail('No successful verification is recorded for this database.');
+  }
+  const evidence = evidenceRow(db);
+  if (!evidence || evidence.version !== evidenceVersion || evidence.database_identity !== identity ||
+    typeof evidence.nonce !== 'string' || typeof evidence.started_at !== 'number' ||
+    evidence.schema_version !== db.prepare('PRAGMA schema_version').get()?.schema_version ||
+    typeof evidence.artifact_dir !== 'string' || typeof evidence.backup_sha256 !== 'string' ||
+    typeof evidence.recovery_sha256 !== 'string') {
+    fail('No matching completed verification is recorded for this database and schema.');
+  }
+  const expiresAt = evidence.started_at + evidenceLifetime;
+  const now = Date.now();
+  if (now < evidence.started_at || (!forRenewal && now >= expiresAt)) fail('The durability verification is expired or dated in the future.');
+  const backupPath = join(evidence.artifact_dir, 'backup.sqlite');
+  const recoveryPath = join(evidence.artifact_dir, 'recovery.sqlite');
+  if (fileDigest(backupPath) !== evidence.backup_sha256 || fileDigest(recoveryPath) !== evidence.recovery_sha256) {
+    fail('A verification backup or recovery artifact has changed.');
+  }
+  using snapshot = artifact(backupPath);
+  using recovery = artifact(recoveryPath);
+  checkSnapshot(snapshot, evidence);
+  checkProbe(recovery, evidence.nonce, evidence.started_at);
+  checkIntegrity(db);
+  checkDatabase(db, path, identity);
+  const checkedAt = Date.now();
+  if (checkedAt < evidence.started_at || (!forRenewal && checkedAt >= expiresAt) || evidence.schema_version !== db.prepare('PRAGMA schema_version').get()?.schema_version ||
+    mockupifyDigest(evidenceRow(db)) !== mockupifyDigest(evidence)) {
+    fail('The durability verification changed or expired during the check.');
+  }
+  return { startedAt: evidence.started_at, expiresAt, backupPath, recoveryPath,
+    backupSha256: evidence.backup_sha256, recoverySha256: evidence.recovery_sha256 };
+}
+
 export function durabilityStatus(db: DatabaseSync, path: string, identity: string | null) {
   try {
-    checkDatabase(db, path, identity);
-    checkSchema(db);
-    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'mockupify_durability'").get()) {
-      fail('No successful verification is recorded for this database.');
-    }
-    const evidence = evidenceRow(db);
-    if (!evidence || evidence.version !== evidenceVersion || evidence.database_identity !== identity ||
-      typeof evidence.nonce !== 'string' || typeof evidence.started_at !== 'number' ||
-      evidence.schema_version !== db.prepare('PRAGMA schema_version').get()?.schema_version ||
-      typeof evidence.artifact_dir !== 'string' || typeof evidence.backup_sha256 !== 'string' ||
-      typeof evidence.recovery_sha256 !== 'string') {
-      fail('No matching completed verification is recorded for this database and schema.');
-    }
-    const expiresAt = evidence.started_at + evidenceLifetime;
-    const now = Date.now();
-    if (now < evidence.started_at || now >= expiresAt) fail('The durability verification is expired or dated in the future.');
-    const backupPath = join(evidence.artifact_dir, 'backup.sqlite');
-    const recoveryPath = join(evidence.artifact_dir, 'recovery.sqlite');
-    if (fileDigest(backupPath) !== evidence.backup_sha256 || fileDigest(recoveryPath) !== evidence.recovery_sha256) {
-      fail('A verification backup or recovery artifact has changed.');
-    }
-    using snapshot = artifact(backupPath);
-    using recovery = artifact(recoveryPath);
-    checkSnapshot(snapshot, evidence);
-    checkProbe(recovery, evidence.nonce, evidence.started_at);
-    checkIntegrity(db);
-    checkDatabase(db, path, identity);
-    const checkedAt = Date.now();
-    if (checkedAt < evidence.started_at || checkedAt >= expiresAt || evidence.schema_version !== db.prepare('PRAGMA schema_version').get()?.schema_version ||
-      mockupifyDigest(evidenceRow(db)) !== mockupifyDigest(evidence)) {
-      fail('The durability verification changed or expired during the check.');
-    }
-    return { admitted: true as const, startedAt: evidence.started_at, expiresAt, backupPath, recoveryPath,
-      backupSha256: evidence.backup_sha256, recoverySha256: evidence.recovery_sha256 };
+    return { admitted: true as const, ...checkedDurability(db, path, identity) };
   } catch (error) {
     return { admitted: false as const, reason: error instanceof WorkerError ? error.message :
       'The database or verification artifacts could not be read.' };
   }
 }
 
+export async function renewDurability(db: DatabaseSync, path: string, identity: string | null, directory: string,
+  verify: () => Promise<unknown>, guard: () => void) {
+  const existing = (() => {
+    try {
+      const status = checkedDurability(db, path, identity, true);
+      if (realpathSync.native(directory) !== dirname(dirname(status.backupPath))) {
+        fail('Automatic renewal requires the existing verified backup directory.');
+      }
+      return status;
+    } catch (error) {
+      if (error instanceof WorkerError) throw error;
+      fail('The database, approved backup directory or verification artifacts could not be read.');
+    }
+  })();
+  if (existing.expiresAt - Date.now() > renewalLeadTime) return { admitted: true as const, renewed: false, ...existing };
+  guard();
+  await verify();
+  guard();
+  const status = durabilityStatus(db, path, identity);
+  if (!status.admitted) fail(status.reason);
+  if (status.backupPath === existing.backupPath) fail('Automatic renewal did not produce a new verified SQLite backup.');
+  return { ...status, renewed: true };
+}
+
 export async function verifyDurability(db: DatabaseSync, path: string, identity: string | null,
-  directory: string, backupTo: (destination: string) => Promise<void>) {
+  directory: string, backupTo: (destination: string) => Promise<void>, guard = () => {}) {
+  guard();
   checkIdentity(path, identity);
   checkSchema(db);
   db.exec(evidenceSchema);
@@ -250,6 +280,7 @@ export async function verifyDurability(db: DatabaseSync, path: string, identity:
   try {
     checkDatabase(db, path, identity);
     checkIntegrity(db);
+    guard();
     const directoryPath = mkdtempSync(join(realpathSync.native(directory), 'tees4-durability-'));
     const backupPath = join(directoryPath, 'backup.sqlite');
     const recoveryPath = join(directoryPath, 'recovery.sqlite');
@@ -265,16 +296,19 @@ export async function verifyDurability(db: DatabaseSync, path: string, identity:
       using restored = artifact(restorePath);
       checkSnapshot(restored, evidence);
 
+      guard();
       const probePath = join(scratch, 'probe.sqlite');
       recoverProbe(probePath, nonce, startedAt);
       using reopened = new DatabaseSync(probePath, { readOnly: true });
       checkProbe(reopened, nonce, startedAt);
+      guard();
       await sqliteBackupTo(reopened, recoveryPath);
       recoveryDigest = fileDigest(recoveryPath);
     } finally {
       rmSync(scratch, { recursive: true, force: true });
     }
 
+    guard();
     const completed = db.prepare(`
       UPDATE mockupify_durability SET artifact_dir = ?, backup_sha256 = ?, recovery_sha256 = ? WHERE nonce = ?
     `).run(directoryPath, backupDigest, recoveryDigest, nonce);

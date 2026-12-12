@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { assertTemplateEvidenceGrant, projectedTemplateTags, readTemplateEvidence, verifyTemplateCatalog,
-  verifyTemplateReference } from './production-template-evidence.js';
+  verifyTemplateReference, verifyTemplateSupplierEvidence } from './production-template-evidence.js';
 import type { TemplateReview } from './production-template-evidence.js';
 import { completeTrackedProduction } from './pipeline-sheet-completion.js';
 import { authenticatedTrackedCompletionSheet } from './pending-integrations.js';
@@ -31,6 +31,7 @@ import { kittensPhaseCAssignments, resolveStagedPhaseCColors, verifyStagedPhaseC
 import type { SupervisedSourceRow } from './mockupify-writer-model.js';
 import { readPilotRetailApproval, verifyCatalogRetailPrices } from './production-retail-price-approval.js';
 import { readVerifiedSupplierColors } from './production-supplier-color-mapping.js';
+import type { VerifiedSupplierColors } from './production-supplier-color-mapping.js';
 import { enrichMockupifyCatalogHandoffs } from './production-mockupify-catalog-enrichment.js';
 import { nextProductionMockupifyOperation } from './production-mockupify-operation-sequencer.js';
 import { mockupifyCorrelation } from './mockupify-preparation.js';
@@ -80,7 +81,8 @@ import { readPreparationEvidence } from './production-preparation-input.js';
 import { discoveryIssue, preparationEligibility, preparationDetailLimit, preparationStatus, prepareProduction } from './production-preparation.js';
 import { fileIdentity, ProductionQueue } from './production-queue.js';
 import { readProductionRegistry } from './production-registry.js';
-import { assertExportWindow, ProductionWriteDeferred, protectedUntil, skuWriteDeferredUntil, guardUnattendedRequest, runInUnattendedWindow, unattendedDeferredUntil } from './production-schedule.js';
+import { assertExportWindow, assertProductionWindow, ProductionWriteDeferred, protectedUntil, skuWriteDeferredUntil,
+  guardUnattendedRequest, runInUnattendedWindow, unattendedDeferredUntil } from './production-schedule.js';
 import { ShopifyReadonlyClient, shopifyReadConfig } from './shopify-readonly.js';
 
 const stagedPhaseCOptions = {
@@ -110,7 +112,7 @@ export const productionCommands = {
   'production-mockupify-registration-preview': { ...phaseCOptions, output: { type: 'string' } },
   'production-mockupify-batch-register': { ...phaseCOptions, plan: { type: 'string' }, png: { type: 'string' },
     register: { type: 'boolean' }, approval: { type: 'string' } },
-  'production-mockupify-template-evidence': {},
+  'production-mockupify-template-evidence': { 'color-mappings': { type: 'string' } },
   'production-mockupify-template-readiness': { policy: { type: 'string' }, 'color-mappings': { type: 'string' } },
   'production-mockupify-authorized-cycle': { ...phaseCOptions, admit: { type: 'boolean' }, candidate: { type: 'string' }, execute: { type: 'boolean' },
     policy: { type: 'string' }, 'festive-recovery': { type: 'string' } },
@@ -653,14 +655,16 @@ function standingObservation(policy: AdmissionPolicy, journal: Pick<MockupifyJou
 
 async function standingTemplateMetadata(live: TemplateReview,
   policy: AdmissionPolicy, rule: AdmissionPolicy['templates'][number], store: Store,
-  client: ReturnType<typeof mockupifyReadOnly>, now: number) {
+  client: ReturnType<typeof mockupifyReadOnly>, now: number, colors?: VerifiedSupplierColors) {
   if (rule.metadataEvidence) {
     const evidence = readTemplateEvidence(rule.metadataEvidence, now, policy.creationWindow);
     assertTemplateEvidenceGrant(evidence, policy, rule);
     verifyTemplateCatalog(evidence, live);
-    await verifyTemplateReference(evidence, store, client);
+    if (evidence.schemaVersion === 1) await verifyTemplateReference(evidence, store, client);
+    else verifyTemplateSupplierEvidence(evidence, colors);
     return { ...evidence, evidenceSource: evidence.dashboard.reference };
   }
+  if (policy.creationWindow) admissionHold('PHASE_C_TEMPLATE_APPROVAL_REQUIRED', 'Pin a separately documented owner approval for this template.');
   const metadata = reviewedTemplateMetadata(live, rule.id);
   if (metadata.digest !== rule.metadataDigest) {
     admissionHold('PHASE_C_TEMPLATE_METADATA_CHANGED', 'Template output metadata differs from the reviewed standing policy.');
@@ -668,7 +672,8 @@ async function standingTemplateMetadata(live: TemplateReview,
   return { ...metadata, evidenceSource: 'Authenticated Mockupify catalog' };
 }
 
-async function buildStandingReview(policy: AdmissionPolicy, journal: MockupifyJournal, store: Store, env: NodeJS.ProcessEnv, clock: () => number) {
+async function buildStandingReview(policy: AdmissionPolicy, journal: MockupifyJournal, store: Store, env: NodeJS.ProcessEnv, clock: () => number,
+  colors: VerifiedSupplierColors) {
   const { plan } = journal;
   const rule = admissionTemplate(policy, plan.source)!;
   const observation = standingObservation(policy, journal);
@@ -681,7 +686,7 @@ async function buildStandingReview(policy: AdmissionPolicy, journal: MockupifyJo
   }
   const client = mockupifyReadOnly(env);
   const live = await client.listProductsForExportReview(rule.id, policy.creationWindow);
-  const metadata = await standingTemplateMetadata(live, policy, rule, store, client, clock());
+  const metadata = await standingTemplateMetadata(live, policy, rule, store, client, clock(), colors);
   const text = plan.review.design.description.replace(/[&<>]/g, character =>
     character === '&' ? '&amp;' : character === '<' ? '&lt;' : '&gt;');
   return {
@@ -704,7 +709,7 @@ function standingCatalogReader(env: NodeJS.ProcessEnv, colorPath: unknown, polic
   return async (row: SupervisedSourceRow) => {
     const client = mockupifyReadOnly(env);
     const live = await client.listProductsForExportReview(rule.id, policy.creationWindow);
-    await standingTemplateMetadata(live, policy, rule, store, client, clock());
+    await standingTemplateMetadata(live, policy, rule, store, client, clock(), colorMappings);
     const colors = resolveStagedPhaseCColors(row, rule.id, live.catalog, colorMappings);
     if (colors.some(({ color }) => color.price !== rule.price)) {
       admissionHold('RETAIL_CATALOG_PRICE_MISMATCH', 'Every selected color must match the standing retail price.');
@@ -955,6 +960,15 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
         if (!record) assertExportWindow(now, exportMarginMinutes);
       }
     };
+    if (execute && standing?.creationWindow && env.TEES4_SCHEDULED_PRODUCT_CYCLE === 'true') {
+      const directory = requiredText(env.TEES4_MOCKUPIFY_DURABILITY_BACKUP_DIRECTORY, 'Existing verified durability backup directory');
+      if (!isAbsolute(directory)) admissionHold('MOCKUPIFY_DURABILITY_VERIFICATION', 'Use the absolute existing verified backup directory.');
+      const status = await store.renewMockupifyDurability(directory, () => {
+        guard();
+        assertProductionWindow(clock(), 5 * 60_000);
+      });
+      if (status.renewed) diagnostic({ event: 'phase_c_durability_renewed', expiresAt: status.expiresAt });
+    }
     const evidence = {
       shopId: policy.shopId, shopify, readExport: (exportId: number) => mockupifyReadOnly(env).getExport(exportId),
       readMasterInput: () => readMasterInputProductionRows(configuredSourceHeaders(values)[0]),
@@ -1096,6 +1110,13 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
         const authorizeStandingPlan = standing ? (plan: SupervisedMockupifyPlan) => {
           guard();
           assertStandingAdmissionPlan(standing, plan);
+          const rule = admissionTemplate(standing, plan.source)!;
+          if (rule.metadataEvidence) {
+            const evidence = readTemplateEvidence(rule.metadataEvidence, clock(), standing.creationWindow);
+            assertTemplateEvidenceGrant(evidence, standing, rule);
+            if (evidence.schemaVersion === 2) verifyTemplateSupplierEvidence(evidence,
+              readVerifiedSupplierColors(requiredText(values['color-mappings'], 'Verified supplier colors')));
+          }
         } : undefined;
         let journal = pendingSource && standing ? await admitStandingRow({
           values, env, clock, queuePath, workerPath, journalPath, store, shopify, approved, readSource,
@@ -1113,7 +1134,8 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
             const rule = admissionTemplate(standing, plan.source)!;
             const client = mockupifyReadOnly(env);
             const live = await client.listProductsForExportReview(rule.id, standing.creationWindow);
-            const metadata = await standingTemplateMetadata(live, standing, rule, store, client, clock());
+            const metadata = await standingTemplateMetadata(live, standing, rule, store, client, clock(),
+              readVerifiedSupplierColors(requiredText(values['color-mappings'], 'Verified supplier colors')));
             const { design, product } = plan.review;
             if (product.title !== null && (product.title !== `${design.title} ${metadata.title}` ||
                 !isDeepStrictEqual([...product.tags].sort(), projectedTemplateTags(design.search_tags, metadata.tags)))) {
@@ -1135,7 +1157,8 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
           });
         if (standing && execute && journal.registrationState === 'pending_review') {
           await verifyPilot();
-          const review = await buildStandingReview(standing, journal, store, env, clock);
+          const review = await buildStandingReview(standing, journal, store, env, clock,
+            readVerifiedSupplierColors(requiredText(values['color-mappings'], 'Verified supplier colors')));
           const finalizer = new SupervisedMockupifyWriter({ store, env, clock, readSource, shopify, phaseCSupervised: true,
             mode: 'production', guardDispatch: guard, authorizeStandingPlan: authorizeStandingPlan!, batchStage: batchStages() });
           journal = await finalizer.finalizePhaseCOperationReview(id(sku), review, verifyArtwork);
@@ -1237,10 +1260,15 @@ export async function runProductionCommand(command: string, positionals: string[
       if (shop.id !== evidence.shopId || shop.domain !== evidence.shopDomain) {
         admissionHold('MOCKUPIFY_WRONG_SHOP', 'Verify the exact connected Shopify shop for this template evidence.');
       }
-      verifyTemplateCatalog(evidence, await client.listProductsForExportReview(evidence.templateId));
-      await verifyTemplateReference(evidence, store, client);
+      verifyTemplateCatalog(evidence, await client.listProductsForExportReview(evidence.templateId, evidence.schemaVersion === 2));
+      if (evidence.schemaVersion === 1) await verifyTemplateReference(evidence, store, client);
+      else {
+        await shopify.verifyExportPublicationAccess();
+        verifyTemplateSupplierEvidence(evidence, readVerifiedSupplierColors(requiredText(values['color-mappings'], 'Verified supplier colors')));
+      }
       return { mode: 'read_only', executionAuthorized: false, templateId: evidence.templateId,
-        metadataDigest: evidence.digest, catalogDigest: evidence.catalogDigest, reference: evidence.reference };
+        metadataDigest: evidence.digest, catalogDigest: evidence.catalogDigest,
+        ...(evidence.schemaVersion === 1 ? { reference: evidence.reference } : { dashboard: evidence.dashboard }) };
     } finally { store.close(); }
   }
   if (command === 'production-mockupify-template-readiness') {
@@ -1254,7 +1282,7 @@ export async function runProductionCommand(command: string, positionals: string[
       const shopify = new ShopifyReadonlyClient(shopifyExportReadConfig(env));
       const report = await reviewTemplateReadiness(policy, colors, {
         read: id => client.listProductsForExportReview(id, true),
-        verifyMetadata: (live, rule) => standingTemplateMetadata(live, policy, rule, store, client, clock()),
+        verifyMetadata: (live, rule) => standingTemplateMetadata(live, policy, rule, store, client, clock(), colors),
       });
       const blockers: string[] = [];
       try {
@@ -1267,7 +1295,16 @@ export async function runProductionCommand(command: string, positionals: string[
             !observation.exclusiveBatchControlEvidence.trim()) blockers.push('PHASE_C_PUBLICATION_EVIDENCE_REQUIRED');
       } catch (error) { blockers.push(asWorkerError(error).code); }
       if ((settings(env).exportMarginMinutes ?? 0) < 60) blockers.push('STARS_EXPORT_MARGIN_REQUIRED');
-      if (!store.hasVerifiedMockupifyDurability()) blockers.push('MOCKUPIFY_DURABLE_STORAGE_REQUIRED');
+      const durability = store.mockupifyDurabilityStatus();
+      if (!durability.admitted) blockers.push('MOCKUPIFY_DURABLE_STORAGE_REQUIRED');
+      else {
+        try {
+          const directory = requiredText(env.TEES4_MOCKUPIFY_DURABILITY_BACKUP_DIRECTORY, 'Existing verified backup directory');
+          if (!isAbsolute(directory) || realpathSync.native(directory) !== dirname(dirname(durability.backupPath))) {
+            blockers.push('MOCKUPIFY_DURABILITY_BACKUP_DIRECTORY_REQUIRED');
+          }
+        } catch { blockers.push('MOCKUPIFY_DURABILITY_BACKUP_DIRECTORY_REQUIRED'); }
+      }
       return { ...report, ready: report.ready && !blockers.length, blockers };
     } finally { store.close(); }
   }

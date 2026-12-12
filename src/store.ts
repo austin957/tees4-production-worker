@@ -4,7 +4,7 @@ import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { integer, object, onlyKeys } from './config.js';
-import { databaseIdentity, durabilityStatus, sqliteBackupTo, verifyDurability } from './mockupify-durability.js';
+import { databaseIdentity, durabilityStatus, renewDurability, sqliteBackupTo, verifyDurability } from './mockupify-durability.js';
 import type { GarmentCompletionTarget, SheetsCompletionAdapter } from './garment-completion.js';
 import type { MockupifyPreparationRecord } from './mockupify-preparation.js';
 import { assertMockupifyOperationReview, requiresPhaseCReview, supervisedBatch, mockupifyDigest, unclaimedMockupifyJournal, unresolvedMockupifyReview } from './mockupify-writer-model.js';
@@ -128,11 +128,17 @@ export class Store {
     return this.mockupifyDurabilityStatus().admitted;
   }
 
-  verifyMockupifyDurability(directory: string) {
+  verifyMockupifyDurability(directory: string, guard = () => {}) {
     // Include the dispatcher lock in the tested schema so the first supervised
     // claim does not invalidate a durability receipt by installing it.
+    guard();
     this.transaction(() => this.db.exec(pipelineSchema));
-    return verifyDurability(this.db, this.path, this.openedIdentity, directory, path => this.backupTo(path));
+    return verifyDurability(this.db, this.path, this.openedIdentity, directory, path => this.backupTo(path), guard);
+  }
+
+  renewMockupifyDurability(directory: string, guard: () => void) {
+    if (this.readOnly) throw new WorkerError('MOCKUPIFY_DURABILITY_VERIFICATION', 'Automatic renewal requires the existing writable worker journal.');
+    return renewDurability(this.db, this.path, this.openedIdentity, directory, () => this.verifyMockupifyDurability(directory, guard), guard);
   }
 
   getMockupifyJournal(id: string): MockupifyJournal {
