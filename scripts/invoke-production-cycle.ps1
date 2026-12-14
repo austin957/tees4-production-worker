@@ -72,7 +72,7 @@ try {
                 'CYCLE_DEFERRED ARTWORK_SCHEDULE_LOCK workerStarted=false' | Out-File -FilePath $Log -Append
                 exit 0
             }
-            $ProfilePath = Join-Path $env:LOCALAPPDATA 'Tees4-Production-Workerrtwork-scheduler\profile.clixml'
+            $ProfilePath = Join-Path $env:LOCALAPPDATA 'Tees4-Production-Worker\artwork-scheduler\profile.clixml'
             if (Test-Path -LiteralPath $ProfilePath -PathType Leaf) {
                 $ArtworkProfile = Import-Clixml -LiteralPath $ProfilePath
                 if ($ArtworkProfile.UserSid -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {
