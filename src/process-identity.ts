@@ -16,11 +16,15 @@ function probe(pid: number): { machine: string; started: string | null } {
     const script = [
       "$ErrorActionPreference = 'Stop'",
       "$machine = (Get-ItemProperty -LiteralPath 'HKLM:\\SOFTWARE\\Microsoft\\Cryptography' -Name MachineGuid).MachineGuid",
-      `$target = @(Get-CimInstance Win32_Process -Filter 'ProcessId = ${pid}')`,
-      'if ($target.Count -gt 1 -or ($target.Count -eq 1 -and !$target[0].CreationDate)) { throw "Process identity unavailable" }',
-      '$started = if ($target.Count -eq 1) { $target[0].CreationDate.ToUniversalTime().Ticks.ToString() }',
+      '$started = $null',
+      `try { $target = [System.Diagnostics.Process]::GetProcessById(${pid}) }`,
+      'catch {',
+      '  if ($_.Exception.GetBaseException() -isnot [System.ArgumentException]) { throw }',
+      '  $target = $null',
+      '}',
+      'if ($null -ne $target) { $started = $target.StartTime.ToFileTimeUtc().ToString() }',
       'ConvertTo-Json -Compress -InputObject @{ machine = $machine; started = $started }',
-    ].join('; ');
+    ].join('\n');
     const { machine, started } = JSON.parse(execFileSync(powershell,
       ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
       { encoding: 'utf8', windowsHide: true, timeout: 8000, stdio: ['ignore', 'pipe', 'pipe'] }));

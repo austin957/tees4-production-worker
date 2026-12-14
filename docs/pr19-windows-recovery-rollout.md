@@ -171,11 +171,23 @@ if ((Get-ScheduledTask -TaskName $Task.TaskName -TaskPath $Task.TaskPath).State 
 . .\scripts\production-task-triggers.ps1
 if (!(Test-Tees4UnattendedWindow)) { throw 'Wait for the production window.' }
 
+$Log = Join-Path $env:LOCALAPPDATA ('Tees4-Production-Worker\logs\cycle-' + (Get-Date -Format 'yyyy-MM-dd') + '.log')
+$PreviousLines = if (Test-Path -LiteralPath $Log) { @(Get-Content -LiteralPath $Log).Count } else { 0 }
 & powershell.exe -NoProfile -File .\scripts\invoke-production-cycle.ps1 -PhaseC -ActivationFile $Activation -Execute
 $CycleExit = $LASTEXITCODE
-$Log = Join-Path $env:LOCALAPPDATA ('Tees4-Production-Worker\logs\cycle-' + (Get-Date -Format 'yyyy-MM-dd') + '.log')
-Get-Content -LiteralPath $Log -Tail 75
+$CycleLines = @(Get-Content -LiteralPath $Log | Select-Object -Skip $PreviousLines)
+$CycleLines | Select-Object -Last 15
 if ($CycleExit -ne 0) { throw "Cycle exited with code $CycleExit. Review the log before another invocation." }
+$First = [Array]::IndexOf($CycleLines, '{')
+$Last = [Array]::LastIndexOf($CycleLines, '}')
+if ($First -ge 0 -and $Last -gt $First) {
+    $CycleReport = ($CycleLines[$First..$Last] -join "`n") | ConvertFrom-Json
+    $CycleReport | Select-Object outcome, summary
+    $CycleReport.metrics | ConvertTo-Json -Depth 6
+    $CycleReport.results | Where-Object { $_.exportId } | Select-Object sku, state, issue, exportId, productGid, productUrl
+} else {
+    $CycleLines | Select-String 'CYCLE_SKIPPED|CYCLE_DEFERRED|PRODUCTION_WINDOW'
+}
 ```
 
 Stop the supervised sequence when the current cycle reports a product in `metrics.shopifyVerifiedProducts` whose export ID was first acknowledged during this supervised sequence. Return its Product SKU, Mockupify export ID, Shopify Product GID and admin URL from the current report. Show the same ID in a fresh read from the authenticated Shopify API.

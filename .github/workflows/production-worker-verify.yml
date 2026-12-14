@@ -43,7 +43,7 @@ jobs:
       - run: npm ci
       - run: npm run build
       - name: Verify process interruption, repeat-safe recovery, and catalog readback
-        run: node --disable-warning=ExperimentalWarning --test dist/test/production-lock-recovery.test.js dist/test/production-discovery.test.js dist/test/production-pipeline.test.js dist/test/production-worker-cycle.test.js dist/test/production-mockupify-authorized-cycle.test.js dist/test/production-preparation.test.js dist/test/shopify-catalog-cache.test.js
+        run: node --disable-warning=ExperimentalWarning --test --test-concurrency=2 dist/test/production-lock-recovery.test.js dist/test/production-discovery.test.js dist/test/production-pipeline.test.js dist/test/production-worker-cycle.test.js dist/test/production-mockupify-authorized-cycle.test.js dist/test/production-preparation.test.js dist/test/shopify-catalog-cache.test.js
       - name: Verify task triggers and protected hours
         shell: powershell
         run: ./test/production-task-triggers.ps1
