@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 import test from 'node:test';
-import { advanceAuthorizedPhaseC, continuousBacklog, parseAuthorizedCyclePolicy } from '../src/production-mockupify-authorized-cycle.js';
+import { advanceAuthorizedPhaseC, continuousBacklog, parseAuthorizedCyclePolicy, productionCycleMetrics } from '../src/production-mockupify-authorized-cycle.js';
 import { mockupifyDigest, phaseCRegistrationScope, standingRegistrationScope, unclaimedMockupifyJournal } from '../src/mockupify-writer-model.js';
 import type { MockupifyClaim, MockupifyJournal, StarsProviderObservation, SupervisedMockupifyPlan } from '../src/mockupify-writer-model.js';
 import { WorkerError } from '../src/model.js';
@@ -181,4 +181,45 @@ test('a verified Shopify handoff reaches the automatic SKU writer only under liv
   hextomVerified = true;
   assert.equal((await advanceAuthorizedPhaseC(handoff, options)).issue, 'MASTER_INPUT_COMPLETION_APPROVAL_REQUIRED');
   assert.equal(writes, 1);
+});
+
+test('an acknowledged continuous export gets read back, waits for Hextom, and reports only independently verified completion', async () => {
+  const { policy, journal } = fixture();
+  const plan = { ...journal.plan, productionRow: { ...journal.plan.productionRow!, continuousCreation: true as const } };
+  const registered = { ...journal, plan };
+  policy.targets[0]!.planDigest = mockupifyDigest(plan);
+  const productGid = 'gid://shopify/Product/1234';
+  const exported = { ...registered, batchId: 1, designId: 2, exportId: 3, exportStatus: 'pending' as const,
+    claims: { start_export: { state: 'acknowledged' } as MockupifyClaim } };
+  const handoff = { ...exported, skuHandoff: { assignment: { productId: productGid } } as NonNullable<MockupifyJournal['skuHandoff']> };
+  const unexpected = () => assert.fail('Tried to dispatch an already acknowledged export');
+  let hextomVerified = false;
+  const options: Parameters<typeof advanceAuthorizedPhaseC>[1] = {
+    execute: true, policy, clock: () => initialTime, guard: () => {}, verifyPilot: unexpected,
+    readObservation: unexpected, verifyArtwork: unexpected,
+    writer: () => ({ dispatch: unexpected, reconcile: async () => handoff }),
+    verifyCompletion: async () => ({ baseVerified: true, hextomVerified, digest: 'independent-final-readback' }),
+  };
+  const initial = await advanceAuthorizedPhaseC(exported, options);
+  assert.equal(initial.state, 'waiting_dependency');
+  assert.equal(initial.productGid, productGid);
+  const waiting = await advanceAuthorizedPhaseC(handoff, options);
+  assert.equal(waiting.state, 'waiting_hextom');
+  const sku = plan.correlation.productSku;
+  const evaluated = new Set([sku, 'missing-source']);
+  const hold = { sku: 'missing-source', state: 'held', issue: 'ARTWORK_ORIGINAL_NOT_FOUND' };
+  const progress = productionCycleMetrics(evaluated, [waiting, hold], new Map([[sku, registered]]), new Map([[sku, exported]]));
+  assert.equal(progress.productsCreatedInMockupify, 1);
+  assert.equal(progress.productsExported, 1);
+  assert.equal(progress.productsVerifiedCompleteInShopify, 0);
+  assert.deepEqual(progress.awaitingByReason, { PIPELINE_HEXTOM_PENDING: 1 });
+  assert.deepEqual(progress.holdsByReason, { ARTWORK_ORIGINAL_NOT_FOUND: 1 });
+
+  hextomVerified = true;
+  const complete = await advanceAuthorizedPhaseC(handoff, options);
+  const summary = productionCycleMetrics(new Set([sku]), [complete], new Map([[sku, handoff]]), new Map([[sku, handoff]]));
+  assert.equal(summary.productsExported, 0);
+  assert.equal(summary.productsVerifiedCompleteInShopify, 1);
+  assert.deepEqual(summary.verifiedProducts, [{ productSku: sku, productGid,
+    productUrl: `https://${shop.domain}/admin/products/1234` }]);
 });

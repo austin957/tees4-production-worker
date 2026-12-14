@@ -4,16 +4,19 @@ import test from 'node:test';
 import { WorkerError } from '../src/model.js';
 import { readApprovedMockupifyConfig } from '../src/mockupify-preparation.js';
 import { mockupifyDigest } from '../src/mockupify-writer-model.js';
-import { admissionTemplate, parseAdmissionPolicy, reviewedTemplateMetadata } from '../src/production-admission-policy.js';
+import { admissionTemplate, parseAdmissionPolicy, reviewedTemplateMetadata, standingRowAdmission } from '../src/production-admission-policy.js';
 import { parseVerifiedSupplierColors } from '../src/production-supplier-color-mapping.js';
 import { assertScheduledTemplateSet, reviewTemplateReadiness } from '../src/production-template-readiness.js';
 import { masterInput } from '../src/sheets.js';
 
 const now = Date.parse('2026-12-10T18:00:00Z');
 const mapping = readApprovedMockupifyConfig().config.mappings.filter(item => item.templateId !== 10779);
+const retail = new Map([
+  [10679, '19.99'], [10681, '33.99'], [10684, '18.99'], [10683, '21.99'], [10680, '17.99'], [10682, '29.99'],
+]);
 const catalog = mapping.map(entry => ({ id: entry.templateId, title: entry.templateTitle, type: entry.templateType,
-  library: false, colors: [{ id: 5000 + entry.templateId, name: 'Fixture White', price: '9.99', sizes: ['M'] }] }));
-const rules = mapping.map(entry => ({ id: entry.templateId, garment: entry.garment, price: '9.99',
+  library: false, colors: [{ id: 5000 + entry.templateId, name: 'Fixture White', price: retail.get(entry.templateId)!, sizes: ['M'] }] }));
+const rules = mapping.map(entry => ({ id: entry.templateId, garment: entry.garment, price: retail.get(entry.templateId)!,
   metadataEvidence: resolve(`fixture-template-${entry.templateId}.json`),
   metadataDigest: mockupifyDigest({ id: entry.templateId, title: entry.templateTitle, type: entry.templateType, description: '', tags: ['adjust'] }) }));
 const raw = { schemaVersion: 3, creationMode: 'owner-authorized-window-v1', enabled: true, owner: 'Fixture owner',
@@ -32,6 +35,9 @@ const dependencies: Parameters<typeof reviewTemplateReadiness>[2] = {
 test('read-only readiness checks the exact six standing garment pairs and channel authorization remains separate', async () => {
   const policy = parseAdmissionPolicy(raw, now);
   assert.doesNotThrow(() => assertScheduledTemplateSet(policy));
+  const wrongRetail = parseAdmissionPolicy({ ...raw, templates: rules.map(rule =>
+    rule.id === 10681 ? { ...rule, price: '9.99' } : rule) }, now);
+  assert.throws(() => assertScheduledTemplateSet(wrongRetail), { code: 'PHASE_C_SCHEDULED_RETAIL_MISMATCH' });
   const report = await reviewTemplateReadiness(policy, mappings(), dependencies);
   assert.equal(report.ready, true);
   assert.equal(report.executionAuthorized, false);
@@ -39,11 +45,13 @@ test('read-only readiness checks the exact six standing garment pairs and channe
     [[10679, '202'], [10681, '320'], [10684, '213'], [10683, '202LS'], [10680, '235'], [10682, '320Y']]);
   assert.ok(report.templates.every(item => 'supplierColors' in item && Array.isArray(item.supplierColors) && item.supplierColors[0]?.code === '00'));
   for (const entry of report.templates) {
-    const source = { sourceRow: 20, artworkSku: 'fixture-artwork', productSku: `fixture-artwork-${entry.style}`, garment: entry.garment,
+    const source = { sourceRow: 15, artworkSku: 'fixture-artwork', productSku: `fixture-artwork-${entry.style}`, garment: entry.garment,
       completion: null, title: 'Fixture design', vendor: 'Fixture vendor', description: 'Fixture description', sheetArtworkName: 'Fixture artwork',
       rawColors: '00', tags: null };
     assert.equal(admissionTemplate(policy, source)?.id, entry.templateId);
-    assert.equal(admissionTemplate(policy, { ...source, productSku: `${source.artworkSku}-999` }), undefined);
+    assert.equal(standingRowAdmission(policy, { ...source, productSku: `${source.artworkSku}-999` }).issue, 'PHASE_C_GARMENT_SKU_MISMATCH');
+    assert.equal(standingRowAdmission(policy, { ...source, garment: 'Adult Tank Top' }).issue, 'PHASE_C_UNSUPPORTED_GARMENT');
+    assert.equal(standingRowAdmission(policy, { ...source, productSku: '9412568726-202', sourceRow: 200 }).issue, 'PHASE_C_PROTECTED_SOURCE_ROW');
   }
 });
 

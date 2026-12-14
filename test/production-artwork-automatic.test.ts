@@ -110,8 +110,8 @@ function setup(path: string) {
     readQueue: (sku?: string) => runProductionCommand('production-artwork-source-queue', [], { 'artwork-sku': sku },
       { TEES4_ARTWORK_UPLOAD_JOURNAL: path }),
     downloads: () => downloads,
-    run: (live = false, readRows = async () => rows, knownOutput?: Parameters<typeof runAutomaticArtwork>[0]['knownOutput'], progress?: ArtworkProgress) => runAutomaticArtwork({ config, readRows, drive, journal,
-      readiness: () => ({ snapshot, registry }), writer: live ? writer : undefined, knownOutput, progress, clock: () => now }),
+    run: (live = false, readRows = async () => rows, knownOutput?: Parameters<typeof runAutomaticArtwork>[0]['knownOutput'], progress?: ArtworkProgress, standingAdmission = false) => runAutomaticArtwork({ config, readRows, drive, journal,
+      readiness: () => ({ snapshot, registry }), writer: live ? writer : undefined, knownOutput, progress, standingAdmission, clock: () => now }),
     reconcileVersion(newVersion: string) {
       const original = files.get('fixture-original-id')!;
       const checksum = digest(original.bytes);
@@ -514,6 +514,20 @@ test('protects rows 2–11, the pilot SKU after a row move, and completed produc
   assert.deepEqual(result.blockers.slice(-4).map(blocker => blocker.issue),
     ['PROTECTED_COMPLETED_PRODUCT', 'PROTECTED_COMPLETED_PRODUCT', 'PROTECTED_COMPLETED_PRODUCT', 'ARTWORK_EXISTING_PRODUCT_OR_DISPATCH']);
   assert.partialDeepStrictEqual(result.results, [{ variation: 'Adult', status: 'UPLOADED' }]);
+  assert.deepEqual(f.sends, ['generated-1']);
+}));
+
+test('standing admission creates one verified production PNG for an eligible source on the old pilot row', async () => fixture(async f => {
+  const row = sheetRow(15, 'eligible-artwork-202');
+  f.rows.splice(0, f.rows.length, row);
+  f.snapshot.items.splice(0, f.snapshot.items.length, queueItem(row));
+  const run = () => f.run(true, undefined, undefined, undefined, true);
+  assert.partialDeepStrictEqual((await run()).results, [{ status: 'UPLOADED', driveFileId: 'generated-1' }]);
+  const receipt = f.handoffs()[0]!;
+  assert.deepEqual(receipt.sourcePin, { fileId: 'fixture-original-id', revisionId: 'fixture-revision',
+    version: '4', sha256: digest(sourceBytes) });
+  assert.equal((await f.staged(row, receipt.sourcePin!)).provenance.productionDriveFileId, receipt.driveFileId);
+  assert.partialDeepStrictEqual((await run()).results, [{ status: 'REUSED', driveFileId: 'generated-1' }]);
   assert.deepEqual(f.sends, ['generated-1']);
 }));
 

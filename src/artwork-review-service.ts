@@ -245,7 +245,7 @@ export function artworkReviewService(options: { journal: ArtworkUploadJournal; c
             const assignments = entry.assignments.filter(assignment => assignment.artworkSku === sku);
             const active = assignments.flatMap(assignment => rows.filter(row => row.sourceRow === assignment.rowNumber &&
               row.productSku === assignment.productSku && row.artworkSku === sku && row.sourceRow >= 12 &&
-              row.sourceRow !== starsRow15.row && row.productSku !== starsRow15.productSku && row.completion === null &&
+              row.productSku !== starsRow15.productSku && row.completion === null &&
               row.sheetArtworkName?.trim() && config.garmentVariations.get(row.garment ?? '') === assignment.variation &&
               rows.filter(other => other.productSku === row.productSku).length === 1));
             if (!assignments.length || active.length !== assignments.length) fail('ARTWORK_REVIEW_ASSIGNMENT_CHANGED', 'Refresh discovery for the changed product rows.');

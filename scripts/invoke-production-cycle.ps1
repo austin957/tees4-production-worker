@@ -13,6 +13,8 @@ New-Item -ItemType Directory -Path $LogDirectory -Force | Out-Null
 $Log = Join-Path $LogDirectory "cycle-$Stamp.log"
 
 $Started = Get-Date
+$ArtworkMutex = $null
+$ArtworkLockHeld = $false
 try {
     . (Join-Path $PSScriptRoot 'production-task-triggers.ps1')
     if ($VerifyReadiness -and ($Execute -or -not $PhaseC -or -not $ActivationFile)) { throw "CYCLE_READINESS_ARGUMENTS" }
@@ -35,6 +37,10 @@ try {
             artworkConfig = 'TEES4_PRODUCTION_ARTWORK_CONFIG'
             colorMappings = 'TEES4_PHASE_C_COLOR_MAPPINGS'
         }
+        if ($Activation.automaticSkuPolicyFile -or $Activation.automaticSkuHextomFile) {
+            $Paths.automaticSkuPolicyFile = 'TEES4_AUTOMATIC_SKU_POLICY_FILE'
+            $Paths.automaticSkuHextomFile = 'TEES4_AUTOMATIC_SKU_HEXTOM_FILE'
+        }
         $Margin = $Activation.exportMarginMinutes
         if (($Margin -isnot [int] -and $Margin -isnot [long]) -or $Margin -lt 60) { throw "CYCLE_EXPORT_MARGIN_REQUIRED" }
         foreach ($Name in $Paths.Keys) {
@@ -56,6 +62,29 @@ try {
         $env:TEES4_PIPELINE_UNATTENDED_ENABLED = if ($Execute) { 'true' } else { 'false' }
         $env:TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED = 'false'
         $env:TEES4_ARTWORK_DRIVE_UPLOAD_ENABLED = 'false'
+        if ($Execute) {
+            # Use the existing destination-only writer under the same Windows principal.
+            # Share the artwork scheduler's mutex so both entry points cannot create concurrently.
+            $ArtworkMutex = [System.Threading.Mutex]::new($false, 'Global\Tees4ProductionArtworkWorker')
+            try { $ArtworkLockHeld = $ArtworkMutex.WaitOne(0) }
+            catch [System.Threading.AbandonedMutexException] { $ArtworkLockHeld = $true }
+            if (!$ArtworkLockHeld) {
+                'CYCLE_DEFERRED ARTWORK_SCHEDULE_LOCK workerStarted=false' | Out-File -FilePath $Log -Append
+                exit 0
+            }
+            $ProfilePath = Join-Path $env:LOCALAPPDATA 'Tees4-Production-Workerrtwork-scheduler\profile.clixml'
+            if (Test-Path -LiteralPath $ProfilePath -PathType Leaf) {
+                $ArtworkProfile = Import-Clixml -LiteralPath $ProfilePath
+                if ($ArtworkProfile.UserSid -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {
+                    throw 'ARTWORK_SCHEDULE_IDENTITY'
+                }
+                if (!$env:TEES4_ARTWORK_DRIVE_WRITER_CREDENTIALS) {
+                    $env:TEES4_ARTWORK_DRIVE_WRITER_CREDENTIALS = $ArtworkProfile.Environment['TEES4_ARTWORK_DRIVE_WRITER_CREDENTIALS']
+                    $env:TEES4_ARTWORK_AUTH_MODE = $ArtworkProfile.Environment['TEES4_ARTWORK_AUTH_MODE']
+                }
+            }
+            $env:TEES4_ARTWORK_DRIVE_UPLOAD_ENABLED = 'true'
+        }
         Remove-Item Env:TEES4_PHASE_C_CANDIDATE, Env:TEES4_PHASE_C_MANIFESTS -ErrorAction SilentlyContinue
     }
     # Task Scheduler doesn't automatically inherit interactive PowerShell vars.
@@ -87,9 +116,12 @@ try {
     }
     ("[{0}] CYCLE_NATIVE_EXIT code={1}" -f (Get-Date -Format o), $CycleExitCode) | Out-File -FilePath $Log -Append
     if ($CycleExitCode -ne 0) { throw "CYCLE_EXECUTION_FAILED:$CycleExitCode" }
-    ("[{0}] CYCLE_COMPLETE elapsedSeconds={1}" -f (Get-Date -Format o), [Math]::Round(((Get-Date) - $Started).TotalSeconds, 1)) |
+    ("[{0}] CYCLE_PROCESS_FINISHED elapsedSeconds={1}" -f (Get-Date -Format o), [Math]::Round(((Get-Date) - $Started).TotalSeconds, 1)) |
         Out-File -FilePath $Log -Append
 } catch {
     ("[{0}] {1}" -f (Get-Date -Format o), $_.Exception.Message) | Out-File -FilePath $Log -Append
     exit 1
+} finally {
+    if ($ArtworkLockHeld) { $ArtworkMutex.ReleaseMutex() }
+    if ($ArtworkMutex) { $ArtworkMutex.Dispose() }
 }

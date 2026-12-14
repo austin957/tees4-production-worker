@@ -4,7 +4,7 @@ import { assertTemplateEvidenceGrant, projectedTemplateTags, readTemplateEvidenc
 import type { TemplateReview } from './production-template-evidence.js';
 import { completeTrackedProduction } from './pipeline-sheet-completion.js';
 import { authenticatedTrackedCompletionSheet } from './pending-integrations.js';
-import { admissionHold, admissionTemplate, assertStandingAdmissionPlan, parseAdmissionPolicy, reviewedTemplateMetadata } from './production-admission-policy.js';
+import { admissionHold, admissionTemplate, standingRowAdmission, assertStandingAdmissionPlan, parseAdmissionPolicy, reviewedTemplateMetadata } from './production-admission-policy.js';
 import { originalFromPlan, originalFromRun, standingArtwork, standingOriginalProbe } from './production-admission-artwork.js';
 import type { AdmissionPolicy } from './production-admission-policy.js';
 import { assertScheduledTemplateSet, reviewTemplateReadiness } from './production-template-readiness.js';
@@ -12,8 +12,10 @@ import { eligiblePipelineRow } from './production-pipeline.js';
 import { object, onlyKeys } from './config.js';
 import type { ArtworkVariation } from './production-artwork-config.js';
 import { diagnoseRegisteredMockupifySource } from './mockupify-source-diagnostic.js';
-import { advanceAuthorizedPhaseC, continuousBacklog, isSkippableArtworkIssue, orderStandingCandidates,
+import { advanceAuthorizedPhaseC, continuousBacklog, isSkippableArtworkIssue, orderStandingCandidates, productionCycleMetrics,
   parseAuthorizedCyclePolicy } from './production-mockupify-authorized-cycle.js';
+import type { ProductionCycleRow } from './production-mockupify-authorized-cycle.js';
+import type { PipelineEvidence } from './production-pipeline.js';
 import { christmasKittensPilot, verifyPipelineCompletion } from './production-pipeline-verification.js';
 import { assertFestiveRecovery, assertFestiveRecoveryHold, festiveRecoveryDatabase, festiveRecoveryReceipt, festiveRecoverySku,
   festiveRegistrationEvidence, parseFestiveRecovery } from './production-festive-recovery.js';
@@ -314,7 +316,8 @@ function configuredSourceHeaders(values: Record<string, unknown>) {
 }
 
 function readConfiguredSource(values: Record<string, unknown>) {
-  return () => readMasterInputSupervisedRows(...configuredSourceHeaders(values), authenticatedSheetsReader());
+  const readSheets = authenticatedSheetsReader();
+  return () => readMasterInputSupervisedRows(...configuredSourceHeaders(values), readSheets);
 }
 
 const scheduledArtworkFolders = {
@@ -332,7 +335,7 @@ const priorElectricianOutput = {
 };
 
 async function runArtworkOnly(values: Record<string, unknown>, env: NodeJS.ProcessEnv, clock: () => number,
-  queuePath: string, workerPath: string, admission?: { variation: ArtworkVariation; guard: () => void }) {
+  queuePath: string, workerPath: string, admission?: { variation: ArtworkVariation; guard: () => void; creationWindow?: true }) {
   const stage = artworkStages(diagnostic);
   const config = readArtworkConfig(requiredText(values.config ?? env.TEES4_PRODUCTION_ARTWORK_CONFIG, 'Artwork configuration path'));
   const scope = config.automaticProduction;
@@ -340,6 +343,10 @@ async function runArtworkOnly(values: Record<string, unknown>, env: NodeJS.Proce
   const scheduled = values.scheduled === true;
   if (!scope || (!admission && scope.filenameTemplate !== '{ArtworkSKU}.png')) {
     throw new WorkerError('ARTWORK_AUTOMATIC_CONFIGURATION', 'Use the authorized Tees-4 original and finished artwork folders and approved filenames.');
+  }
+  if (admission?.creationWindow && (scope.sourceFolderId !== scheduledArtworkFolders.original ||
+      scope.destination.id !== scheduledArtworkFolders.finished || scope.destination.driveId !== scheduledArtworkFolders.drive)) {
+    throw new WorkerError('ARTWORK_SCHEDULE_SCOPE', 'Use the authorized original and finished shared-drive folders.');
   }
   if (scheduled && (env.TEES4_PIPELINE_UNATTENDED_ENABLED !== 'false' || values['artwork-sku'] !== undefined ||
       scope.sourceFolderId !== scheduledArtworkFolders.original || scope.destination.id !== scheduledArtworkFolders.finished ||
@@ -357,7 +364,7 @@ async function runArtworkOnly(values: Record<string, unknown>, env: NodeJS.Proce
         (env.GOOGLE_APPLICATION_CREDENTIALS && fileIdentity(credential) === fileIdentity(resolve(env.GOOGLE_APPLICATION_CREDENTIALS)))) {
       throw new WorkerError('ARTWORK_UPLOAD_CREDENTIAL_REQUIRED', 'Use a separate absolute credential file for the destination-only Drive writer.');
     }
-    if (scheduled) renewableWrite = await stage('LOAD_DRIVE_UPLOADER_CREDENTIAL', () => renewableArtworkWrite(credential));
+    if (scheduled || admission?.creationWindow && upload) renewableWrite = await stage('LOAD_DRIVE_UPLOADER_CREDENTIAL', () => renewableArtworkWrite(credential));
     if (upload) {
       const driveWriter = googleDriveArtworkWriter(scope.sourceFolderId, scope.destination, credential, renewableWrite, undefined, clock);
       writer = admission ? {
@@ -366,7 +373,7 @@ async function runArtworkOnly(values: Record<string, unknown>, env: NodeJS.Proce
       } : driveWriter;
     }
   }
-  if (scheduled && env.TEES4_ARTWORK_AUTH_MODE === 'workload') {
+  if ((scheduled || admission?.creationWindow && upload) && env.TEES4_ARTWORK_AUTH_MODE === 'workload') {
     const readerCredential = env.GOOGLE_APPLICATION_CREDENTIALS;
     const writerCredential = env.TEES4_ARTWORK_DRIVE_WRITER_CREDENTIALS;
     if (!readerCredential || !writerCredential) {
@@ -410,7 +417,7 @@ async function runArtworkOnly(values: Record<string, unknown>, env: NodeJS.Proce
       } : undefined;
       return await runAutomaticArtwork({ config, readRows: () => readMasterInputArtworkCreditRows(...sourceHeaders, readSheets),
         readiness: () => ({ snapshot: queue.snapshot(), registry: readRegistry() }), drive,
-        journal, clock, writer, selected, ...(admission ? { selectedVariation: admission.variation } : {}), knownOutput: scheduled ? priorElectricianOutput : undefined, verifySchedule, progress: diagnostic });
+        journal, clock, writer, selected, ...(admission ? { selectedVariation: admission.variation, standingAdmission: admission.creationWindow === true } : {}), knownOutput: scheduled ? priorElectricianOutput : undefined, verifySchedule, progress: diagnostic });
     } finally {
       journal.close();
     }
@@ -627,9 +634,10 @@ function standingArtworkOptions(values: Record<string, unknown>, env: NodeJS.Pro
   const config = readArtworkConfig(requiredText(values.config ?? env.TEES4_PRODUCTION_ARTWORK_CONFIG, 'Reviewed artwork configuration'));
   const scope = config.automaticProduction;
   if (!scope) admissionHold('ARTWORK_AUTOMATIC_CONFIGURATION', 'Configure the approved original and finished artwork folders.');
+  const readSheets = authenticatedSheetsReader();
   return { config, journalPath, clock, stagingDirectory, drive: googleDriveArtwork([
     { id: scope.sourceFolderId, driveId: scope.destination.driveId }, scope.destination,
-  ]), readRows: () => readMasterInputArtworkCreditRows(...configuredSourceHeaders(values)) };
+  ]), readRows: () => readMasterInputArtworkCreditRows(...configuredSourceHeaders(values), readSheets) };
 }
 
 function standingObservation(policy: AdmissionPolicy, journal: Pick<MockupifyJournal, 'batchId' | 'designId'> & {
@@ -637,7 +645,7 @@ function standingObservation(policy: AdmissionPolicy, journal: Pick<MockupifyJou
 }, evidence: unknown = readJson(policy.observation, 'Independent standing provider observation')) {
   const raw = object(evidence, 'Independent standing provider observation');
   onlyKeys(raw, ['shopId', 'shopDomain', 'observedAt', 'connectionEvidence', 'exclusiveBatchControlEvidence', 'publication',
-    ...(policy.creationWindow ? [] : [policy.continuous ? 'creationIsolation' : 'hextom'])],
+    ...(policy.creationWindow || !policy.continuous ? ['hextom'] : ['creationIsolation'])],
     'Independent standing provider observation');
   const observation = parseStarsObservation({ ...raw, correlationId: journal.plan.correlation.correlationId,
     batchId: journal.batchId, designId: journal.designId });
@@ -749,29 +757,33 @@ async function admitStandingRow(options: {
     admissionHold('MOCKUPIFY_WRONG_SHOP', 'Verify the connected Shopify identity before artwork and product admission.');
   }
   const stage = batchStages(event => diagnostic({ ...event, event: 'phase_c_admission_stage', sku }),
-    name => name === 'REGISTRATION_PHASE_C' ? 24 * 60_000 : name === 'SHOPIFY_PRODUCT_DETAILS' ? 15 * 60_000 : 180_000);
+    name => name === 'STANDING_ARTWORK_PRODUCTION' ? 0 :
+      name === 'REGISTRATION_PHASE_C' ? 24 * 60_000 : name === 'SHOPIFY_PRODUCT_DETAILS' ? 15 * 60_000 : 180_000);
   const artwork = { ...standingArtworkOptions(values, env, journalPath, clock, dirname(workerPath)), reportMissingOriginal: policy.continuous };
   const variation = artwork.config.garmentVariations.get(source.garment ?? '');
   if (!variation) admissionHold('ARTWORK_GARMENT_MAPPING_REQUIRED', 'Configure the verified production artwork variation.');
   const verifyCatalog = standingCatalogReader(env, values['color-mappings'], policy, rule, store, clock);
-  if (!policy.creationWindow) await stage('STANDING_TEMPLATE_EVIDENCE', () => verifyCatalog(source));
-  guard();
   const pin = await stage('STANDING_ARTWORK_PRODUCTION', async () => {
     if (options.recovery || policy.creationWindow) {
       const handoffs = readArtworkUploadHandoffs(journalPath, true).filter(item =>
         item.artworkSku === source.artworkSku && item.variation === variation);
-      if (handoffs.length !== 1 || !handoffs[0]?.sourcePin) {
-        if (policy.creationWindow) await (options.probeOriginal ?? standingOriginalProbe(artwork))(source);
+      if (handoffs.length === 1 && handoffs[0]?.sourcePin) return handoffs[0].sourcePin;
+      if (options.recovery) {
         admissionHold('PHASE_C_ARTWORK_RECEIPT_REQUIRED', 'Use the existing verified production artwork receipt and exact original pin.');
       }
-      return handoffs[0].sourcePin;
+      await (options.probeOriginal ?? standingOriginalProbe(artwork))(source);
+      if (env.TEES4_ARTWORK_DRIVE_UPLOAD_ENABLED !== 'true') {
+        admissionHold('ARTWORK_UPLOAD_DISABLED', 'Enable the existing destination-only artwork writer for unattended handoff.');
+      }
     }
+    await stage('STANDING_TEMPLATE_EVIDENCE', () => verifyCatalog(source));
+    guard();
     const artworkRun = await runArtworkOnly({ ...values, 'artwork-sku': source.artworkSku,
-      upload: env.TEES4_ARTWORK_DRIVE_UPLOAD_ENABLED === 'true' }, env, clock, queuePath, workerPath, { variation, guard });
+      upload: env.TEES4_ARTWORK_DRIVE_UPLOAD_ENABLED === 'true' }, env, clock, queuePath, workerPath,
+    { variation, guard, ...(policy.creationWindow ? { creationWindow: true } : {}) });
     if (!('results' in artworkRun)) admissionHold('ARTWORK_SHOPIFY_SCAN_INCOMPLETE', 'Refresh complete artwork discovery.');
     return originalFromRun(artworkRun, source.artworkSku!, variation, sku);
   });
-  if (policy.creationWindow) await stage('STANDING_TEMPLATE_EVIDENCE', () => verifyCatalog(source));
   const queue = new ProductionQueue(queuePath, true);
   let candidate: Awaited<ReturnType<typeof standingArtwork>> | undefined;
   try {
@@ -893,8 +905,8 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
   const selectedSku = values.candidate === undefined ? undefined : requiredText(values.candidate, 'Exact candidate Product SKU');
   if (selectedSku && !standing) admissionHold('CLI_USAGE', 'Candidate selection requires the standing admission policy.');
   if (execute && standing?.continuous && (selectedSku || env.TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED === 'true' ||
-      env.TEES4_ARTWORK_DRIVE_UPLOAD_ENABLED === 'true')) {
-    admissionHold('PHASE_C_CREATION_SCOPE', 'Continuous creation selects eligible rows, reuses verified artwork and requires sheet completion writes to be disabled.');
+      (!standing.creationWindow && env.TEES4_ARTWORK_DRIVE_UPLOAD_ENABLED === 'true'))) {
+    admissionHold('PHASE_C_CREATION_SCOPE', 'Use standing row selection and the authorized creation window for live artwork handoff.');
   }
   const deferredUntil = standing?.continuous && (execute || env.TEES4_SCHEDULED_PRODUCT_CYCLE === 'true') ? unattendedDeferredUntil(clock()) : undefined;
   if (deferredUntil !== undefined) return { mode: 'continuous_creation', summary: { deferred: 1 },
@@ -920,6 +932,13 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
     if (execute && standing?.continuous) store.assertContinuousPublicationClear(standing.shopId);
     const inspectIfPresent = (sku: string) => {
       try { return store.inspectMockupifyJournal(id(sku)); }
+      catch (error) {
+        if (!(error instanceof WorkerError) || error.code !== 'MOCKUPIFY_JOURNAL_NOT_FOUND') throw error;
+        return undefined;
+      }
+    };
+    const getJournalIfPresent = (sku: string) => {
+      try { return store.getMockupifyJournal(id(sku)); }
       catch (error) {
         if (!(error instanceof WorkerError) || error.code !== 'MOCKUPIFY_JOURNAL_NOT_FOUND') throw error;
         return undefined;
@@ -971,16 +990,16 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
     }
     const evidence = {
       shopId: policy.shopId, shopify, readExport: (exportId: number) => mockupifyReadOnly(env).getExport(exportId),
-      readMasterInput: () => readMasterInputProductionRows(configuredSourceHeaders(values)[0]),
+      readMasterInput: () => readMasterInputProductionRows(configuredSourceHeaders(values)[0], authenticatedSheetsReader()),
       readPublicationProduct: (gid: string) => shopify.productForExport(gid),
     };
     const verify = (sku: string) => verifyPipelineCompletion(store, id(sku), { ...evidence, readSource });
     const skuPolicy = env.TEES4_AUTOMATIC_SKU_POLICY_FILE;
     const skuHold = env.TEES4_AUTOMATIC_SKU_HEXTOM_FILE;
-    if (execute && !standing?.continuous && (skuPolicy || skuHold) && (!skuPolicy || !isAbsolute(skuPolicy) || !skuHold || !isAbsolute(skuHold))) {
+    if (execute && (!standing?.continuous || standing.creationWindow) && (skuPolicy || skuHold) && (!skuPolicy || !isAbsolute(skuPolicy) || !skuHold || !isAbsolute(skuHold))) {
       throw new WorkerError('PHASE_C_SKU_POLICY_REQUIRED', 'Use absolute paths to the approved SKU policy and independent Hextom hold.');
     }
-    const skuEvidence = execute && !standing?.continuous && skuPolicy && skuHold ? {
+    const skuEvidence = execute && (!standing?.continuous || standing.creationWindow) && skuPolicy && skuHold ? {
       ...evidence, guard,
       readPolicy: () => readJson(skuPolicy, 'Owner automatic SKU policy'),
       readShopHold: () => readJson(skuHold, 'Current independent Hextom shop hold'),
@@ -1016,7 +1035,12 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
       }
       pilotVerified = true;
     };
-    const results = [];
+    const results: ProductionCycleRow[] = [];
+    const evaluated = new Set<string>();
+    const before = new Map<string, MockupifyJournal>();
+    const after = new Map<string, MockupifyJournal>();
+    const finishTargets: { productSku: string; planDigest: string; observation: string }[] = [];
+    let previousAttempts: ReturnType<typeof store.productionPipeline.status>['rows'] = [];
     const approved = readApprovedMockupifyConfig();
     const pendingSources = new Map<string, SupervisedSourceRow>();
     let originalProbe: ReturnType<typeof standingOriginalProbe> | undefined;
@@ -1028,14 +1052,30 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
       const journals = records.exports.map(entry => entry.journal);
       const owned = journals.filter(journal => journal.plan.productionRow?.standingPolicyDigest === standing.digest);
       const active = owned.filter(journal => !journal.skuHandoff);
-      const attempts = new Map(store.productionPipeline.status().rows.map(entry => [entry.row.productSku, entry]));
+      previousAttempts = store.productionPipeline.status().rows;
+      const attempts = new Map(previousAttempts.map(entry => [entry.row.productSku, entry]));
       const backlog = standing.continuous ? continuousBacklog(active, attempts) : undefined;
       const journalTarget = (journal: MockupifyJournal) => ({ productSku: journal.plan.correlation.productSku,
         planDigest: mockupifyDigest(journal.plan), observation: standing.observation });
       if (!standing.continuous && active.length > 1) admissionHold('PHASE_C_ADMISSION_CONFLICT', 'Reconcile the active standing registrations before admitting another row.');
       // Completion verification remains available even when the lifetime quota has been used.
-      const waiting = owned.filter(journal => journal.skuHandoff && journal.trackedCompletion?.completedAt === undefined);
+      const waiting = owned.filter(journal => journal.skuHandoff && journal.trackedCompletion?.completedAt === undefined &&
+        !attempts.get(journal.plan.correlation.productSku)?.stages.hextom_verified);
       if (standing.continuous) {
+        const sortedWaiting = waiting.sort((a, b) =>
+          (attempts.get(a.plan.correlation.productSku)?.at ?? 0) - (attempts.get(b.plan.correlation.productSku)?.at ?? 0));
+        const selectedWaiting = selectedSku ? sortedWaiting.find(journal => journal.plan.correlation.productSku === selectedSku) : sortedWaiting[0];
+        if (selectedWaiting) finishTargets.push(journalTarget(selectedWaiting));
+        for (const journal of sortedWaiting.filter(entry => entry !== selectedWaiting)) {
+          const sku = journal.plan.correlation.productSku;
+          const attempt = attempts.get(sku);
+          results.push({ sku, state: attempt?.issue === 'PIPELINE_HEXTOM_PENDING' ? 'waiting_hextom' : 'waiting_dependency',
+            issue: attempt?.issue ?? 'PIPELINE_SKU_VERIFICATION_PENDING' });
+        }
+        for (const journal of owned.filter(entry => entry.creationQualityReview)) {
+          results.push({ sku: journal.plan.correlation.productSku, state: 'created_needs_review',
+            issue: 'SHOPIFY_CREATION_QUALITY_REVIEW', ...journal.creationQualityReview! });
+        }
         if (backlog?.priority && (!selectedSku || backlog.priority.plan.correlation.productSku === selectedSku)) targets = [journalTarget(backlog.priority)];
       } else if (active.length) {
         targets = active.map(journalTarget);
@@ -1048,7 +1088,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
       if (!standing.continuous && !targets.length && owned.length >= standing.maxProducts) {
         results.push({ sku: null, state: 'held', issue: 'PHASE_C_POLICY_ADMISSION_LIMIT' });
       }
-      if (!targets.length && (standing.continuous || owned.length < standing.maxProducts)) {
+      if (!targets.length && !(selectedSku && finishTargets.length) && (standing.continuous || owned.length < standing.maxProducts)) {
         if (execute) {
           await verifyPilot();
           guard();
@@ -1065,13 +1105,31 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
           }
           const sources = await readSource();
           const attemptedAt = (sku: string) => attempts.get(sku)?.at ?? 0;
+          const ownedSkus = new Set(owned.map(journal => journal.plan.correlation.productSku));
+          const registeredSkus = new Set(journals.map(journal => journal.plan.correlation.productSku));
+          const registeredRows = new Set(journals.map(journal => journal.plan.source.sourceRow));
           const rows = orderStandingCandidates(snapshot.items.flatMap(item => {
+            if (selectedSku && item.productSku !== selectedSku || item.source?.kind !== 'live' || item.source.columnI === 'Yes') return [];
+            evaluated.add(item.productSku ?? item.id);
             const candidate = eligiblePipelineRow(item);
-            if (!candidate || journals.some(journal => journal.plan.correlation.productSku === candidate.productSku ||
-                journal.plan.source.sourceRow === candidate.row)) return [];
+            if (!candidate) {
+              if (standing.continuous && (!item.productSku || !ownedSkus.has(item.productSku)) && item.state !== 'COMPLETED') {
+                results.push({ sku: item.productSku, sourceRows: item.source.rowNumbers,
+                  state: item.state === 'HEXTOM_PENDING' ? 'waiting_hextom' : 'held',
+                  issue: item.lastError ?? item.issues[0] ?? 'PHASE_C_' + item.state, issues: item.issues });
+              }
+              return [];
+            }
+            if (registeredSkus.has(candidate.productSku) || !standing.creationWindow && registeredRows.has(candidate.row)) {
+              if (!ownedSkus.has(candidate.productSku)) {
+                results.push({ sku: candidate.productSku, state: 'held', issue: 'PREPARATION_EXISTING_MOCKUPIFY_OPERATION' });
+              }
+              return [];
+            }
             const source = sources.find(row => row.sourceRow === candidate.row && row.productSku === candidate.productSku);
-            if (!source || !admissionTemplate(standing, source)) {
-              results.push({ sku: candidate.productSku, state: 'held', issue: 'PHASE_C_ROW_OUTSIDE_POLICY' });
+            const issue = source ? standingRowAdmission(standing, source).issue : 'PREPARATION_SOURCE_CHANGED';
+            if (!source || issue) {
+              results.push({ sku: candidate.productSku, state: 'held', issue: issue ?? 'PREPARATION_SOURCE_CHANGED' });
               return [];
             }
             return [source];
@@ -1089,15 +1147,32 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
               return { productSku: source.productSku!, planDigest: '', observation: standing.observation };
             });
           }
+          if (execute && standing.continuous && !selectedSku) {
+            for (const row of rows.filter(candidate => !pendingSources.has(candidate.productSku!))) {
+              const prior = attempts.get(row.productSku!);
+              results.push({ sku: row.productSku, state: prior?.issue ? 'held' : 'waiting_dependency',
+                issue: prior?.issue ?? 'PHASE_C_CYCLE_CANDIDATE_LIMIT' });
+            }
+          }
         } finally { queue.close(); }
       }
     }
-    if (selectedSku && !targets.some(target => target.productSku === selectedSku)) {
+    if (selectedSku && ![...targets, ...finishTargets].some(target => target.productSku === selectedSku)) {
       admissionHold('PHASE_C_CANDIDATE_UNAVAILABLE', 'The requested SKU is out of scope, has conflicting provider evidence, or another target already owns the cycle.');
     }
-    for (const target of targets) {
+    let advanceCreation = true;
+    for (const target of [...targets, ...finishTargets]) {
       const sku = target.productSku;
       const pendingSource = pendingSources.get(sku);
+      if (!advanceCreation && pendingSource) {
+        const prior = previousAttempts.find(entry => entry.row.productSku === sku);
+        results.push({ sku, state: prior?.issue ? 'held' : 'waiting_dependency',
+          issue: prior?.issue ?? 'PHASE_C_CYCLE_CANDIDATE_LIMIT' });
+        continue;
+      }
+      evaluated.add(sku);
+      const initial = pendingSource ? undefined : store.getMockupifyJournal(id(sku));
+      if (initial) before.set(sku, initial);
       const started = Date.now();
       let observedJournal: MockupifyJournal | undefined;
       diagnostic({ event: 'phase_c_target', state: 'started', sku });
@@ -1164,7 +1239,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
           journal = await finalizer.finalizePhaseCOperationReview(id(sku), review, verifyArtwork);
           observedJournal = journal;
           results.push({ sku, state: 'admitted', issue: null });
-          if (standing.continuous) break;
+          if (standing.continuous) advanceCreation = false;
           continue;
         }
         if (!standing?.continuous) operationObservationDigest = undefined;
@@ -1201,6 +1276,11 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
           } : {}),
           ...(skuEvidence ? { automaticSku: {
             verifyAuthority: () => {
+              if (standing?.creationWindow) {
+                const observation = standingObservation(standing, journal);
+                const safety = starsSafety(observation);
+                if (!safety?.hextomHold) admissionHold('SKU_EXECUTION_HEXTOM_HOLD', 'Verify the Hextom hold before an automatic SKU export.');
+              }
               const authority = verifyAutomaticSkuAuthority(store, skuEvidence, clock());
               if (Math.min(authority.expiresAt, recovery?.expiresAt ?? Infinity) <= clock() + (exportMarginMinutes ?? 60) * 60_000) {
                 throw new WorkerError('PHASE_C_SKU_POLICY_EXPIRING', 'The SKU policy must cover the export and verification margin.');
@@ -1223,18 +1303,38 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
       } finally {
         const result = results.at(-1);
         diagnostic({ event: 'phase_c_target', elapsedMs: Date.now() - started, ...result });
-        const source = observedJournal?.plan.source ?? pendingSource;
+        const current = getJournalIfPresent(sku);
+        if (current) after.set(sku, current);
+        const source = current?.plan.source ?? observedJournal?.plan.source ?? pendingSource;
         if (standing && lock && source?.artworkSku && result?.sku === sku) {
           const sourceDigest = mockupifyDigest([masterInput, [source]]);
-          store.productionPipeline.record(lock, { productSku: sku, artworkSku: source.artworkSku, row: source.sourceRow, sourceDigest },
-            { discovered: sourceDigest }, result.issue, clock(), standing.continuous);
+          const stages: PipelineEvidence = { discovered: sourceDigest };
+          if (current?.batchId) stages.batch_created = String(current.batchId);
+          if (current?.designId) stages.design_uploaded = String(current.designId);
+          if (current?.exportId) stages.export_started = String(current.exportId);
+          if (current?.skuHandoff) stages.shopify_verified = current.skuHandoff.assignment.productId;
+          if (result.baseVerified && current?.skuHandoff) stages.base_sku_verified = current.skuHandoff.assignment.productId;
+          if (result.verificationDigest) {
+            stages.hextom_verified = result.verificationDigest;
+            stages.base_sku_verified = result.verificationDigest;
+          }
+          const entry = store.productionPipeline.record(lock,
+            { productSku: sku, artworkSku: source.artworkSku, row: source.sourceRow, sourceDigest },
+            stages, result.issue, clock(), standing.continuous);
+          if (result.verificationDigest && entry.stages.hextom_verified !== result.verificationDigest) {
+            result.state = 'held';
+            result.issue = entry.issue;
+            delete result.verificationDigest;
+          }
         }
       }
-      if (standing?.continuous && !isSkippableArtworkIssue(results.at(-1)?.issue ?? null)) break;
+      if (standing?.continuous && !isSkippableArtworkIssue(results.at(-1)?.issue ?? null)) advanceCreation = false;
     }
     const summary: Record<string, number> = {};
     for (const row of results) summary[row.state] = (summary[row.state] ?? 0) + 1;
-    return { mode: execute ? standing?.continuous ? 'continuous_creation' : 'owner_policy' : 'read_only', summary, results };
+    const metrics = productionCycleMetrics(evaluated, results, before, after);
+    return { mode: execute ? standing?.continuous ? 'continuous_creation' : 'owner_policy' : 'read_only', summary, metrics,
+      outcome: metrics.productsVerifiedCompleteInShopify ? 'SHOPIFY_COMPLETION_VERIFIED' : 'ZERO_SHOPIFY_COMPLETIONS', results };
   } finally {
     if (lock) store.productionPipeline.release(lock);
     store.close();
@@ -1338,7 +1438,7 @@ export async function runProductionCommand(command: string, positionals: string[
     const journal = new ArtworkUploadJournal(path);
     try {
       const service = artworkReviewService({ journal, config, folderId: policy.sourceFolderId, operator, clock,
-        readRows: () => readMasterInputArtworkCreditRows(...configuredSourceHeaders(values)),
+        readRows: () => readMasterInputArtworkCreditRows(...configuredSourceHeaders(values), authenticatedSheetsReader()),
         drive: googleDriveArtwork([{ id: policy.sourceFolderId, driveId: policy.destination.driveId }]) });
       const { server, url } = await startArtworkReviewServer(service, operator, port);
       server.once('close', () => journal.close());

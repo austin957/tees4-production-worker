@@ -1375,15 +1375,11 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
         guard, clock: () => state.now, verifyPilot: async () => { if (continuous) assert.fail('Unattended creation read a pilot'); },
         writer, verifyArtwork: async () => png,
         exportMarginMinutes: 60,
-        verifyCompletion: async () => {
-          if (continuous) assert.fail('Unattended creation attempted downstream processing');
-          return { baseVerified, hextomVerified: false };
-        },
-        automaticSku: { verifyAuthority: () => {}, advance: async () => {
-          if (continuous) assert.fail('Unattended creation attempted SKU writes');
+        verifyCompletion: async () => ({ baseVerified, hextomVerified: false }),
+        ...(!continuous ? { automaticSku: { verifyAuthority: () => {}, advance: async () => {
           baseVerified = true;
           return { status: 'AWAITING_HEXTOM' };
-        } },
+        } } } : {}),
         readObservation: () => {
           const current = store.getMockupifyJournal(id);
           return { correlationId: id, shopId: shop.id, shopDomain: shop.domain,
@@ -1420,7 +1416,7 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
         variants: [{ id: 'gid://shopify/ProductVariant/999', sku: api.designId + '-Black-M', price: quality ? '5.01' : price,
           selectedOptions: [{ name: 'Color', value: 'Black' }, { name: 'Size', value: 'M' }] }],
       };
-      const creation = published ? 'held' : quality ? 'created_needs_review' : 'created';
+      const creation = published ? 'held' : quality ? 'created_needs_review' : continuous ? 'waiting_dependency' : 'created';
       assert.equal((await execute()).state, creation);
       const current = store.getMockupifyJournal(id);
       if (published) {
@@ -1444,7 +1440,7 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
           { code: 'PHASE_C_UNEXPECTED_PUBLICATION' });
       } else {
         assert.equal(current.skuHandoff?.assignment.productId, productGid);
-        for (let index = 0; index < 3; index++) assert.equal((await execute()).state, continuous ? 'created' : 'waiting_hextom');
+        for (let index = 0; index < 3; index++) assert.equal((await execute()).state, continuous ? 'waiting_dependency' : 'waiting_hextom');
       }
       assert.deepEqual(api.posts, ['/api/batches/', '/api/designs/', '/api/exports/']);
     } finally { store.productionPipeline.release(lock); }

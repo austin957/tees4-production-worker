@@ -8,11 +8,11 @@ import { WorkerError } from './model.js';
 import { isRegistrationPilotSku } from './production-mockupify-registration.js';
 import { assertCurrentMockupHandoff, assertProductionMockupPreview } from './production-mockupify-upload-policy.js';
 import type { PreparationEvidence } from './production-preparation-input.js';
-import { assertProductionRowPlan } from './stars-supervised.js';
+import { assertProductionRowPlan, starsRow15 } from './stars-supervised.js';
 
 export function assertSupervisedPhaseC(plan: SupervisedMockupifyPlan) {
   if (plan.mode !== 'production' || !requiresPhaseCReview(plan) ||
-      (isRegistrationPilotSku(plan.correlation.productSku) === (plan.productionRow?.registrationScope === standingRegistrationScope)) || plan.source.sourceRow < 12 || plan.source.sourceRow === 15) {
+      (isRegistrationPilotSku(plan.correlation.productSku) === (plan.productionRow?.registrationScope === standingRegistrationScope)) || plan.source.sourceRow < 12 || plan.correlation.productSku === starsRow15.productSku) {
     throw new WorkerError('PHASE_C_REGISTRATION_SCOPE', 'Use a registered, unprotected Phase C pilot assignment.');
   }
 }

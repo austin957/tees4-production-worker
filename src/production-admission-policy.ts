@@ -66,15 +66,28 @@ export function parseAdmissionPolicy(value: unknown, now: number) {
 
 export type AdmissionPolicy = ReturnType<typeof parseAdmissionPolicy>;
 
-export function admissionTemplate(policy: AdmissionPolicy, source: SupervisedSourceRow) {
+export function standingRowAdmission(policy: AdmissionPolicy, source: SupervisedSourceRow) {
   const { productSku, artworkSku } = source;
-  if (source.sourceRow < 12 || source.sourceRow === starsRow15.row || source.completion !== null ||
-      !productSku || !artworkSku || isRegistrationPilotSku(productSku) || productSku === starsRow15.productSku ||
-      !/^[A-Za-z0-9_-]+$/u.test(productSku) || !/^[A-Za-z0-9_-]+$/u.test(artworkSku) ||
+  if (source.sourceRow < 12 || productSku === starsRow15.productSku || source.completion !== null) {
+    return { issue: 'PHASE_C_PROTECTED_SOURCE_ROW' } as const;
+  }
+  if (productSku && isRegistrationPilotSku(productSku)) return { issue: 'PHASE_C_RESERVED_REGISTRATION_SKU' } as const;
+  if (!productSku || !artworkSku || !/^[A-Za-z0-9_-]+$/u.test(productSku) || !/^[A-Za-z0-9_-]+$/u.test(artworkSku) ||
       !productSku.startsWith(artworkSku + '-') || !source.title?.trim() || !source.description?.trim() ||
-      !source.vendor?.trim() || !source.sheetArtworkName?.trim()) return undefined;
-  return policy.templates.find(template => template.garment === source.garment && (!policy.creationWindow ||
-    standingTultexStyles.has(template.id) && productSku === `${artworkSku}-${standingTultexStyles.get(template.id)}`));
+      !source.vendor?.trim() || !source.sheetArtworkName?.trim()) {
+    return { issue: 'PHASE_C_INVALID_SOURCE_ROW' } as const;
+  }
+  const template = policy.templates.find(rule => rule.garment === source.garment);
+  if (!template) return { issue: 'PHASE_C_UNSUPPORTED_GARMENT' } as const;
+  if (policy.creationWindow && (!standingTultexStyles.has(template.id) ||
+      productSku !== `${artworkSku}-${standingTultexStyles.get(template.id)}`)) {
+    return { issue: 'PHASE_C_GARMENT_SKU_MISMATCH' } as const;
+  }
+  return { template } as const;
+}
+
+export function admissionTemplate(policy: AdmissionPolicy, source: SupervisedSourceRow) {
+  return standingRowAdmission(policy, source).template;
 }
 
 export function assertStandingAdmissionPlan(policy: AdmissionPolicy, plan: SupervisedMockupifyPlan) {

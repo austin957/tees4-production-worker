@@ -47,7 +47,7 @@ function supervisedRow({ notes: _notes, ledgerCredits: _credits, ...row }: Maste
 }
 
 function assignmentPlan(rows: MasterInputArtworkRow[], { snapshot, registry }: Readiness, config: ArtworkConfig,
-  now: number, selected?: string) {
+  now: number, selected?: string, standingAdmission = false) {
   const scanIssue = discoveryIssue(snapshot, now);
   const itemsBySku = new Map(snapshot.items.filter(item => item.productSku !== null).map(item => [item.productSku, item]));
   const counts = new Map<string | null, number>();
@@ -59,8 +59,8 @@ function assignmentPlan(rows: MasterInputArtworkRow[], { snapshot, registry }: R
     if (selected && artworkSku !== selected || !productSku && !artworkSku && !row.sheetArtworkName) continue;
     const block = (issue: string) => blockers.push({ rowNumber: sourceRow, productSku, artworkSku, issue });
     if (sourceRow < 12) { block('PROTECTED_SHEET_ROW'); continue; }
-    if (artworkSku && excludedTestArtworkSkus.has(artworkSku)) { block('PROTECTED_TEST_ARTWORK_SKU'); continue; }
-    if (sourceRow === starsRow15.row || productSku === starsRow15.productSku || completion !== null) { block('PROTECTED_COMPLETED_PRODUCT'); continue; }
+    if (!standingAdmission && artworkSku && excludedTestArtworkSkus.has(artworkSku)) { block('PROTECTED_TEST_ARTWORK_SKU'); continue; }
+    if (!standingAdmission && sourceRow === starsRow15.row || productSku === starsRow15.productSku || completion !== null) { block('PROTECTED_COMPLETED_PRODUCT'); continue; }
     if (!productSku || productSku.trim() !== productSku || counts.get(productSku) !== 1 || !artworkSku) {
       block('ARTWORK_ASSIGNMENT_IDENTITY'); continue;
     }
@@ -202,6 +202,7 @@ export async function runAutomaticArtwork(options: {
   config: ArtworkConfig; readRows: () => Promise<MasterInputArtworkRow[]>; readiness: () => Readiness; drive: Drive;
   journal: ArtworkUploadJournal; clock: () => number; writer?: ArtworkCreateWriter | undefined; selected?: string | undefined;
   selectedVariation?: ArtworkVariation;
+  standingAdmission?: boolean;
   knownOutput?: VerifiedArtwork | undefined; verifySchedule?: (() => Promise<unknown>) | undefined; progress?: ArtworkProgress | undefined;
 }) {
   const { config, readRows, readiness, journal, clock, writer, selected, knownOutput, verifySchedule, progress } = options;
@@ -217,7 +218,7 @@ export async function runAutomaticArtwork(options: {
     if (verifySchedule) report.scheduleVerification = await phase('VERIFY_SCHEDULED_ACCESS', verifySchedule);
     const rows = await phase('SHEETS_ARTWORK_AND_CREDIT_READ', readRows);
     const { groups, blockers } = await phase('SOURCE_DISCOVERY', (_signal, count) => {
-      const plan = assignmentPlan(rows, readiness(), config, clock(), selected);
+      const plan = assignmentPlan(rows, readiness(), config, clock(), selected, options.standingAdmission);
       count({ rows: rows.length, eligibleGroups: plan.groups.size, blockedRows: plan.blockers.length });
       return plan;
     });
@@ -434,7 +435,7 @@ export async function runAutomaticArtwork(options: {
         });
         const assertCurrent = async () => {
           const current = await stage('SHEETS_PRE_UPLOAD_READ', readRows);
-          const currentGroup = assignmentPlan(current, readiness(), config, clock(), selected).groups.get(key);
+          const currentGroup = assignmentPlan(current, readiness(), config, clock(), selected, options.standingAdmission).groups.get(key);
           if (!isDeepStrictEqual(currentGroup, group) || !isDeepStrictEqual(current.filter(row => row.artworkSku === artworkSku), siblings)) {
             stop('ARTWORK_ASSIGNMENTS_CHANGED', 'Master Input assignments or existing-product evidence changed before upload.');
           }

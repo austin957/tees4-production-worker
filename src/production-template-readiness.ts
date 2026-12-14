@@ -6,11 +6,18 @@ import type { VerifiedSupplierColors } from './production-supplier-color-mapping
 import { templateCatalogDigest, templateSupplierMappingsDigest } from './production-template-evidence.js';
 import type { TemplateReview } from './production-template-evidence.js';
 
+const approvedRetail = new Map([
+  [10679, '19.99'], [10681, '33.99'], [10684, '18.99'], [10683, '21.99'], [10680, '17.99'], [10682, '29.99'],
+]);
+
 export function assertScheduledTemplateSet(policy: AdmissionPolicy) {
   const approved = readApprovedMockupifyConfig().config.mappings;
   if (!policy.creationWindow || policy.templates.length !== standingTultexStyles.size || policy.templates.some(rule =>
     !rule.metadataEvidence || !standingTultexStyles.has(rule.id) || !approved.some(mapping => mapping.templateId === rule.id && mapping.garment === rule.garment))) {
     throw new WorkerError('PHASE_C_SIX_TEMPLATE_POLICY_REQUIRED', 'Authorize all six exact Tultex garment and installed template pairs before scheduling.');
+  }
+  if (policy.templates.some(rule => rule.price !== approvedRetail.get(rule.id))) {
+    throw new WorkerError('PHASE_C_SCHEDULED_RETAIL_MISMATCH', 'Match all six owner-approved retail prices before scheduling.');
   }
 }
 

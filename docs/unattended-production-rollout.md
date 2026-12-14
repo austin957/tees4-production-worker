@@ -755,9 +755,10 @@ export, supervised journal and independent unpublished final SKU verification.
 Use schema version 3 with `"creationMode": "owner-authorized-window-v1"` to
 authorize continuous creation for the existing shop, Master Input, and
 approved template and retail rules. The worker advances one bounded cycle at
-a time with no lifetime product quota or per-product approval. SKU assignment,
-Hextom distribution, TeeInBlue, Flash Transfers, and Master Input completion
-remain separate workflows.
+a time with no lifetime product quota or per-product approval. It also resumes
+verified Shopify handoffs and checks final Hextom SKUs. Automatic base SKU
+assignment uses the separately authorized Shopify writer and independent
+Hextom evidence described below.
 
 ### One-time standing authorization
 
@@ -774,8 +775,9 @@ remain separate workflows.
 3. Keep the independent Mockupify connection and exclusive batch-control
    evidence. Verify the export route starts with zero live and staged channel
    publications. Save only those observations in the existing observation
-   file and remove the legacy `creationIsolation` or `hextom` fields from
-   that file. Preserve any historical observations in the existing journal.
+   file and remove any legacy `creationIsolation` field. Include `hextom`
+   only when the separately authorized base SKU writer has current,
+   independently verified provider-side hold evidence. Preserve any historical observations in the existing journal.
    The worker continues to verify Shopify publications on the actual newly
    exported product, including staged publications.
 4. The standing grant pins each reviewed template evidence file by digest.
@@ -845,16 +847,28 @@ if (Test-Path -LiteralPath $Activation) {
 [IO.File]::WriteAllText($Activation, ($Settings | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
 ```
 
-Continuous creation reads the authoritative artwork journal without writing it.
-If a row lacks a verified production receipt, the worker checks the complete
-authorized source folder against the Master Input references and existing
-source pins. `ARTWORK_ORIGINAL_NOT_FOUND` identifies an absent original.
-`PHASE_C_ARTWORK_RECEIPT_REQUIRED` identifies a missing verified output when
-the original is present. The cycle records those issues and checks up to five
-candidates, advancing at most one product. Later cycles try less recently
-attempted rows first and recheck the original and receipt so that corrected
-rows become eligible automatically. The existing pipeline event history and
-artwork journal are retained.
+Continuous creation reuses the latest verified production receipt and exact
+original pin. If the receipt is missing, it checks the full authorized source
+folder and uses the existing destination-only artwork writer from the
+same-user artwork scheduler profile. The product cycle and artwork task
+share the existing artwork mutex. The worker verifies source identity,
+revision, checksum, dimensions, attribution, and SKU assignment. It uses the
+existing create claim, then records the source pin and verifies the generated
+PNG from Drive before registration. `ARTWORK_ORIGINAL_NOT_FOUND` identifies
+an absent original. Ambiguous source, version, quality, attribution, uploader
+access, and destination conflicts each retain their own hold codes. The cycle
+can check up to five candidates and advances at most one new product.
+Historical product identity is protected by its exact SKU after rows move.
+
+For automatic base SKU assignment, use the existing separate writer
+installation, live authorization, and current independent Hextom evidence.
+The activation file can reference the existing absolute
+`automaticSkuPolicyFile` and `automaticSkuHextomFile` paths together. Before
+auto-SKU exports, the standing provider observation must also include the
+independently verified `hextom` hold. This pins the hold to the export claim.
+Subsequent cycles verify the exact Shopify product and read back base and
+final SKUs. An existing handoff without this authority stays visible as a
+dependency. No changes to Hextom tasks are made by the cycle.
 
 ### Verify all six installed templates
 
@@ -1029,7 +1043,12 @@ The `-Execute` action enables unattended creation for that process using the
 activation file. Keep `TEES4_DATABASE` set to `$Settings.database` in the
 monitoring shell for the status and pause commands. If the pipeline is paused,
 check that the previous dispatcher is stopped before running `resume`. Verify at least one scheduled cycle in production hours for
-`CYCLE_START` and `CYCLE_COMPLETE` with `LastTaskResult = 0`. At the first
+`CYCLE_START` and `CYCLE_PROCESS_FINISHED`. Read the JSON `outcome` and
+`metrics` fields to verify the production result. They report products
+evaluated, created in Mockupify, exported, verified complete in Shopify,
+held by exact reason, and awaiting dependencies. `SHOPIFY_COMPLETION_VERIFIED`
+includes the exact Shopify Product GID and admin URL. A process exit code of
+zero can accompany `ZERO_SHOPIFY_COMPLETIONS`. At the first
 scheduled wake in the protected window, require
 `CYCLE_SKIPPED PRODUCTION_WINDOW workerStarted=false` and no worker or
 provider-stage start. Both checks use the existing task history and log.

@@ -12,7 +12,7 @@ import { kittensPhaseCAssignments } from './production-phase-c-artwork-evidence.
 import { prepareProduction } from './production-preparation.js';
 import type { PreparationEvidence } from './production-preparation-input.js';
 import { readPilotRetailApproval } from './production-retail-price-approval.js';
-import { assertProductionRowPlan } from './stars-supervised.js';
+import { assertProductionRowPlan, starsRow15 } from './stars-supervised.js';
 
 const pilotVariants = new Map<string, number>([
   ['7216454957-202LS', 24], ['2874528761-235', 20], ['2874528761-320Y', 10], ['7216454957-320', 18],
@@ -50,7 +50,7 @@ export async function previewPhaseCRegistration(productSku: string, evidence: Pa
   const variants = expectedShopify.variants;
   const price = standing?.price ?? readPilotRetailApproval().get(productSku);
   if (!scope || !staged || !mockupOnlyApproval || !packet.coverage.complete ||
-      source.sourceRow < 12 || source.sourceRow === 15 || source.productSku !== productSku ||
+      source.sourceRow < 12 || source.productSku === starsRow15.productSku || source.productSku !== productSku ||
       source.artworkSku !== scope.artworkSku || source.garment !== scope.garment || staged.variation !== scope.variation ||
       (!standing?.readOnly && (!staged.preparedPath || !isAbsolute(staged.preparedPath))) || staged.sourceDigest !== sourceDigest ||
       staged.originalRef !== originalRef || staged.originalSha256 !== originalSha256 || staged.preparedSha256 !== preparedSha256 ||

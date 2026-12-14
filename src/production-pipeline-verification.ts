@@ -45,11 +45,13 @@ function supervisedBaseReadback(store: Store, journal: MockupifyJournal, histori
         row.status === 'AT_TARGET' && row.observedSku === variant.targetSku)));
 }
 
-function baseVerified(store: Store, journal: MockupifyJournal, history: unknown[]) {
-  return !!(journal.automaticSkuClaim && history.some(event => event && typeof event === 'object' &&
-    'event' in event && event.event === 'automatic_sku_readback' && 'status' in event && event.status === 'AWAITING_HEXTOM' &&
-    'verifiedCount' in event && event.verifiedCount === journal.skuHandoff!.variants.length)) ||
-    !!supervisedBaseReadback(store, journal);
+function verifiedBaseReadbackAt(store: Store, journal: MockupifyJournal, history: unknown[]) {
+  const automatic = journal.automaticSkuClaim && history.findLast((event): event is { at: number } =>
+    !!event && typeof event === 'object' && 'event' in event && event.event === 'automatic_sku_readback' &&
+    'status' in event && event.status === 'AWAITING_HEXTOM' && 'verifiedCount' in event &&
+    event.verifiedCount === journal.skuHandoff!.variants.length && 'at' in event && typeof event.at === 'number' &&
+    Number.isSafeInteger(event.at) && event.at >= journal.automaticSkuClaim!.at);
+  return (automatic || supervisedBaseReadback(store, journal))?.at;
 }
 
 function assignedSource(rows: SupervisedSourceRow[], journal: MockupifyJournal) {
@@ -130,15 +132,35 @@ async function readCompletionEvidence(store: Store, id: string, evidence: Eviden
 }
 
 export async function verifyPipelineCompletion(store: Store, id: string, evidence: Evidence) {
-  const { journal, history, handoff, assignment, source, product } = await readCompletionEvidence(store, id, evidence, readUnpublishedSkuProduct);
+  const { journal, history, handoff, assignment, source, product } = await readCompletionEvidence(store, id, evidence,
+    async (evidence, productId) => {
+      if (!store.getMockupifyJournal(id).plan.productionRow?.continuousCreation || !evidence.readPublicationProduct) {
+        return readUnpublishedSkuProduct(evidence, productId);
+      }
+      const result = await readStableShopifyProduct({ product: evidence.readPublicationProduct }, productId);
+      if (!result || result.id !== productId) {
+        throw new WorkerError('SHOPIFY_PRODUCT_CHANGED', 'A stable read of the exact Shopify product is required.');
+      }
+      return result;
+    });
   if (assignment.productSku === festiveRecoverySku && handoff.variants.length !== 18) {
     throw new WorkerError('FESTIVE_RECOVERY_PLAN', 'Require independent readback of all 18 Festive variants before completion.');
   }
-  const base = baseVerified(store, journal, history);
-  const skuStage = pipelineSkuStage(product, handoff);
-  const digest = mockupifyDigest({ assignment, exportId: handoff.exportId, snapshot: handoffSnapshotDigest(product) });
-  return { source, product, assignment, verifiedVariants: handoff.variants.length, digest, skuStage, baseReadbackRecorded: base,
-    baseVerified: base && skuStage !== 'held', hextomVerified: base && skuStage === 'hextom' };
+  const baseAt = verifiedBaseReadbackAt(store, journal, history);
+  const base = baseAt !== undefined;
+  const published = product.publishedAt !== null || product.hasSalesChannelPublication !== false;
+  // Only recognize publication after the independently journaled unpublished base readback.
+  // Compare all remaining metadata and exact final SKUs to the export handoff.
+  const eligiblePublication = journal.plan.productionRow?.continuousCreation && baseAt !== undefined &&
+    product.hasSalesChannelPublication === true && product.publishedAt !== null && Date.parse(product.publishedAt) > baseAt;
+  const unpublishedShape = eligiblePublication ? { ...product, publishedAt: null, hasSalesChannelPublication: false } : product;
+  const stage = pipelineSkuStage(unpublishedShape, handoff);
+  if (published && (!eligiblePublication || stage !== 'hextom')) {
+    throw new WorkerError('SKU_REPLACEMENT_PUBLICATION_REQUIRED', 'Verify unpublished SKU processing or journal-backed publication after the exact final Hextom transformation.');
+  }
+  const digest = mockupifyDigest({ assignment, exportId: handoff.exportId, snapshot: handoffSnapshotDigest(unpublishedShape) });
+  return { source, product, assignment, verifiedVariants: handoff.variants.length, digest, skuStage: stage, baseReadbackRecorded: base,
+    baseVerified: base && stage !== 'held', hextomVerified: base && stage === 'hextom' };
 }
 
 /** Replay the pre-publication digest for the one known pilot using its existing completion journal. */

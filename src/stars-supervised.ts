@@ -107,7 +107,7 @@ export function assertProductionRowPlan(plan: SupervisedMockupifyPlan, allowPhas
   const phaseC = requiresPhaseCReview(plan);
   const pending = phaseC && allowPhaseCRegistration;
   if (row?.registrationScope === standingRegistrationScope &&
-      (!sha(row.standingPolicyDigest) || !row.mockupAsset?.originalVersion || source.sourceRow < 12 || source.sourceRow === 15)) {
+      (!sha(row.standingPolicyDigest) || !row.mockupAsset?.originalVersion || source.sourceRow < 12 || correlation.productSku === starsRow15.productSku)) {
     throw new WorkerError('PRODUCTION_ROW_SCOPE', 'Standing registration requires a scoped policy and an unprotected row.');
   }
   if (pending && (review.product.title !== null || review.product.descriptionHtml !== null ||
@@ -226,9 +226,14 @@ export function parseStarsObservation(value: unknown): StarsProviderObservation 
 
 export function starsSafety(observation: StarsProviderObservation): MockupifyReview['publicationSafety'] | undefined {
   const window = observation.creationWindow;
-  if (window && observation.publication) return { evidence: window.evidence,
-    startsAt: Math.max(window.approvedAt, observation.observedAt, observation.publication.verifiedAt),
-    endsAt: window.expiresAt, minimumMinutes: starsMinimumMargin };
+  if (window && observation.publication) {
+    const hold = observation.hextom;
+    const startsAt = Math.max(window.approvedAt, observation.observedAt, observation.publication.verifiedAt);
+    return { evidence: window.evidence, startsAt, endsAt: Math.min(window.expiresAt, hold?.holdUntil ?? Infinity),
+      minimumMinutes: starsMinimumMargin,
+      ...(hold ? { hextomHold: { source: hold.evidence, verifiedAt: hold.verifiedAt, noPendingWork: true as const,
+        noInFlightWork: true as const } } : {}) };
+  }
   const isolation = observation.creationIsolation;
   if (isolation && observation.publication) return { evidence: isolation.evidence,
     startsAt: Math.max(isolation.verifiedAt, observation.observedAt, observation.publication.verifiedAt),
@@ -254,13 +259,18 @@ export function assertStarsObservation(journal: MockupifyJournal, operation: Moc
     const grant = observation.creationWindow;
     const publication = observation.publication;
     const safety = starsSafety(observation);
-    if (!continuous || isolation || observation.hextom || !publication || !safety ||
+    if (!continuous || isolation || !publication || !safety ||
         publication.livePublications !== 0 || publication.stagedPublications !== 0 || !publication.evidence.trim() ||
         !grant.owner.trim() || !grant.evidence.trim() || !grant.templateIds.includes(plan.correlation.mockupifyTemplateId) ||
         !hasExportVerificationTime(now, safety.startsAt, safety.endsAt, starsMinimumMargin)) {
       throw new WorkerError('PHASE_C_CREATION_WINDOW_EVIDENCE_REQUIRED', 'Verify the owner grant and independent zero-publication evidence for this export route.');
     }
     if (operation === 'start_export') {
+      const hold = observation.hextom;
+      if (hold && (!validTime(hold.verifiedAt) || hold.verifiedAt < safety.startsAt ||
+          !hold.paused || !hold.noPendingWork || !hold.noInFlightWork || !hold.evidence.trim() || !hold.verifiedBy.trim())) {
+        throw new WorkerError('STARS_HEXTOM_HOLD_UNVERIFIED', 'Refresh the independent Hextom hold before this SKU-enabled export.');
+      }
       if (margin === undefined || margin < starsMinimumMargin || !hasExportVerificationTime(now, safety.startsAt, safety.endsAt, margin)) {
         throw new WorkerError('STARS_EXPORT_MARGIN_REQUIRED', 'The owner grant must cover the configured export safety margin.');
       }

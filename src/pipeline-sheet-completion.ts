@@ -1,3 +1,4 @@
+import { starsRow15 } from './stars-supervised.js';
 import { WorkerError } from './model.js';
 import { markTrackedMasterInput, savePendingIntegration, verifyPendingIntegration, pendingIntegrationKey } from './pending-integrations.js';
 import type { PendingIntegration, TrackedCompletionSheet } from './pending-integrations.js';
@@ -28,7 +29,7 @@ export async function completeTrackedProduction(store: CompletionStore, id: stri
     throw new WorkerError('MASTER_INPUT_HEXTOM_NOT_VERIFIED', 'Wait for verified final Hextom variants before completing Master Input.');
   }
   const { assignment } = first;
-  if (assignment.rowNumber < 12 || assignment.rowNumber === 15) {
+  if (assignment.rowNumber < 12 || assignment.productSku === starsRow15.productSku) {
     throw new WorkerError('MASTER_INPUT_COMPLETION_PROTECTED_ROW', 'This completion route excludes protected Master Input rows.');
   }
   const plan = journal.plan;

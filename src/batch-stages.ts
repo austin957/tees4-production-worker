@@ -41,7 +41,10 @@ export function batchStages(report: (event: BatchStageEvent) => void = event => 
     log('started');
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const result = await Promise.race([
+      const run = () => work(controller.signal, counts => {
+        if (!controller.signal.aborted) log('progress', undefined, counts);
+      });
+      const result = timeoutMs > 0 ? await Promise.race([
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
             timedOut ??= new BatchStageTimeout(stage);
@@ -49,10 +52,8 @@ export function batchStages(report: (event: BatchStageEvent) => void = event => 
             controller.abort(timedOut);
           }, timeoutMs);
         }),
-        Promise.resolve().then(() => work(controller.signal, counts => {
-          if (!controller.signal.aborted) log('progress', undefined, counts);
-        })),
-      ]);
+        Promise.resolve().then(run),
+      ]) : await run();
       if (timedOut) throw timedOut;
       log('completed');
       return result;
