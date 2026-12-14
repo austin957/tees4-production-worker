@@ -4,10 +4,14 @@ Use the existing Windows checkout and scheduled-task account. Keep **Tees4 Produ
 
 ## Verify the installed task, process state, and configuration
 
-Run in Windows PowerShell as the existing task principal. Review the locally displayed task command and paths before sharing output. Share task settings, timestamps, file hashes, and status codes only.
+Run in one standalone Windows PowerShell session as the existing task principal. Keep this session for the following sections and copy each whole PowerShell block, including its opening `. {` and closing `}` where shown. The Windows process check uses the local process table without WMI. It treats every other Node or PowerShell host as a possible worker, including across Windows sessions. Let any listed work finish and close idle shells normally, then repeat the check. A process whose start time is unavailable still blocks the rollout.
+
+Review the locally displayed task command and paths before sharing output. Share task settings, timestamps, file hashes, and status codes only.
 
 ```powershell
+. {
 $ErrorActionPreference = 'Stop'
+$PreDeploymentDatabaseVerified = $false
 $Install = 'C:\Users\austi\AppData\Local\Tees4-Production-Worker\shopify-pilot-50d6363'
 Set-Location -LiteralPath $Install
 if ($env:COMPUTERNAME -ine 'PRINTHOST') { throw 'Check the production host.' }
@@ -42,33 +46,59 @@ $Policy | Select-Object schemaVersion, creationMode, enabled, shopId, shopDomain
 $Policy.templates | Sort-Object id | Select-Object id, garment, price
 $Config | Select-Object exportMarginMinutes
 Get-FileHash -Algorithm SHA256 -LiteralPath $Activation, $Config.policyFile, $Config.artworkConfig, $Config.colorMappings
-git rev-parse HEAD
-git status --porcelain
-node.exe --version
+$KnownBackup = 'src/production-cli.ts.backup-20261214-085329'
+function Assert-RolloutWorktree {
+    $IndexFlags = @(git ls-files -v)
+    if ($LASTEXITCODE -ne 0) { throw 'Could not verify the Git index.' }
+    if ($IndexFlags -cmatch '^[Sa-z] ') { throw 'Git index flags hide tracked files from normal change detection.' }
+
+    $Changes = @(git status --porcelain=v1 --untracked-files=all --ignore-submodules=none)
+    if ($LASTEXITCODE -ne 0) { throw 'Could not verify checkout status.' }
+    $Unexpected = @($Changes | Where-Object { $_ -cne "?? $KnownBackup" })
+    if ($Unexpected.Count -gt 0) {
+        $Unexpected
+        throw 'Review tracked changes or unexpected untracked files before updating.'
+    }
+    if ($Changes.Count -gt 0) { $Changes }
+}
 
 function Assert-WorkerIdle {
-    $Workers = @(Get-CimInstance Win32_Process -Filter "Name = 'node.exe' OR Name = 'powershell.exe' OR Name = 'pwsh.exe'" |
-        Where-Object {
-            $_.ProcessId -ne $PID -and (
-                (!$_.CommandLine -and $_.Name -ieq 'node.exe') -or
-                $_.CommandLine -match '(?i)production-worker-cycle\.mjs|production-pipeline\.mjs|invoke-production-(?:cycle|artwork)\.ps1|\bproduction-(?:discover|artwork-run|mockupify-authorized-cycle)\b|\bmockupify-writer-')
-        })
-    if ($Workers.Count) {
-        $Workers | Select-Object Name, ProcessId, ParentProcessId,
-            @{Name='CreatedUtc';Expression={if ($_.CreationDate) { $_.CreationDate.ToUniversalTime() }}}
-        throw 'Wait for the listed workers to finish or verify their identities locally.'
+    $ProcessNames = @('node', 'powershell', 'pwsh', 'powershell_ise')
+    $Processes = @(Get-Process -ErrorAction Stop)
+    $CurrentShell = @($Processes | Where-Object { $_.Id -eq $PID -and $_.ProcessName -in $ProcessNames })
+    if ($CurrentShell.Count -ne 1) { throw 'Could not verify the current PowerShell session in the Windows process table.' }
+
+    $Candidates = @($Processes | Where-Object {
+        $_.Id -ne $PID -and (!$_.ProcessName -or $_.ProcessName -in $ProcessNames)
+    })
+    if ($Candidates.Count -gt 0) {
+        foreach ($Process in $Candidates) {
+            $CreatedUtc = try { $Process.StartTime.ToUniversalTime().ToString('o') } catch { 'unavailable' }
+            [pscustomobject]@{ Name = $Process.ProcessName; ProcessId = $Process.Id; CreatedUtc = $CreatedUtc }
+        }
+        throw 'Worker idle check blocked. Resolve the listed processes and repeat the check.'
     }
+    "Worker idle check passed on $env:COMPUTERNAME at $([DateTime]::UtcNow.ToString('o'))"
 }
+
+git rev-parse HEAD
+Assert-RolloutWorktree
+node.exe --version
+if ($LASTEXITCODE -ne 0) { throw 'Could not verify the installed Node executable.' }
 Assert-WorkerIdle
+}
 ```
 
-Confirm the task action points to this checkout, the trigger repeats every 15 minutes, and `MultipleInstances` is `IgnoreNew`. Confirm the six template IDs are 10679 through 10684, the owner window authorization is enabled in the existing policy, the configured export margin is at least 60 minutes, and the checkout is clean at the reported incident revision `0c3dbab`.
+Confirm the task action points to this checkout, the trigger repeats every 15 minutes, and `MultipleInstances` is `IgnoreNew`. Confirm the six template IDs are 10679 through 10684, the owner window authorization is enabled in the existing policy, the configured export margin is at least 60 minutes, and the tracked checkout is unchanged at the reported incident revision `0c3dbab`. The known untracked backup is allowed at its exact path. If the idle check reports a candidate or fails to enumerate processes, stop before deployment and return the PID, executable name, and UTC start time or the error.
 
 ## Verify the databases and backup before updating
 
 Use the path to the already verified incident backup when prompted. The checks open the existing files read-only and print counts and status without exposing journal contents or operator evidence. Run this block before deployment and again after the readiness check. The second check should show the same journal counts and task state.
 
 ```powershell
+. {
+$PreDeploymentDatabaseVerified = $false
+Assert-WorkerIdle
 $env:TEES4_DATABASE = $Config.database
 $env:TEES4_PRODUCTION_QUEUE_DATABASE = $Config.queueDatabase
 $env:TEES4_ARTWORK_UPLOAD_JOURNAL = $Config.artworkJournal
@@ -118,20 +148,30 @@ console.log(JSON.stringify({ control, scan, counts,
 if (control.paused || control.running || scan?.status === 'running') throw Error('Inspect the recorded owner before proceeding');
 '@ | node.exe --disable-warning=ExperimentalWarning --input-type=module -
 if ($LASTEXITCODE -ne 0) { throw 'Production database or recovery verification failed.' }
+$PreDeploymentDatabaseVerified = $true
+}
 ```
 
 An identity-bearing lock can be recovered automatically only on the recorded host after the original process has exited or the OS shows its PID has been reassigned. Discovery also waits for the recorded heartbeat lease to expire. If a legacy scan is still running or any process identity is uncertain, return its status for review before clearing a lock.
 
 ## Deploy the reviewed PR head with the task disabled
 
-Proceed after the pre-update evidence has been reviewed and Windows Actions verification has passed. Enter the full reviewed SHA supplied for PR #19. This switches the installed checkout to that exact commit without changing the task or its activation files.
+Proceed after the idle and pre-deployment database checks have passed, the pre-update evidence has been reviewed, and Windows Actions verification has passed. Enter the full reviewed SHA supplied for PR #19. This switches the installed checkout to that exact commit without changing the task or its activation files.
 
 ```powershell
-Assert-WorkerIdle
+. {
+if ($PreDeploymentDatabaseVerified -ne $true) { throw 'Pass the database verification in this PowerShell session before deployment.' }
 $ReviewedCommit = Read-Host 'Full reviewed PR #19 commit SHA'
 if ($ReviewedCommit -notmatch '^[0-9a-f]{40}$') { throw 'Expected a full Git commit SHA.' }
 if ((Get-ScheduledTask -TaskName $Task.TaskName -TaskPath $Task.TaskPath).State -ne 'Disabled') { throw 'Task must be disabled.' }
-if (@(git status --porcelain).Count -ne 0 -or $LASTEXITCODE -ne 0) { throw 'Review local checkout changes before updating.' }
+Assert-RolloutWorktree
+$BackupHash = if (Test-Path -LiteralPath $KnownBackup) {
+    $BackupItem = Get-Item -LiteralPath $KnownBackup -Force
+    if ($BackupItem.PSIsContainer -or ($BackupItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'The allowed backup must be an ordinary file.'
+    }
+    (Get-FileHash -Algorithm SHA256 -LiteralPath $KnownBackup).Hash
+}
 $BeforeCommit = (git rev-parse HEAD).Trim()
 if ($LASTEXITCODE -ne 0 -or $BeforeCommit -ne '0c3dbabf836fd595e8eccfa2cc08bde1312daf33') { throw 'Verify the installed revision.' }
 $BeforeTaskXml = Export-ScheduledTask -TaskName $Task.TaskName -TaskPath $Task.TaskPath
@@ -139,8 +179,16 @@ git fetch origin refs/heads/fix-18-accepted-shopify-output
 if ($LASTEXITCODE -ne 0 -or (git rev-parse FETCH_HEAD).Trim() -ne $ReviewedCommit) { throw 'Verify the reviewed PR revision.' }
 git merge-base --is-ancestor $BeforeCommit $ReviewedCommit
 if ($LASTEXITCODE -ne 0) { throw 'The reviewed commit must descend from the installed revision.' }
-git switch --detach $ReviewedCommit
+$BackupCollision = @(git ls-tree $ReviewedCommit -- $KnownBackup)
+if ($LASTEXITCODE -ne 0 -or $BackupCollision.Count -gt 0) { throw 'The reviewed revision conflicts with the local backup path.' }
+if ((Get-ScheduledTask -TaskName $Task.TaskName -TaskPath $Task.TaskPath).State -ne 'Disabled') { throw 'Task must be disabled.' }
+Assert-WorkerIdle
+git switch --detach --no-overwrite-ignore $ReviewedCommit
 if ($LASTEXITCODE -ne 0) { throw 'Checkout failed.' }
+Assert-RolloutWorktree
+if ($BackupHash -and (Get-FileHash -Algorithm SHA256 -LiteralPath $KnownBackup).Hash -cne $BackupHash) {
+    throw 'The original backup hash must match before continuing.'
+}
 npm.cmd ci
 if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed.' }
 npm.cmd run build
@@ -157,6 +205,7 @@ if (!$Report.ready -or @($Report.templates).Count -ne 6) { throw 'All six approv
 if ((Export-ScheduledTask -TaskName $Task.TaskName -TaskPath $Task.TaskPath) -cne $BeforeTaskXml) { throw 'Task configuration changed.' }
 git rev-parse HEAD
 Get-ScheduledTask -TaskName $Task.TaskName -TaskPath $Task.TaskPath | Select-Object TaskName, State
+}
 ```
 
 Repeat the database checks and return the deployed SHA, readiness and template results, process identity check, and task state for review. Keep a copy of the now-verified deployment time.
@@ -166,6 +215,8 @@ Repeat the database checks and return the deployed SHA, readiness and template r
 After reviewing the deployed state and confirming the owner has authorized a supervised production cycle, run one invocation as the existing task principal inside the 10:00 PM–4:15 PM America/Chicago operating window. The two-minute request reserve and configured export margin still apply. Keep the scheduled task disabled. Use the same command for each supervised invocation while the same product moves through its durable stages.
 
 ```powershell
+. {
+if ($PreDeploymentDatabaseVerified -ne $true) { throw 'Pass the database verification before a supervised cycle.' }
 Assert-WorkerIdle
 if ((Get-ScheduledTask -TaskName $Task.TaskName -TaskPath $Task.TaskPath).State -ne 'Disabled') { throw 'Task must be disabled.' }
 . .\scripts\production-task-triggers.ps1
@@ -187,6 +238,7 @@ if ($First -ge 0 -and $Last -gt $First) {
     $CycleReport.results | Where-Object { $_.exportId } | Select-Object sku, state, issue, exportId, productGid, productUrl
 } else {
     $CycleLines | Select-String 'CYCLE_SKIPPED|CYCLE_DEFERRED|PRODUCTION_WINDOW'
+}
 }
 ```
 
