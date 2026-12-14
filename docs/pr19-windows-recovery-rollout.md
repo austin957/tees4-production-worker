@@ -4,9 +4,9 @@ Use the existing Windows checkout and scheduled-task account. Keep **Tees4 Produ
 
 ## Verify the installed task, process state, and configuration
 
-Run in one standalone Windows PowerShell session as the existing task principal. Keep this session for the following sections and copy each whole PowerShell block, including its opening `. {` and closing `}` where shown. The Windows process check uses the local process table without WMI. It treats every other Node or PowerShell host as a possible worker, including across Windows sessions. Let any listed work finish and close idle shells normally, then repeat the check. A process whose start time is unavailable still blocks the rollout.
+Run in one standalone Windows PowerShell session as the existing task principal. Keep this session for the following sections and copy each whole PowerShell block, including its opening `. {` and closing `}` where shown. The Windows process check uses the local process table and a read-only Windows process handle without WMI. Each exception is bound to the reviewed PID, UTC creation time, executable path, and complete command line. A match to a production-worker command, an unknown identity, or an identity change blocks rollout. Confirmations last only for this PowerShell session.
 
-Review the locally displayed task command and paths before sharing output. Share task settings, timestamps, file hashes, and status codes only.
+Review command lines locally because they can contain credentials. Share task settings, file hashes, PIDs, UTC creation times, process dispositions, and status codes.
 
 ```powershell
 . {
@@ -62,24 +62,15 @@ function Assert-RolloutWorktree {
     if ($Changes.Count -gt 0) { $Changes }
 }
 
-function Assert-WorkerIdle {
-    $ProcessNames = @('node', 'powershell', 'pwsh', 'powershell_ise')
-    $Processes = @(Get-Process -ErrorAction Stop)
-    $CurrentShell = @($Processes | Where-Object { $_.Id -eq $PID -and $_.ProcessName -in $ProcessNames })
-    if ($CurrentShell.Count -ne 1) { throw 'Could not verify the current PowerShell session in the Windows process table.' }
-
-    $Candidates = @($Processes | Where-Object {
-        $_.Id -ne $PID -and (!$_.ProcessName -or $_.ProcessName -in $ProcessNames)
-    })
-    if ($Candidates.Count -gt 0) {
-        foreach ($Process in $Candidates) {
-            $CreatedUtc = try { $Process.StartTime.ToUniversalTime().ToString('o') } catch { 'unavailable' }
-            [pscustomobject]@{ Name = $Process.ProcessName; ProcessId = $Process.Id; CreatedUtc = $CreatedUtc }
-        }
-        throw 'Worker idle check blocked. Resolve the listed processes and repeat the check.'
-    }
-    "Worker idle check passed on $env:COMPUTERNAME at $([DateTime]::UtcNow.ToString('o'))"
+$ReviewedPreflightCommit = Read-Host 'Full reviewed PR #19 commit SHA'
+if ($ReviewedPreflightCommit -notmatch '^[0-9a-f]{40}$') { throw 'Expected a full Git commit SHA.' }
+git fetch --no-tags origin refs/heads/fix-18-accepted-shopify-output
+if ($LASTEXITCODE -ne 0 -or (git rev-parse FETCH_HEAD).Trim() -ne $ReviewedPreflightCommit) {
+    throw 'Verify the reviewed PR head before loading its idle-check helper.'
 }
+$IdleCheckSource = @(git show "${ReviewedPreflightCommit}:scripts/production-worker-idle.ps1")
+if ($LASTEXITCODE -ne 0 -or $IdleCheckSource.Count -eq 0) { throw 'Could not read the reviewed idle-check helper.' }
+. ([scriptblock]::Create(($IdleCheckSource -join "`n")))
 
 git rev-parse HEAD
 Assert-RolloutWorktree
@@ -89,7 +80,39 @@ Assert-WorkerIdle
 }
 ```
 
-Confirm the task action points to this checkout, the trigger repeats every 15 minutes, and `MultipleInstances` is `IgnoreNew`. Confirm the six template IDs are 10679 through 10684, the owner window authorization is enabled in the existing policy, the configured export margin is at least 60 minutes, and the tracked checkout is unchanged at the reported incident revision `0c3dbab`. The known untracked backup is allowed at its exact path. If the idle check reports a candidate or fails to enumerate processes, stop before deployment and return the PID, executable name, and UTC start time or the error.
+Confirm the task action points to this checkout, the trigger repeats every 15 minutes, and `MultipleInstances` is `IgnoreNew`. Confirm the six template IDs are 10679 through 10684, the owner window authorization is enabled in the existing policy, the configured export margin is at least 60 minutes, and the tracked checkout is unchanged at the reported incident revision `0c3dbab`. The known untracked backup is allowed at its exact path. Fetching the reviewed helper leaves the installed checkout at the incident revision.
+
+### Review the unrelated processes and rerun the idle check
+
+The initial idle check lists every unreviewed candidate. On PRINTHOST, inspect the four previously identified processes in the same PowerShell session. Use the current listed PID if a process has restarted. A previously reported PID alone cannot clear a process.
+
+```powershell
+$PortalServer = Get-WorkerProcessIdentity -ProcessId 1072
+$PortalRelease = Get-WorkerProcessIdentity -ProcessId 9456
+$AdobeNode = Get-WorkerProcessIdentity -ProcessId 26072
+$InteractiveShell = Get-WorkerProcessIdentity -ProcessId 15744
+$PortalServer, $PortalRelease, $AdobeNode, $InteractiveShell |
+    Format-List ProcessId, CreatedUtc, ExecutablePath, CommandLine
+```
+
+Review these identities locally before confirming any of them.
+
+- Confirm that the Employee Portal server command points to `dist\employee-server.js` under its established `C:\ProgramData\Tees4\EmployeePortal\releases\` tree. Verify that both Portal processes belong to the `Tees4Portal` account and that the second command is the Portal's release script. The **User name** column on the Task Manager **Details** tab can corroborate the account without WMI.
+- Confirm the Adobe Node process against the installed Adobe Creative Cloud executable path and its Adobe command line.
+- Confirm the other PowerShell session with its operator at the console. Verify its command line and that it is an interactive session with no production-worker command running or queued. Keep the session open. An empty or generic invocation by itself is insufficient to establish its role.
+- If access to a process is denied, use an elevated Windows PowerShell session under the same scheduled-task account, where available, and rerun Section 1. If the process remains unverified, return its PID and disposition for review. Leave the listed services and sessions running.
+
+Run the corresponding confirmation lines only for identities you independently verified, then rerun the idle check. A marked production-worker command cannot be confirmed as unrelated, and a replacement or changed identity requires a new review.
+
+```powershell
+Confirm-UnrelatedWorkerProcess -ReviewedIdentity $PortalServer -Reason 'Employee Portal server under Tees4Portal'
+Confirm-UnrelatedWorkerProcess -ReviewedIdentity $PortalRelease -Reason 'Employee Portal release script under Tees4Portal'
+Confirm-UnrelatedWorkerProcess -ReviewedIdentity $AdobeNode -Reason 'Adobe Creative Cloud Node runtime'
+Confirm-UnrelatedWorkerProcess -ReviewedIdentity $InteractiveShell -Reason 'Interactive shell checked with its operator'
+Assert-WorkerIdle
+```
+
+Continue only after `Worker idle check passed`. If it reports a blocker, send the PID, UTC start time, and disposition without the raw command line.
 
 ## Verify the databases and backup before updating
 
@@ -162,7 +185,9 @@ Proceed after the idle and pre-deployment database checks have passed, the pre-u
 . {
 if ($PreDeploymentDatabaseVerified -ne $true) { throw 'Pass the database verification in this PowerShell session before deployment.' }
 $ReviewedCommit = Read-Host 'Full reviewed PR #19 commit SHA'
-if ($ReviewedCommit -notmatch '^[0-9a-f]{40}$') { throw 'Expected a full Git commit SHA.' }
+if ($ReviewedCommit -notmatch '^[0-9a-f]{40}$' -or $ReviewedCommit -ne $ReviewedPreflightCommit) {
+    throw 'Use the same reviewed commit as the preflight checks.'
+}
 if ((Get-ScheduledTask -TaskName $Task.TaskName -TaskPath $Task.TaskPath).State -ne 'Disabled') { throw 'Task must be disabled.' }
 Assert-RolloutWorktree
 $BackupHash = if (Test-Path -LiteralPath $KnownBackup) {

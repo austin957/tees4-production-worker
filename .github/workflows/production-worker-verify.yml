@@ -47,3 +47,6 @@ jobs:
       - name: Verify task triggers and protected hours
         shell: powershell
         run: ./test/production-task-triggers.ps1
+      - name: Verify WMI-independent rollout process identities
+        shell: powershell
+        run: ./test/production-worker-idle.ps1
