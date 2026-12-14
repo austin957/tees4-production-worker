@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { lockOwnerStatus, processLockToken } from './process-identity.js';
 import type { DatabaseSync } from 'node:sqlite';
 import type { ProductionItem } from './production-discovery.js';
 import type { MockupifyJournal, MockupifyOperation } from './mockupify-writer-model.js';
@@ -34,6 +34,9 @@ export const pipelineSchema = `
     id INTEGER PRIMARY KEY CHECK (id = 1), paused INTEGER NOT NULL, token TEXT, operator_evidence TEXT
   ) STRICT;
   INSERT OR IGNORE INTO production_pipeline_control VALUES (1, 0, NULL, NULL);
+  CREATE TABLE IF NOT EXISTS production_pipeline_recovery (
+    token TEXT PRIMARY KEY, recovered_at INTEGER NOT NULL, reason TEXT NOT NULL, operator_evidence TEXT
+  ) STRICT;
   CREATE TABLE IF NOT EXISTS production_pipeline_rows (
     product_sku TEXT PRIMARY KEY, body TEXT NOT NULL
   ) STRICT;
@@ -71,23 +74,32 @@ export class ProductionPipeline {
   resume(stoppedEvidence?: string) {
     this.transaction(() => {
       this.db.exec(pipelineSchema);
-      if (this.control().token && !stoppedEvidence?.trim()) {
-        throw new WorkerError('PIPELINE_RUN_ACTIVE', 'Wait for the active run, or record evidence that its dispatcher stopped before clearing the lock.');
-      }
-      this.db.prepare('UPDATE production_pipeline_control SET paused = 0, token = NULL, operator_evidence = ? WHERE id = 1')
+      const { token } = this.control();
+      if (token) this.recover(token, stoppedEvidence);
+      this.db.prepare('UPDATE production_pipeline_control SET paused = 0, token = NULL, operator_evidence = COALESCE(?, operator_evidence) WHERE id = 1')
         .run(stoppedEvidence ?? null);
     });
   }
 
   acquire() {
+    const lock = processLockToken();
     return this.transaction(() => {
       this.db.exec(pipelineSchema);
       const { paused, token } = this.control();
-      if (paused || token) throw new WorkerError(paused ? 'PIPELINE_PAUSED' : 'PIPELINE_RUN_ACTIVE', 'The production runner is paused or locked.');
-      const lock = randomUUID();
+      if (paused) throw new WorkerError('PIPELINE_PAUSED', 'The production runner is paused.');
+      if (token) this.recover(token);
       this.db.prepare('UPDATE production_pipeline_control SET token = ? WHERE id = 1').run(lock);
       return lock;
     });
+  }
+
+  private recover(token: string, stoppedEvidence?: string) {
+    const status = lockOwnerStatus(token);
+    if (status !== 'process_exited' && status !== 'pid_reused' && !(status === 'legacy' && stoppedEvidence?.trim())) {
+      throw new WorkerError('PIPELINE_RUN_ACTIVE', 'The current pipeline owner has not been verified stopped.');
+    }
+    this.db.prepare('INSERT INTO production_pipeline_recovery VALUES (?, ?, ?, ?)').run(token, Date.now(),
+      status === 'legacy' ? 'operator_verified_legacy' : status, stoppedEvidence ?? null);
   }
 
   guard(lock: string) {

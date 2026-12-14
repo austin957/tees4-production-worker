@@ -31,3 +31,19 @@ jobs:
       - uses: actions/checkout@v4
       - shell: powershell
         run: ./test/artwork-task-identity.ps1
+  windows-recovery:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Verify process interruption, repeat-safe recovery, and catalog readback
+        run: node --disable-warning=ExperimentalWarning --test dist/test/production-lock-recovery.test.js dist/test/production-discovery.test.js dist/test/production-pipeline.test.js dist/test/production-worker-cycle.test.js dist/test/production-mockupify-authorized-cycle.test.js dist/test/production-preparation.test.js dist/test/shopify-catalog-cache.test.js
+      - name: Verify task triggers and protected hours
+        shell: powershell
+        run: ./test/production-task-triggers.ps1

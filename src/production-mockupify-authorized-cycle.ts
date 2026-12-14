@@ -69,6 +69,11 @@ export type ProductionCycleRow = {
   issue: string | null;
   productGid?: string;
   productUrl?: string;
+  shopifyVerified?: boolean;
+  batchId?: number;
+  designId?: number;
+  exportId?: number;
+  exportStatus?: MockupifyJournal['exportStatus'];
   operation?: string | null;
   verificationDigest?: string;
   baseVerified?: boolean;
@@ -80,33 +85,54 @@ export type ProductionCycleRow = {
 
 export function productionCycleMetrics(evaluated: Set<string>, results: ProductionCycleRow[], before: Map<string, MockupifyJournal>,
   after: Map<string, MockupifyJournal>) {
-  const totals = { productsEvaluated: evaluated.size, productsCreatedInMockupify: 0, productsExported: 0,
+  const totals = { productsEvaluated: evaluated.size, productsCreatedInMockupify: 0, exportsAcknowledged: 0,
+    productsExported: 0, productsVerifiedInShopify: 0,
     productsVerifiedCompleteInShopify: 0, productsHeld: 0, productsAwaitingDependencies: 0 };
   const holdsByReason: Record<string, number> = {};
   const awaitingByReason: Record<string, number> = {};
   const verifiedProducts = [];
+  const shopifyVerifiedProducts = [];
+  const createdProducts = [];
+  const exportedProducts = [];
+  const heldProducts = [];
+  const exportConfirmed = (journal?: MockupifyJournal) => journal?.skuHandoff || journal?.creationQualityReview || journal?.shopifyCreationVerification;
   for (const [sku, journal] of after) {
     const previous = before.get(sku);
-    if (journal.designId !== null && previous?.designId == null) totals.productsCreatedInMockupify++;
-    if (journal.exportId !== null && previous?.exportId == null) totals.productsExported++;
+    if (journal.designId !== null && previous?.designId == null) {
+      totals.productsCreatedInMockupify++;
+      createdProducts.push({ productSku: sku, batchId: journal.batchId, designId: journal.designId });
+    }
+    if (journal.exportId !== null && previous?.exportId == null) totals.exportsAcknowledged++;
+    if (journal.exportId !== null && exportConfirmed(journal) && !exportConfirmed(previous)) {
+      totals.productsExported++;
+      exportedProducts.push({ productSku: sku, exportId: journal.exportId });
+    }
   }
   const count = (counts: Record<string, number>, reason: string) => { counts[reason] = (counts[reason] ?? 0) + 1; };
+  const reportedShopify = new Set<string>();
   for (const row of results) {
+    if (row.shopifyVerified && row.productGid && row.productUrl && !reportedShopify.has(row.productGid)) {
+      reportedShopify.add(row.productGid);
+      totals.productsVerifiedInShopify++;
+      shopifyVerifiedProducts.push({ productSku: row.sku, productGid: row.productGid, productUrl: row.productUrl });
+    }
     if (row.verificationDigest && row.productGid && row.productUrl) {
       totals.productsVerifiedCompleteInShopify++;
       verifiedProducts.push({ productSku: row.sku, productGid: row.productGid, productUrl: row.productUrl });
     }
     if (row.state === 'held' || row.state === 'failed' || row.state === 'created_needs_review') {
       totals.productsHeld++;
-      count(holdsByReason, row.issue ?? 'PIPELINE_RECONCILE_REQUIRED');
+      const issue = row.issue ?? 'PIPELINE_RECONCILE_REQUIRED';
+      count(holdsByReason, issue);
+      heldProducts.push({ productSku: row.sku, issue });
     }
     if (['waiting_hextom', 'waiting_dependency', 'pending', 'deferred', 'ready_completion'].includes(row.state)) {
       totals.productsAwaitingDependencies++;
       count(awaitingByReason, row.issue ?? 'EXPORT_AND_SHOPIFY_READBACK_PENDING');
     }
   }
-  return { ...totals, holdsByReason, awaitingByReason, verifiedProducts };
-
+  return { ...totals, holdsByReason, awaitingByReason, createdProducts, exportedProducts, shopifyVerifiedProducts,
+    verifiedProducts, heldProducts };
 }
 
 export function orderStandingCandidates(rows: SupervisedSourceRow[], attempts: ReadonlyMap<string, Pick<PipelineEntry, 'at'>>) {
@@ -131,7 +157,7 @@ export async function advanceAuthorizedPhaseC(journal: MockupifyJournal, options
   writer: (observation?: StarsProviderObservation) => Pick<SupervisedMockupifyWriter, 'dispatch' | 'reconcile'>;
   verifyArtwork: () => Promise<Uint8Array>;
   exportMarginMinutes?: number;
-  verifyCompletion: () => Promise<{ baseVerified: boolean; hextomVerified: boolean; digest?: string; skuStage?: string }>;
+  verifyCompletion: () => Promise<{ baseVerified: boolean; hextomVerified: boolean; digest?: string; skuStage?: string; shopifyVerified?: boolean }>;
   complete?: () => Promise<unknown>;
   automaticSku?: {
     verifyAuthority: () => void;
@@ -147,7 +173,7 @@ export async function advanceAuthorizedPhaseC(journal: MockupifyJournal, options
     productUrl: `https://${plan.review.shop.domain}/admin/products/${productGid.split('/').at(-1)}` });
   const handoffResult = (current: MockupifyJournal) => ({
     ...report('waiting_dependency', 'PIPELINE_SKU_VERIFICATION_PENDING'),
-    ...shopifyIdentity(current.skuHandoff!.assignment.productId),
+    ...shopifyIdentity(current.skuHandoff!.assignment.productId), shopifyVerified: true,
   });
   if (journal.registrationState !== 'finalized' || !journal.phaseCOperationReview) {
     return report('held', 'PHASE_C_REGISTERED_PENDING_OPERATION_REVIEW');
@@ -164,9 +190,10 @@ export async function advanceAuthorizedPhaseC(journal: MockupifyJournal, options
   }
   if (journal.skuHandoff) {
     const continuous = plan.productionRow?.continuousCreation === true;
-    const identity = continuous ? shopifyIdentity(journal.skuHandoff.assignment.productId) : {};
-    if (journal.trackedCompletion?.completedAt !== undefined) return { ...report('complete'), ...identity };
+    const productIdentity = shopifyIdentity(journal.skuHandoff.assignment.productId);
+    if (journal.trackedCompletion?.completedAt !== undefined) return { ...report('complete'), ...productIdentity };
     const result = await options.verifyCompletion();
+    const identity = { ...productIdentity, ...(result.shopifyVerified || result.hextomVerified ? { shopifyVerified: true } : {}) };
     if (result.hextomVerified) {
       if (!continuous && (!options.execute || !options.complete)) {
         return report('ready_completion', 'MASTER_INPUT_COMPLETION_APPROVAL_REQUIRED');
@@ -200,15 +227,22 @@ export async function advanceAuthorizedPhaseC(journal: MockupifyJournal, options
   options.guard();
   if (journal.claims.start_export || next.stage === 'RECONCILE_REMOTE_OPERATION') {
     const holdUntil = journal.claims.start_export?.starsObservation?.hextom?.holdUntil;
-    if (holdUntil !== undefined && options.clock() >= holdUntil) return report('held', 'MOCKUPIFY_PUBLICATION_WINDOW');
+    if (!plan.productionRow?.continuousCreation && holdUntil !== undefined && options.clock() >= holdUntil) {
+      return report('held', 'MOCKUPIFY_PUBLICATION_WINDOW');
+    }
     const result = await options.writer().reconcile(id);
     if (plan.productionRow?.continuousCreation && result.publicationObserved) return report('held', 'PHASE_C_UNEXPECTED_PUBLICATION');
     if (plan.productionRow?.continuousCreation && result.creationQualityReview) {
       return { ...report('created_needs_review', 'SHOPIFY_CREATION_QUALITY_REVIEW'), ...result.creationQualityReview,
         ...shopifyIdentity(result.creationQualityReview.productGid) };
     }
-    return result.skuHandoff ? plan.productionRow?.continuousCreation ? handoffResult(result) :
-      { ...report('created'), productGid: result.skuHandoff.assignment.productId } : result.exportStatus === 'pending' ? report('pending', 'EXPORT_AND_SHOPIFY_READBACK_PENDING') :
+    if (result.skuHandoff) return plan.productionRow?.continuousCreation ? handoffResult(result) :
+      { ...report('created'), ...shopifyIdentity(result.skuHandoff.assignment.productId), shopifyVerified: true };
+    if (result.shopifyCreationVerification?.journalRevision === result.revision && result.revision !== journal.revision) {
+      return { ...report('held', 'PIPELINE_SKU_HANDOFF_REVIEW_REQUIRED'),
+        ...shopifyIdentity(result.shopifyCreationVerification.productGid), shopifyVerified: true };
+    }
+    return result.exportStatus === 'pending' ? report('pending', 'EXPORT_AND_SHOPIFY_READBACK_PENDING') :
       report('held', 'PIPELINE_RECONCILE_REQUIRED');
   }
   if (!next.operation || next.stage === 'HOLD') return report('held', next.blockers[0] ?? 'PIPELINE_RECONCILE_REQUIRED');
@@ -224,6 +258,6 @@ export async function advanceAuthorizedPhaseC(journal: MockupifyJournal, options
     operation, digest: candidate.approvalDigest, by: options.policy.owner, evidence: `${options.policy.evidence} (policy ${mockupifyDigest(options.policy)})`,
     expiresAt: options.policy.expiresAt,
   }, png);
-  return result.claims[operation]?.state === 'uncertain' ? report('held', 'PIPELINE_RECONCILE_REQUIRED') :
-    { ...report('advanced'), operation };
+  if (result.claims[operation]?.state === 'uncertain') return report('held', 'PIPELINE_RECONCILE_REQUIRED');
+  return { ...report('advanced'), operation };
 }

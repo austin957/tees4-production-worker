@@ -145,14 +145,14 @@ test('authorized cycles bind the live pilot and reviewed plan and reconcile inst
   assert.equal((await advanceAuthorizedPhaseC(uncertain, options)).issue, 'PIPELINE_RECONCILE_REQUIRED');
   assert.equal(posts, 1);
   assert.equal(reads, 1);
-  const completed = { ...journal, skuHandoff: {} as NonNullable<typeof journal.skuHandoff> };
+  const completed = { ...journal, skuHandoff: { assignment: { productId: 'gid://shopify/Product/1234' } } as NonNullable<typeof journal.skuHandoff> };
   assert.equal((await advanceAuthorizedPhaseC(completed, options)).state, 'ready_completion');
   assert.equal(posts, 1);
 });
 
 test('a verified Shopify handoff reaches the automatic SKU writer only under live policy and never declares downstream complete', async () => {
   const { policy, journal } = fixture();
-  const handoff = { ...journal, skuHandoff: {} as NonNullable<typeof journal.skuHandoff> };
+  const handoff = { ...journal, skuHandoff: { assignment: { productId: 'gid://shopify/Product/1234' } } as NonNullable<typeof journal.skuHandoff> };
   let baseVerified = false;
   let hextomVerified = false;
   let writes = 0;
@@ -203,6 +203,12 @@ test('an acknowledged continuous export gets read back, waits for Hextom, and re
   const initial = await advanceAuthorizedPhaseC(exported, options);
   assert.equal(initial.state, 'waiting_dependency');
   assert.equal(initial.productGid, productGid);
+  assert.equal(initial.shopifyVerified, true);
+  const created = productionCycleMetrics(new Set([plan.correlation.productSku]), [initial],
+    new Map([[plan.correlation.productSku, exported]]), new Map([[plan.correlation.productSku, handoff]]));
+  assert.equal(created.productsExported, 1);
+  assert.equal(created.productsVerifiedInShopify, 1);
+  assert.equal(created.productsVerifiedCompleteInShopify, 0);
   const waiting = await advanceAuthorizedPhaseC(handoff, options);
   assert.equal(waiting.state, 'waiting_hextom');
   const sku = plan.correlation.productSku;
@@ -210,7 +216,8 @@ test('an acknowledged continuous export gets read back, waits for Hextom, and re
   const hold = { sku: 'missing-source', state: 'held', issue: 'ARTWORK_ORIGINAL_NOT_FOUND' };
   const progress = productionCycleMetrics(evaluated, [waiting, hold], new Map([[sku, registered]]), new Map([[sku, exported]]));
   assert.equal(progress.productsCreatedInMockupify, 1);
-  assert.equal(progress.productsExported, 1);
+  assert.equal(progress.exportsAcknowledged, 1);
+  assert.equal(progress.productsExported, 0);
   assert.equal(progress.productsVerifiedCompleteInShopify, 0);
   assert.deepEqual(progress.awaitingByReason, { PIPELINE_HEXTOM_PENDING: 1 });
   assert.deepEqual(progress.holdsByReason, { ARTWORK_ORIGINAL_NOT_FOUND: 1 });

@@ -1,3 +1,4 @@
+import type { ShopifyCatalogCache } from './shopify-catalog-cache.js';
 import { discoveryHeartbeatMs } from './production-queue.js';
 import type { RunBatchStage } from './batch-stages.js';
 import { emptyCoverage, observeCatalog } from './production-catalog.js';
@@ -81,6 +82,7 @@ function confirmed(binding: ProductBinding) {
 
 type Evidence = {
   shopId: string;
+  catalogCache?: ShopifyCatalogCache;
   shopify: Pick<ShopifyReadonlyClient, 'verifyShop' | 'catalog' | 'product'>;
   readSource: () => Promise<SupervisedSourceRow[]>;
   readRegistry: () => ProductionRegistry;
@@ -350,7 +352,7 @@ export async function discoverProduction(queue: ProductionQueue, evidence: Evide
     ]);
     const approvedIds = new Set(registry.bindings.filter(binding => binding.shopId === evidence.shopId && confirmed(binding))
       .map(binding => binding.productId));
-    const products = await observeCatalog(evidence.shopify, evidence.shopId, [...knownIds], approvedIds, coverage, clock, stage);
+    const products = await observeCatalog(evidence.shopify, evidence.shopId, [...knownIds], approvedIds, coverage, clock, stage, evidence.catalogCache);
     const after = groupRows(await evidence.readSource());
     const digest = (value: typeof groups) => mockupifyDigest([...value].sort(([a], [b]) => (a ?? '').localeCompare(b ?? '')));
     if (digest(groups) !== digest(after)) {

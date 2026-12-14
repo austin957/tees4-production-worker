@@ -59,9 +59,13 @@ test('pipeline persists row evidence and failures across restarts and has an exc
     assert.equal(ledger.status().rows[1]!.stages.artwork_ready, 'sha256');
     assert.throws(() => ledger.acquire(), { code: 'PIPELINE_RUN_ACTIVE' });
     assert.throws(() => ledger.resume(), { code: 'PIPELINE_RUN_ACTIVE' });
+    if (process.platform === 'linux' || process.platform === 'win32') {
+      assert.throws(() => ledger.resume('Unverified operator assertion'), { code: 'PIPELINE_RUN_ACTIVE' });
+    }
     ledger.pause();
     assert.throws(() => ledger.guard(lock), { code: 'PIPELINE_PAUSED_OR_LOCK_LOST' });
-    ledger.resume('Fixture evidence the old dispatcher stopped');
+    ledger.release(lock);
+    ledger.resume();
     const resumed = ledger.acquire();
     ledger.release(lock);
     ledger.guard(resumed);

@@ -18,6 +18,7 @@ import type { BindingAssignment, BindingEvent, BindingReviewEvent, ProductBindin
 import type { ProductRead } from './shopify-readonly.js';
 import { existingSku, parseShopifyCatalog, resolveProduct } from './shopify-skus.js';
 import type { InitialSkuTarget, ShopifyProduct, ShopifyProductBinding, ShopifySkuAdapter } from './shopify-skus.js';
+import { ShopifyCatalogCache } from './shopify-catalog-cache.js';
 import { ShopifySkuJournal } from './shopify-sku-journal.js';
 import { ShopifyRecoveryJournal } from './shopify-recovery-journal.js';
 import { workerSchema } from './store-schema.js';
@@ -45,6 +46,7 @@ export class Store {
   readonly readOnly: boolean;
   readonly shopifyRecoveryJournal: ShopifyRecoveryJournal;
   readonly productionPipeline: ProductionPipeline;
+  readonly shopifyCatalogCache: ShopifyCatalogCache;
   readonly shopifySkuJournal: ShopifySkuJournal;
   private readonly path: string;
   private readonly openedIdentity: string | null;
@@ -67,6 +69,7 @@ export class Store {
         db.exec('PRAGMA synchronous = FULL');
         if (!existing) db.exec(workerSchema);
       }
+      this.shopifyCatalogCache = new ShopifyCatalogCache(db, run => this.transaction(run));
       this.productionPipeline = new ProductionPipeline(db, run => this.transaction(run));
       this.shopifySkuJournal = new ShopifySkuJournal(db, run => this.transaction(run));
       this.shopifyRecoveryJournal = new ShopifyRecoveryJournal(db, run => this.transaction(run));

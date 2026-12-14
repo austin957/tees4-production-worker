@@ -1,10 +1,10 @@
-import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import { closeSync, mkdirSync, openSync, statSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { assertLegacyDiscoveryIdle, discoveryProcessAlive } from './discovery-process.js';
+import { lockOwnerStatus, processLockToken } from './process-identity.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
 import type { SupervisedSourceRow } from './mockupify-writer-model.js';
 import { asWorkerError, WorkerError } from './model.js';
@@ -194,15 +194,23 @@ export class ProductionQueue {
   }
 
   begin(shopId: string, now = Date.now()): number {
-    const token = randomUUID();
+    const token = processLockToken();
     const run = this.transaction(() => {
       const active = this.db.prepare('SELECT shop_id, run, status FROM production_scan').get();
       if (active && active.shop_id !== shopId) {
         throw new WorkerError('PRODUCTION_QUEUE_SHOP', 'This queue belongs to a different Shopify shop.');
       }
       if (active?.status === 'running') {
-        throw new WorkerError('PRODUCTION_SCAN_ALREADY_RUNNING',
-          `Discovery run ${active.run} still owns this queue. Wait for it to finish or use production-recover-discovery.`);
+        const run = Number(active.run);
+        const owner = this.db.prepare('SELECT * FROM production_discovery_owner WHERE run = ?').get(run);
+        if (!owner || owner.host !== hostname().toLowerCase() || Number(owner.lease_until) > now) {
+          throw new WorkerError('PRODUCTION_SCAN_ALREADY_RUNNING', `Discovery run ${run} still owns this queue.`);
+        }
+        const status = lockOwnerStatus(String(owner.token), Number(owner.pid));
+        if (status !== 'process_exited' && status !== 'pid_reused') {
+          throw new WorkerError('PRODUCTION_SCAN_ALREADY_RUNNING', `Discovery run ${run} has no verified stopped owner.`);
+        }
+        this.interrupt(run, now, true, status);
       }
       const next = active ? Number(active.run) + 1 : 1;
       this.db.prepare(`INSERT INTO production_scan(singleton, shop_id, run, status) VALUES (1, ?, ?, 'running')
@@ -240,7 +248,7 @@ export class ProductionQueue {
       if (active?.run !== run || active.status !== 'running') {
         throw new WorkerError('PRODUCTION_SCAN_RECOVERY_MISMATCH', 'The specified run is not the current running discovery.');
       }
-      const owner = this.db.prepare('SELECT host, pid, lease_until FROM production_discovery_owner WHERE run = ?').get(run);
+      const owner = this.db.prepare('SELECT host, pid, token, lease_until FROM production_discovery_owner WHERE run = ?').get(run);
       const localHost = hostname().toLowerCase();
       if (owner) {
         if (owner.host !== localHost) {
@@ -249,8 +257,12 @@ export class ProductionQueue {
         if (Number(owner.lease_until) > now) {
           throw new WorkerError('PRODUCTION_SCAN_LEASE_ACTIVE', 'The discovery heartbeat lease has not expired.');
         }
-        if (discoveryProcessAlive(Number(owner.pid))) {
-          throw new WorkerError('PRODUCTION_SCAN_PROCESS_ACTIVE', 'The recorded process ID is still in use. Check the original discovery process before recovering.');
+        const status = lockOwnerStatus(String(owner.token), Number(owner.pid));
+        if (status === 'active' || status === 'legacy' && discoveryProcessAlive(Number(owner.pid))) {
+          throw new WorkerError('PRODUCTION_SCAN_PROCESS_ACTIVE', 'The recorded discovery process is still active.');
+        }
+        if (status === 'different_host' || status === 'unverified') {
+          throw new WorkerError('PRODUCTION_SCAN_PROCESS_UNVERIFIED', 'The recorded discovery process could not be verified.');
         }
       } else {
         if (!legacy) {
@@ -259,12 +271,16 @@ export class ProductionQueue {
         }
         inspectLegacy();
       }
-      const reason = 'PRODUCTION_SCAN_INTERRUPTED';
-      this.db.prepare("UPDATE production_scan SET status = 'failed', finished_at = ?, last_error = ? WHERE run = ?").run(now, reason, run);
-      this.db.prepare('UPDATE production_catalog_scan SET coverage = NULL WHERE run = ?').run(run);
-      this.db.prepare('INSERT INTO production_discovery_recovery VALUES (?, ?, ?, ?)').run(run, now, localHost, reason);
-      return { run, status: 'failed', finishedAt: now, coverage: null, reason, ownerRecorded: !!owner };
+      return this.interrupt(run, now, !!owner, 'PRODUCTION_SCAN_INTERRUPTED');
     });
+  }
+
+  private interrupt(run: number, now: number, ownerRecorded: boolean, evidence: string) {
+    const reason = 'PRODUCTION_SCAN_INTERRUPTED';
+    this.db.prepare("UPDATE production_scan SET status = 'failed', finished_at = ?, last_error = ? WHERE run = ?").run(now, reason, run);
+    this.db.prepare('UPDATE production_catalog_scan SET coverage = NULL WHERE run = ?').run(run);
+    this.db.prepare('INSERT INTO production_discovery_recovery VALUES (?, ?, ?, ?)').run(run, now, hostname().toLowerCase(), evidence);
+    return { run, status: 'failed', finishedAt: now, coverage: null, reason, ownerRecorded };
   }
 
   captureSource(run: number, groups: Map<string | null, SupervisedSourceRow[]>, now: number) {

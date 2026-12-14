@@ -1,3 +1,4 @@
+import type { ShopifyCatalogCache } from './shopify-catalog-cache.js';
 import { isDeepStrictEqual } from 'node:util';
 import { batchStages, withoutBatchStages } from './batch-stages.js';
 import type { RunBatchStage } from './batch-stages.js';
@@ -347,6 +348,7 @@ export class SupervisedMockupifyWriter {
     store: Store;
     env: NodeJS.ProcessEnv;
     shopify: ShopifyReader;
+    catalogCache?: ShopifyCatalogCache;
     readSource?: () => Promise<SupervisedSourceRow[]>;
     mode?: 'dry_run' | 'simulate' | 'production';
     simulationFetch?: typeof fetch;
@@ -650,7 +652,7 @@ export class SupervisedMockupifyWriter {
     await stage('REGISTRATION_SHOP_IDENTITY', () => this.verifyShop(plan));
     await this.verifyCatalog(plan, stage);
     await this.confirmNewBatch(plan, stage);
-    const duplicate = await inspectMockupifyShopifyDuplicates(plan, null, this.options.shopify, this.clock, stage);
+    const duplicate = await inspectMockupifyShopifyDuplicates(plan, null, this.options.shopify, this.clock, stage, undefined, this.options.catalogCache);
     if (!duplicate.coverage.complete || duplicate.candidateCount) {
       stop('SHOPIFY_EXPORT_DUPLICATE_CANDIDATES', 'Fresh complete Shopify scan without product candidates is required to register a production-row batch.');
     }
@@ -694,7 +696,7 @@ export class SupervisedMockupifyWriter {
     const stage = this.options.batchStage ?? withoutBatchStages;
     await this.verifyPlanSource(plan);
     await this.options.shopify.verifyExportPublicationAccess();
-    const duplicates = await inspectMockupifyShopifyDuplicates(plan, null, this.options.shopify, this.clock, stage);
+    const duplicates = await inspectMockupifyShopifyDuplicates(plan, null, this.options.shopify, this.clock, stage, undefined, this.options.catalogCache);
     if (!duplicates.coverage.complete || duplicates.candidateCount) {
       stop('SHOPIFY_EXPORT_DUPLICATE_CANDIDATES', 'Complete Shopify coverage without duplicate candidates is required for provider review.');
     }
@@ -877,7 +879,7 @@ export class SupervisedMockupifyWriter {
     if (starsObservation && operation !== 'start_export') {
       await this.options.shopify.verifyExportPublicationAccess();
       const siblings = await this.verifiedArtworkSiblings(plan.correlation.artworkSku, plan.correlation.productSku, plan.review.shop);
-      const duplicates = await inspectMockupifyShopifyDuplicates(plan, null, this.options.shopify, this.clock, stage, siblings);
+      const duplicates = await inspectMockupifyShopifyDuplicates(plan, null, this.options.shopify, this.clock, stage, siblings, this.options.catalogCache);
       if (!duplicates.coverage.complete || duplicates.candidateCount) {
         stop('SHOPIFY_EXPORT_DUPLICATE_CANDIDATES', 'Complete Shopify coverage without duplicate candidates is required.');
       }
@@ -915,6 +917,8 @@ export class SupervisedMockupifyWriter {
       await this.confirmBatch(journal, 0, stage);
     }
     if (operation === 'start_export') {
+      // Fetch every product's current details before dispatch, including SKU
+      // changes that Shopify's product timestamp may not distinguish.
       const duplicates = await inspectMockupifyShopifyDuplicates(plan, journal.designId!, this.options.shopify, this.clock, stage,
         starsObservation ? await this.verifiedArtworkSiblings(plan.correlation.artworkSku, plan.correlation.productSku, plan.review.shop) : undefined);
       if (!duplicates.coverage.complete) stop('SHOPIFY_CATALOG_INCOMPLETE', 'Complete Shopify coverage is required immediately before claiming an export.');
@@ -1135,6 +1139,7 @@ export class SupervisedMockupifyWriter {
       exportId = candidates[0]!.id;
     }
     const detail = await this.reads.getExport(exportId);
+    const continuous = journal.plan.productionRow?.continuousCreation === true;
     const related = detail.batch?.id === journal.batchId && detail.batch?.name === journal.plan.correlation.batchName &&
       Date.parse(detail.created) >= claim.claimedAt - 1000 && detail.products.length === 1 && relatedProduct(detail.products[0]!, journal);
     const entry = related ? detail.products[0]! : undefined;
@@ -1214,12 +1219,20 @@ export class SupervisedMockupifyWriter {
     const gid = entry?.shopifyProductGid;
     const now = this.clock();
     const withinWindow = windowContains(observedAt) && windowContains(now);
-    const linkedProduct = withinWindow && !publicationObserved && authoritative && detail.status === 'finished' && detail.errors.length === 0 &&
+    const exactProduct = !publicationObserved && authoritative && detail.status === 'finished' && detail.errors.length === 0 &&
       entry?.status === 'created' && sameColors(entry.colorIds, selected) && !!gid && gids.length === 1 &&
       verified.length === 1 && verified[0]!.gid === gid;
+    const linkedProduct = withinWindow && exactProduct;
     const matches = linkedProduct && verified[0]!.metadataMatches;
+    const readback = verified[0];
+    // The original safety interval still controls handoff. A restarted cycle may
+    // independently verify a product created inside that interval after it expires.
+    const creationVerification = continuous && exactProduct && readback?.metadataMatches && readback.snapshot &&
+      windowContains(claim.claimedAt) && windowContains(Date.parse(readback.snapshot.createdAt)) ?
+      { productGid: gid, exportId, verifiedAt: now, journalRevision: observed.revision + 1 } : undefined;
     const ready = !pilot && matches;
     const event = { event: 'shopify_reconciliation', at: now, shop, verified, withinPublicationWindow: withinWindow,
+      ...(creationVerification ? { creationVerification } : {}),
       ...(!withinWindow ? { issue: 'MOCKUPIFY_PUBLICATION_WINDOW' } : {}), publicationObserved, ready,
       ...(pilot ? { pilotReviewRequired: true, pilotReadbackMatches: matches && verified[0]?.snapshot?.hasSalesChannelPublication === false &&
         verified[0]?.artwork?.featuredMedia?.mediaContentType === 'IMAGE' && verified[0]?.artwork?.featuredMedia?.status === 'READY' } : {}) };
@@ -1229,8 +1242,8 @@ export class SupervisedMockupifyWriter {
     const result: MockupifyJournal = {
       ...observed, shopifyProductGid: ready ? gid : null,
       exportStatus: ready ? 'validated_for_binding_review' : 'held',
+      ...(creationVerification ? { shopifyCreationVerification: creationVerification } : {}),
     };
-    const readback = verified[0];
     if (!ready && linkedProduct && journal.plan.productionRow?.continuousCreation && gid && entry && readback?.snapshot) {
       const issues = creationQualityIssues(readback.snapshot, gid, journal.plan, entry.design.id, detail.created,
         readback.initialDescriptionMatches === true);

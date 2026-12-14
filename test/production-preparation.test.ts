@@ -1272,11 +1272,12 @@ test('registration output and databases are fenced to the isolated review direct
   assert.throws(() => writeRegistrationPreview(join(root, 'outside.json'), env, plan), { code: 'PHASE_C_ISOLATED_PATH' });
 });
 
-for (const scenario of ['supervised', 'unattended', 'unattended quality review', 'unattended published'] as const) {
+for (const scenario of ['supervised', 'unattended', 'unattended quality review', 'unattended published', 'unattended expired readback'] as const) {
 test(`a new Master Input SKU admits under ${scenario} and never resends an interrupted batch create`, async t => {
   const continuous = scenario !== 'supervised';
   const quality = scenario === 'unattended quality review';
   const published = scenario === 'unattended published';
+  const expired = scenario === 'unattended expired readback';
   const { parseAdmissionPolicy, assertStandingAdmissionPlan } = await import('../src/production-admission-policy.js');
   const { advanceAuthorizedPhaseC } = await import('../src/production-mockupify-authorized-cycle.js');
   const { mockupifyDigest, standingRegistrationScope } = await import('../src/mockupify-writer-model.js');
@@ -1387,9 +1388,10 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
             exclusiveBatchControlEvidence: 'Fixture lock',
             publication: { verifiedAt: state.now, evidence: 'Fixture zero publications', livePublications: 0, stagedPublications: 0 },
             ...(continuous ? { creationWindow: { approvedAt: policy.approvedAt, expiresAt: policy.expiresAt,
-              evidence: policy.evidence, owner: policy.owner, templateIds: [10681] } } :
-              { hextom: { verifiedAt: state.now, holdUntil: state.now + 180 * 60_000, evidence: 'Fixture Hextom hold',
-                verifiedBy: policy.owner, paused: true as const, noPendingWork: true as const, noInFlightWork: true as const } }) };
+              evidence: policy.evidence, owner: policy.owner, templateIds: [10681] } } : {}),
+            ...(!continuous || expired ?
+              { hextom: { verifiedAt: state.now, holdUntil: state.now + (expired ? 61 : 180) * 60_000, evidence: 'Fixture Hextom hold',
+                verifiedBy: policy.owner, paused: true as const, noPendingWork: true as const, noInFlightWork: true as const } } : {}) };
         },
       });
       api.afterPost = async () => { throw new Error('Fixture lost batch response after create'); };
@@ -1416,10 +1418,19 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
         variants: [{ id: 'gid://shopify/ProductVariant/999', sku: api.designId + '-Black-M', price: quality ? '5.01' : price,
           selectedOptions: [{ name: 'Color', value: 'Black' }, { name: 'Size', value: 'M' }] }],
       };
-      const creation = published ? 'held' : quality ? 'created_needs_review' : continuous ? 'waiting_dependency' : 'created';
-      assert.equal((await execute()).state, creation);
+      if (expired) state.now += 62 * 60_000;
+      const creation = published || expired ? 'held' : quality ? 'created_needs_review' : continuous ? 'waiting_dependency' : 'created';
+      const readback = await execute();
+      assert.equal(readback.state, creation);
       const current = store.getMockupifyJournal(id);
-      if (published) {
+      if (expired) {
+        assert.equal(readback.issue, 'PIPELINE_SKU_HANDOFF_REVIEW_REQUIRED');
+        assert.equal(readback.shopifyVerified, true);
+        assert.equal(readback.productGid, productGid);
+        assert.equal(current.shopifyCreationVerification?.productGid, productGid);
+        assert.equal(current.skuHandoff, undefined);
+        assert.equal((await execute()).shopifyVerified, true);
+      } else if (published) {
         assert.equal(current.publicationObserved, true);
         assert.equal(current.skuHandoff, undefined);
         assert.throws(() => store.assertContinuousPublicationClear(shop.id), { code: 'PHASE_C_UNEXPECTED_PUBLICATION' });

@@ -805,7 +805,7 @@ async function admitStandingRow(options: {
     if (policy.continuous) assertStarsObservation(unclaimedMockupifyJournal(plan), 'create_batch', observation, clock());
     if (options.recovery) assertFestiveRecovery(options.recovery, plan);
     const writer = new SupervisedMockupifyWriter({ store, env, clock, readSource, shopify,
-      mode: 'production', phaseCSupervised: true, batchStage: stage, authorizeStandingPlan: plan => {
+      mode: 'production', phaseCSupervised: true, batchStage: stage, catalogCache: store.shopifyCatalogCache, authorizeStandingPlan: plan => {
         guard();
         assertStandingAdmissionPlan(policy, plan);
       } });
@@ -1097,7 +1097,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
         try {
           const registry = () => readProductionRegistry(workerPath, standing.shopId, true);
           const snapshot = execute && !recovery ? await discoverProduction(queue, {
-            shopId: standing.shopId, shopify, readSource, readRegistry: registry,
+            shopId: standing.shopId, shopify, readSource, readRegistry: registry, catalogCache: store.shopifyCatalogCache,
           }, clock, batchStages()) : queue.snapshot();
           const issue = discoveryIssue(snapshot, clock());
           if (issue || snapshot.scan?.shopId !== standing.shopId) {
@@ -1226,6 +1226,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
         const writer: Parameters<typeof advanceAuthorizedPhaseC>[1]['writer'] = observation =>
           new SupervisedMockupifyWriter({ store, env, clock, readSource, shopify, phaseCSupervised: true,
             mode: 'production', guardDispatch: guard, authorizeProductionRow: guard,
+            ...(execute ? { catalogCache: store.shopifyCatalogCache } : {}),
             ...(authorizeStandingPlan ? { authorizeStandingPlan } : {}),
             ...(exportMarginMinutes === undefined ? {} : { exportMarginMinutes }),
             ...(observation ? { starsPreflight: { observation, verifyArtwork } } : {}),
@@ -1235,7 +1236,8 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
           const review = await buildStandingReview(standing, journal, store, env, clock,
             readVerifiedSupplierColors(requiredText(values['color-mappings'], 'Verified supplier colors')));
           const finalizer = new SupervisedMockupifyWriter({ store, env, clock, readSource, shopify, phaseCSupervised: true,
-            mode: 'production', guardDispatch: guard, authorizeStandingPlan: authorizeStandingPlan!, batchStage: batchStages() });
+            mode: 'production', guardDispatch: guard, authorizeStandingPlan: authorizeStandingPlan!, batchStage: batchStages(),
+            catalogCache: store.shopifyCatalogCache });
           journal = await finalizer.finalizePhaseCOperationReview(id(sku), review, verifyArtwork);
           observedJournal = journal;
           results.push({ sku, state: 'admitted', issue: null });
@@ -1302,9 +1304,17 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
         results.push({ sku, state, issue });
       } finally {
         const result = results.at(-1);
-        diagnostic({ event: 'phase_c_target', elapsedMs: Date.now() - started, ...result });
         const current = getJournalIfPresent(sku);
-        if (current) after.set(sku, current);
+        if (current) {
+          after.set(sku, current);
+          if (result?.sku === sku) {
+            if (current.batchId !== null) result.batchId = current.batchId;
+            if (current.designId !== null) result.designId = current.designId;
+            if (current.exportId !== null) result.exportId = current.exportId;
+            result.exportStatus = current.exportStatus;
+          }
+        }
+        diagnostic({ event: 'phase_c_target', elapsedMs: Date.now() - started, ...result });
         const source = current?.plan.source ?? observedJournal?.plan.source ?? pendingSource;
         if (standing && lock && source?.artworkSku && result?.sku === sku) {
           const sourceDigest = mockupifyDigest([masterInput, [source]]);
@@ -1313,6 +1323,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
           if (current?.designId) stages.design_uploaded = String(current.designId);
           if (current?.exportId) stages.export_started = String(current.exportId);
           if (current?.skuHandoff) stages.shopify_verified = current.skuHandoff.assignment.productId;
+          else if (result.shopifyVerified && result.productGid) stages.shopify_verified = result.productGid;
           if (result.baseVerified && current?.skuHandoff) stages.base_sku_verified = current.skuHandoff.assignment.productId;
           if (result.verificationDigest) {
             stages.hextom_verified = result.verificationDigest;
@@ -1334,7 +1345,8 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
     for (const row of results) summary[row.state] = (summary[row.state] ?? 0) + 1;
     const metrics = productionCycleMetrics(evaluated, results, before, after);
     return { mode: execute ? standing?.continuous ? 'continuous_creation' : 'owner_policy' : 'read_only', summary, metrics,
-      outcome: metrics.productsVerifiedCompleteInShopify ? 'SHOPIFY_COMPLETION_VERIFIED' : 'ZERO_SHOPIFY_COMPLETIONS', results };
+      outcome: metrics.productsVerifiedCompleteInShopify ? 'SHOPIFY_COMPLETION_VERIFIED' :
+        metrics.productsVerifiedInShopify ? 'SHOPIFY_PRODUCT_VERIFIED' : 'ZERO_SHOPIFY_COMPLETIONS', results };
   } finally {
     if (lock) store.productionPipeline.release(lock);
     store.close();
@@ -1500,7 +1512,15 @@ export async function runProductionCommand(command: string, positionals: string[
     return cycle();
   }
   if (supervised) return supervisedPhaseC(command, requiredText(positionals[0], 'Exact Product SKU'), values, path, workerPath, env, clock);
-  if (command === 'production-artwork-run') return runArtworkOnly(values, env, clock, path, workerPath);
+  if (command === 'production-artwork-run') {
+    if (values.scheduled !== true || values.upload !== true) return runArtworkOnly(values, env, clock, path, workerPath);
+    const store = new Store(workerPath, { existing: true });
+    try {
+      const lock = store.productionPipeline.acquire();
+      try { return await runArtworkOnly(values, env, clock, path, workerPath); }
+      finally { store.productionPipeline.release(lock); }
+    } finally { store.close(); }
+  }
   const queueIdentity = fileIdentity(path);
   if (command === 'production-recover-discovery') {
     const run = integer(typeof values.run === 'string' && /^\d+$/u.test(values.run) ? Number(values.run) : NaN,

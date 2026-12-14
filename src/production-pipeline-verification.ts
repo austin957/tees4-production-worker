@@ -160,6 +160,7 @@ export async function verifyPipelineCompletion(store: Store, id: string, evidenc
   }
   const digest = mockupifyDigest({ assignment, exportId: handoff.exportId, snapshot: handoffSnapshotDigest(unpublishedShape) });
   return { source, product, assignment, verifiedVariants: handoff.variants.length, digest, skuStage: stage, baseReadbackRecorded: base,
+    shopifyVerified: stage !== 'held' || !published && handoffSnapshotDigest(product, handoff.priceReview) === handoff.productSnapshotDigest,
     baseVerified: base && stage !== 'held', hextomVerified: base && stage === 'hextom' };
 }
 

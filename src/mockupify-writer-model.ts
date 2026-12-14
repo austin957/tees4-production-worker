@@ -247,6 +247,7 @@ export interface MockupifyJournal {
   observedProductGids: string[];
   shopifyProductGid: string | null;
   publicationObserved?: boolean;
+  shopifyCreationVerification?: { productGid: string; exportId: number; verifiedAt: number; journalRevision: number };
   creationQualityReview?: { productGid: string; issues: string[] };
   skuHandoff?: PostExportSkuHandoff;
   trackedCompletion?: {
