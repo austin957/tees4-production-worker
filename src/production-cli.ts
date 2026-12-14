@@ -314,7 +314,7 @@ function configuredSourceHeaders(values: Record<string, unknown>) {
 }
 
 function readConfiguredSource(values: Record<string, unknown>) {
-  return () => readMasterInputSupervisedRows(...configuredSourceHeaders(values));
+  return () => readMasterInputSupervisedRows(...configuredSourceHeaders(values), authenticatedSheetsReader());
 }
 
 const scheduledArtworkFolders = {
