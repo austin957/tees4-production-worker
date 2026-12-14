@@ -4,7 +4,8 @@ import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { integer, object, onlyKeys } from './config.js';
-import { databaseIdentity, durabilityStatus, renewDurability, sqliteBackupTo, verifyDurability } from './mockupify-durability.js';
+import { checkSchema as checkDurabilitySchema, databaseIdentity, durabilityStatus, migratePipelineRecovery, renewDurability,
+  sqliteBackupTo, verifyDurability } from './mockupify-durability.js';
 import type { GarmentCompletionTarget, SheetsCompletionAdapter } from './garment-completion.js';
 import type { MockupifyPreparationRecord } from './mockupify-preparation.js';
 import { assertMockupifyOperationReview, requiresPhaseCReview, supervisedBatch, mockupifyDigest, unclaimedMockupifyJournal, unresolvedMockupifyReview } from './mockupify-writer-model.js';
@@ -131,11 +132,19 @@ export class Store {
     return this.mockupifyDurabilityStatus().admitted;
   }
 
+  migrateMockupifyDurability(directory: string) {
+    return migratePipelineRecovery(this.db, this.path, this.openedIdentity, directory);
+  }
+
   verifyMockupifyDurability(directory: string, guard = () => {}) {
     // Include the dispatcher lock in the tested schema so the first supervised
     // claim does not invalidate a durability receipt by installing it.
     guard();
-    this.transaction(() => this.db.exec(pipelineSchema));
+    this.transaction(() => {
+      // A partially installed pipeline must go through a verified pre-migration backup.
+      checkDurabilitySchema(this.db);
+      this.db.exec(pipelineSchema);
+    });
     return verifyDurability(this.db, this.path, this.openedIdentity, directory, path => this.backupTo(path), guard);
   }
 

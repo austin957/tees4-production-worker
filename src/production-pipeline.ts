@@ -29,14 +29,11 @@ export function nextPipelineOperation(journal: MockupifyJournal): MockupifyOpera
   return journal.claims.create_batch ? 'upload_design' : 'create_batch';
 }
 
-export const pipelineSchema = `
+export const pipelineLedgerSchema = `
   CREATE TABLE IF NOT EXISTS production_pipeline_control (
     id INTEGER PRIMARY KEY CHECK (id = 1), paused INTEGER NOT NULL, token TEXT, operator_evidence TEXT
   ) STRICT;
   INSERT OR IGNORE INTO production_pipeline_control VALUES (1, 0, NULL, NULL);
-  CREATE TABLE IF NOT EXISTS production_pipeline_recovery (
-    token TEXT PRIMARY KEY, recovered_at INTEGER NOT NULL, reason TEXT NOT NULL, operator_evidence TEXT
-  ) STRICT;
   CREATE TABLE IF NOT EXISTS production_pipeline_rows (
     product_sku TEXT PRIMARY KEY, body TEXT NOT NULL
   ) STRICT;
@@ -44,6 +41,14 @@ export const pipelineSchema = `
     sequence INTEGER PRIMARY KEY, product_sku TEXT NOT NULL, body TEXT NOT NULL
   ) STRICT;
 `;
+
+export const pipelineRecoverySchema = `
+  CREATE TABLE IF NOT EXISTS production_pipeline_recovery (
+    token TEXT PRIMARY KEY, recovered_at INTEGER NOT NULL, reason TEXT NOT NULL, operator_evidence TEXT
+  ) STRICT;
+`;
+
+export const pipelineSchema = pipelineLedgerSchema + pipelineRecoverySchema;
 
 export class ProductionPipeline {
   constructor(private db: DatabaseSync, private transaction: <T>(work: () => T) => T) {}

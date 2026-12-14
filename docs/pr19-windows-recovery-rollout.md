@@ -222,7 +222,7 @@ node.exe --disable-warning=ExperimentalWarning --input-type=module -e "import { 
 if ($LASTEXITCODE -ne 0) { throw 'Windows worker process identity could not be verified.' }
 
 $Readiness = & powershell.exe -NoProfile -File .\scripts\invoke-production-cycle.ps1 -PhaseC -ActivationFile $Activation -VerifyReadiness
-if ($LASTEXITCODE -ne 0) { throw 'Production readiness failed. Inspect the cycle log.' }
+if ($LASTEXITCODE -ne 0) { throw 'Production readiness failed. Inspect the cycle log and review the durability migration section below if applicable.' }
 $Report = $Readiness | Out-String | ConvertFrom-Json
 $Report | Select-Object ready, mode, executionAuthorized, policyIssue, blockers
 $Report.templates | Select-Object templateId, garment, approvedRetail, blockers
@@ -234,6 +234,50 @@ Get-ScheduledTask -TaskName $Task.TaskName -TaskPath $Task.TaskPath | Select-Obj
 ```
 
 Repeat the database checks and return the deployed SHA, readiness and template results, process identity check, and task state for review. Keep a copy of the now-verified deployment time.
+
+## Migrate the legacy pipeline schema and reestablish durability
+
+Use this procedure if readiness reports `MOCKUPIFY_DURABLE_STORAGE_REQUIRED` and durability status reports an unsupported schema on the legacy pipeline ledger. The additive change is the STRICT `production_pipeline_recovery` table with `token TEXT PRIMARY KEY`, `recovered_at INTEGER NOT NULL`, `reason TEXT NOT NULL`, and nullable `operator_evidence TEXT`. The validator expects `user_version=0` and `application_id=0`. SQLite updates its internal `schema_version` when the table is created, so the old durability receipt can no longer admit the database.
+
+Build the reviewed PR #19 revision that includes `mockupify-durability-migrate` in the existing checkout. Keep the task disabled and use the same Windows PowerShell session and task principal as the rollout. The command requires the exact legacy schema and an unowned pipeline. It holds a SQLite write reservation while it creates a new pre-migration backup including committed WAL data. It reopens that backup and checks its schema, integrity and foreign keys before adding the missing table in place. It reports the backup path and SHA-256. Retain the backup and hash with the rollout evidence. An already migrated database returns `migrated: false` after schema and integrity validation.
+
+```powershell
+. {
+Assert-WorkerIdle
+$CurrentTask = Get-ScheduledTask -TaskName $Task.TaskName -TaskPath $Task.TaskPath
+if ($CurrentTask.State -ne 'Disabled' -or $CurrentTask.Settings.Enabled) {
+    throw 'The production task must be disabled.'
+}
+$Settings = Get-Content -LiteralPath $Activation -Raw | ConvertFrom-Json
+if (-not $Settings.database -or -not $Settings.durabilityBackupDirectory) {
+    throw 'The existing worker database and authorized backup directory must be configured.'
+}
+$env:TEES4_DATABASE = $Settings.database
+$BackupDirectory = $Settings.durabilityBackupDirectory
+node.exe .\dist\src\cli.js mockupify-durability-migrate $BackupDirectory
+if ($LASTEXITCODE -ne 0) { throw 'Migration refused. Review the reported blocker.' }
+
+node.exe .\dist\src\cli.js mockupify-durability-verify $BackupDirectory
+if ($LASTEXITCODE -ne 0) { throw 'Durability verification failed.' }
+$DurabilityJson = node.exe .\dist\src\cli.js mockupify-durability-status
+if ($LASTEXITCODE -ne 0) { throw 'Durability status could not be read.' }
+$Durability = ($DurabilityJson | Out-String) | ConvertFrom-Json
+if ($Durability.admitted -ne $true) { throw "Durability admission blocked. $($Durability.reason)" }
+$Durability | Select-Object admitted, expiresAt, backupPath, recoveryPath
+
+$Readiness = & powershell.exe -NoProfile -File .\scripts\invoke-production-cycle.ps1 -PhaseC -ActivationFile $Activation -VerifyReadiness
+if ($LASTEXITCODE -ne 0) { throw 'Production readiness failed. Inspect the cycle log.' }
+$Report = $Readiness | Out-String | ConvertFrom-Json
+$Report | Select-Object ready, mode, executionAuthorized, policyIssue, blockers
+$Report.templates | Select-Object templateId, garment, approvedRetail, blockers
+if ($Report.ready -ne $true -or @($Report.templates).Count -ne 6) {
+    throw 'All six approved templates must be ready.'
+}
+Get-ScheduledTask -TaskName $Task.TaskName -TaskPath $Task.TaskPath | Select-Object TaskName, State
+}
+```
+
+The durability rehearsal uses the same authorized backup directory and creates its own backup and crash-recovery artifacts. If rehearsal fails after migration, fix the reported blocker and retry verification against the same directory. Keep the migration backup for review. Once readiness passes, rerun Section 2 and compare the existing journal, event and artwork counts with the pre-migration results.
 
 ## Verify one eligible Shopify creation
 

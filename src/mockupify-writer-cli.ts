@@ -32,6 +32,7 @@ export const mockupifyWriterCommands = {
   'mockupify-writer-reconcile': {},
   'mockupify-writer-backup': {},
   'mockupify-durability-status': {},
+  'mockupify-durability-migrate': {},
   'mockupify-durability-verify': {},
 } as const;
 
@@ -204,6 +205,17 @@ export async function runMockupifyWriterCommand(
   if (command === 'mockupify-writer-dry-run') {
     if (args.length) throw new WorkerError('CLI_USAGE', 'The dry-run command uses only the offline pilot fixture.');
     return pilotMockupifyDryRun();
+  }
+  if (command === 'mockupify-durability-migrate') {
+    if (args.length !== 1 || !id) {
+      throw new WorkerError('CLI_USAGE', 'Supply the existing authorized backup directory.');
+    }
+    const store = new Store(databasePath, { existing: true });
+    try {
+      return await store.migrateMockupifyDurability(id);
+    } finally {
+      store.close();
+    }
   }
   if (command === 'mockupify-durability-status' || command === 'mockupify-durability-verify') {
     const verify = command === 'mockupify-durability-verify';

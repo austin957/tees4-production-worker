@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
 import type { SQLOutputValue } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
-import { pipelineSchema } from './production-pipeline.js';
+import { pipelineLedgerSchema, pipelineRecoverySchema, pipelineSchema } from './production-pipeline.js';
 import { WorkerError } from './model.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
 import type { MockupifyClaim } from './mockupify-writer-model.js';
@@ -77,12 +77,13 @@ function schema(db: DatabaseSync) {
     sql: (sql as string).replace(/\s+/g, ' ').trim() }));
 }
 
-function checkSchema(db: DatabaseSync, evidence?: boolean) {
+export function checkSchema(db: DatabaseSync, evidence?: boolean, legacyPipeline = false) {
   using reference = new DatabaseSync(':memory:');
   const actual = schema(db);
   const skuSchema = actual.some(row => String(row.name).startsWith('shopify_sku_')) ? shopifySkuSchema : '';
   const recoverySchema = actual.some(row => String(row.name).startsWith('shopify_recovery_')) ? shopifyRecoverySchema : '';
-  const pipeline = actual.some(row => String(row.name).startsWith('production_pipeline_')) ? pipelineSchema : '';
+  const pipeline = legacyPipeline ? pipelineLedgerSchema :
+    actual.some(row => String(row.name).startsWith('production_pipeline_')) ? pipelineSchema : '';
   reference.exec(workerSchema + skuSchema + recoverySchema + pipeline + (evidence === false ? '' : evidenceSchema));
   const expected = schema(reference);
   const comparable = actual.some(row => row.name === 'mockupify_durability') || evidence !== undefined
@@ -125,6 +126,54 @@ function fail(message: string): never {
 function artifact(path: string) {
   // SQLite backups are self-contained. Read the exact hashed file without opening sidecars.
   return new DatabaseSync(pathToFileURL(path).href + '?mode=ro&immutable=1', { readOnly: true });
+}
+
+export async function migratePipelineRecovery(db: DatabaseSync, path: string, identity: string | null, directory: string) {
+  // Hold the writer reservation through snapshot verification and the schema change.
+  // The independent reader can back up the committed WAL while this transaction waits.
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    checkDatabase(db, path, identity);
+    checkIntegrity(db);
+    const schemaVersion = db.prepare('PRAGMA schema_version').get()?.schema_version;
+    if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'production_pipeline_recovery'").get()) {
+      checkSchema(db);
+      db.exec('COMMIT');
+      return { migrated: false, schemaVersion };
+    }
+
+    checkSchema(db, undefined, true);
+    const control = db.prepare('SELECT token FROM production_pipeline_control WHERE id = 1').get();
+    if (!control || control.token !== null) {
+      fail('Migration requires the existing pipeline control row with no recorded owner.');
+    }
+
+    const directoryPath = mkdtempSync(join(realpathSync.native(directory), 'tees4-pipeline-migration-'));
+    const backupPath = join(directoryPath, 'before.sqlite');
+    {
+      const source = pathToFileURL(path);
+      source.searchParams.set('mode', 'ro');
+      using reader = new DatabaseSync(source, { readOnly: true, timeout: 5000 });
+      checkIdentity(path, identity);
+      await sqliteBackupTo(reader, backupPath);
+    }
+    {
+      using snapshot = artifact(backupPath);
+      checkSchema(snapshot, undefined, true);
+      checkIntegrity(snapshot);
+    }
+    const backupSha256 = fileDigest(backupPath);
+    checkIdentity(path, identity);
+    db.exec(pipelineRecoverySchema);
+    checkSchema(db);
+    const migratedSchemaVersion = db.prepare('PRAGMA schema_version').get()?.schema_version;
+    db.exec('COMMIT');
+    return { migrated: true, previousSchemaVersion: schemaVersion, schemaVersion: migratedSchemaVersion, backupPath, backupSha256 };
+  } catch (error) {
+    db.exec('ROLLBACK');
+    if (error instanceof WorkerError) throw error;
+    fail('Pipeline recovery migration failed. Check database and backup directory access and available disk space.');
+  }
 }
 
 function checkSnapshot(db: DatabaseSync, evidence: Record<string, SQLOutputValue>) {

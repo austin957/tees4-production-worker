@@ -146,6 +146,7 @@ const help = `Tees-4 Production Worker
   mockupify-writer-reconcile <correlation-id> [recovery-attestation.json]
   mockupify-writer-backup <new-backup-path>
   mockupify-durability-status
+  mockupify-durability-migrate <existing-backup-directory>
   mockupify-durability-verify <existing-backup-directory>
   mockupify-prepare <preparation.json> <approved-mappings.json> <review.png> [--save]
   mockupify-plan <artwork-sku> <mapping.json>
@@ -316,6 +317,9 @@ async function main(): Promise<void> {
     return;
   }
   if (Object.hasOwn(mockupifyWriterCommands, command)) {
+    if (command === 'mockupify-durability-migrate' && !process.env.TEES4_DATABASE?.trim()) {
+      throw new WorkerError('CLI_USAGE', 'Set TEES4_DATABASE to the existing worker database before migration.');
+    }
     const { databasePath, exportMarginMinutes } = settings(process.env);
     const result = await runMockupifyWriterCommand(command, positionals, databasePath, {
       execute: values.execute === true, exportMarginMinutes,
