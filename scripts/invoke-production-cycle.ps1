@@ -75,8 +75,18 @@ try {
     $CycleArguments = @()
     if ($PhaseC) { $CycleArguments += '--phase-c' }
     if ($Execute) { $CycleArguments += '--execute' }
-    & node.exe (Join-Path $Root "scripts\production-worker-cycle.mjs") @CycleArguments *>> $Log
-    if ($LASTEXITCODE -ne 0) { throw "CYCLE_EXECUTION_FAILED:$LASTEXITCODE" }
+    # Native stderr can become a terminating PowerShell error with Stop preference.
+    # Keep native diagnostics in the log and explicitly record the exit code.
+    $PreviousErrorPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        & node.exe (Join-Path $Root "scripts\production-worker-cycle.mjs") @CycleArguments *>> $Log
+        $CycleExitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $PreviousErrorPreference
+    }
+    ("[{0}] CYCLE_NATIVE_EXIT code={1}" -f (Get-Date -Format o), $CycleExitCode) | Out-File -FilePath $Log -Append
+    if ($CycleExitCode -ne 0) { throw "CYCLE_EXECUTION_FAILED:$CycleExitCode" }
     ("[{0}] CYCLE_COMPLETE elapsedSeconds={1}" -f (Get-Date -Format o), [Math]::Round(((Get-Date) - $Started).TotalSeconds, 1)) |
         Out-File -FilePath $Log -Append
 } catch {
