@@ -9,11 +9,26 @@
  * constrained by production-pipeline.mjs rollout and operation approvals.
  */
 import { spawn } from 'node:child_process';
+import { appendFileSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
 import { isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { unattendedDeferredUntil } from '../dist/src/production-schedule.js';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
+// Keep a separate crash-resistant trace: PowerShell may stop consuming redirected
+// stderr when a native program exits abnormally. Do not record arguments or secrets.
+const diagnosticDir = process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'Tees4-Production-Worker', 'logs') : null;
+const diagnosticFile = diagnosticDir ? join(diagnosticDir, 'cycle-child-' + new Date().toISOString().slice(0, 10) + '.log') : null;
+function cycleDiagnostic(event, fields = {}) {
+  if (!diagnosticFile) return;
+  try {
+    mkdirSync(diagnosticDir, { recursive: true });
+    appendFileSync(diagnosticFile, JSON.stringify({ at: new Date().toISOString(), event, ...fields }) + '\n');
+  } catch {
+    // Diagnostics must not change production admissions or child process lifetime.
+  }
+}
 const workerScript = resolve(root, 'dist/src/cli.js');
 const pipelineScript = resolve(root, 'scripts/production-pipeline.mjs');
 const limitValue = process.env.TEES4_CYCLE_ROW_LIMIT ?? '5';
@@ -95,15 +110,22 @@ async function run(args) {
     return false;
   }
   await new Promise((ok, fail) => {
+    const began = Date.now();
     const child = spawn(process.execPath, [script, ...argv], {
       cwd: root, env: { ...process.env, TEES4_SCHEDULED_PRODUCT_CYCLE: 'true' }, stdio: 'inherit', windowsHide: true,
     });
+    cycleDiagnostic('CYCLE_CHILD_STARTED', { phaseC, live: requestedLive, pid: child.pid ?? null });
     // Phase C owns stage deadlines and durable reconciliation. Let it release
     // its lock cleanly rather than killing a catalog read or journal commit.
     const timeout = phaseC ? undefined : setTimeout(() => child.kill(), 10 * 60_000);
-    child.once('error', error => { clearTimeout(timeout); fail(error); });
-    child.once('exit', (code, signal) => {
+    child.once('error', error => {
       clearTimeout(timeout);
+      cycleDiagnostic('CYCLE_CHILD_SPAWN_ERROR', { code: error.code ?? null, name: error.name, elapsedMs: Date.now() - began });
+      fail(error);
+    });
+    child.once('close', (code, signal) => {
+      clearTimeout(timeout);
+      cycleDiagnostic('CYCLE_CHILD_CLOSED', { code, signal, elapsedMs: Date.now() - began });
       if (code !== 0 || signal) fail(new Error(`CYCLE_STEP_FAILED:${code ?? signal}`));
       else ok();
     });
@@ -112,6 +134,7 @@ async function run(args) {
 try {
   for (const step of steps) if (await run(step) === false) break;
 } catch (error) {
+  cycleDiagnostic('CYCLE_WRAPPER_FAILED', { name: error?.name ?? null, message: String(error?.message ?? 'Unknown error').slice(0, 240) });
   console.error(JSON.stringify({ state: 'BLOCKED', issue: error.message }));
   process.exitCode = 1;
 }
