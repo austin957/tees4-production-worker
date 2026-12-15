@@ -6,7 +6,7 @@ import type { TemplateReview } from './production-template-evidence.js';
 import { completeTrackedProduction } from './pipeline-sheet-completion.js';
 import { authenticatedTrackedCompletionSheet } from './pending-integrations.js';
 import { admissionHold, admissionTemplate, standingRowAdmission, assertStandingAdmissionPlan, parseAdmissionPolicy, reviewedTemplateMetadata } from './production-admission-policy.js';
-import { originalFromPlan, originalFromRun, standingArtwork, standingOriginalProbe } from './production-admission-artwork.js';
+import { originalFromPlan, originalFromRun, standingArtwork, standingArtworkPriority, standingOriginalProbe } from './production-admission-artwork.js';
 import type { AdmissionPolicy } from './production-admission-policy.js';
 import { assertScheduledTemplateSet, reviewTemplateReadiness } from './production-template-readiness.js';
 import { eligiblePipelineRow } from './production-pipeline.js';
@@ -1126,6 +1126,8 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
           const ownedSkus = new Set(owned.map(journal => journal.plan.correlation.productSku));
           const registeredSkus = new Set(journals.map(journal => journal.plan.correlation.productSku));
           const registeredRows = new Set(journals.map(journal => journal.plan.source.sourceRow));
+          const artworkReady = standing.creationWindow && !selectedSku ? standingArtworkPriority(
+            standingArtworkOptions(values, env, journalPath, clock, dirname(workerPath)).config, journalPath) : undefined;
           const rows = orderStandingCandidates(snapshot.items.flatMap(item => {
             if (selectedSku && item.productSku !== selectedSku || item.source?.kind !== 'live' || item.source.columnI === 'Yes') return [];
             evaluated.add(item.productSku ?? item.id);
@@ -1151,7 +1153,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
               return [];
             }
             return [source];
-          }), attempts);
+          }), attempts, artworkReady);
           const pendingSource = selectedSku ? rows.find(row => row.productSku === selectedSku) : rows[0];
           if (!selectedSku && backlog?.deferred && (!pendingSource ||
               attemptedAt(backlog.deferred.plan.correlation.productSku) < attemptedAt(pendingSource.productSku!))) {

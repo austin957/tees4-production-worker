@@ -8,7 +8,7 @@ import { Readable } from 'node:stream';
 import { test } from 'node:test';
 import sharp from 'sharp';
 import type { ArtworkProgress } from '../src/artwork-progress.js';
-import { standingArtwork, standingOriginalProbe } from '../src/production-admission-artwork.js';
+import { standingArtwork, standingArtworkPriority, standingOriginalProbe } from '../src/production-admission-artwork.js';
 import { isSkippableAdmissionIssue, orderStandingCandidates } from '../src/production-mockupify-authorized-cycle.js';
 import { standingVersionFingerprint } from '../src/artwork-standing-version.js';
 import { ArtworkUploadJournal } from '../src/artwork-upload-journal.js';
@@ -129,6 +129,7 @@ function setup(path: string) {
     advance() { now += 180_001; },
     setTime(at: number) { now = at; snapshot.scan.finishedAt = at; },
     handoffs: () => readArtworkUploadHandoffs(path, true),
+    priority: () => standingArtworkPriority(config, path),
     observe(sku: string, version: string, revision = 'fixture-revision', sha = digest(sourceBytes)) {
       journal.observeSource('originals', sku, standingVersionFingerprint('fixture-original-id', version, revision, sha));
     },
@@ -180,6 +181,20 @@ test('standing creation logs a missing original, moves on, and rechecks the orig
     assert.equal(f.downloads(), 0);
     assert.deepEqual(f.sends, []);
   } finally { pipeline.close(); }
+}));
+
+test('standing creation selects verified artwork ahead of a full cycle of missing originals', async () => fixture(async f => {
+  const missing = Array.from({ length: 5 }, (_, index) => sheetRow(index + 20, 'missing-' + index, { artworkSku: 'missing-' + index }));
+  const wrongVariation = sheetRow(19, 'wrong-variation', { garment: 'Youth Shirt' });
+  const ready = sheetRow(40, 'verified-product');
+  const rows = [...missing, wrongVariation, ready].map(({ notes: _notes, ...row }) => row);
+  const attempts = new Map([[ready.productSku!, { at: time }]]);
+  assert.equal(orderStandingCandidates(rows, attempts, f.priority())[0]?.productSku, wrongVariation.productSku);
+  await f.run(true);
+  const priority = f.priority();
+  assert.equal(priority(rows[5]!), false);
+  assert.equal(orderStandingCandidates(rows, attempts, priority)[0]?.productSku, ready.productSku);
+  assert.equal(orderStandingCandidates(rows, attempts, priority)[1]?.productSku, wrongVariation.productSku);
 }));
 
 test('artwork stops at the cutoff, resumes with its reserved ID, and retains verified handoffs', async () => fixture(async f => {

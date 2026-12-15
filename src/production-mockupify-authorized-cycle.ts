@@ -136,8 +136,10 @@ export function productionCycleMetrics(evaluated: Set<string>, results: Producti
     verifiedProducts, heldProducts };
 }
 
-export function orderStandingCandidates(rows: SupervisedSourceRow[], attempts: ReadonlyMap<string, Pick<PipelineEntry, 'at'>>) {
-  return [...rows].sort((a, b) => (attempts.get(a.productSku!)?.at ?? 0) - (attempts.get(b.productSku!)?.at ?? 0) ||
+export function orderStandingCandidates(rows: SupervisedSourceRow[], attempts: ReadonlyMap<string, Pick<PipelineEntry, 'at'>>,
+  artworkReady: (row: SupervisedSourceRow) => boolean = () => false) {
+  return [...rows].sort((a, b) => Number(artworkReady(b)) - Number(artworkReady(a)) ||
+    (attempts.get(a.productSku!)?.at ?? 0) - (attempts.get(b.productSku!)?.at ?? 0) ||
     a.sourceRow - b.sourceRow);
 }
 

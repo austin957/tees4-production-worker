@@ -20,6 +20,21 @@ import { admissionHold } from './production-admission-policy.js';
 
 export type OriginalArtworkPin = { fileId: string; version: string; revisionId: string; sha256: string };
 
+/** Rank prepared artwork only. Admission still verifies the original and finished Drive files. */
+export function standingArtworkPriority(config: ArtworkConfig, journalPath: string) {
+  const ready = new Map<string, Set<string>>();
+  for (const receipt of readArtworkUploadHandoffs(journalPath, true)) {
+    if (!receipt.sourcePin) continue;
+    const variations = ready.get(receipt.artworkSku) ?? new Set<string>();
+    variations.add(receipt.variation);
+    ready.set(receipt.artworkSku, variations);
+  }
+  return (row: SupervisedSourceRow) => {
+    const variation = config.garmentVariations.get(row.garment ?? '');
+    return !!row.artworkSku && !!variation && ready.get(row.artworkSku)?.has(variation) === true;
+  };
+}
+
 export function originalFromRun(report: { results: unknown[]; blockers: { productSku: string | null; issue: string }[] },
   artworkSku: string, variation: string, productSku: string): OriginalArtworkPin {
   const result = report.results.find(value => value && typeof value === 'object' && 'artworkSku' in value &&
