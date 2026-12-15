@@ -860,15 +860,19 @@ access, and destination conflicts each retain their own hold codes. The cycle
 can check up to five candidates and advances at most one new product.
 Historical product identity is protected by its exact SKU after rows move.
 
-For automatic base SKU assignment, use the existing separate writer
-installation, live authorization, and current independent Hextom evidence.
-The activation file can reference the existing absolute
-`automaticSkuPolicyFile` and `automaticSkuHextomFile` paths together. Before
-auto-SKU exports, the standing provider observation must also include the
-independently verified `hextom` hold. This pins the hold to the export claim.
-Subsequent cycles verify the exact Shopify product and read back base and
-final SKUs. An existing handoff without this authority stays visible as a
-dependency. No changes to Hextom tasks are made by the cycle.
+For normal continuous production, point `automaticSkuPolicyFile` to the
+separately authorized Shopify SKU writer policy. Omit the optional
+`automaticSkuHextomFile` and the provider observation's `hextom` record.
+The export and independently verified base-SKU write must fit within the
+same allowed Central time interval. The worker claims the exact SKU request,
+rechecks the unchanged unpublished product immediately before sending, and
+holds an interrupted or changed handoff for reconciliation. Hextom runs on
+its existing schedule. The worker checks the original product and variant
+identities, every final SKU, and removal of `adjust`. The initial readback
+continues to verify approved template prices and design copy. Final
+verification allows the normal downstream price, description, and size
+order changes. Legacy supervised routes still use their separate pause
+evidence.
 
 Set `"masterInputCompletionWriteEnabled": true` in the protected activation
 file only with standing owner approval for completion tracking. The live

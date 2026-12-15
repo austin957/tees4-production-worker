@@ -67,6 +67,12 @@ export function assertSkuWindow(now: number): void {
   assertProductionWindow(now, skuWriteReserveMs, 'HEXTOM_WINDOW');
 }
 
+export function sameProductionWindow(start: number, end: number): boolean {
+  return Number.isSafeInteger(start) && Number.isSafeInteger(end) && start <= end &&
+    protectedUntil(start) === undefined && protectedUntil(end) === undefined &&
+    end < nextBoundary(start, protectedStart);
+}
+
 export function exportVerificationMargin(configured: number | undefined, minimumMinutes: number | undefined) {
   if (configured === undefined || !Number.isSafeInteger(configured) || configured < 1 ||
       minimumMinutes === undefined || !Number.isSafeInteger(minimumMinutes) || minimumMinutes < 1) return configured;

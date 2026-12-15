@@ -7,7 +7,7 @@ import { eligiblePipelineRow, nextPipelineOperation, runPipelineRows } from '../
 import type { ProductionItem } from '../src/production-discovery.js';
 import { christmasKittensPilot, pipelineSkuStage, verifyChristmasKittensHistoricalCompletion,
   verifyPipelineCompletion } from '../src/production-pipeline-verification.js';
-import { handoffSnapshotDigest } from '../src/mockupify-sku-replacement.js';
+import { completionIdentityDigest, handoffSnapshotDigest } from '../src/mockupify-sku-replacement.js';
 import { mockupifyCorrelation } from '../src/mockupify-preparation.js';
 import { mockupifyDigest, mockupifyRequestDigest } from '../src/mockupify-writer-model.js';
 import type { MockupifyPost, PostExportSkuHandoff } from '../src/mockupify-writer-model.js';
@@ -133,6 +133,29 @@ test('final Hextom SKUs preserve export metadata and tolerate removal of adjust 
   assert.equal(pipelineSkuStage({ ...product, vendor: 'Wrong vendor' }, handoff), 'held');
   assert.equal(pipelineSkuStage({ ...product, descriptionHtml: '<p>Changed artwork credit</p>' }, handoff), 'held');
   assert.equal(pipelineSkuStage({ ...product, variants: [{ ...product.variants[0]!, price: '0.01' }] }, handoff), 'held');
+});
+
+test('continuous completion verifies exact SKUs after normal price, description and sorting changes', () => {
+  const { product, handoff } = productFixture(2);
+  const initialDescription = '<p>Original design credit</p>';
+  handoff.completionIdentityDigest = completionIdentityDigest(product);
+  handoff.completionDescriptionPrefix = { length: initialDescription.length, digest: mockupifyDigest(initialDescription) };
+  product.descriptionHtml = initialDescription + '<p>Garment details added during normal processing.</p>';
+  product.variants[0]!.price = '18.50';
+  assert.equal(pipelineSkuStage(product, handoff), 'held');
+  product.tags = [];
+  for (const variant of product.variants) {
+    const original = handoff.variants.find(entry => entry.variantId === variant.id)!;
+    variant.sku = `${original.targetSku}-${original.color}-${original.size}`;
+  }
+  product.options[1]!.values.reverse();
+  product.variants.reverse();
+  assert.equal(pipelineSkuStage(product, handoff), 'hextom');
+  assert.equal(pipelineSkuStage({ ...product, title: 'Unrelated product' }, handoff), 'held');
+  assert.equal(pipelineSkuStage({ ...product, tags: ['unexpected'] }, handoff), 'held');
+  assert.equal(pipelineSkuStage({ ...product, descriptionHtml: '<p>Missing credit</p>' }, handoff), 'held');
+  product.variants[0]!.sku += '-duplicate';
+  assert.equal(pipelineSkuStage(product, handoff), 'held');
 });
 
 test('owner price corrections preserve Row 15 handoff identity while other changes remain digest-bound', () => {

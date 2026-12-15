@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { mockupifyCorrelation } from './mockupify-preparation.js';
-import { handoffSnapshotDigest, readUnpublishedSkuProduct, verifiedExport } from './mockupify-sku-replacement.js';
+import { completionIdentityDigest, handoffSnapshotDigest, readUnpublishedSkuProduct, verifiedExport } from './mockupify-sku-replacement.js';
 import type { SkuReplacementEvidence } from './mockupify-sku-replacement.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
 import { masterInput } from './sheets.js';
@@ -99,6 +99,11 @@ export function pipelineSkuStage(product: ProductRead, handoff: NonNullable<Mock
   }
   const hextom = verifyHextom(product, assignment.productSku);
   if (hextom.status !== 'VERIFIED_COMPLETE') return 'held';
+  if (handoff.completionIdentityDigest) {
+    const prefix = handoff.completionDescriptionPrefix;
+    return prefix && product.descriptionHtml && mockupifyDigest(product.descriptionHtml.slice(0, prefix.length)) === prefix.digest &&
+      completionIdentityDigest(product) === handoff.completionIdentityDigest ? 'hextom' : 'held';
+  }
   // The handoff pins the provider's tag order. Hextom may remove adjust but
   // every other field, including the relative order of the remaining tags, stays pinned.
   for (let index = 0; index <= product.tags.length; index++) {
@@ -150,7 +155,7 @@ export async function verifyPipelineCompletion(store: Store, id: string, evidenc
   const base = baseAt !== undefined;
   const published = product.publishedAt !== null || product.hasSalesChannelPublication !== false;
   // Only recognize publication after the independently journaled unpublished base readback.
-  // Compare all remaining metadata and exact final SKUs to the export handoff.
+  // Compare the final fulfillment identity and exact SKUs to the export handoff.
   const eligiblePublication = journal.plan.productionRow?.continuousCreation && baseAt !== undefined &&
     product.hasSalesChannelPublication === true && product.publishedAt !== null && Date.parse(product.publishedAt) > baseAt;
   const unpublishedShape = eligiblePublication ? { ...product, publishedAt: null, hasSalesChannelPublication: false } : product;

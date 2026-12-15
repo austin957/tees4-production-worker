@@ -737,8 +737,8 @@ async function admitStandingRow(options: {
   const { values, env, clock, queuePath, workerPath, journalPath, store, shopify, approved, readSource, source, policy, guard } = options;
   const sku = source.productSku!;
   if (!store.hasVerifiedMockupifyDurability()) admissionHold('MOCKUPIFY_DURABLE_STORAGE_REQUIRED', 'Verify restorable SQLite storage before standing admission.');
-  if (!policy.continuous) {
-    if (!options.skuEvidence) admissionHold('PHASE_C_SKU_POLICY_REQUIRED', 'Supply the separate Shopify SKU authorization and Hextom hold files.');
+  if (!policy.continuous || policy.creationWindow) {
+    if (!options.skuEvidence) admissionHold('PHASE_C_SKU_POLICY_REQUIRED', 'Supply the separate Shopify SKU authorization for this production route.');
     verifyAutomaticSkuAuthority(store, options.skuEvidence, clock());
   }
   await options.verifyPilot();
@@ -997,13 +997,14 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
     const verify = (sku: string) => verifyPipelineCompletion(store, id(sku), { ...evidence, readSource });
     const skuPolicy = env.TEES4_AUTOMATIC_SKU_POLICY_FILE;
     const skuHold = env.TEES4_AUTOMATIC_SKU_HEXTOM_FILE;
-    if (execute && (!standing?.continuous || standing.creationWindow) && (skuPolicy || skuHold) && (!skuPolicy || !isAbsolute(skuPolicy) || !skuHold || !isAbsolute(skuHold))) {
-      throw new WorkerError('PHASE_C_SKU_POLICY_REQUIRED', 'Use absolute paths to the approved SKU policy and independent Hextom hold.');
+    if (execute && (!standing?.continuous || standing.creationWindow) && (skuPolicy || skuHold) &&
+        (!skuPolicy || !isAbsolute(skuPolicy) || (skuHold ? !isAbsolute(skuHold) : !standing?.creationWindow))) {
+      throw new WorkerError('PHASE_C_SKU_POLICY_REQUIRED', 'Use absolute paths for the SKU policy and any hold required by the production route.');
     }
-    const skuEvidence = execute && (!standing?.continuous || standing.creationWindow) && skuPolicy && skuHold ? {
+    const skuEvidence = execute && (!standing?.continuous || standing.creationWindow) && skuPolicy && (skuHold || standing?.creationWindow) ? {
       ...evidence, guard,
       readPolicy: () => readJson(skuPolicy, 'Owner automatic SKU policy'),
-      readShopHold: () => readJson(skuHold, 'Current independent Hextom shop hold'),
+      ...(skuHold ? { readShopHold: () => readJson(skuHold, 'Current independent Hextom shop hold') } : {}),
     } : undefined;
     const replacement = standing && !standing.continuous && !recovery ? inspectIfPresent(festiveRecoverySku) : undefined;
     const completedReplacement = replacement?.journal.trackedCompletion;
@@ -1257,8 +1258,9 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
         const cyclePolicy = 'targets' in policy ? policy : { ...policy, ...(!standing?.continuous ? { pilot: pilotIdentity } : {}),
           ...(recovery ? { evidence: recovery.evidence, expiresAt: recovery.expiresAt } : {}),
           targets: [{ ...target, planDigest: mockupifyDigest(journal.plan) }] };
-        if (standing && !standing.continuous && execute && !skuEvidence && !journal.skuHandoff) {
-          admissionHold('PHASE_C_SKU_POLICY_REQUIRED', 'Configure the separately authorized Shopify SKU writer and independent Hextom hold.');
+        if (standing && (!standing.continuous || standing.creationWindow) && execute && !skuEvidence && !journal.skuHandoff &&
+            !journal.claims.start_export) {
+          admissionHold('PHASE_C_SKU_POLICY_REQUIRED', 'Configure the separately authorized Shopify SKU writer before dispatch.');
         }
         results.push(await advanceAuthorizedPhaseC(journal, {
           execute, policy: cyclePolicy, guard, writer, clock,
@@ -1290,7 +1292,9 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
               if (standing?.creationWindow) {
                 const observation = standingObservation(standing, journal);
                 const safety = starsSafety(observation);
-                if (!safety?.hextomHold) admissionHold('SKU_EXECUTION_HEXTOM_HOLD', 'Verify the Hextom hold before an automatic SKU export.');
+                if (Boolean(skuEvidence.readShopHold) !== Boolean(safety?.hextomHold)) {
+                  admissionHold('SKU_EXECUTION_HEXTOM_HOLD', 'Use consistent hold evidence for the configured SKU route.');
+                }
               }
               const authority = verifyAutomaticSkuAuthority(store, skuEvidence, clock());
               if (Math.min(authority.expiresAt, recovery?.expiresAt ?? Infinity) <= clock() + (exportMarginMinutes ?? 60) * 60_000) {

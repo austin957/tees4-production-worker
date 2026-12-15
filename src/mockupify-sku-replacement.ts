@@ -122,8 +122,22 @@ export function postExportSkuHandoff(journal: MockupifyJournal, product: Product
   const assignment = { spreadsheetId, rowNumber, productSku, artworkSku, shopId: review.shop.id, productId: shopifyGid(product.id, 'Product') };
   const priceReview = journal.plan.stars && productSku === starsRow15.productSku ? 'owner' as const : undefined;
   return { exportId, assignment, ...(priceReview ? { priceReview } : {}), productSnapshotDigest: handoffSnapshotDigest(product, priceReview),
+    ...(journal.claims.start_export?.starsObservation?.creationWindow && product.descriptionHtml ? {
+      completionIdentityDigest: completionIdentityDigest(product),
+      completionDescriptionPrefix: { length: product.descriptionHtml.length, digest: mockupifyDigest(product.descriptionHtml) },
+    } : {}),
     variants: mapVariants(product, review.product.variants, journal.designId!, productSku)
     .sort((a, b) => a.variantId.localeCompare(b.variantId)) };
+}
+
+export function completionIdentityDigest(product: ProductRead) {
+  const { id, title, vendor, productType, handle, createdAt, options, variants } = product;
+  return mockupifyDigest({ id, title, vendor, productType, handle, createdAt,
+    tags: product.tags.filter(tag => tag !== adjustTag).sort(),
+    options: options.map(option => ({ ...option, values: [...option.values].sort() })).sort((a, b) => a.position - b.position),
+    variants: variants.map(({ id, selectedOptions }) => ({ id,
+      selectedOptions: [...selectedOptions].sort((a, b) => a.name.localeCompare(b.name)) }))
+      .sort((a, b) => (a.id ?? '').localeCompare(b.id ?? '')) });
 }
 
 export function handoffSnapshotDigest({ updatedAt: _timestamp, ...product }: ProductRead,

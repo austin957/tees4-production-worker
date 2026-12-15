@@ -227,6 +227,8 @@ export interface MockupifyClaim {
 export interface PostExportSkuHandoff {
   exportId: number;
   productSnapshotDigest: string;
+  completionIdentityDigest?: string;
+  completionDescriptionPrefix?: { length: number; digest: string };
   priceReview?: 'owner';
   assignment: { spreadsheetId: string; rowNumber: number; productSku: string; artworkSku: string; shopId: string; productId: string };
   variants: { variantId: string; color: string; size: string; currentSku: string; targetSku: string }[];
@@ -253,7 +255,7 @@ export interface MockupifyJournal {
   trackedCompletion?: {
     key: string; verificationDigest: string; firstVerifiedAt: number; backlogVerifiedAt: number; completedAt?: number;
   };
-  automaticSkuClaim?: { at: number; policyDigest: string; requestDigest: string; holdDigest: string;
+  automaticSkuClaim?: { at: number; policyDigest: string; requestDigest: string; holdDigest?: string; productionWindowDigest?: string;
     owner: string; approvalReference: string; pilotPlanId: string; installationId: string };
   claims: Partial<Record<MockupifyOperation, MockupifyClaim>>;
 }

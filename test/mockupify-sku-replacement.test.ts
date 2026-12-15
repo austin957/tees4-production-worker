@@ -1058,9 +1058,37 @@ async function automaticFixture(t: TestContext) {
       return { httpStatus: 200, productId: productGid, variants, userErrors: [] };
     } };
   const send = t.mock.method(adapter, 'updateSkus');
-  const run = (db = store) => processAutomaticSku(db, db.getMockupifyJournal(id), evidence, () => adapter, () => api.now);
+  const run = (db = store, skuEvidence: Omit<typeof evidence, 'readShopHold'> & { readShopHold?: typeof evidence.readShopHold } = evidence) =>
+    processAutomaticSku(db, db.getMockupifyJournal(id), skuEvidence, () => adapter, () => api.now);
   return { run, openStore, send, api, id, store, journal, policy, hold, product, evidence };
 }
+
+test('continuous SKU assignment uses the export window and refuses an export from a prior window', async t => {
+  const f = await automaticFixture(t);
+  const exported = f.journal.claims.start_export!;
+  const originalTime = f.api.now;
+  const plan = { ...f.journal.plan, productionRow: {
+    continuousCreation: true as const, phaseCPlanDigest: 'fixture', artworkApprovalDigest: 'fixture',
+    exportEvidenceDigest: 'fixture', preparationEvidenceDigest: 'fixture', variation: 'Adult',
+  } };
+  const starsObservation = {
+    correlationId: f.id, shopId: shop.id, shopDomain: shop.domain, batchId: f.journal.batchId, designId: f.journal.designId,
+    observedAt: exported.claimedAt, connectionEvidence: 'fixture', exclusiveBatchControlEvidence: 'fixture',
+    creationWindow: { approvedAt: exported.claimedAt - 1, expiresAt: originalTime + 172_800_000,
+      owner: 'Fixture owner', evidence: 'Fixture window', templateIds: [plan.correlation.mockupifyTemplateId] },
+  };
+  f.store.updateMockupifyJournal({ ...f.journal, plan,
+    claims: { ...f.journal.claims, start_export: { ...exported, starsObservation } } }, { event: 'fixture_window' });
+  const { readShopHold: _hold, ...evidence } = f.evidence;
+  f.api.now += 86_400_000;
+  f.policy.expiresAt = f.api.now + 90_000;
+  assert.equal((await f.run(f.store, evidence)).issue, 'AUTOMATIC_SKU_HANDOFF_WINDOW');
+  assert.equal(f.send.mock.callCount(), 0);
+  f.api.now = originalTime;
+  assert.equal((await f.run(f.store, evidence)).status, 'AWAITING_HEXTOM');
+  assert.equal(f.send.mock.callCount(), 1);
+  assert.ok(f.store.getMockupifyJournal(f.id).automaticSkuClaim?.productionWindowDigest);
+});
 
 test('automatic SKU mode requires owner authorization, verified live pilot and a held unpublished export', async t => {
   const f = await automaticFixture(t);

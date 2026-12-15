@@ -7,7 +7,7 @@ import { mockupifyDigest } from './mockupify-writer-model.js';
 import type { MockupifyJournal } from './mockupify-writer-model.js';
 import type { parseExportDetail } from './mockupify-readonly.js';
 import { WorkerError } from './model.js';
-import { assertSkuWindow } from './production-schedule.js';
+import { assertSkuWindow, sameProductionWindow } from './production-schedule.js';
 import { shopifyGid } from './shopify-readonly.js';
 import { verifyRecoveryHextomPause } from './shopify-sku-hextom.js';
 import { starsSafety } from './stars-supervised.js';
@@ -18,7 +18,7 @@ import type { Store } from './store.js';
 type AutomaticEvidence = SkuReplacementEvidence & {
   readExport: (id: number) => Promise<ReturnType<typeof parseExportDetail>>;
   readPolicy: () => unknown;
-  readShopHold: () => unknown;
+  readShopHold?: () => unknown;
   guard?: () => void;
 };
 
@@ -58,6 +58,7 @@ export function verifyAutomaticSkuAuthority(store: Store, evidence: Pick<Automat
 }
 
 function currentHold(evidence: Pick<AutomaticEvidence, 'readShopHold'>, journal: MockupifyJournal, clock: () => number, minimumRemaining = mutationTimeoutMs) {
+  if (!evidence.readShopHold) throw new WorkerError('SKU_EXECUTION_HEXTOM_HOLD', 'The legacy SKU route requires independent hold evidence.');
   const { assignment } = journal.skuHandoff!;
   const observation = journal.claims.start_export?.starsObservation;
   const safety = observation ? starsSafety(observation) : journal.plan.review.publicationSafety;
@@ -74,6 +75,22 @@ function currentHold(evidence: Pick<AutomaticEvidence, 'readShopHold'>, journal:
   }
   verifyRecoveryHextomPause(() => ({ ...value, productId: assignment.productId }), assignment, clock, minimumRemaining);
   return mockupifyDigest({ heldSince, ...value });
+}
+
+function protection(evidence: Pick<AutomaticEvidence, 'readShopHold'>, journal: MockupifyJournal, clock: () => number,
+  mode: 'window' | 'hold', minimumRemaining = mutationTimeoutMs) {
+  if (mode === 'hold') return { holdDigest: currentHold(evidence, journal, clock, minimumRemaining) };
+  const exported = journal.claims.start_export;
+  const observation = exported?.starsObservation;
+  const grant = observation?.creationWindow;
+  const now = clock();
+  if (!journal.plan.productionRow?.continuousCreation || !exported || !grant || observation.hextom ||
+      !grant.templateIds.includes(journal.plan.correlation.mockupifyTemplateId) ||
+      grant.approvedAt > exported.claimedAt || grant.expiresAt <= now + minimumRemaining ||
+      !sameProductionWindow(exported.claimedAt, now + minimumRemaining)) {
+    throw new WorkerError('AUTOMATIC_SKU_HANDOFF_WINDOW', 'The authorized continuous export and SKU readback must fit within one production window.');
+  }
+  return { productionWindowDigest: mockupifyDigest({ startedAt: exported.claimedAt, grant }) };
 }
 
 export async function processAutomaticSku(store: Store, initial: MockupifyJournal, evidence: AutomaticEvidence,
@@ -103,7 +120,8 @@ export async function processAutomaticSku(store: Store, initial: MockupifyJourna
         !proof.matchesExport(await evidence.readExport(handoff.exportId))) {
       throw new WorkerError('MOCKUPIFY_PROVENANCE_REQUIRED', 'The exact finished export must still match the recorded Shopify product.');
     }
-    const holdDigest = currentHold(evidence, initial, clock);
+    const mode = initial.claims.start_export?.starsObservation?.creationWindow && !evidence.readShopHold ? 'window' : 'hold';
+    const observedProtection = protection(evidence, initial, clock, mode);
     const writer = createWriter();
     const shop = await writer.verifyShop();
     if (shop.id !== authority.shopId || shop.domain !== initial.plan.review.shop.domain ||
@@ -121,14 +139,21 @@ export async function processAutomaticSku(store: Store, initial: MockupifyJourna
     const guard = () => {
       evidence.guard?.();
       assertSkuWindow(clock());
-      if (authority.digest !== verifyAutomaticSkuAuthority(store, evidence, clock()).digest || holdDigest !== currentHold(evidence, initial, clock)) {
-        throw new WorkerError('AUTOMATIC_SKU_AUTHORIZATION_CHANGED', 'The owner authorization or Hextom hold changed during preflight.');
+      if (authority.digest !== verifyAutomaticSkuAuthority(store, evidence, clock()).digest ||
+          !isDeepStrictEqual(observedProtection, protection(evidence, initial, clock, mode))) {
+        throw new WorkerError('AUTOMATIC_SKU_AUTHORIZATION_CHANGED', 'The owner authorization or the SKU handoff evidence changed during preflight.');
       }
     };
     guard();
     current = store.claimAutomaticSku(initial, { at: clock(), policyDigest: authority.digest, requestDigest: mockupifyDigest(request),
-      holdDigest, owner: authority.owner, approvalReference: authority.approvalReference, pilotPlanId: authority.pilotPlanId,
+      ...observedProtection, owner: authority.owner, approvalReference: authority.approvalReference, pilotPlanId: authority.pilotPlanId,
       installationId: authority.installationId });
+    if (mode === 'window') {
+      const latest = await readUnpublishedSkuProduct(evidence, assignment.productId);
+      if (!isDeepStrictEqual(product, latest)) {
+        throw new WorkerError('SKU_HANDOFF_CHANGED', 'Shopify changed after the SKU claim. Reconcile before any further action.');
+      }
+    }
     guard();
     sent = true;
     const response = await writer.updateSkus(request);
@@ -144,8 +169,8 @@ export async function processAutomaticSku(store: Store, initial: MockupifyJourna
     })) };
     if (verifiedCount !== variants.length || handoffSnapshotDigest(originalShape, handoff.priceReview) !== handoff.productSnapshotDigest ||
         !isDeepStrictEqual(source, await verifySkuSource(evidence, assignment)) ||
-        holdDigest !== currentHold(evidence, initial, clock, 0)) {
-      throw new WorkerError('AUTOMATIC_SKU_READBACK_HELD', 'The independently read product, SKUs, or Hextom hold changed.');
+        !isDeepStrictEqual(observedProtection, protection(evidence, initial, clock, mode, 0))) {
+      throw new WorkerError('AUTOMATIC_SKU_READBACK_HELD', 'The independently read product, SKUs, or SKU handoff evidence changed.');
     }
     store.updateMockupifyJournal(current, { event: 'automatic_sku_readback', at: clock(), status: 'AWAITING_HEXTOM', verifiedCount });
     return { status: 'AWAITING_HEXTOM', verifiedCount };
@@ -160,7 +185,7 @@ export async function processAutomaticSku(store: Store, initial: MockupifyJourna
   }
 }
 
-// A lost response is reconciled by exact readback under the independently verified hold.
+// A lost response is reconciled by exact readback under the claim's original safety mode.
 export async function reconcileAutomaticSku(store: Store, initial: MockupifyJournal,
   evidence: Omit<AutomaticEvidence, 'readPolicy'>, clock = Date.now) {
   const id = initial.plan.correlation.correlationId;
@@ -181,7 +206,14 @@ export async function reconcileAutomaticSku(store: Store, initial: MockupifyJour
     throw new WorkerError('MOCKUPIFY_PROVENANCE_REQUIRED', 'The durable request and live export must still match the handoff.');
   }
   store.assertPostExportSkuAssignment(id, handoff);
-  currentHold(evidence, initial, clock, 0);
+  const verifyProtection = () => {
+    const mode = claim.productionWindowDigest ? 'window' : 'hold';
+    const checked = protection(evidence, initial, clock, mode, 0);
+    if (mode === 'window' && checked.productionWindowDigest !== claim.productionWindowDigest) {
+      throw new WorkerError('AUTOMATIC_SKU_RECONCILIATION_REQUIRED', 'The recorded production window changed.');
+    }
+  };
+  verifyProtection();
   const source = await verifySkuSource(evidence, assignment);
   const product = await readUnpublishedSkuProduct(evidence, assignment.productId);
   const original = new Map(variants.map(variant => [variant.variantId, variant.currentSku]));
@@ -193,7 +225,7 @@ export async function reconcileAutomaticSku(store: Store, initial: MockupifyJour
       !isDeepStrictEqual(source, await verifySkuSource(evidence, assignment))) {
     return { status: 'RECONCILIATION_REQUIRED', verifiedCount: count };
   }
-  currentHold(evidence, initial, clock, 0);
+  verifyProtection();
   store.assertPostExportSkuAssignment(id, handoff);
   if (!record.history.some(event => event && typeof event === 'object' && 'event' in event && event.event === 'automatic_sku_readback')) {
     store.updateMockupifyJournal(initial, { event: 'automatic_sku_readback', at: clock(), status: 'AWAITING_HEXTOM', verifiedCount: count,
