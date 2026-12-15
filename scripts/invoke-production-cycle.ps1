@@ -85,7 +85,12 @@ try {
                 }
                 if (!$env:TEES4_ARTWORK_DRIVE_WRITER_CREDENTIALS) {
                     $env:TEES4_ARTWORK_DRIVE_WRITER_CREDENTIALS = $ArtworkProfile.Environment['TEES4_ARTWORK_DRIVE_WRITER_CREDENTIALS']
+                }
+                if (!$env:TEES4_ARTWORK_AUTH_MODE) {
                     $env:TEES4_ARTWORK_AUTH_MODE = $ArtworkProfile.Environment['TEES4_ARTWORK_AUTH_MODE']
+                }
+                if ($env:TEES4_ARTWORK_AUTH_MODE -ceq 'workload' -and !$env:GOOGLE_APPLICATION_CREDENTIALS) {
+                    $env:GOOGLE_APPLICATION_CREDENTIALS = $ArtworkProfile.Environment['GOOGLE_APPLICATION_CREDENTIALS']
                 }
             }
             $env:TEES4_ARTWORK_DRIVE_UPLOAD_ENABLED = 'true'
