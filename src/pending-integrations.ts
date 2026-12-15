@@ -25,7 +25,7 @@ export interface TrackedCompletionSheet {
   readBacklog(): Promise<unknown[][]>;
   insertBacklog(key: string, values: string[]): Promise<void>;
   updateBacklog(row: number, values: { column: number; value: string }[]): Promise<void>;
-  get(range: string): Promise<unknown[][]>;
+  get(range: string, render?: 'FORMULA' | 'FORMATTED_VALUE'): Promise<unknown[][]>;
   putCells(cells: { range: string; value: string }[]): Promise<void>;
 }
 
@@ -135,11 +135,14 @@ export async function markTrackedMasterInput(record: PendingIntegration, sheet: 
   const columns = shopify === undefined ? [overall] : [overall, shopify];
   const sourceRange = `${tab}!${row}:${row}`;
   const inspect = async () => {
-    const current = (await sheet.get(sourceRange))[0];
-    if (!current || current[product] !== record.productSku || current[artwork] !== record.artworkSku) {
+    // Match the displayed SKUs just as source discovery does. Keep the entered
+    // completion values so a formula that displays blank cannot be overwritten.
+    const current = (await sheet.get(sourceRange, 'FORMATTED_VALUE'))[0];
+    const entered = (await sheet.get(sourceRange, 'FORMULA'))[0];
+    if (!current || !entered || current[product] !== record.productSku || current[artwork] !== record.artworkSku) {
       backlogHold('MASTER_INPUT_COMPLETION_ROW_CHANGED', 'The physical row no longer has the exact verified product and artwork SKUs.');
     }
-    return current;
+    return entered;
   };
   const values = await inspect();
   const changes = columns.filter(index => values[index] !== 'Yes');
@@ -171,8 +174,8 @@ export function authenticatedTrackedCompletionSheet(): TrackedCompletionSheet {
     const client = await auth.getClient();
     return (await client.request<T>({ url: root + path, method, timeout: 30_000, retry: false, ...(data ? { data } : {}) })).data;
   };
-  const get = async (range: string) =>
-    (await request<{ values?: unknown[][] }>('/values/' + encodeURIComponent(range) + '?valueRenderOption=FORMULA', 'GET')).values ?? [];
+  const get = async (range: string, render: 'FORMULA' | 'FORMATTED_VALUE' = 'FORMULA') =>
+    (await request<{ values?: unknown[][] }>('/values/' + encodeURIComponent(range) + '?valueRenderOption=' + render, 'GET')).values ?? [];
   const batch = (requests: unknown[]) => request(':batchUpdate', 'POST', { requests });
   const cells = (values: readonly string[]) => ({ values: values.map(stringValue => ({ userEnteredValue: { stringValue } })) });
   const putCells = async (values: { range: string; value: string }[]) => {

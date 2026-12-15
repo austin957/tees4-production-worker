@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { completeTrackedProduction } from '../src/pipeline-sheet-completion.js';
-import { pendingIntegrationHeaders, savePendingIntegration } from '../src/pending-integrations.js';
+import { markTrackedMasterInput, pendingIntegrationHeaders, savePendingIntegration } from '../src/pending-integrations.js';
 import type { PendingIntegration, TrackedCompletionSheet } from '../src/pending-integrations.js';
 import type { MockupifyJournal } from '../src/mockupify-writer-model.js';
 import { review, shop } from './mockupify-writer-fixture.js';
@@ -142,4 +142,37 @@ test('an existing verified artwork pointer survives an update and contradictory 
   assert.equal(f.backlog[1]?.[17], 'a'.repeat(64));
   await assert.rejects(savePendingIntegration({ ...record, artworkDriveId: 'other-drive' }, f.sheet, () => {}),
     { code: 'PENDING_INTEGRATIONS_ARTWORK_CONFLICT' });
+});
+
+test('completion matches displayed formula and numeric SKUs while protecting an entered completion formula', async () => {
+  const f = fixture();
+  let enteredCompletion = '=""';
+  let displayedProduct = record.productSku;
+  const putCells = [{ range: "'Master Input'!E25", value: 'Yes' }, { range: "'Master Input'!F25", value: 'Yes' }];
+  const writes: typeof putCells[] = [];
+  const sheet: TrackedCompletionSheet = {
+    ...f.sheet,
+    get: async (range, render) => {
+      if (range === "'Master Input'!1:1") return [[...f.headers]];
+      assert.equal(range, "'Master Input'!25:25");
+      return [[render === 'FORMATTED_VALUE' ? displayedProduct : '=C25&"-320"', 'Pending',
+        render === 'FORMATTED_VALUE' ? record.artworkSku : 123, '', render === 'FORMATTED_VALUE' && enteredCompletion === '=""'
+          ? '' : enteredCompletion, enteredCompletion === 'Yes' ? 'Yes' : '']];
+    },
+    putCells: async changes => {
+      writes.push(changes);
+      enteredCompletion = 'Yes';
+    },
+  };
+
+  await assert.rejects(markTrackedMasterInput(record, sheet, () => {}), { code: 'MASTER_INPUT_COMPLETION_CONFLICT' });
+  enteredCompletion = '';
+  displayedProduct = '000124-320';
+  await assert.rejects(markTrackedMasterInput(record, sheet, () => {}), { code: 'MASTER_INPUT_COMPLETION_ROW_CHANGED' });
+  assert.deepEqual(writes, []);
+
+  displayedProduct = record.productSku;
+  await markTrackedMasterInput(record, sheet, () => {});
+  await markTrackedMasterInput(record, sheet, () => {});
+  assert.deepEqual(writes, [putCells]);
 });
