@@ -343,8 +343,9 @@ $CycleExit = $LASTEXITCODE
 $CycleLines = @(Get-Content -LiteralPath $Log | Select-Object -Skip $PreviousLines)
 $CycleLines | Select-Object -Last 15
 $LaunchLine = $CycleLines | Where-Object { $_ -match 'CYCLE_NATIVE_STARTED cycleId=([0-9a-f]{32})' } | Select-Object -Last 1
-if ($LaunchLine -notmatch 'CYCLE_NATIVE_STARTED cycleId=([0-9a-f]{32})') { throw 'No native worker start was recorded. Review the launcher disposition.' }
-$Prefix = Join-Path $LogDirectory ('cycle-' + $Matches[1])
+$LaunchMatch = [regex]::Match([string]$LaunchLine, 'CYCLE_NATIVE_STARTED cycleId=([0-9a-f]{32})')
+if (-not $LaunchMatch.Success) { throw 'No native worker start was recorded. Review the launcher disposition.' }
+$Prefix = Join-Path $LogDirectory ('cycle-' + $LaunchMatch.Groups[1].Value)
 Get-Content -LiteralPath ($Prefix + '.trace.jsonl')
 if ($CycleExit -ne 0) { throw "Cycle failed. Review $Prefix.stderr.log before another invocation." }
 $CycleReport = Get-Content -LiteralPath ($Prefix + '.stdout.json') -Raw | ConvertFrom-Json
