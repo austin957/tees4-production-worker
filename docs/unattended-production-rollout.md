@@ -870,6 +870,16 @@ Subsequent cycles verify the exact Shopify product and read back base and
 final SKUs. An existing handoff without this authority stays visible as a
 dependency. No changes to Hextom tasks are made by the cycle.
 
+Set `"masterInputCompletionWriteEnabled": true` in the protected activation
+file only with standing owner approval for completion tracking. The live
+launcher uses the same Windows user's existing artwork workload profile for
+Google credentials. The workload identity needs Editor access on Design
+Input Master. Preview and readiness runs leave writes off. A live cycle
+independently verifies final Shopify SKUs, reads back the Pending Integrations
+record, then marks and reads back the Master Input completion fields. A
+prior Shopify verification without a durable Sheets receipt remains eligible
+for writeback when this setting is enabled.
+
 ### Verify all six installed templates
 
 Keep the task disabled. The scheduled v3 path requires the following exact

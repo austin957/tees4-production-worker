@@ -901,13 +901,17 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
   if (execute && standing?.continuous && env.TEES4_SCHEDULED_PRODUCT_CYCLE === 'true') assertScheduledTemplateSet(standing);
   const selectedSku = values.candidate === undefined ? undefined : requiredText(values.candidate, 'Exact candidate Product SKU');
   if (selectedSku && !standing) admissionHold('CLI_USAGE', 'Candidate selection requires the standing admission policy.');
-  if (execute && standing?.continuous && (env.TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED === 'true' ||
-      (!standing.creationWindow && env.TEES4_ARTWORK_DRIVE_UPLOAD_ENABLED === 'true'))) {
+  const completionWriteEnabled = execute && env.TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED === 'true';
+  if (execute && standing?.continuous && !standing.creationWindow &&
+      (completionWriteEnabled || env.TEES4_ARTWORK_DRIVE_UPLOAD_ENABLED === 'true')) {
     admissionHold('PHASE_C_CREATION_SCOPE', 'Use standing row selection and the authorized creation window for live artwork handoff.');
   }
   const deferredUntil = standing?.continuous && (execute || env.TEES4_SCHEDULED_PRODUCT_CYCLE === 'true') ? unattendedDeferredUntil(clock()) : undefined;
   if (deferredUntil !== undefined) return { mode: 'continuous_creation', summary: { deferred: 1 },
     results: [{ sku: null, state: 'deferred', issue: 'PRODUCTION_WINDOW', retryAt: deferredUntil }] };
+  if (standing?.creationWindow && completionWriteEnabled) {
+    assertWorkloadGoogleCredential(requiredText(env.GOOGLE_APPLICATION_CREDENTIALS, 'Sheets workload credentials'), 'reader');
+  }
 
   if (standing && values.manifest !== undefined) admissionHold('PHASE_C_POLICY_INVALID', 'Standing admission uses automatic artwork evidence, not a per-row manifest.');
   const readStaged = standing ? undefined : stagedPhaseCReader(values, env);
@@ -1057,7 +1061,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
       if (!standing.continuous && active.length > 1) admissionHold('PHASE_C_ADMISSION_CONFLICT', 'Reconcile the active standing registrations before admitting another row.');
       // Completion verification remains available even when the lifetime quota has been used.
       const waiting = owned.filter(journal => journal.skuHandoff && journal.trackedCompletion?.completedAt === undefined &&
-        !attempts.get(journal.plan.correlation.productSku)?.stages.hextom_verified);
+        (completionWriteEnabled || !attempts.get(journal.plan.correlation.productSku)?.stages.hextom_verified));
       if (standing.continuous) {
         const sortedWaiting = waiting.sort((a, b) =>
           (attempts.get(a.plan.correlation.productSku)?.at ?? 0) - (attempts.get(b.plan.correlation.productSku)?.at ?? 0));
@@ -1269,7 +1273,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
           verifyArtwork: () => verifyArtwork(journal.plan),
           verifyPilot,
           verifyCompletion: () => verify(sku),
-          ...(execute && env.TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED === 'true' ? {
+          ...(completionWriteEnabled ? {
             complete: () => completeTrackedProduction(store, id(sku), {
               verify: () => verify(sku), guard: () => {
                 guard();

@@ -236,7 +236,17 @@ test('an acknowledged continuous export gets read back, waits for Hextom, and re
   assert.deepEqual(progress.holdsByReason, { ARTWORK_ORIGINAL_NOT_FOUND: 1 });
 
   hextomVerified = true;
-  const complete = await advanceAuthorizedPhaseC(handoff, options);
+  const awaitingTracking = await advanceAuthorizedPhaseC(handoff, options);
+  assert.equal(awaitingTracking.state, 'ready_completion');
+  assert.equal(awaitingTracking.issue, 'MASTER_INPUT_COMPLETION_APPROVAL_REQUIRED');
+  let completionWrites = 0;
+  const completeTracking = async () => { completionWrites++; };
+  const preview = await advanceAuthorizedPhaseC(handoff, { ...options, execute: false, complete: completeTracking });
+  assert.equal(preview.state, 'ready_completion');
+  assert.equal(completionWrites, 0);
+  const complete = await advanceAuthorizedPhaseC(handoff, { ...options, complete: completeTracking });
+  assert.equal(complete.state, 'complete');
+  assert.equal(completionWrites, 1);
   const summary = productionCycleMetrics(new Set([sku]), [complete], new Map([[sku, handoff]]), new Map([[sku, handoff]]));
   assert.equal(summary.productsExported, 0);
   assert.equal(summary.productsVerifiedCompleteInShopify, 1);

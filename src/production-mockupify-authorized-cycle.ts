@@ -206,14 +206,14 @@ export async function advanceAuthorizedPhaseC(journal: MockupifyJournal, options
     const result = await options.verifyCompletion();
     const identity = { ...productIdentity, ...(result.shopifyVerified || result.hextomVerified ? { shopifyVerified: true } : {}) };
     if (result.hextomVerified) {
-      if (!continuous && (!options.execute || !options.complete)) {
-        return report('ready_completion', 'MASTER_INPUT_COMPLETION_APPROVAL_REQUIRED');
+      const finalSkuEvidence = result.digest && options.execute ? { verificationDigest: result.digest } : {};
+      if (!options.execute || !options.complete) {
+        return { ...report('ready_completion', 'MASTER_INPUT_COMPLETION_APPROVAL_REQUIRED'), ...identity,
+          ...(continuous ? finalSkuEvidence : {}) };
       }
-      if (options.execute && options.complete) {
-        options.guard();
-        await options.complete();
-      }
-      return { ...report('complete'), ...identity, ...(result.digest && options.execute ? { verificationDigest: result.digest } : {}) };
+      options.guard();
+      await options.complete();
+      return { ...report('complete'), ...identity, ...finalSkuEvidence };
     }
     if (result.baseVerified) return { ...report('waiting_hextom', 'PIPELINE_HEXTOM_PENDING'), ...identity, baseVerified: true };
     if (continuous && result.skuStage === 'hextom') {

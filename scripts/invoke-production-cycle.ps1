@@ -34,6 +34,11 @@ try {
     if ($ActivationFile) {
         if (-not $PhaseC -or $ActivationFile -notmatch '^(?:[A-Za-z]:[\\/]|\\\\)') { throw "CYCLE_ACTIVATION_PATH_REQUIRED" }
         $Activation = Get-Content -LiteralPath $ActivationFile -Raw | ConvertFrom-Json
+        $CompletionSetting = $Activation.PSObject.Properties['masterInputCompletionWriteEnabled']
+        if ($CompletionSetting -and $CompletionSetting.Value -isnot [bool]) {
+            throw 'CYCLE_COMPLETION_SETTING_INVALID'
+        }
+        $CompletionEnabled = $Execute -and $CompletionSetting.Value -eq $true
         $Paths = @{
             policyFile = 'TEES4_PHASE_C_POLICY_FILE'
             database = 'TEES4_DATABASE'
@@ -65,7 +70,7 @@ try {
         $env:TEES4_PHASE_C_GENERAL_ADMISSION = 'true'
         $env:TEES4_MOCKUPIFY_EXPORT_MARGIN_MINUTES = [string]$Margin
         $env:TEES4_PIPELINE_UNATTENDED_ENABLED = if ($Execute) { 'true' } else { 'false' }
-        $env:TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED = 'false'
+        $env:TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED = if ($CompletionEnabled) { 'true' } else { 'false' }
         $env:TEES4_ARTWORK_DRIVE_UPLOAD_ENABLED = 'false'
         if ($Execute) {
             # Use the existing destination-only writer under the same Windows principal.
@@ -78,6 +83,7 @@ try {
                 exit 0
             }
             $ProfilePath = Join-Path $env:LOCALAPPDATA 'Tees4-Production-Worker\artwork-scheduler\profile.clixml'
+            $ArtworkProfile = $null
             if (Test-Path -LiteralPath $ProfilePath -PathType Leaf) {
                 $ArtworkProfile = Import-Clixml -LiteralPath $ProfilePath
                 if ($ArtworkProfile.UserSid -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {
@@ -92,6 +98,13 @@ try {
                 if ($env:TEES4_ARTWORK_AUTH_MODE -ceq 'workload' -and !$env:GOOGLE_APPLICATION_CREDENTIALS) {
                     $env:GOOGLE_APPLICATION_CREDENTIALS = $ArtworkProfile.Environment['GOOGLE_APPLICATION_CREDENTIALS']
                 }
+            }
+            if ($CompletionEnabled) {
+                if (!$ArtworkProfile -or $ArtworkProfile.Environment['TEES4_ARTWORK_AUTH_MODE'] -cne 'workload' -or
+                    !$ArtworkProfile.Environment['GOOGLE_APPLICATION_CREDENTIALS']) {
+                    throw 'CYCLE_COMPLETION_WORKLOAD_PROFILE_REQUIRED'
+                }
+                $env:GOOGLE_APPLICATION_CREDENTIALS = $ArtworkProfile.Environment['GOOGLE_APPLICATION_CREDENTIALS']
             }
             $env:TEES4_ARTWORK_DRIVE_UPLOAD_ENABLED = 'true'
         }
