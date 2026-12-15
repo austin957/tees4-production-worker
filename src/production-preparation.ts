@@ -7,6 +7,7 @@ import { artworkSnapshotDigest } from './artwork-evidence-storage.js';
 import { integer, requiredText } from './config.js';
 import { matchesVerifiedSiblingSnapshot } from './mockupify-export-preflight.js';
 import type { ProductRead } from './shopify-readonly.js';
+import type { ShopifyCatalogCache } from './shopify-catalog-cache.js';
 import { mockupifyCorrelation, parsePhaseCMockupifyInput, preparePhaseCMockupifyExport } from './mockupify-preparation.js';
 import type { readApprovedMockupifyConfig } from './mockupify-preparation.js';
 import type { mockupifyReadOnly } from './mockupify-readonly.js';
@@ -186,6 +187,7 @@ type Evidence = {
   attributions?: readonly ArtworkAttribution[] | undefined;
   electricianJournal?: MockupifyJournal | undefined;
   batchStage?: RunBatchStage | undefined;
+  catalogCache?: ShopifyCatalogCache | undefined;
   supervisedSiblings?: ReadonlyMap<string, ProductRead> | undefined;
   exportMarginMinutes: number | undefined;
 };
@@ -282,7 +284,7 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
       if (product.variants.some(variant => variant.sku === productSku || variant.sku?.startsWith(productSku + '-'))) return true;
       const sibling = evidence.supervisedSiblings?.get(product.id);
       return !(sibling && matchesVerifiedSiblingSnapshot(product, sibling)) && match(product, false).has(productSku);
-    }, stage);
+    }, stage, evidence.catalogCache);
   if (!coverage.complete) return blocked('PREPARATION_SCAN_INCOMPLETE', 'The fresh Shopify catalog check did not cover all visible products.');
   if ([...products.values()].some(product => product.snapshot === true)) {
     return blocked('PREPARATION_SHOPIFY_DUPLICATE', 'The fresh Shopify catalog contains a possible match. Resolve it through independent evidence.');

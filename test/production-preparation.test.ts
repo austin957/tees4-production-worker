@@ -39,6 +39,7 @@ import { SupervisedMockupifyWriter } from '../src/mockupify-writer.js';
 import { assertProductionRowPlan } from '../src/stars-supervised.js';
 import { masterInput } from '../src/sheets.js';
 import type { ProductRead } from '../src/shopify-readonly.js';
+import { ShopifyCatalogCache } from '../src/shopify-catalog-cache.js';
 import { shopifyRecoverySchema, shopifySkuSchema } from '../src/store-schema.js';
 import { Store } from '../src/store.js';
 import { env as mockupifyEnv, FakeMockupify, initialTime, input, png, productGid, review, shop } from './mockupify-writer-fixture.js';
@@ -136,6 +137,34 @@ test('prepares the exact plan twice using GET-only Mockupify evidence and leaves
   const protectedResult = await prepare(evidence);
   assert.equal(protectedResult.writeDeferral?.code, 'MOCKUPIFY_WINDOW');
   assert.equal(protectedResult.planDigest, first.planDigest);
+});
+
+test('live preparation reuses unchanged Shopify catalog details and detects a newly conflicting SKU', async t => {
+  const { root, state, evidence, prepare, discover } = fixture(t);
+  const timestamp = new Date(state.now - 60_000).toISOString();
+  const product: ProductRead = {
+    id: productGid, handle: "unrelated-fixture", title: "Unrelated fixture", descriptionHtml: '', vendor: 'Unrelated vendor',
+    status: 'ACTIVE', tags: [], productType: '', createdAt: timestamp, updatedAt: timestamp, publishedAt: null,
+    options: [], variants: [{ id: 'gid://shopify/ProductVariant/900', price: '19.99', sku: 'unrelated', selectedOptions: [] }],
+  };
+  state.products.push(product);
+  await discover();
+
+  const catalogCache = new ShopifyCatalogCache(join(root, 'catalog.sqlite'), false);
+  try {
+    let detailReads = 0;
+    const shopify = { ...evidence.shopify, async product(id: string) {
+      detailReads++;
+      return evidence.shopify.product(id);
+    } };
+    await prepare({ shopify, catalogCache });
+    await prepare({ shopify, catalogCache });
+    assert.equal(detailReads, 1);
+    product.updatedAt = new Date(state.now - 1000).toISOString();
+    product.variants[0]!.sku = sku;
+    await assert.rejects(prepare({ shopify, catalogCache }), { code: 'PREPARATION_SHOPIFY_DUPLICATE' });
+    assert.equal(detailReads, 2);
+  } finally { catalogCache.close(); }
 });
 
 test('reports missing artwork and rejects a changed original file or stale source row', async t => {

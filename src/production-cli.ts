@@ -789,6 +789,7 @@ async function admitStandingRow(options: {
   try {
     const preview = () => previewPhaseCRegistration(sku, {
       ...phaseCReads(values, env, queue, workerPath, clock, { inputs: new Map(), approved, batchStage: stage }),
+      catalogCache: store.shopifyCatalogCache,
       readStaged: async (_sku, row) => {
         const colors = await verifyCatalog(row);
         candidate = await standingArtwork(row, pin, artwork);
