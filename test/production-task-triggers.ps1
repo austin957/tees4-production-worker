@@ -36,3 +36,17 @@ foreach ($entry in @(
     $utc = ([DateTimeOffset]::Parse($entry[0])).UtcDateTime
     if ((Test-Tees4UnattendedWindow $utc) -ne $entry[1]) { throw "Unexpected unattended window at $utc" }
 }
+
+# Ensure the installed artwork launch path refuses protected hours before
+# loading the automation profile or starting any provider/API work.
+$artworkRunner = Get-Content -LiteralPath (Join-Path $root 'scripts/invoke-production-artwork.ps1') -Raw
+$windowInclude = $artworkRunner.IndexOf("production-task-triggers.ps1")
+$windowGate = $artworkRunner.IndexOf("if (!(Test-Tees4UnattendedWindow))")
+$profileLoad = $artworkRunner.IndexOf("Import-Clixml")
+$workerLaunch = $artworkRunner.IndexOf("WORKER_LAUNCH")
+if ($windowInclude -lt 0 -or $windowGate -le $windowInclude -or
+    $profileLoad -le $windowGate -or $workerLaunch -le $windowGate -or
+    !$artworkRunner.Contains("SKIPPED_OUTSIDE_PRODUCTION_WINDOW")) {
+    throw 'Artwork scheduled launcher must gate protected hours before credentials and worker launch.'
+}
+Write-Output 'Artwork launcher protected-window ordering checks passed.'
