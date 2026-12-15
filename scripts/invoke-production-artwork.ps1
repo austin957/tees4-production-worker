@@ -17,6 +17,15 @@ function Write-ArtworkLog([string]$Message) {
 try {
     $failure = 'ARTWORK_SCHEDULE_LOG_UNAVAILABLE'
     Write-ArtworkLog 'RUNNER_START'
+    # The task trigger intentionally wakes throughout the day. Refuse all unattended
+    # artwork work outside the owner-approved America/Chicago operating window
+    # before credentials, remote reads, or uploads can begin.
+    $failure = 'ARTWORK_SCHEDULE_WINDOW'
+    . (Join-Path $PSScriptRoot 'production-task-triggers.ps1')
+    if (!(Test-Tees4UnattendedWindow)) {
+        Write-ArtworkLog 'SKIPPED_OUTSIDE_PRODUCTION_WINDOW'
+        exit 0
+    }
     $failure = 'ARTWORK_SCHEDULE_LOCK'
     $mutex = [System.Threading.Mutex]::new($false, 'Global\Tees4ProductionArtworkWorker')
     try {
