@@ -85,6 +85,12 @@ export function locateArtworkOriginal(artworkSku: string, rows: MasterInputArtwo
   const preferred = matches.find(({ file }) => file.id === (ids.size === 1 ? [...ids][0] : pin?.fileId));
   const file = matches.length === 1 ? matches[0]!.file : preferred?.file ?? null;
   const exactReference = !!file && notes.some(note => note.ids.includes(file.id) && note.filenames.includes(file.name));
+  // A complete sheet reference outranks a display-title match. A second file
+  // claiming the SKU or the recorded original filename still needs review.
+  const hasCompetingSource = matches.some(match => match.file.id !== file?.id &&
+    (!exactReference || match.reasons.some(reason => ![
+      'EXACT_SOURCE_ARTWORK_NAME', 'NORMALIZED_SOURCE_ARTWORK_NAME',
+    ].includes(reason))));
   let issue: string | null = null;
   if (notes.some(note => note.invalidReference) || ids.size > 1 || filenames.size > 1 || normalizedNames.size > 1) {
     issue = 'ARTWORK_SHEET_REFERENCE_CONFLICT';
@@ -94,7 +100,7 @@ export function locateArtworkOriginal(artworkSku: string, rows: MasterInputArtwo
     issue = 'ARTWORK_ORIGINAL_NOT_FOUND';
   } else if (file && (ids.size && !ids.has(file.id) || filenames.size && !filenames.has(file.name) || pin && pin.fileId !== file.id)) {
     issue = 'ARTWORK_SHEET_REFERENCE_CONFLICT';
-  } else if (matches.length > 1) {
+  } else if (hasCompetingSource) {
     issue = 'ARTWORK_ORIGINAL_AMBIGUOUS';
   } else if (file && (file.artworkSkus.some(sku => sku !== artworkSku) || artworkSlotMetadataConflicts(file, 'original'))) {
     issue = 'ARTWORK_LOCAL_METADATA_CONFLICT';

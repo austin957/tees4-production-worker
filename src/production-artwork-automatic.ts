@@ -396,6 +396,10 @@ export async function runAutomaticArtwork(options: {
         const file = (await list()).find(candidate => candidate.id === pin.fileId);
         if (!file) throw new WorkerError('ARTWORK_ORIGINAL_NOT_FOUND', 'The approved original is absent from the authorized folder.');
         assertSheetReference(siblings, file);
+        const exactSheetReference = siblings.some(row => {
+          const notes = parseArtworkSourceNotes(row.notes);
+          return notes.ids.includes(file.id) && notes.filenames.includes(file.name);
+        });
         const attribution = resolveMasterInputArtworkCredit(artworkSku, rows, config.attributions, file.attributions);
         const verifiedCredit = assertCredit();
         if (attribution.status !== 'verified') stop('ARTWORK_ATTRIBUTION_MISMATCH', 'Designer attribution does not match all pending assignments.');
@@ -405,7 +409,7 @@ export async function runAutomaticArtwork(options: {
         const first = targets[0]!;
         const verified = await stage('VERIFY_SOURCE_APPROVAL', () => verifyLocalArtworkSource({ ...first, artworkSku, variation,
           fileId: file.id, sourceName: file.name, attribution: verifiedCredit.value }, sourceConfig, tracedDrive,
-        async () => rows.map(supervisedRow), clock, { verifyCredit: () => attribution.status === 'verified' }));
+        async () => rows.map(supervisedRow), clock, { verifyCredit: () => attribution.status === 'verified', exactSheetReference }));
         if (!rebaseline && !journal.observeSource(policy.sourceFolderId, artworkSku, fingerprint(file, pin.sha256)) && !pins.length) {
           stop('ARTWORK_SOURCE_CHANGED_SINCE_DISCOVERY', 'The source observation changed during verification.');
         }

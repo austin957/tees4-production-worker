@@ -9,7 +9,7 @@ import { test } from 'node:test';
 import sharp from 'sharp';
 import type { ArtworkProgress } from '../src/artwork-progress.js';
 import { standingArtwork, standingOriginalProbe } from '../src/production-admission-artwork.js';
-import { isSkippableArtworkIssue, orderStandingCandidates } from '../src/production-mockupify-authorized-cycle.js';
+import { isSkippableAdmissionIssue, orderStandingCandidates } from '../src/production-mockupify-authorized-cycle.js';
 import { standingVersionFingerprint } from '../src/artwork-standing-version.js';
 import { ArtworkUploadJournal } from '../src/artwork-upload-journal.js';
 import { googleDriveArtwork } from '../src/google-drive-artwork.js';
@@ -166,7 +166,7 @@ test('standing creation logs a missing original, moves on, and rechecks the orig
     assert.equal(ordered()[0], rows[0]);
     await assert.rejects(probe(rows[0]!), { code: 'ARTWORK_ORIGINAL_NOT_FOUND' });
     const blocked = record(rows[0]!, 'ARTWORK_ORIGINAL_NOT_FOUND', time);
-    assert.ok(isSkippableArtworkIssue(blocked.issue));
+    assert.ok(isSkippableAdmissionIssue(blocked.issue));
     assert.equal(ordered()[0], rows[1]);
     await assert.doesNotReject(probe(rows[1]!));
     assert.equal(attempts().get(first!.productSku!)?.issue, 'ARTWORK_ORIGINAL_NOT_FOUND');
@@ -407,6 +407,31 @@ test('Master Input authorization rejects ambiguous originals without creating ou
   f.files.set('second-original', { ...original, file: { ...original.file, id: 'second-original' } });
   assert.partialDeepStrictEqual((await f.run(true)).results, [{ status: 'BLOCKED', issue: 'ARTWORK_ORIGINAL_AMBIGUOUS' }]);
   assert.deepEqual(f.sends, []);
+}));
+
+test('a sheet file ID and original filename disambiguate an unrelated display-title match', async () => fixture(async f => {
+  f.config.approvedLinks.length = 0;
+  f.config.automaticProduction!.standingSourceApproval = {
+    policy: 'master-input-authorized-v1', effectiveAt: '2026-12-07T00:00:00.000Z',
+    approvedBy: 'Fixture Owner', evidence: 'Fixture standing approval',
+  };
+  const original = f.files.get('fixture-original-id')!;
+  original.file.name = 'Original Upload.png';
+  for (const row of f.rows) {
+    row.notes = 'Drive file ID: fixture-original-id · original file Original Upload.png';
+  }
+  f.files.set('title-match', {
+    file: driveFile('title-match', 'Original Artwork.png', 'originals', sourceBytes), bytes: sourceBytes,
+  });
+
+  f.files.get('title-match')!.file.artworkSkus.push('fixture-Art');
+  assert.partialDeepStrictEqual((await f.run(true)).results, [{ issue: 'ARTWORK_ORIGINAL_AMBIGUOUS' }]);
+  assert.deepEqual(f.sends, []);
+  f.files.get('title-match')!.file.artworkSkus.length = 0;
+
+  const result = await f.run(true);
+  assert.partialDeepStrictEqual(result.results, [{ status: 'UPLOADED', source: { fileId: original.file.id } }]);
+  assert.equal(f.sends.length, 1);
 }));
 
 test('uses exact approved original and one Adult output for all pending assignments', async () => fixture(async f => {

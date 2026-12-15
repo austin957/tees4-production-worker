@@ -50,17 +50,18 @@ export function parseAuthorizedCyclePolicy(value: unknown, now: number) {
 
 export type AuthorizedCyclePolicy = ReturnType<typeof parseAuthorizedCyclePolicy>;
 
-export function isSkippableArtworkIssue(issue: string | null) {
-  return issue !== null && rowArtworkHolds.has(issue);
+export function isSkippableAdmissionIssue(issue: string | null) {
+  return issue !== null && rowAdmissionHolds.has(issue);
 }
 
-const rowArtworkHolds = new Set([
+const rowAdmissionHolds = new Set([
   'ARTWORK_ORIGINAL_NOT_FOUND', 'PHASE_C_ARTWORK_RECEIPT_REQUIRED', 'ARTWORK_ORIGINAL_AMBIGUOUS',
   'ARTWORK_SOURCE_APPROVAL_REQUIRED', 'ARTWORK_UPSCALE_APPROVAL_REQUIRED', 'ARTWORK_ATTRIBUTION_APPROVAL_REQUIRED',
   'ARTWORK_ATTRIBUTION_MISMATCH', 'ARTWORK_SHEET_REFERENCE_CONFLICT', 'ARTWORK_LOCAL_METADATA_CONFLICT',
   'ARTWORK_REVISION_CHANGED', 'ARTWORK_SOURCE_CHANGED_SINCE_DISCOVERY', 'ARTWORK_UNSUPPORTED_TYPE',
   'ARTWORK_DESTINATION_CONFLICT', 'ARTWORK_FILENAME_VARIATION_COLLISION', 'ARTWORK_LEGACY_OUTPUT_REVIEW_REQUIRED',
   'ARTWORK_EXISTING_PRODUCT_OR_DISPATCH', 'MOCKUP_ASSET_REVIEW_REQUIRED',
+  'PREPARATION_COLOR_EVIDENCE', 'SUPPLIER_COLOR_CODE_MAPPING_REQUIRED', 'SUPPLIER_COLOR_UNAVAILABLE',
 ]);
 
 export type ProductionCycleRow = {
@@ -146,6 +147,16 @@ export function continuousBacklog(journals: MockupifyJournal[], attempts: Readon
       a.plan.source.sourceRow - b.plan.source.sourceRow);
   return { priority: unfinished.find(journal => journal.claims.start_export) ??
     unfinished.find(journal => !attempts.get(journal.plan.correlation.productSku)?.issue), deferred: unfinished[0] };
+}
+
+export function selectStandingJournal(journals: MockupifyJournal[], productSku: string) {
+  const selected = journals.find(journal => journal.plan.correlation.productSku === productSku);
+  const pendingExport = journals.some(journal => journal !== selected && journal.claims.start_export &&
+    !journal.skuHandoff && !journal.creationQualityReview && !journal.shopifyCreationVerification);
+  if (pendingExport) {
+    throw new WorkerError('PHASE_C_CANDIDATE_UNAVAILABLE', 'Reconcile the other pending export before advancing this product.');
+  }
+  return selected;
 }
 
 export async function advanceAuthorizedPhaseC(journal: MockupifyJournal, options: {

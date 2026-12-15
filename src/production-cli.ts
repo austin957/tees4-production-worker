@@ -12,8 +12,8 @@ import { eligiblePipelineRow } from './production-pipeline.js';
 import { object, onlyKeys } from './config.js';
 import type { ArtworkVariation } from './production-artwork-config.js';
 import { diagnoseRegisteredMockupifySource } from './mockupify-source-diagnostic.js';
-import { advanceAuthorizedPhaseC, continuousBacklog, isSkippableArtworkIssue, orderStandingCandidates, productionCycleMetrics,
-  parseAuthorizedCyclePolicy } from './production-mockupify-authorized-cycle.js';
+import { advanceAuthorizedPhaseC, continuousBacklog, isSkippableAdmissionIssue, orderStandingCandidates, productionCycleMetrics,
+  parseAuthorizedCyclePolicy, selectStandingJournal } from './production-mockupify-authorized-cycle.js';
 import type { ProductionCycleRow } from './production-mockupify-authorized-cycle.js';
 import type { PipelineEvidence } from './production-pipeline.js';
 import { christmasKittensPilot, verifyPipelineCompletion } from './production-pipeline-verification.js';
@@ -29,7 +29,7 @@ import { batchStages } from './batch-stages.js';
 import { isolatedRegistrationPaths, isRegistrationPilotSku, previewPhaseCRegistration,
   registrationApproval, writeRegistrationPreview } from './production-mockupify-registration.js';
 import { phaseCRegistrationScope, standingRegistrationScope } from './mockupify-writer-model.js';
-import { kittensPhaseCAssignments, resolveStagedPhaseCColors, verifyStagedPhaseCArtwork } from './production-phase-c-artwork-evidence.js';
+import { kittensPhaseCAssignments, resolveStagedPhaseCColors, resolveStandingPhaseCColors, verifyStagedPhaseCArtwork } from './production-phase-c-artwork-evidence.js';
 import type { SupervisedSourceRow } from './mockupify-writer-model.js';
 import { readPilotRetailApproval, verifyCatalogRetailPrices } from './production-retail-price-approval.js';
 import { readVerifiedSupplierColors } from './production-supplier-color-mapping.js';
@@ -718,8 +718,8 @@ function standingCatalogReader(env: NodeJS.ProcessEnv, colorPath: unknown, polic
     const client = mockupifyReadOnly(env);
     const live = await client.listProductsForExportReview(rule.id, policy.creationWindow);
     await standingTemplateMetadata(live, policy, rule, store, client, clock(), colorMappings);
-    const colors = resolveStagedPhaseCColors(row, rule.id, live.catalog, colorMappings);
-    if (colors.some(({ color }) => color.price !== rule.price)) {
+    const colors = resolveStandingPhaseCColors(row, rule.id, live.catalog, colorMappings);
+    if (colors.chosen.some(({ color }) => color.price !== rule.price)) {
       admissionHold('RETAIL_CATALOG_PRICE_MISMATCH', 'Every selected color must match the standing retail price.');
     }
     return colors;
@@ -794,11 +794,8 @@ async function admitStandingRow(options: {
         candidate = await standingArtwork(row, pin, artwork);
         return { artworkSku: row.artworkSku!, sheetArtworkName: row.sheetArtworkName!,
           designerAttribution: candidate.provenance.designer, artwork: null, stagedMockup: candidate,
-          approvedRetailPrice: rule.price, stagedCatalogDigest: mockupifyDigest(colors.map(({ color }) => color)),
-          supplierColors: colors.map(({ code, color, mapping: reviewed }) => ({
-            brand: 'Tultex', style: sku.slice(row.artworkSku!.length + 1), code,
-            name: color.name, mockupifyColorId: color.id, evidence: `${reviewed.approvedBy}: ${reviewed.evidence}`,
-          })), expectedShopifyTitle: null };
+          approvedRetailPrice: rule.price, stagedCatalogDigest: mockupifyDigest(colors.chosen.map(({ color }) => color)),
+          ...colors.evidence, expectedShopifyTitle: null };
       },
     }, journalPath, clock, { digest: policy.digest, price: rule.price, continuous: policy.continuous });
     const { plan, planDigest } = await preview();
@@ -837,7 +834,9 @@ async function previewStandingRow(options: {
     sourceRow: source.sourceRow, productSku: sku, artworkSku: source.artworkSku,
     title: source.title, garment: source.garment, templateId: rule.id, variation, correlationId, batchName, designReference,
     sourceDigest: mockupifyDigest([masterInput, [source]]), templateMetadataDigest: rule.metadataDigest,
-    colors: colors.map(({ code, color }) => ({ code, ...color })), variantCount: colors.reduce((total, { color }) => total + color.sizes.length, 0),
+    colors: colors.chosen.map(({ selection, color }) => ({
+      ...(/^\d{2}$/u.test(selection) ? { code: selection } : {}), ...color,
+    })), variantCount: colors.chosen.reduce((total, { color }) => total + color.sizes.length, 0),
     executionAuthorized: false,
   };
   const handoff = readArtworkUploadHandoffs(journalPath, true).find(item =>
@@ -856,11 +855,8 @@ async function previewStandingRow(options: {
         const candidate = await standingArtwork(row, pin, artwork, undefined, true);
         return { artworkSku: row.artworkSku!, sheetArtworkName: row.sheetArtworkName!,
           designerAttribution: candidate.provenance.designer, artwork: null, stagedMockup: candidate,
-          approvedRetailPrice: rule.price, stagedCatalogDigest: mockupifyDigest(reviewedColors.map(({ color }) => color)),
-          supplierColors: reviewedColors.map(({ code, color, mapping: reviewed }) => ({
-            brand: 'Tultex', style: sku.slice(row.artworkSku!.length + 1), code,
-            name: color.name, mockupifyColorId: color.id, evidence: `${reviewed.approvedBy}: ${reviewed.evidence}`,
-          })), expectedShopifyTitle: null };
+          approvedRetailPrice: rule.price, stagedCatalogDigest: mockupifyDigest(reviewedColors.chosen.map(({ color }) => color)),
+          ...reviewedColors.evidence, expectedShopifyTitle: null };
       },
     }, journalPath, clock, { digest: policy.digest, price: rule.price, readOnly: true, continuous: policy.continuous });
     if (policy.continuous) {
@@ -904,7 +900,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
   if (execute && standing?.continuous && env.TEES4_SCHEDULED_PRODUCT_CYCLE === 'true') assertScheduledTemplateSet(standing);
   const selectedSku = values.candidate === undefined ? undefined : requiredText(values.candidate, 'Exact candidate Product SKU');
   if (selectedSku && !standing) admissionHold('CLI_USAGE', 'Candidate selection requires the standing admission policy.');
-  if (execute && standing?.continuous && (selectedSku || env.TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED === 'true' ||
+  if (execute && standing?.continuous && (env.TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED === 'true' ||
       (!standing.creationWindow && env.TEES4_ARTWORK_DRIVE_UPLOAD_ENABLED === 'true'))) {
     admissionHold('PHASE_C_CREATION_SCOPE', 'Use standing row selection and the authorized creation window for live artwork handoff.');
   }
@@ -1076,7 +1072,15 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
           results.push({ sku: journal.plan.correlation.productSku, state: 'created_needs_review',
             issue: 'SHOPIFY_CREATION_QUALITY_REVIEW', ...journal.creationQualityReview! });
         }
-        if (backlog?.priority && (!selectedSku || backlog.priority.plan.correlation.productSku === selectedSku)) targets = [journalTarget(backlog.priority)];
+        if (selectedSku && execute) {
+          const selected = selectStandingJournal(owned, selectedSku);
+          if (selected && active.includes(selected)) targets = [journalTarget(selected)];
+          else if (!selected && backlog?.priority) {
+            admissionHold('PHASE_C_CANDIDATE_UNAVAILABLE', 'Finish the currently advancing product before starting an exact-SKU admission.');
+          }
+        } else if (backlog?.priority && (!selectedSku || backlog.priority.plan.correlation.productSku === selectedSku)) {
+          targets = [journalTarget(backlog.priority)];
+        }
       } else if (active.length) {
         targets = active.map(journalTarget);
       } else if (waiting.length) {
@@ -1339,7 +1343,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
           }
         }
       }
-      if (standing?.continuous && !isSkippableArtworkIssue(results.at(-1)?.issue ?? null)) advanceCreation = false;
+      if (standing?.continuous && !isSkippableAdmissionIssue(results.at(-1)?.issue ?? null)) advanceCreation = false;
     }
     const summary: Record<string, number> = {};
     for (const row of results) summary[row.state] = (summary[row.state] ?? 0) + 1;

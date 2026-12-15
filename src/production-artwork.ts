@@ -229,7 +229,7 @@ export function artworkSourceDigest(row: SupervisedSourceRow) {
 }
 
 export async function verifyLocalArtworkSource(request: LocalArtworkRequest, config: ArtworkConfig, drive: Drive,
-  readSource: () => Promise<SupervisedSourceRow[]>, clock: () => number, options?: { verifyCredit: () => boolean }) {
+  readSource: () => Promise<SupervisedSourceRow[]>, clock: () => number, options?: { verifyCredit: () => boolean; exactSheetReference?: boolean }) {
   const { rowNumber, productSku, artworkSku, fileId, sourceName, attribution, variation } = request;
   const matchName = config.automaticProduction && config.approvedLinks.some(pin => pin.artworkSku === artworkSku &&
     pin.slot === 'original' && pin.folderId === config.automaticProduction?.sourceFolderId && pin.fileId === fileId) ?
@@ -287,7 +287,8 @@ export async function verifyLocalArtworkSource(request: LocalArtworkRequest, con
   const competingOriginal = (entry: DriveArtworkFile) => {
     if (entry.id === fileId) return false;
     const stem = matchName(entry.name);
-    if (relatedStems.has(stem)) return true;
+    if (stem === matchName(sourceName) || (!options?.exactSheetReference && relatedStems.has(stem))) return true;
+    if (options?.exactSheetReference) return entry.artworkSkus.includes(artworkSku) || token.test(stem);
     const usesRelatedName = folder.classificationRules.some(({ nameSuffix }) =>
       nameSuffix && stem.endsWith(nameSuffix) && relatedStems.has(stem.slice(0, -nameSuffix.length)));
     if (!usesRelatedName && !entry.artworkSkus.includes(artworkSku) && !token.test(stem)) return false;

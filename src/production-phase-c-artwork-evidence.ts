@@ -274,27 +274,66 @@ export type VerifiedStagedPhaseCArtwork = Omit<Awaited<ReturnType<typeof verifyS
   realizedSource: { folderId: string; revisionId: string | null; version?: string };
 };
 
-export function resolveStagedPhaseCColors(row: SupervisedSourceRow, templateId: number, catalog: readonly {
+type ColorCatalog = readonly {
   id: number; library: boolean; colors: { id: number; name: string; price: string; sizes: string[] }[];
-}[], mappings: VerifiedSupplierColors) {
-  const codes = row.rawColors?.split(',').map(code => code.trim()) ?? [];
-  if (!codes.length || new Set(codes).size !== codes.length || codes.some(code => !/^\d{2}$/u.test(code))) {
-    return stop('PREPARATION_COLOR_EVIDENCE', 'Supply unique two-digit supplier selections from Master Input.');
-  }
+}[];
+
+function resolvePhaseCColors<T>(templateId: number, catalog: ColorCatalog, selections: { name: string; evidence: T }[]) {
   const templates = catalog.filter(template => template.id === templateId && !template.library);
   if (templates.length !== 1) return stop('PREPARATION_GARMENT_UNMAPPED', 'The approved non-library template is unavailable.');
-  const chosen = codes.map(code => {
-    const mapping = mappings.get(supplierColorKey(templateId, code));
-    if (!mapping) return stop('SUPPLIER_COLOR_CODE_MAPPING_REQUIRED', 'Supply the existing independently reviewed crosswalk for all selected supplier colors.');
-    const colors = templates[0]!.colors.filter(color => color.name === mapping.mockupifyColorName);
-    if (colors.length !== 1 || !colors[0]!.sizes.length ||
-        catalog.flatMap(template => template.colors).filter(color => color.id === colors[0]!.id).length !== 1) {
-      return stop('SUPPLIER_COLOR_UNAVAILABLE', 'An approved supplier color is unavailable in the current template. Hold the entire product.');
+  const idCounts = new Map<number, number>();
+  for (const template of catalog) {
+    for (const color of template.colors) idCounts.set(color.id, (idCounts.get(color.id) ?? 0) + 1);
+  }
+  const chosen = selections.map(selection => {
+    const colors = templates[0]!.colors.filter(color => color.name === selection.name);
+    const color = colors[0];
+    if (colors.length !== 1 || !color?.sizes.length || idCounts.get(color.id) !== 1) {
+      return stop('SUPPLIER_COLOR_UNAVAILABLE', 'A selected color is unavailable or ambiguous in the current template. Hold the entire product.');
     }
-    return { code, mapping, color: colors[0]! };
+    return { ...selection, color };
   });
   if (new Set(chosen.map(entry => entry.color.id)).size !== chosen.length) {
-    return stop('PREPARATION_COLOR_EVIDENCE', 'Multiple supplier selections resolved to the same Mockupify color.');
+    return stop('PREPARATION_COLOR_EVIDENCE', 'Multiple selections resolved to the same Mockupify color.');
   }
   return chosen;
+}
+
+const twoDigitCode = /^\d{2}$/u;
+
+export function resolveStagedPhaseCColors(row: SupervisedSourceRow, templateId: number, catalog: ColorCatalog, mappings: VerifiedSupplierColors) {
+  const codes = row.rawColors?.split(',').map(code => code.trim()) ?? [];
+  if (!codes.length || new Set(codes).size !== codes.length || codes.some(code => !twoDigitCode.test(code))) {
+    return stop('PREPARATION_COLOR_EVIDENCE', 'Supply unique two-digit supplier selections from Master Input.');
+  }
+  const selections = codes.map(code => {
+    const mapping = mappings.get(supplierColorKey(templateId, code));
+    if (!mapping) return stop('SUPPLIER_COLOR_CODE_MAPPING_REQUIRED',
+      `Review supplier color code ${code} for Mockupify template ${templateId} before using this row.`);
+    return { name: mapping.mockupifyColorName, evidence: { code, mapping } };
+  });
+  return resolvePhaseCColors(templateId, catalog, selections).map(({ color, evidence }) => ({ color, ...evidence }));
+}
+
+export function resolveStandingPhaseCColors(row: SupervisedSourceRow, templateId: number, catalog: ColorCatalog, mappings: VerifiedSupplierColors) {
+  const selections = row.rawColors?.split(',').map(name => name.trim()) ?? [];
+  if (selections.some(name => !name) || new Set(selections).size !== selections.length) {
+    return stop('PREPARATION_COLOR_EVIDENCE', 'Supply distinct Master Input color selections.');
+  }
+  if (!selections.length || selections.some(name => /^\d+$/u.test(name))) {
+    const chosen = resolveStagedPhaseCColors(row, templateId, catalog, mappings);
+    return { chosen: chosen.map(({ code, color }) => ({ selection: code, color })), evidence: {
+      supplierColors: chosen.map(({ code, color, mapping }) => ({
+        brand: 'Tultex', style: row.productSku!.slice(row.artworkSku!.length + 1), code,
+        name: color.name, mockupifyColorId: color.id, evidence: `${mapping.approvedBy}: ${mapping.evidence}`,
+      })),
+    } };
+  }
+  const chosen = resolvePhaseCColors(templateId, catalog, selections.map(name => ({
+    name, evidence: 'Exact Master Input color name and authenticated Mockupify template catalog',
+  })));
+  return { chosen: chosen.map(({ name, color }) => ({ selection: name, color })), evidence: {
+    supplierColors: [],
+    namedColors: { templateId, colors: chosen.map(({ name, color, evidence }) => ({ name, mockupifyColorId: color.id, evidence })) },
+  } };
 }

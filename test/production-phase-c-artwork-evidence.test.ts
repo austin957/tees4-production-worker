@@ -69,10 +69,11 @@ test('production asset cannot be relabeled as the other garment variation', () =
 });
 
 import sharp from 'sharp';
-import { resolveStagedPhaseCColors, verifyStagedPhaseCArtwork } from '../src/production-phase-c-artwork-evidence.js';
+import { resolveStagedPhaseCColors, resolveStandingPhaseCColors, verifyStagedPhaseCArtwork } from '../src/production-phase-c-artwork-evidence.js';
 import type { MasterInputArtworkRow } from '../src/google-sheets.js';
 import type { DriveArtworkFile } from '../src/google-drive-artwork.js';
 import type { ArtworkConfig } from '../src/production-artwork-config.js';
+import { isSkippableAdmissionIssue } from '../src/production-mockupify-authorized-cycle.js';
 import { standingMockupPreviewPolicy } from '../src/production-mockupify-standing-policy.js';
 
 test('mockup-only evidence verifies the shared original revision, bytes, variation and authoritative attribution', async () => {
@@ -141,4 +142,28 @@ test('one unavailable selected supplier color holds the whole product', () => {
   const mappings = new Map([['10:01', { templateId: 10, code: '01', mockupifyColorName: 'Fixture red', approvedBy: 'Fixture', evidence: 'Fixture' }],
     ['10:02', { templateId: 10, code: '02', mockupifyColorName: 'Fixture blue', approvedBy: 'Fixture', evidence: 'Fixture' }]]);
   assert.throws(() => resolveStagedPhaseCColors(row, 10, catalog, mappings), { code: 'SUPPLIER_COLOR_UNAVAILABLE' });
+});
+
+test('standing color evidence supports exact live names and retains template-specific supplier codes', () => {
+  const row = { rawColors: 'Fixture teal', productSku: '123-213', artworkSku: '123' } as Parameters<typeof resolveStagedPhaseCColors>[0];
+  const color = { id: 20, name: 'Fixture teal', price: '17.99', sizes: ['Small'] };
+  const catalog = [{ id: 10, library: false, colors: [color] }];
+  const mappings = new Map([['10:04', { templateId: 10, code: '04', mockupifyColorName: color.name,
+    approvedBy: 'Fixture', evidence: 'Fixture evidence' }]]);
+
+  assert.partialDeepStrictEqual(resolveStandingPhaseCColors(row, 10, catalog, mappings), {
+    chosen: [{ selection: color.name, color }],
+    evidence: { supplierColors: [], namedColors: { templateId: 10, colors: [{ name: color.name, mockupifyColorId: 20 }] } },
+  });
+  assert.partialDeepStrictEqual(resolveStandingPhaseCColors({ ...row, rawColors: '04' }, 10, catalog, mappings), {
+    chosen: [{ selection: '04', color }],
+    evidence: { supplierColors: [{ code: '04', style: '213', name: color.name }] },
+  });
+  for (const [rawColors, code] of [['04, Fixture teal', 'PREPARATION_COLOR_EVIDENCE'],
+    ['00', 'SUPPLIER_COLOR_CODE_MAPPING_REQUIRED'], ['Fixture Teal', 'SUPPLIER_COLOR_UNAVAILABLE']] as const) {
+    assert.throws(() => resolveStandingPhaseCColors({ ...row, rawColors }, 10, catalog, mappings), { code });
+    assert.equal(isSkippableAdmissionIssue(code), true);
+  }
+  assert.equal(isSkippableAdmissionIssue('PIPELINE_RECONCILE_REQUIRED'), false);
+  assert.equal(isSkippableAdmissionIssue('RETAIL_CATALOG_PRICE_MISMATCH'), false);
 });

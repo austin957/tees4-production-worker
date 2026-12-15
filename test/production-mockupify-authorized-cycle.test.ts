@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 import test from 'node:test';
-import { advanceAuthorizedPhaseC, continuousBacklog, parseAuthorizedCyclePolicy, productionCycleMetrics } from '../src/production-mockupify-authorized-cycle.js';
+import { advanceAuthorizedPhaseC, continuousBacklog, parseAuthorizedCyclePolicy, productionCycleMetrics, selectStandingJournal } from '../src/production-mockupify-authorized-cycle.js';
 import { mockupifyDigest, phaseCRegistrationScope, standingRegistrationScope, unclaimedMockupifyJournal } from '../src/mockupify-writer-model.js';
 import type { MockupifyClaim, MockupifyJournal, StarsProviderObservation, SupervisedMockupifyPlan } from '../src/mockupify-writer-model.js';
 import { WorkerError } from '../src/model.js';
@@ -42,6 +42,19 @@ test('continuous creation rotates pre-export holds and fences unresolved exports
   const ambiguous = { ...held, claims: { start_export: { state: 'uncertain' } as MockupifyClaim } };
   assert.equal(continuousBacklog([complete, healthy, ambiguous], attempts).priority, ambiguous);
   assert.deepEqual(continuousBacklog([complete], attempts), { priority: undefined, deferred: undefined });
+});
+
+test('supervised selection resumes the exact journal and preserves another pending export', () => {
+  const { journal, sku } = fixture();
+  const other = { ...journal, plan: { ...journal.plan, correlation: { ...journal.plan.correlation, productSku: 'other-sku' } },
+    claims: { start_export: { state: 'uncertain' } as MockupifyClaim } };
+  assert.equal(selectStandingJournal([journal], sku), journal);
+  assert.equal(selectStandingJournal([journal], 'new-sku'), undefined);
+  assert.throws(() => selectStandingJournal([journal, other], sku), { code: 'PHASE_C_CANDIDATE_UNAVAILABLE' });
+  assert.equal(selectStandingJournal([journal, other], 'other-sku'), other);
+  const verified = { ...other, shopifyCreationVerification: { productGid: 'gid://shopify/Product/5',
+    exportId: 4, verifiedAt: initialTime, journalRevision: 5 } };
+  assert.equal(selectStandingJournal([journal, verified], sku), journal);
 });
 
 test('creation isolation is exact, current and does not bypass the daily export window', () => {

@@ -321,7 +321,7 @@ Rerun Section 2 after readiness. If the durability receipt requires renewal, use
 
 ## Verify one eligible Shopify creation
 
-With the task disabled and readiness passed, record a UTC baseline immediately before the first owner-authorized attempt. Review existing pending operations and reconcile uncertain claims first. Run from the existing task account after 10:00 PM Central and before the configured export margin and two-minute request reserve. The launcher and writer apply the existing window checks. The first invocation may select an eligible product automatically. Record its Product SKU from the newly created or advanced journal, then pass that exact SKU as `-Candidate` for any separately supervised continuation of the same product. The worker may advance only one durable stage per invocation. Review every result before the next invocation.
+With the task disabled and readiness passed, record a UTC baseline immediately before the first owner-authorized attempt. Review existing pending operations and reconcile uncertain claims first. Run from the existing task account after 10:00 PM Central and before the configured export margin and two-minute request reserve. The launcher and writer apply the existing window checks. The first invocation can select an eligible product automatically or accept an exact eligible Master Input Product SKU via `-Candidate`. The exact selection still goes through current discovery, duplicate prevention, template and artwork verification. Record the Product SKU from the newly created or advanced journal, then pass it as `-Candidate` for subsequent supervised continuations. Resolve any other pending export before selecting a different SKU. The worker may advance only one durable stage per invocation. Review every result before the next invocation.
 
 ```powershell
 . {
@@ -336,7 +336,7 @@ if (-not (Get-Variable -Name FirstAttemptUtc -ErrorAction SilentlyContinue)) { $
 $LogDirectory = Join-Path $env:LOCALAPPDATA 'Tees4-Production-Worker\logs'
 $Log = Join-Path $LogDirectory ('cycle-' + (Get-Date -Format 'yyyy-MM-dd') + '.log')
 $PreviousLines = if (Test-Path -LiteralPath $Log) { @(Get-Content -LiteralPath $Log).Count } else { 0 }
-# For a continuation only, use @('-Candidate', $ProductSku) from the prior reviewed report.
+# For a scoped invocation, use @('-Candidate', $ProductSku) with the eligible or previously admitted SKU.
 $CandidateArguments = @()
 & powershell.exe -NoProfile -File .\scripts\invoke-production-cycle.ps1 -PhaseC -ActivationFile $Activation -Execute @CandidateArguments
 $CycleExit = $LASTEXITCODE
