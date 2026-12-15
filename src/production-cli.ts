@@ -327,7 +327,9 @@ const scheduledArtworkFolders = {
 };
 
 const priorElectricianOutput = {
-  name: '7392638536-Adult.png',
+  // Drive readback and the historical upload claim identify the same PNG
+  // after its name was standardized. Keep the pinned file ID and checksum.
+  name: '7392638536.png',
   artworkSku: '7392638536',
   variation: 'Adult' as const,
   driveFileId: '1oCD-SmZtFmFxWHzMmFylQ1zcc2yBxYRt',
