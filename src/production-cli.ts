@@ -16,11 +16,12 @@ import { advanceAuthorizedPhaseC, continuousBacklog, isSkippableAdmissionIssue, 
   parseAuthorizedCyclePolicy, selectStandingJournal } from './production-mockupify-authorized-cycle.js';
 import type { ProductionCycleRow } from './production-mockupify-authorized-cycle.js';
 import type { PipelineEvidence } from './production-pipeline.js';
-import { christmasKittensPilot, verifyPipelineCompletion } from './production-pipeline-verification.js';
+import { christmasKittensPilot, verifyDirectSkuCompletion, verifyPipelineCompletion } from './production-pipeline-verification.js';
 import { assertFestiveRecovery, assertFestiveRecoveryHold, festiveRecoveryDatabase, festiveRecoveryReceipt, festiveRecoverySku,
   festiveRegistrationEvidence, parseFestiveRecovery } from './production-festive-recovery.js';
 import type { FestiveRecovery } from './production-festive-recovery.js';
 import { processAutomaticSku, reconcileAutomaticSku, verifyAutomaticSkuAuthority } from './shopify-sku-automatic.js';
+import { finalizeShopifySkus } from './shopify-direct-finalization.js';
 import { shopifySkuWriter } from './shopify-sku-write-adapter.js';
 import { assertSupervisedPhaseC, verifyRegisteredMockup } from './production-mockupify-supervised.js';
 import { mockupifyOperation, readApproval, recoveryEvidence } from './mockupify-writer-cli.js';
@@ -996,9 +997,11 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
       readMasterInput: () => readMasterInputProductionRows(configuredSourceHeaders(values)[0], authenticatedSheetsReader()),
       readPublicationProduct: (gid: string) => shopify.productForExport(gid),
     };
-    const verify = (sku: string) => verifyPipelineCompletion(store, id(sku), { ...evidence, readSource });
+    const useDirectSkus = !!standing?.creationWindow && !recovery;
+    const verify = (sku: string) => (useDirectSkus ? verifyDirectSkuCompletion : verifyPipelineCompletion)(
+      store, id(sku), { ...evidence, readSource });
     const skuPolicy = env.TEES4_AUTOMATIC_SKU_POLICY_FILE;
-    const skuHold = env.TEES4_AUTOMATIC_SKU_HEXTOM_FILE;
+    const skuHold = useDirectSkus ? undefined : env.TEES4_AUTOMATIC_SKU_HEXTOM_FILE;
     if (execute && (!standing?.continuous || standing.creationWindow) && (skuPolicy || skuHold) &&
         (!skuPolicy || !isAbsolute(skuPolicy) || (skuHold ? !isAbsolute(skuHold) : !standing?.creationWindow))) {
       throw new WorkerError('PHASE_C_SKU_POLICY_REQUIRED', 'Use absolute paths for the SKU policy and any hold required by the production route.');
@@ -1064,7 +1067,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
       if (!standing.continuous && active.length > 1) admissionHold('PHASE_C_ADMISSION_CONFLICT', 'Reconcile the active standing registrations before admitting another row.');
       // Completion verification remains available even when the lifetime quota has been used.
       const waiting = owned.filter(journal => journal.skuHandoff && journal.trackedCompletion?.completedAt === undefined &&
-        (completionWriteEnabled || !attempts.get(journal.plan.correlation.productSku)?.stages.hextom_verified));
+        (useDirectSkus || completionWriteEnabled || !attempts.get(journal.plan.correlation.productSku)?.stages.hextom_verified));
       if (standing.continuous) {
         const sortedWaiting = waiting.sort((a, b) =>
           (attempts.get(a.plan.correlation.productSku)?.at ?? 0) - (attempts.get(b.plan.correlation.productSku)?.at ?? 0));
@@ -1073,8 +1076,9 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
         for (const journal of sortedWaiting.filter(entry => entry !== selectedWaiting)) {
           const sku = journal.plan.correlation.productSku;
           const attempt = attempts.get(sku);
-          results.push({ sku, state: attempt?.issue === 'PIPELINE_HEXTOM_PENDING' ? 'waiting_hextom' : 'waiting_dependency',
-            issue: attempt?.issue ?? 'PIPELINE_SKU_VERIFICATION_PENDING' });
+          results.push({ sku, state: !useDirectSkus && attempt?.issue === 'PIPELINE_HEXTOM_PENDING' ? 'waiting_hextom' : 'waiting_dependency',
+            issue: useDirectSkus && attempt?.issue === 'PIPELINE_HEXTOM_PENDING' ? 'PIPELINE_FINAL_SKUS_PENDING' :
+              attempt?.issue ?? 'PIPELINE_SKU_VERIFICATION_PENDING' });
         }
         for (const journal of owned.filter(entry => entry.creationQualityReview)) {
           results.push({ sku: journal.plan.correlation.productSku, state: 'created_needs_review',
@@ -1289,9 +1293,12 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
               headerRow: configuredSourceHeaders(values)[0], clock,
             }),
           } : {}),
+          ...(useDirectSkus && skuEvidence ? { directSku: () => finalizeShopifySkus(store, id(sku), {
+            ...skuEvidence, readSource, assertSkuOwners: (productId, targets) => shopify.assertFinalSkuOwners(productId, targets),
+          }, () => shopifySkuWriter(env, fetch, clock), clock) } : {}),
           ...(skuEvidence ? { automaticSku: {
             verifyAuthority: () => {
-              if (standing?.creationWindow) {
+              if (standing?.creationWindow && !useDirectSkus) {
                 const observation = standingObservation(standing, journal);
                 const safety = starsSafety(observation);
                 if (Boolean(skuEvidence.readShopHold) !== Boolean(safety?.hextomHold)) {
@@ -1304,6 +1311,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
               }
             },
             advance: async () => {
+              if (useDirectSkus) return { status: 'PIPELINE_FINAL_SKUS_PENDING' };
               const handoff = journal.skuHandoff!;
               if (journal.automaticSkuClaim) return reconcileAutomaticSku(store, journal, skuEvidence, clock);
               if (store.shopifySkuJournal.hasProductDispatch(handoff.assignment.shopId, handoff.assignment.productId)) {
@@ -1341,13 +1349,14 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
           else if (result.shopifyVerified && result.productGid) stages.shopify_verified = result.productGid;
           if (result.baseVerified && current?.skuHandoff) stages.base_sku_verified = current.skuHandoff.assignment.productId;
           if (result.verificationDigest) {
-            stages.hextom_verified = result.verificationDigest;
+            stages[useDirectSkus ? 'final_skus_verified' : 'hextom_verified'] = result.verificationDigest;
             stages.base_sku_verified = result.verificationDigest;
+            if (useDirectSkus && current?.trackedCompletion?.completedAt !== undefined) stages.completed = result.verificationDigest;
           }
           const entry = store.productionPipeline.record(lock,
             { productSku: sku, artworkSku: source.artworkSku, row: source.sourceRow, sourceDigest },
             stages, result.issue, clock(), standing.continuous);
-          if (result.verificationDigest && entry.stages.hextom_verified !== result.verificationDigest) {
+          if (result.verificationDigest && entry.stages[useDirectSkus ? 'final_skus_verified' : 'hextom_verified'] !== result.verificationDigest) {
             result.state = 'held';
             result.issue = entry.issue;
             delete result.verificationDigest;

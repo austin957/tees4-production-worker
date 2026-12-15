@@ -63,10 +63,12 @@ function fixture() {
       return journal;
     },
   };
-  const complete = (hextomVerified = true) => completeTrackedProduction(store, record.correlationId, {
+  const complete = (hextomVerified = true, finalSkuVerified?: boolean) => completeTrackedProduction(store, record.correlationId, {
     sheet, clock, guard: () => {}, verify: async () => {
       assert.ok(source, 'An archived source row must not be looked up again');
-      return { assignment, hextomVerified, skuStage: hextomVerified ? 'hextom' : 'base', digest: 'fixture-verification' };
+      return { assignment, hextomVerified, digest: 'fixture-verification',
+        skuStage: finalSkuVerified === undefined ? hextomVerified ? 'hextom' : 'base' : finalSkuVerified ? 'final' : 'pending_final',
+        ...(finalSkuVerified === undefined ? {} : { finalSkuVerified }) };
     },
   });
   return { complete, sheet, backlog, calls, headers, source: () => source,
@@ -175,4 +177,17 @@ test('completion matches displayed formula and numeric SKUs while protecting an 
   await markTrackedMasterInput(record, sheet, () => {});
   await markTrackedMasterInput(record, sheet, () => {});
   assert.deepEqual(writes, [putCells]);
+});
+
+test('verified direct Shopify SKUs complete Sheets without Hextom and preserve the tracking row across retries', async () => {
+  const f = fixture();
+  await assert.rejects(f.complete(false, false), { code: 'MASTER_INPUT_FINAL_SKUS_NOT_VERIFIED' });
+  assert.deepEqual(f.calls, []);
+  f.rejectMaster(true);
+  await assert.rejects(f.complete(false, true), { code: 'MASTER_INPUT_COMPLETION_WRITE_UNVERIFIED' });
+  f.rejectMaster(false);
+  assert.equal((await f.complete(false, true)).status, 'complete');
+  assert.deepEqual(f.calls, ['insert', 'master', 'master']);
+  assert.equal(f.backlog.length, 2);
+  assert.deepEqual(f.backlog[1]?.slice(9, 11), ['Pending', 'Pending']);
 });

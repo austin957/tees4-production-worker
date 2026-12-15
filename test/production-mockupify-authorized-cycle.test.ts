@@ -253,3 +253,24 @@ test('an acknowledged continuous export gets read back, waits for Hextom, and re
   assert.deepEqual(summary.verifiedProducts, [{ productSku: sku, productGid,
     productUrl: `https://${shop.domain}/admin/products/1234` }]);
 });
+
+test('direct Shopify finalization verifies again before completing in the same cycle without legacy SKU processing', async () => {
+  const { policy, journal } = fixture();
+  journal.skuHandoff = { assignment: { productId: 'gid://shopify/Product/1234' } } as NonNullable<typeof journal.skuHandoff>;
+  const calls: string[] = [];
+  let verified = false;
+  const unused = () => assert.fail('Direct finalization must not call legacy or Mockupify writers');
+  const result = await advanceAuthorizedPhaseC(journal, {
+    execute: true, policy, clock: () => initialTime, guard() {}, writer: unused, readObservation: unused,
+    verifyArtwork: unused, verifyPilot: unused, automaticSku: { verifyAuthority: unused, advance: unused },
+    verifyCompletion: async () => {
+      calls.push('read');
+      return { finalSkuVerified: verified, hextomVerified: false, baseVerified: false, digest: 'final-evidence' };
+    },
+    directSku: async () => { calls.push('write'); verified = true; },
+    complete: async () => { assert.ok(verified); calls.push('sheets'); },
+  });
+  assert.deepEqual(calls, ['read', 'write', 'read', 'sheets']);
+  assert.equal(result.state, 'complete');
+  assert.equal(result.verificationDigest, 'final-evidence');
+});

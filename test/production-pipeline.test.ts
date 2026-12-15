@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { eligiblePipelineRow, nextPipelineOperation, runPipelineRows } from '../src/production-pipeline.js';
 import type { ProductionItem } from '../src/production-discovery.js';
-import { christmasKittensPilot, pipelineSkuStage, verifyChristmasKittensHistoricalCompletion,
+import { christmasKittensPilot, directSkuTargets, pipelineSkuStage, verifyChristmasKittensHistoricalCompletion, verifyDirectSkuCompletion,
   verifyPipelineCompletion } from '../src/production-pipeline-verification.js';
 import { completionIdentityDigest, handoffSnapshotDigest } from '../src/mockupify-sku-replacement.js';
 import { mockupifyCorrelation } from '../src/mockupify-preparation.js';
@@ -14,6 +14,8 @@ import type { MockupifyPost, PostExportSkuHandoff } from '../src/mockupify-write
 import { pendingIntegrationKey } from '../src/pending-integrations.js';
 import type { ProductRead } from '../src/shopify-readonly.js';
 import { WorkerError } from '../src/model.js';
+import { finalizeShopifySkus } from '../src/shopify-direct-finalization.js';
+import type { FinalSkuWriter } from '../src/shopify-sku-write-adapter.js';
 import { Store } from '../src/store.js';
 import { masterInput } from '../src/sheets.js';
 
@@ -169,13 +171,30 @@ test('owner price corrections preserve Row 15 handoff identity while other chang
   assert.notEqual(handoffSnapshotDigest(product, 'owner'), digest);
 });
 
-function historicalPilotFixture() {
-  const { productSku, productGid, exportId } = christmasKittensPilot;
+function historicalPilotFixture(recovery = false) {
+  const { productSku, productGid, exportId } = recovery ?
+    { productSku: '7578068523-213', productGid: 'gid://shopify/Product/10523012464931', exportId: 20221 } : christmasKittensPilot;
+  const sourceRow = recovery ? 374 : 192;
   const identity = mockupifyCorrelation(masterInput.spreadsheetId, productSku);
   const shopId = 'gid://shopify/Shop/76973965603';
-  const assignment = { spreadsheetId: masterInput.spreadsheetId, rowNumber: 192, productSku,
-    artworkSku: '7216454957', shopId, productId: productGid };
-  const { product, handoff } = productFixture(18, assignment);
+  const assignment = { spreadsheetId: masterInput.spreadsheetId, rowNumber: sourceRow, productSku,
+    artworkSku: recovery ? '7578068523' : '7216454957', shopId, productId: productGid };
+  const { product, handoff } = productFixture(recovery ? 28 : 18, assignment);
+  if (recovery) {
+    const colors = ['Aqua', 'Kelly Green', 'Heather Grey', 'White'];
+    const sizes = ['Small', 'Medium', 'Large', 'X-Small', 'X-Large', '2X-Large', '3X-Large'];
+    product.options[0]!.values = colors;
+    product.options[1]!.values = sizes;
+    for (const [index, variant] of product.variants.entries()) {
+      const row = handoff.variants[index]!;
+      row.color = colors[Math.floor(index / sizes.length)]!;
+      row.size = sizes[index % sizes.length]!;
+      variant.selectedOptions = [{ name: 'Color', value: row.color }, { name: 'Size', value: row.size }];
+    }
+    handoff.productSnapshotDigest = handoffSnapshotDigest({ ...product, variants: product.variants.map((variant, index) => ({
+      ...variant, sku: handoff.variants[index]!.currentSku,
+    })) });
+  }
   handoff.exportId = exportId;
   product.tags = [];
   for (const [index, variant] of product.variants.entries()) {
@@ -183,33 +202,33 @@ function historicalPilotFixture() {
     variant.sku = `${row.targetSku}-${row.color}-${row.size}`;
   }
   handoff.variants.sort((a, b) => a.variantId.localeCompare(b.variantId));
-  const start = Date.parse('2026-01-02T00:00:00Z');
+  const start = Date.parse(recovery ? '2026-12-15T15:00:00Z' : '2026-01-02T00:00:00Z');
   const batchId = 6156;
   const designId = 70333;
   const templateId = 10681;
   const colorIds = [17];
-  const source = { sourceRow: 192, productSku, artworkSku: assignment.artworkSku, completion: null, garment: 'Adult Sweatshirt' };
+  const source = { sourceRow, productSku, artworkSku: assignment.artworkSku, completion: null, garment: 'Adult Sweatshirt' };
   const receipt = { key: pendingIntegrationKey(assignment), firstVerifiedAt: start + 4000, backlogVerifiedAt: start + 5000,
     verificationDigest: mockupifyDigest({ assignment, exportId, snapshot: handoffSnapshotDigest(product) }) };
   product.publishedAt = new Date(start + 6000).toISOString();
   product.hasSalesChannelPublication = true;
   const claim = (request: MockupifyPost) => ({ request, requestDigest: mockupifyRequestDigest(request),
     state: 'acknowledged', claimedAt: start });
-  const journal = { revision: 1, exportId, batchId, designId, skuHandoff: handoff, trackedCompletion: receipt,
+  const journal = { revision: 1, exportId, batchId, designId, skuHandoff: handoff, ...(recovery ? {} : { trackedCompletion: receipt }),
     exportTerminal: true, exportStatus: 'validated_for_binding_review', shopifyProductGid: productGid, observedProductGids: [productGid],
     registrationState: 'finalized', phaseCOperationReview: {}, claims: {
       create_batch: claim({ operation: 'create_batch', path: '/api/batches/', json: { name: identity.batchName } }),
       upload_design: claim({ operation: 'upload_design', path: '/api/designs/',
         fields: { batch: batchId, design_id: identity.designReference }, file: {} } as MockupifyPost),
       start_export: { ...claim({ operation: 'start_export', path: '/api/exports/', json: { batch: batchId, colors: colorIds } }), designId },
-    }, plan: { mode: 'production', source, sourceEvidence: mockupifyDigest([masterInput, [source]]),
-      correlation: { ...identity, ...assignment, sourceRow: 192, mockupifyColorIds: colorIds, mockupifyTemplateId: templateId },
+    }, plan: { mode: 'production', source, ...(recovery ? { productionRow: { continuousCreation: true } } : {}), sourceEvidence: mockupifyDigest([masterInput, [source]]),
+      correlation: { ...identity, ...assignment, sourceRow, mockupifyColorIds: colorIds, mockupifyTemplateId: templateId },
       review: { shop: { id: shopId, domain: '64c645.myshopify.com' }, product: {} } } };
   const detail = { id: exportId, status: 'finished', errors: [], created: new Date(start + 1000).toISOString(),
     batch: { id: batchId, name: identity.batchName }, products: [{ status: 'created', shopifyProductGid: productGid,
       design: { id: designId, designReference: identity.designReference }, product: { id: templateId }, colorIds }] };
   const history = [{ event: 'mockupify_export_read', detail }, { event: 'pending_integrations_readback', ...receipt,
-    sourceRow: 192, artworkSku: assignment.artworkSku, productSku, productGid }];
+    sourceRow, artworkSku: assignment.artworkSku, productSku, productGid }];
   const dispatch = { id: 'fixture-dispatch', planId: 'fixture-plan', approvalSequence: 1, claimedAt: start + 2000 };
   const variants = handoff.variants.map(variant => ({ variantId: variant.variantId, status: 'AT_TARGET', observedSku: productSku }));
   const store = { inspectMockupifyJournal: () => ({ journal, history }), getMockupifyJournal: () => journal,
@@ -222,7 +241,7 @@ function historicalPilotFixture() {
     }) } } as unknown as Store;
   const evidence = { shopId, readSource: async () => [source], readExport: async () => detail,
     readPublicationProduct: async () => product } as unknown as Parameters<typeof verifyPipelineCompletion>[2];
-  return { product, variants, history, receipt, identity, run: () => verifyChristmasKittensHistoricalCompletion(store, evidence, start + 7000),
+  return { product, variants, history, receipt, identity, store, evidence, start, journal: journal as unknown as ReturnType<Store['getMockupifyJournal']>, run: () => verifyChristmasKittensHistoricalCompletion(store, evidence, start + 7000),
     strict: () => verifyPipelineCompletion(store, identity.correlationId, evidence) };
 }
 
@@ -265,4 +284,110 @@ test('an uncertain remote write stops the pipeline before any further operation'
   assert.equal(nextPipelineOperation(journal), 'upload_design');
   journal.claims.upload_design = { state: 'uncertain' } as NonNullable<Journal['claims']['upload_design']>;
   assert.throws(() => nextPipelineOperation(journal), { code: 'PIPELINE_RECONCILE_REQUIRED' });
+});
+
+test('published Cheerful Ginger Snap mapping pins all 28 variant IDs, options, SKUs, price, and publication', () => {
+  const f = historicalPilotFixture(true);
+  f.product.tags = ['adjust'];
+  f.product.variants.forEach(variant => { variant.sku = '7578068523-213'; });
+  assert.throws(() => directSkuTargets(f.journal, f.product), { code: 'FINAL_SKU_PRODUCT_IDENTITY' });
+  const state = directSkuTargets(f.journal, f.product, f.start + 3000);
+  assert.equal(state.tagPresent, true);
+  assert.equal(state.targets.length, 28);
+  assert.equal(new Set(state.targets.map(variant => variant.targetSku)).size, 28);
+  assert.ok(state.targets.some(row => row.targetSku === '7578068523-213-Kelly Green-3X-Large'));
+  assert.throws(() => directSkuTargets(f.journal, { ...f.product, tags: ['Adjust'] }, f.start + 3000), { code: 'FINAL_SKU_TAG_CONFLICT' });
+  f.product.variants[0]!.price = '0.01';
+  assert.throws(() => directSkuTargets(f.journal, f.product, f.start + 3000), { code: 'FINAL_SKU_PRODUCT_CHANGED' });
+  f.product.variants[0]!.price = '14.00';
+  f.product.variants[0]!.sku = 'manually-entered';
+  assert.throws(() => directSkuTargets(f.journal, f.product, f.start + 3000), { code: 'FINAL_SKU_CONFLICT' });
+  f.product.variants[0]!.id = f.product.variants[1]!.id;
+  assert.throws(() => directSkuTargets(f.journal, f.product, f.start + 3000), { code: 'FINAL_SKU_VARIANT_IDENTITY' });
+});
+
+test('direct finalization survives an uncertain partial write, excludes adjust before writing, and never repeats confirmed variants', async () => {
+  const f = historicalPilotFixture(true);
+  const { product, store, start, identity, evidence } = f;
+  const shopId = evidence.shopId;
+  const installationId = 'gid://shopify/AppInstallation/30';
+  const clock = () => start + 8000;
+  const journal = f.journal;
+  const dispatch = { id: 'prior-dispatch', approvalSequence: 1 };
+  const pilotVariant = { variantId: 'gid://shopify/ProductVariant/99', targetSku: 'Fixture base' };
+  const policy = { enabled: true, shopId, installationId, owner: 'Fixture owner', approvalReference: 'Fixture authority',
+    pilotPlanId: 'prior-plan', approvedAt: start + 3000, expiresAt: start + 100_000 };
+  let liveJournal = journal;
+  Object.assign(store, { getMockupifyJournal: () => liveJournal, inspectMockupifyJournal: () => ({ journal: liveJournal, history: f.history }),
+    hasVerifiedMockupifyDurability: () => true,
+    updateMockupifyJournal(next: typeof journal, event: unknown) {
+      assert.equal(next.revision, liveJournal.revision);
+      liveJournal = { ...next, revision: next.revision + 1 };
+      (f.history as unknown[]).push(event);
+      return liveJournal;
+    },
+  });
+  Object.assign(store.shopifySkuJournal, {
+    dispatchFor: () => dispatch,
+    inspect: (planId: string) => planId === 'prior-plan' ? {
+      plan: { shopId, productId: 'gid://shopify/Product/99', hextomShapeDigest: 'fixture', variants: [pilotVariant] },
+      approvals: [{ sequence: 1, forLive: true }],
+      events: [
+        { event: 'claimed', dispatchId: dispatch.id, live: { installationId } },
+        { event: 'shopify_response', dispatchId: dispatch.id, response: { productId: 'gid://shopify/Product/99', userErrors: [],
+          variants: [{ id: pilotVariant.variantId, sku: pilotVariant.targetSku }] } },
+        { event: 'readback', dispatchId: dispatch.id, at: start + 2000, status: 'AWAITING_HEXTOM', hextomPauseVerified: true,
+          variants: [{ ...pilotVariant, status: 'AT_TARGET', observedSku: pilotVariant.targetSku }] },
+      ],
+    } : {
+      plan: { ...journal.skuHandoff!.assignment, provenance: { ...identity, exportId: 20221 }, variants: journal.skuHandoff!.variants },
+      approvals: [], events: [{ event: 'readback', dispatchId: 'fixture-dispatch', at: start + 3000,
+        status: 'AWAITING_HEXTOM', hextomPauseVerified: true, variants: f.variants }],
+    },
+  });
+  product.tags = ['adjust'];
+  product.variants.forEach(variant => { variant.sku = '7578068523-213'; });
+  const writes: number[] = [];
+  let tagRemovals = 0;
+  const writer: FinalSkuWriter = {
+    verifyShop: async () => ({ id: shopId, domain: '64c645.myshopify.com', installationId, scopes: ['write_products'] }),
+    async removeAdjustTag(id) {
+      assert.equal(id, product.id);
+      assert.ok(liveJournal.directFinalization);
+      tagRemovals++;
+      product.tags = [];
+    },
+    async updateSkus(request) {
+      assert.deepEqual(product.tags, []);
+      const changes = request.variables.variants;
+      writes.push(changes.length);
+      for (const variant of writes.length === 1 ? changes.slice(0, 11) : changes) {
+        product.variants.find(row => row.id === variant.id)!.sku = variant.inventoryItem.sku;
+      }
+      if (writes.length === 1) throw new Error('Shopify response lost');
+      return {};
+    },
+  };
+  let duplicate = true;
+  const run = (now = clock) => finalizeShopifySkus(store, identity.correlationId, { ...evidence, guard() {},
+    readPolicy: () => policy, assertSkuOwners: async (id, targets) => {
+      assert.equal(id, product.id);
+      assert.equal(targets.size, 28);
+      if (duplicate) throw new WorkerError('FINAL_SKU_DUPLICATE', 'Fixture duplicate');
+    } }, () => writer, now);
+  await assert.rejects(run(() => Date.parse('2026-12-15T22:15:00Z')), { code: 'PRODUCTION_WINDOW' });
+  await assert.rejects(run(), { code: 'FINAL_SKU_DUPLICATE' });
+  assert.equal(tagRemovals, 0);
+  duplicate = false;
+  await assert.rejects(run(), /Shopify response lost/);
+  assert.equal(tagRemovals, 1);
+  assert.equal((await verifyDirectSkuCompletion(store, identity.correlationId, evidence)).finalSkuVerified, false);
+  assert.deepEqual(await run(), { status: 'FINAL_SKUS_VERIFIED', verifiedCount: 28 });
+  assert.deepEqual(writes, [28, 17]);
+  assert.equal(tagRemovals, 1);
+  assert.equal((await verifyDirectSkuCompletion(store, identity.correlationId, evidence)).finalSkuVerified, true);
+  await run();
+  assert.deepEqual(writes, [28, 17]);
+  product.tags = ['adjust'];
+  await assert.rejects(run(), { code: 'FINAL_SKU_READBACK_CHANGED' });
 });

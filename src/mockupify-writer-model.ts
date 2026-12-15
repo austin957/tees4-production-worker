@@ -255,6 +255,12 @@ export interface MockupifyJournal {
   trackedCompletion?: {
     key: string; verificationDigest: string; firstVerifiedAt: number; backlogVerifiedAt: number; completedAt?: number;
   };
+  directFinalization?: {
+    digest: string;
+    claimedAt: number;
+    publishedAt: string | null;
+    verifiedAt?: number;
+  };
   automaticSkuClaim?: { at: number; policyDigest: string; requestDigest: string; holdDigest?: string; productionWindowDigest?: string;
     owner: string; approvalReference: string; pilotPlanId: string; installationId: string };
   claims: Partial<Record<MockupifyOperation, MockupifyClaim>>;

@@ -5,7 +5,7 @@ import type { MockupifyJournal, MockupifyOperation } from './mockupify-writer-mo
 import { WorkerError } from './model.js';
 
 export const pipelineStages = ['discovered', 'source_verified', 'artwork_ready', 'batch_created', 'design_uploaded',
-  'export_started', 'shopify_verified', 'base_sku_verified', 'hextom_verified', 'completed'] as const;
+  'export_started', 'shopify_verified', 'base_sku_verified', 'hextom_verified', 'final_skus_verified', 'completed'] as const;
 type Stage = typeof pipelineStages[number];
 export type PipelineEvidence = Partial<Record<Stage, string>>;
 export type PipelineRow = { productSku: string; artworkSku: string; row: number; sourceDigest: string };

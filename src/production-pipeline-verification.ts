@@ -9,7 +9,7 @@ import type { parseExportDetail } from './mockupify-readonly.js';
 import { WorkerError } from './model.js';
 import { pendingIntegrationKey } from './pending-integrations.js';
 import { verifyHextom } from './shopify-hextom.js';
-import { adjustTag, readStableShopifyProduct } from './shopify-readonly.js';
+import { adjustTag, readStableShopifyProduct, shopifyGid } from './shopify-readonly.js';
 import type { ProductRead } from './shopify-readonly.js';
 import type { Store } from './store.js';
 import { festiveRecoverySku } from './production-festive-recovery.js';
@@ -134,6 +134,88 @@ async function readCompletionEvidence(store: Store, id: string, evidence: Eviden
   }
   store.assertPostExportSkuAssignment(id, handoff);
   return { journal, history, handoff, assignment, source, product };
+}
+
+const publishedRecovery = {
+  productId: 'gid://shopify/Product/10523012464931', exportId: 20221,
+  productSku: '7578068523-213', artworkSku: '7578068523', rowNumber: 374, variants: 28,
+} as const;
+
+export function directSkuTargets(journal: MockupifyJournal, product: ProductRead, baseReadbackAt?: number) {
+  const handoff = journal.skuHandoff!;
+  const { assignment, variants } = handoff;
+  const published = product.publishedAt !== null || product.hasSalesChannelPublication !== false;
+  const recovery = assignment.productId === publishedRecovery.productId && assignment.productSku === publishedRecovery.productSku &&
+    assignment.artworkSku === publishedRecovery.artworkSku && handoff.exportId === publishedRecovery.exportId &&
+    assignment.rowNumber === publishedRecovery.rowNumber && variants.length === publishedRecovery.variants;
+  if (!journal.plan.productionRow?.continuousCreation || journal.exportId !== handoff.exportId ||
+      journal.exportStatus !== 'validated_for_binding_review' || !journal.claims.start_export ||
+      product.id !== assignment.productId || product.status !== 'ACTIVE' ||
+      (published && (!recovery || !product.hasSalesChannelPublication || product.publishedAt === null ||
+        baseReadbackAt === undefined || Date.parse(product.publishedAt) <= baseReadbackAt)) ||
+      (journal.directFinalization && product.publishedAt !== journal.directFinalization.publishedAt)) {
+    throw new WorkerError('FINAL_SKU_PRODUCT_IDENTITY', 'The Shopify product and publishing state must match the journal-backed export and recovery scope.');
+  }
+  if (!variants.length || product.variants.length !== variants.length || product.options.length !== 2 ||
+      !product.options.some(option => option.position === 1 && option.name === 'Color') ||
+      !product.options.some(option => option.position === 2 && option.name === 'Size')) {
+    throw new WorkerError('FINAL_SKU_VARIANT_IDENTITY', 'The exact Shopify option positions and variant count must match the export.');
+  }
+  const actual = new Map(product.variants.map(variant => [variant.id, variant]));
+  const assigned = new Set<string>();
+  const expectedSkus = new Set<string>();
+  const targets = variants.map(({ variantId, color, size, currentSku }) => {
+    const variant = actual.get(shopifyGid(variantId, 'ProductVariant'));
+    const targetSku = `${assignment.productSku}-${color}-${size}`;
+    if (!variant || !color.trim() || !size.trim() || assigned.has(variantId) || expectedSkus.has(targetSku) ||
+        variant.selectedOptions.length !== 2 ||
+        !variant.selectedOptions.some(option => option.name === 'Color' && option.value === color) ||
+        !variant.selectedOptions.some(option => option.name === 'Size' && option.value === size)) {
+      throw new WorkerError('FINAL_SKU_VARIANT_IDENTITY', 'Shopify variant IDs, options, and derived final SKUs must map one to one.');
+    }
+    if (variant.sku !== targetSku && variant.sku !== assignment.productSku &&
+        (published || variant.sku !== currentSku)) {
+      throw new WorkerError('FINAL_SKU_CONFLICT', 'A variant has an independent SKU change. Reconcile it before writing.');
+    }
+    assigned.add(variantId);
+    expectedSkus.add(targetSku);
+    return { variantId, targetSku, observedSku: variant.sku };
+  });
+  const initial = new Map(variants.map(variant => [variant.variantId, variant.currentSku]));
+  const shape = { ...product, publishedAt: null, hasSalesChannelPublication: false,
+    variants: product.variants.map(variant => ({ ...variant, sku: initial.get(variant.id!)! })) };
+  if (product.tags.some(tag => tag.toLowerCase() === adjustTag && tag !== adjustTag)) {
+    throw new WorkerError('FINAL_SKU_TAG_CONFLICT', 'An unexpected variant of the adjust tag could still match Shopify automation.');
+  }
+  const tagPresent = product.tags.includes(adjustTag);
+  const matches = (tags: string[]) => handoffSnapshotDigest({ ...shape, tags }, handoff.priceReview) === handoff.productSnapshotDigest;
+  if (tagPresent ? !matches(product.tags) : !Array.from({ length: product.tags.length + 1 }, (_, index) => index)
+    .some(index => matches([...product.tags.slice(0, index), adjustTag, ...product.tags.slice(index)]))) {
+    throw new WorkerError('FINAL_SKU_PRODUCT_CHANGED', 'Export metadata or approved pricing changed before finalization.');
+  }
+  const digest = mockupifyDigest({ assignment, exportId: handoff.exportId, publishedAt: product.publishedAt,
+    targets: targets.map(({ variantId, targetSku }) => ({ variantId, targetSku })), exportSnapshot: handoff.productSnapshotDigest });
+  return { targets, digest, tagPresent, finished: !tagPresent && targets.every(row => row.observedSku === row.targetSku) };
+}
+
+export async function readDirectSkuEvidence(store: Store, id: string, evidence: Evidence) {
+  const result = await readCompletionEvidence(store, id, evidence, async (reader, productId) => {
+    if (!reader.readPublicationProduct) throw new WorkerError('FINAL_SKU_PRODUCT_IDENTITY', 'Shopify publishing evidence is required.');
+    const product = await readStableShopifyProduct({ product: reader.readPublicationProduct }, productId);
+    if (!product || product.id !== productId) throw new WorkerError('FINAL_SKU_PRODUCT_IDENTITY', 'Require a stable read of the exact Shopify product.');
+    return product;
+  });
+  const state = directSkuTargets(result.journal, result.product, verifiedBaseReadbackAt(store, result.journal, result.history));
+  return { ...result, ...state };
+}
+
+export async function verifyDirectSkuCompletion(store: Store, id: string, evidence: Evidence) {
+  const { journal, source, product, assignment, targets, digest, finished } = await readDirectSkuEvidence(store, id, evidence);
+  const finalSkuVerified = finished && journal.directFinalization?.verifiedAt !== undefined &&
+    journal.directFinalization.digest === digest;
+  return { source, product, assignment, verifiedVariants: finalSkuVerified ? targets.length : 0,
+    digest, skuStage: finalSkuVerified ? 'final' as const : 'pending_final' as const, finalSkuVerified,
+    baseVerified: false, hextomVerified: false, shopifyVerified: true };
 }
 
 export async function verifyPipelineCompletion(store: Store, id: string, evidence: Evidence) {

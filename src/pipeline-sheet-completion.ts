@@ -6,7 +6,10 @@ import type { verifyPipelineCompletion } from './production-pipeline-verificatio
 import { assertCurrentMockupHandoff } from './production-mockupify-upload-policy.js';
 import type { Store } from './store.js';
 
-type Verification = Pick<Awaited<ReturnType<typeof verifyPipelineCompletion>>, 'hextomVerified' | 'skuStage' | 'digest' | 'assignment'>;
+type Verification = Pick<Awaited<ReturnType<typeof verifyPipelineCompletion>>, 'hextomVerified' | 'digest' | 'assignment'> &
+  { skuStage: string; finalSkuVerified?: boolean };
+const verifiedFinalSkus = (result: Verification) => result.finalSkuVerified === undefined ?
+  result.hextomVerified && result.skuStage === 'hextom' : result.finalSkuVerified && result.skuStage === 'final';
 type CompletionStore = Pick<Store, 'getMockupifyJournal' | 'updateMockupifyJournal' | 'hasVerifiedMockupifyDurability'>;
 
 export async function completeTrackedProduction(store: CompletionStore, id: string, options: {
@@ -25,8 +28,9 @@ export async function completeTrackedProduction(store: CompletionStore, id: stri
     throw new WorkerError('MOCKUPIFY_DURABLE_STORAGE_REQUIRED', 'Verify recoverable SQLite storage before completing the sheet.');
   }
   const first = await verify();
-  if (!first.hextomVerified || first.skuStage !== 'hextom') {
-    throw new WorkerError('MASTER_INPUT_HEXTOM_NOT_VERIFIED', 'Wait for verified final Hextom variants before completing Master Input.');
+  if (!verifiedFinalSkus(first)) {
+    throw new WorkerError(first.finalSkuVerified === undefined ? 'MASTER_INPUT_HEXTOM_NOT_VERIFIED' : 'MASTER_INPUT_FINAL_SKUS_NOT_VERIFIED',
+      'Verify every final Shopify variant before completing Master Input.');
   }
   const { assignment } = first;
   if (assignment.rowNumber < 12 || assignment.productSku === starsRow15.productSku) {
@@ -61,7 +65,7 @@ export async function completeTrackedProduction(store: CompletionStore, id: stri
     });
   }
   const latest = await verify();
-  if (!latest.hextomVerified || latest.digest !== first.digest) {
+  if (!verifiedFinalSkus(latest) || latest.digest !== first.digest) {
     throw new WorkerError('MASTER_INPUT_COMPLETION_CHANGED', 'Source or Shopify readback changed after saving the tracking record.');
   }
   if (asset) assertCurrentMockupHandoff(plan, options.artworkJournal);

@@ -168,8 +168,9 @@ export async function advanceAuthorizedPhaseC(journal: MockupifyJournal, options
   writer: (observation?: StarsProviderObservation) => Pick<SupervisedMockupifyWriter, 'dispatch' | 'reconcile'>;
   verifyArtwork: () => Promise<Uint8Array>;
   exportMarginMinutes?: number;
-  verifyCompletion: () => Promise<{ baseVerified: boolean; hextomVerified: boolean; digest?: string; skuStage?: string; shopifyVerified?: boolean }>;
+  verifyCompletion: () => Promise<{ baseVerified: boolean; hextomVerified: boolean; finalSkuVerified?: boolean; digest?: string; skuStage?: string; shopifyVerified?: boolean }>;
   complete?: () => Promise<unknown>;
+  directSku?: () => Promise<unknown>;
   automaticSku?: {
     verifyAuthority: () => void;
     advance: () => Promise<{ status: string; issue?: string }>;
@@ -203,9 +204,18 @@ export async function advanceAuthorizedPhaseC(journal: MockupifyJournal, options
     const continuous = plan.productionRow?.continuousCreation === true;
     const productIdentity = shopifyIdentity(journal.skuHandoff.assignment.productId);
     if (journal.trackedCompletion?.completedAt !== undefined) return { ...report('complete'), ...productIdentity };
-    const result = await options.verifyCompletion();
-    const identity = { ...productIdentity, ...(result.shopifyVerified || result.hextomVerified ? { shopifyVerified: true } : {}) };
-    if (result.hextomVerified) {
+    let result = await options.verifyCompletion();
+    if (result.finalSkuVerified === false) {
+      if (!options.execute || !options.directSku) {
+        return { ...report('waiting_dependency', 'PIPELINE_FINAL_SKUS_PENDING'), ...productIdentity, shopifyVerified: true };
+      }
+      options.guard();
+      await options.directSku();
+      result = await options.verifyCompletion();
+      if (!result.finalSkuVerified) return { ...report('held', 'PIPELINE_FINAL_SKUS_UNVERIFIED'), ...productIdentity, shopifyVerified: true };
+    }
+    const identity = { ...productIdentity, ...(result.shopifyVerified || result.hextomVerified || result.finalSkuVerified ? { shopifyVerified: true } : {}) };
+    if (result.finalSkuVerified || result.hextomVerified) {
       const finalSkuEvidence = result.digest && options.execute ? { verificationDigest: result.digest } : {};
       if (!options.execute || !options.complete) {
         return { ...report('ready_completion', 'MASTER_INPUT_COMPLETION_APPROVAL_REQUIRED'), ...identity,
