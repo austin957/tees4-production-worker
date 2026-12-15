@@ -10,6 +10,7 @@ import { pipelineLedgerSchema, pipelineRecoverySchema, pipelineSchema } from './
 import { WorkerError } from './model.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
 import type { MockupifyClaim } from './mockupify-writer-model.js';
+import { catalogDetailCacheSchema } from './shopify-catalog-cache.js';
 import { shopifyRecoverySchema, shopifySkuSchema, workerSchema } from './store-schema.js';
 
 const evidenceLifetime = 24 * 60 * 60 * 1000;
@@ -84,7 +85,9 @@ export function checkSchema(db: DatabaseSync, evidence?: boolean, legacyPipeline
   const recoverySchema = actual.some(row => String(row.name).startsWith('shopify_recovery_')) ? shopifyRecoverySchema : '';
   const pipeline = legacyPipeline ? pipelineLedgerSchema :
     actual.some(row => String(row.name).startsWith('production_pipeline_')) ? pipelineSchema : '';
-  reference.exec(workerSchema + skuSchema + recoverySchema + pipeline + (evidence === false ? '' : evidenceSchema));
+  // Older workers stored this exact cache table in the journal itself.
+  const legacyCache = actual.some(row => row.name === 'shopify_catalog_detail_cache_v1') ? catalogDetailCacheSchema : '';
+  reference.exec(workerSchema + skuSchema + recoverySchema + pipeline + legacyCache + (evidence === false ? '' : evidenceSchema));
   const expected = schema(reference);
   const comparable = actual.some(row => row.name === 'mockupify_durability') || evidence !== undefined
     ? expected : expected.filter(row => row.name !== 'mockupify_durability');

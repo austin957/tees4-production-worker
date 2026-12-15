@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { resolve } from 'node:path';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 
 const script = resolve('scripts/production-worker-cycle.mjs');
@@ -147,5 +149,55 @@ test('the scheduled entry point spawns no worker during protected hours', () => 
     });
     assert.equal(output.status, 0, output.stderr);
     assert.partialDeepStrictEqual(JSON.parse(output.stdout), { issue: 'PRODUCTION_WINDOW', workerStarted: false });
+  }
+});
+
+test('phase C records normal, application, and abrupt child exits outside the native output stream', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'tees4 cycle '));
+  try {
+    for (const mode of ['normal', 'failure', 'abrupt']) {
+      const prefix = join(directory, mode);
+      const preload = 'data:text/javascript,' + encodeURIComponent(`
+        import { writeSync } from 'node:fs';
+        import { basename } from 'node:path';
+        Date.now = () => Date.parse('2026-12-15T04:01:00Z');
+        if (basename(process.argv[1] ?? '') === 'cli.js') {
+          const mode = ${JSON.stringify(mode)};
+          if (mode === 'abrupt') {
+            if (process.platform === 'win32') process.exit(0xc000013a);
+            process.kill(process.pid, 'SIGKILL');
+          } else {
+            const code = mode === 'normal' ? 0 : 1;
+            writeSync(2, JSON.stringify({ event: 'worker_process', state: 'exit', code }) + '\\n');
+            if (code === 0) writeSync(1, '{"outcome":"fixture"}\\n');
+            process.exit(code);
+          }
+        }
+      `);
+      const run = cycle(['--phase-c'], {
+        NODE_OPTIONS: '--import=' + preload, TEES4_CYCLE_LOG_PREFIX: prefix,
+        TEES4_PHASE_C_POLICY_FILE: resolve('fixture-policy.json'),
+        TEES4_PHASE_C_GENERAL_ADMISSION: 'false', TEES4_PHASE_C_CANDIDATE: '',
+      });
+      assert.ifError(run.error);
+      assert.equal(run.status, mode === 'normal' ? 0 : 1, run.stderr);
+      assert.equal(run.stdout, '');
+      assert.equal(run.stderr, '');
+      const trace = readFileSync(prefix + '.trace.jsonl', 'utf8').trim().split('\n').map(line => JSON.parse(line));
+      const terminal = trace.find(event => event.event === 'CYCLE_CHILD_EXIT');
+      assert.equal(terminal.pid, trace.find(event => event.event === 'CYCLE_CHILD_STARTED').pid);
+      assert.equal(trace.at(-1).event, 'CYCLE_SUPERVISOR_EXIT');
+      if (mode === 'abrupt') {
+        assert.doesNotMatch(readFileSync(prefix + '.stderr.log', 'utf8'), /worker_process/);
+        if (process.platform === 'win32') assert.equal(terminal.windowsExitHex, '0xc000013a');
+        else assert.equal(terminal.signal, 'SIGKILL');
+      } else {
+        assert.equal(terminal.code, mode === 'normal' ? 0 : 1);
+        assert.match(readFileSync(prefix + '.stderr.log', 'utf8'), /worker_process/);
+      }
+      if (mode === 'normal') assert.deepEqual(JSON.parse(readFileSync(prefix + '.stdout.json', 'utf8')), { outcome: 'fixture' });
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
   }
 });

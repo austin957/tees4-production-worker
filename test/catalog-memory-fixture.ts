@@ -1,4 +1,10 @@
 import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { discoverProduction } from '../src/production-discovery.js';
+import { ProductionQueue } from '../src/production-queue.js';
+import { Store } from '../src/store.js';
 import { emptyCoverage, observeCatalog, scanCatalog } from '../src/production-catalog.js';
 import type { ProductRead } from '../src/shopify-readonly.js';
 
@@ -26,14 +32,33 @@ const shopify = {
 const knownIds: string[] = [];
 const args = [shopify, shop.id, knownIds, new Set<string>(), emptyCoverage(), Date.now] as const;
 const started = performance.now();
-const result = process.argv[2] === 'retained' ? await observeCatalog(...args) :
-  await scanCatalog<number>(...args, product => product.variants.length);
-const digest = createHash('sha256');
-let variants = 0;
-for (const product of result.values()) {
-  digest.update(product.digest!);
-  variants += typeof product.snapshot === 'number' ? product.snapshot : product.snapshot!.variants.length;
+if (process.argv[2] === 'production') {
+  const directory = mkdtempSync(join(tmpdir(), 'tees4 catalog scale '));
+  const store = new Store(join(directory, 'worker.sqlite'));
+  const queue = new ProductionQueue(join(directory, 'queue.sqlite'));
+  try {
+    const evidence = { shopId: shop.id, shopify, readSource: async () => [],
+      readRegistry: () => ({ bindings: [], exports: [], dispatches: [] }), catalogCache: store.shopifyCatalogCache };
+    const first = await discoverProduction(queue, evidence);
+    const second = await discoverProduction(queue, evidence);
+    const { heapUsed, rss } = process.memoryUsage();
+    console.log(JSON.stringify({ first: first.coverage, second: second.coverage, status: second.scan?.status,
+      heapUsed, rss, peakRss: process.resourceUsage().maxRSS * 1024 }));
+  } finally {
+    queue.close();
+    store.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+} else {
+  const result = process.argv[2] === 'retained' ? await observeCatalog(...args) :
+    await scanCatalog<number>(...args, product => product.variants.length);
+  const digest = createHash('sha256');
+  let variants = 0;
+  for (const product of result.values()) {
+    digest.update(product.digest!);
+    variants += typeof product.snapshot === 'number' ? product.snapshot : product.snapshot!.variants.length;
+  }
+  const { heapUsed } = process.memoryUsage();
+  console.log(JSON.stringify({ complete: args[4].complete, products: result.size, variants, digest: digest.digest('hex'),
+    elapsedMs: Math.round(performance.now() - started), heapUsed, peakRss: process.resourceUsage().maxRSS * 1024 }));
 }
-const { heapUsed } = process.memoryUsage();
-console.log(JSON.stringify({ complete: args[4].complete, products: result.size, variants, digest: digest.digest('hex'),
-  elapsedMs: Math.round(performance.now() - started), heapUsed, peakRss: process.resourceUsage().maxRSS * 1024 }));

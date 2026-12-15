@@ -467,7 +467,8 @@ async function main(): Promise<void> {
 }
 
 if (['mockupify-writer-electrician-batch', 'mockupify-writer-electrician-upload', 'mockupify-writer-electrician-export-readiness',
-  'mockupify-writer-electrician-export-pilot', 'shopify-catalog-check'].includes(process.argv[2] ?? '')) {
+  'mockupify-writer-electrician-export-pilot', 'shopify-catalog-check', 'production-discover',
+  'production-mockupify-authorized-cycle'].includes(process.argv[2] ?? '')) {
   observeWorkerProcess();
 }
 

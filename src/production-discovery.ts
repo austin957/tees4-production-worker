@@ -1,8 +1,8 @@
 import type { ShopifyCatalogCache } from './shopify-catalog-cache.js';
 import { discoveryHeartbeatMs } from './production-queue.js';
 import type { RunBatchStage } from './batch-stages.js';
-import { emptyCoverage, observeCatalog } from './production-catalog.js';
-import type { ProductObservation, ReadProduct } from './production-catalog.js';
+import { emptyCoverage, scanCatalog } from './production-catalog.js';
+import type { CatalogCoverage, ProductObservation, ReadProduct } from './production-catalog.js';
 import { candidateConfidence, indexProductionSources } from './production-matching.js';
 import type { ExportAssessment, ProductionCandidate } from './production-matching.js';
 import type { ProductionQueue, SourceObservation } from './production-queue.js';
@@ -15,7 +15,7 @@ import { mockupifyDigest } from './mockupify-writer-model.js';
 import type { SupervisedSourceRow } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
 import type { ProductBinding } from './product-bindings.js';
-import type { ShopifyReadonlyClient } from './shopify-readonly.js';
+import type { ProductRead, ShopifyReadonlyClient } from './shopify-readonly.js';
 import { masterInput } from './sheets.js';
 
 interface SourceReference {
@@ -98,7 +98,7 @@ function makeItem(id: string, result: Finding, details: Partial<ProductionItem> 
   };
 }
 
-function listObservations(ids: string[], products: Map<string, ReadProduct>): ProductObservation[] {
+function listObservations<T>(ids: string[], products: Map<string, ReadProduct<T>>): ProductObservation[] {
   return [...new Set(ids)].sort().flatMap(id => {
     const product = products.get(id);
     if (!product) return [];
@@ -129,17 +129,20 @@ export function pendingProductionItems(sources: SourceObservation[]): Production
   });
 }
 
-function classifyAssignments(options: {
+async function classifyAssignments(options: {
   shopId: string;
   groups: ReturnType<typeof groupRows>;
   captured: ReturnType<ProductionQueue['captureSource']>;
   registry: ProductionRegistry;
-  products: Map<string, ReadProduct>;
   prior: ProductionItem[];
   knownIds: Set<string>;
-  complete: boolean;
+  evidence: Evidence;
+  approvedIds: Set<string>;
+  coverage: CatalogCoverage;
+  clock: () => number;
+  stage: RunBatchStage | undefined;
 }) {
-  const { shopId, groups, captured, registry, products, prior, knownIds, complete } = options;
+  const { shopId, groups, captured, registry, prior, knownIds, evidence, approvedIds, coverage, clock, stage } = options;
   const skuBindings = new Map<string, ProductBinding[]>();
   const productBindings = new Map<string, ProductBinding[]>();
   const active = registry.bindings.filter(binding => binding.status === 'approved' || binding.status === 'proposed');
@@ -186,9 +189,16 @@ function classifyAssignments(options: {
     }
   }
   const match = indexProductionSources(captured.latest, assignments);
+  // Match each product once, then retain full variant details only for bindings
+  // that need per-variant verification. Other observations need only match evidence.
+  const products = await scanCatalog(evidence.shopify, shopId, [...knownIds], approvedIds, coverage, clock, product => ({
+    matches: match(product, hintsByProduct.has(product.id) || productBindings.has(product.id)),
+    product: approvedIds.has(product.id) ? product : { ...product, variants: [] } satisfies ProductRead,
+    variantCount: product.variants.length,
+  }), stage, evidence.catalogCache);
+  const complete = coverage.complete;
   for (const { productId, snapshot } of products.values()) {
-    if (!snapshot) continue;
-    for (const [sku, signals] of match(snapshot, hintsByProduct.has(productId) || productBindings.has(productId))) {
+    for (const [sku, signals] of snapshot?.matches ?? []) {
       hint(productId, sku, [...signals.reasons], [...signals.variants]);
     }
   }
@@ -216,13 +226,14 @@ function classifyAssignments(options: {
     const candidates = candidateIds.map((productId): ProductionCandidate => {
       const match = matches!.get(productId)!;
       const reasons = [...match.reasons].sort();
-      const snapshot = products.get(productId)?.snapshot;
+      const observation = products.get(productId)?.snapshot;
+      const snapshot = observation?.product;
       const product = snapshot && {
         title: snapshot.title, handle: snapshot.handle, vendor: snapshot.vendor, productType: snapshot.productType,
         status: snapshot.status, tags: snapshot.tags,
       };
       return { productId, confidence: candidateConfidence(reasons), reasons, product: product ?? null,
-        variantCount: snapshot?.variants.length ?? null, options: snapshot?.options ?? [], matchingVariants: match.matchingVariants };
+        variantCount: observation?.variantCount ?? null, options: snapshot?.options ?? [], matchingVariants: match.matchingVariants };
     });
     const potentialDuplicate = candidateIds.length > 1 || candidateIds.some(candidate => hintsByProduct.get(candidate)!.size > 1 ||
       (productBindings.get(candidate)?.length ?? 0) > 1);
@@ -291,7 +302,7 @@ function classifyAssignments(options: {
           if (!(error instanceof WorkerError) || error.code !== 'MOCKUPIFY_PROVENANCE_REQUIRED') throw error;
         }
       }
-      const current = classifyBoundProduct({ product: observation.snapshot, approvedSnapshot: approved.shopifySnapshot, base: sku,
+      const current = classifyBoundProduct({ product: observation.snapshot.product, approvedSnapshot: approved.shopifySnapshot, base: sku,
         completion: row?.completion ?? null, liveSource: live, dispatches: dispatchesByProduct.get(approved.productId) ?? [], designId });
       detail.shopifyProductId = approved.productId;
       detail.shopifyVariantIds = current.variantIds;
@@ -352,7 +363,8 @@ export async function discoverProduction(queue: ProductionQueue, evidence: Evide
     ]);
     const approvedIds = new Set(registry.bindings.filter(binding => binding.shopId === evidence.shopId && confirmed(binding))
       .map(binding => binding.productId));
-    const products = await observeCatalog(evidence.shopify, evidence.shopId, [...knownIds], approvedIds, coverage, clock, stage, evidence.catalogCache);
+    const items = await classifyAssignments({ shopId: evidence.shopId, groups, captured, registry, prior, knownIds,
+      evidence, approvedIds, coverage, clock, stage });
     const after = groupRows(await evidence.readSource());
     const digest = (value: typeof groups) => mockupifyDigest([...value].sort(([a], [b]) => (a ?? '').localeCompare(b ?? '')));
     if (digest(groups) !== digest(after)) {
@@ -376,7 +388,6 @@ export async function discoverProduction(queue: ProductionQueue, evidence: Evide
     if (mockupifyDigest(registry) !== mockupifyDigest(evidence.readRegistry())) {
       throw new WorkerError('PRODUCTION_REGISTRY_CHANGED', 'Worker evidence changed during discovery. Run discovery again.');
     }
-    const items = classifyAssignments({ shopId: evidence.shopId, groups, captured, registry, products, prior, knownIds, complete: coverage.complete });
     queue.publish(run, items, clock(), coverage);
     return queue.snapshot();
   } catch (error) {

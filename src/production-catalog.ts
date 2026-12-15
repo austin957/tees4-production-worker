@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { batchStages, withoutBatchStages } from './batch-stages.js';
 import type { RunBatchStage } from './batch-stages.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
-import type { ShopifyCatalogCache } from './shopify-catalog-cache.js';
+import type { CatalogDetailScan, ShopifyCatalogCache } from './shopify-catalog-cache.js';
 import { WorkerError } from './model.js';
 import { adjustTag, readStableShopifyProduct } from './shopify-readonly.js';
 import type { CatalogProduct, ProductRead, ShopifyReadContext, ShopifyReadonlyClient, ShopifyReadMetrics } from './shopify-readonly.js';
@@ -87,6 +87,14 @@ export async function scanCatalog<T>(
   if ((await stage('SHOPIFY_CATALOG_IDENTITY', signal => shopify.verifyShop({ signal }))).id !== shopId) {
     throw new WorkerError('SHOPIFY_SHOP_MISMATCH', 'The discovery connection returned a different Shopify shop.');
   }
+  const scan = (details?: CatalogDetailScan) =>
+    scanCatalogDetails(shopify, knownIds, approvedIds, coverage, clock, project, stage, detailStage, details);
+  return cache ? cache.scan(shopId, scan) : scan();
+}
+
+async function scanCatalogDetails<T>(shopify: CatalogReader, knownIds: string[], approvedIds: Set<string>,
+  coverage: CatalogCoverage, clock: () => number, project: (product: ProductRead) => T,
+  stage: RunBatchStage, detailStage: RunBatchStage, cache?: CatalogDetailScan) {
   const scanStartedAt = clock();
   const initial = await stage('SHOPIFY_INITIAL_INDEX', signal => shopify.catalog((pages, count) => {
     coverage.initialPages = pages;
@@ -97,8 +105,6 @@ export async function scanCatalog<T>(
   const known = new Set(knownIds);
   coverage.knownProductsOutsideCatalog = [...known].filter(id => !byId.has(id)).length;
   const observations = new Map<string, ReadProduct<T>>();
-  const cached = cache?.load(shopId);
-  const detailReads = cache && new Map<string, ProductRead>();
   const saveObservation = (productId: string, initialRead: boolean, snapshot: ProductRead | null, lastError: string | null) => {
     const listed = byId.has(productId);
     if (snapshot) {
@@ -123,8 +129,8 @@ export async function scanCatalog<T>(
   const recordRead = (id: string, initialRead: boolean, product: ProductRead | null, issue: string | null) => {
     const variants = saveObservation(id, initialRead, product, issue);
     // Avoid reusing a snapshot read during Shopify's timestamp granularity interval.
-    if (detailReads && product && variants && Date.parse(product.updatedAt) + 1000 <= scanStartedAt) detailReads.set(id, product);
-    else detailReads?.delete(id);
+    if (product && variants && Date.parse(product.updatedAt) + 1000 <= scanStartedAt) cache?.put(product);
+    else cache?.delete(id);
     return variants;
   };
   const inspect = async (productId: string, initialRead: boolean, context: ShopifyReadContext) => {
@@ -203,8 +209,10 @@ export async function scanCatalog<T>(
     }, { signal });
   };
   const needsDetails = [...new Set([...byId.keys(), ...known])].filter(id => {
-    const product = cached?.get(id);
-    if (!product || !byId.has(id) || product.updatedAt !== byId.get(id) || approvedIds.has(id)) return true;
+    const updatedAt = byId.get(id);
+    if (updatedAt === undefined || approvedIds.has(id)) return true;
+    const product = cache?.get(id, updatedAt);
+    if (!product) return true;
     if (!saveObservation(id, true, product, null)) return true;
     coverage.reusedProductDetails = (coverage.reusedProductDetails ?? 0) + 1;
     return false;
@@ -253,8 +261,6 @@ export async function scanCatalog<T>(
     throw new WorkerError('SHOPIFY_CATALOG_CHANGED', 'Shopify catalog details still conflict after reconciliation.');
   }
   coverage.complete = coverage.issue === null && verifiedProducts === indexed.length;
-  if (cache && coverage.complete && cached && detailReads) {
-    cache.save(shopId, [...detailReads.values()], new Set(byId.keys()), cached.keys());
-  }
+  if (coverage.complete) cache?.verified(new Set(byId.keys()));
   return products;
 }

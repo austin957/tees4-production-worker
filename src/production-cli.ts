@@ -52,7 +52,7 @@ import { stageMockupifyHandoff } from './production-mockupify-stage.js';
 import { readArtworkUploadHandoffs } from './production-artwork-handoff.js';
 import { planProductCreationAutomation } from './production-product-automation.js';
 import { artworkStages } from './artwork-progress.js';
-import { diagnostic } from './process-diagnostics.js';
+import { diagnostic, reportWorkerStage } from './process-diagnostics.js';
 import { ArtworkUploadJournal } from './artwork-upload-journal.js';
 import { artworkReviewService } from './artwork-review-service.js';
 import { startArtworkReviewServer } from './artwork-review-server.js';
@@ -756,7 +756,7 @@ async function admitStandingRow(options: {
   if (identity.id !== policy.shopId || identity.domain !== policy.shopDomain) {
     admissionHold('MOCKUPIFY_WRONG_SHOP', 'Verify the connected Shopify identity before artwork and product admission.');
   }
-  const stage = batchStages(event => diagnostic({ ...event, event: 'phase_c_admission_stage', sku }),
+  const stage = batchStages(event => reportWorkerStage({ ...event, event: 'phase_c_admission_stage', sku }),
     name => name === 'STANDING_ARTWORK_PRODUCTION' ? 0 :
       name === 'REGISTRATION_PHASE_C' ? 24 * 60_000 : name === 'SHOPIFY_PRODUCT_DETAILS' ? 15 * 60_000 : 180_000);
   const artwork = { ...standingArtworkOptions(values, env, journalPath, clock, dirname(workerPath)), reportMissingOriginal: policy.continuous };
@@ -1098,7 +1098,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
           const registry = () => readProductionRegistry(workerPath, standing.shopId, true);
           const snapshot = execute && !recovery ? await discoverProduction(queue, {
             shopId: standing.shopId, shopify, readSource, readRegistry: registry, catalogCache: store.shopifyCatalogCache,
-          }, clock, batchStages()) : queue.snapshot();
+          }, clock, batchStages(reportWorkerStage)) : queue.snapshot();
           const issue = discoveryIssue(snapshot, clock());
           if (issue || snapshot.scan?.shopId !== standing.shopId) {
             admissionHold(issue ?? 'PREPARATION_SHOP_MISMATCH', 'Refresh a complete Shopify and Master Input discovery scan.');
@@ -1225,7 +1225,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
         };
         const writer: Parameters<typeof advanceAuthorizedPhaseC>[1]['writer'] = observation =>
           new SupervisedMockupifyWriter({ store, env, clock, readSource, shopify, phaseCSupervised: true,
-            mode: 'production', guardDispatch: guard, authorizeProductionRow: guard,
+            mode: 'production', guardDispatch: guard, authorizeProductionRow: guard, batchStage: batchStages(reportWorkerStage),
             ...(execute ? { catalogCache: store.shopifyCatalogCache } : {}),
             ...(authorizeStandingPlan ? { authorizeStandingPlan } : {}),
             ...(exportMarginMinutes === undefined ? {} : { exportMarginMinutes }),
@@ -1236,7 +1236,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
           const review = await buildStandingReview(standing, journal, store, env, clock,
             readVerifiedSupplierColors(requiredText(values['color-mappings'], 'Verified supplier colors')));
           const finalizer = new SupervisedMockupifyWriter({ store, env, clock, readSource, shopify, phaseCSupervised: true,
-            mode: 'production', guardDispatch: guard, authorizeStandingPlan: authorizeStandingPlan!, batchStage: batchStages(),
+            mode: 'production', guardDispatch: guard, authorizeStandingPlan: authorizeStandingPlan!, batchStage: batchStages(reportWorkerStage),
             catalogCache: store.shopifyCatalogCache });
           journal = await finalizer.finalizePhaseCOperationReview(id(sku), review, verifyArtwork);
           observedJournal = journal;
@@ -1729,7 +1729,7 @@ export async function runProductionCommand(command: string, positionals: string[
       shopId: config.shopId, shopify: new ShopifyReadonlyClient(config),
       readSource,
       readRegistry: () => readProductionRegistry(workerPath, config.shopId),
-    }, clock);
+    }, clock, batchStages(reportWorkerStage));
     return productionStatus(snapshot, values.summary === true);
   } finally {
     queue.close();

@@ -25,7 +25,7 @@ function memory() {
 
 let lastCompletedStage: string | null = null;
 
-export function reportWorkerStage(event: BatchStageEvent) {
+export function reportWorkerStage(event: Omit<BatchStageEvent, 'event'> & { event: string; sku?: string }) {
   if (event.state === 'completed') lastCompletedStage = event.stage;
   diagnostic({ ...event, lastCompletedStage, memory: memory() });
 }

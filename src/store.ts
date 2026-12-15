@@ -70,7 +70,7 @@ export class Store {
         db.exec('PRAGMA synchronous = FULL');
         if (!existing) db.exec(workerSchema);
       }
-      this.shopifyCatalogCache = new ShopifyCatalogCache(db, run => this.transaction(run));
+      this.shopifyCatalogCache = new ShopifyCatalogCache(this.path === ':memory:' ? this.path : this.path + '.shopify-catalog.sqlite', readOnly);
       this.productionPipeline = new ProductionPipeline(db, run => this.transaction(run));
       this.shopifySkuJournal = new ShopifySkuJournal(db, run => this.transaction(run));
       this.shopifyRecoveryJournal = new ShopifyRecoveryJournal(db, run => this.transaction(run));
@@ -81,6 +81,7 @@ export class Store {
   }
 
   close(): void {
+    this.shopifyCatalogCache.close();
     this.db.close();
   }
 

@@ -279,54 +279,126 @@ Get-ScheduledTask -TaskName $Task.TaskName -TaskPath $Task.TaskPath | Select-Obj
 
 The durability rehearsal uses the same authorized backup directory and creates its own backup and crash-recovery artifacts. If rehearsal fails after migration, fix the reported blocker and retry verification against the same directory. Keep the migration backup for review. Once readiness passes, rerun Section 2 and compare the existing journal, event and artwork counts with the pre-migration results.
 
-## Verify one eligible Shopify creation
+## Update the installed worker after the catalog interruption
 
-After reviewing the deployed state and confirming the owner has authorized a supervised production cycle, run one invocation as the existing task principal inside the 10:00 PM–4:15 PM America/Chicago operating window. The two-minute request reserve and configured export margin still apply. Keep the scheduled task disabled. Use the same command for each supervised invocation while the same product moves through its durable stages.
+After the owner approves the exact repair SHA from PR #19, use the existing PRINTHOST checkout and task account. Repeat Section 1 in the same Windows PowerShell session and enter the approved repair SHA when prompted. Rerun Section 2 with the verified incident backup. An owned or interrupted discovery must go through the documented owner and lease recovery before Section 2 can pass.
+
+The original deployment block expects the incident revision `0c3dbab`. Use this block for the installed `01c1e0e8d18220c95ee4e4ea8484eaa6ae311e0c` deployment after Sections 1 and 2 pass.
 
 ```powershell
 . {
-if ($PreDeploymentDatabaseVerified -ne $true) { throw 'Pass the database verification before a supervised cycle.' }
+if ($PreDeploymentDatabaseVerified -ne $true) { throw 'Pass Section 2 first.' }
+$Repair = $ReviewedPreflightCommit
+$Installed = '01c1e0e8d18220c95ee4e4ea8484eaa6ae311e0c'
+if ((git rev-parse HEAD).Trim() -cne $Installed) { throw 'Verify the installed revision.' }
+if ((Get-ScheduledTask -TaskName $Task.TaskName -TaskPath $Task.TaskPath).State -ne 'Disabled') { throw 'Task must be disabled.' }
+Assert-WorkerIdle
+Assert-RolloutWorktree
+$TaskXml = Export-ScheduledTask -TaskName $Task.TaskName -TaskPath $Task.TaskPath
+git fetch --no-tags origin refs/pull/19/head
+if ($LASTEXITCODE -ne 0 -or (git rev-parse FETCH_HEAD).Trim() -cne $Repair) { throw 'Verify the approved PR head.' }
+git merge-base --is-ancestor $Installed $Repair
+if ($LASTEXITCODE -ne 0) { throw 'The repair must descend from the installed revision.' }
+git switch --detach --no-overwrite-ignore $Repair
+if ($LASTEXITCODE -ne 0) { throw 'Could not switch to the approved repair.' }
+Assert-RolloutWorktree
+npm.cmd ci
+if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed.' }
+npm.cmd run build
+if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
+
+$Readiness = & powershell.exe -NoProfile -File .\scripts\invoke-production-cycle.ps1 -PhaseC -ActivationFile $Activation -VerifyReadiness
+if ($LASTEXITCODE -ne 0) { throw 'Readiness failed. Review the error and durability status before proceeding.' }
+$Report = $Readiness | Out-String | ConvertFrom-Json
+if ($Report.ready -ne $true -or @($Report.templates).Count -ne 6 -or
+    @($Report.templates | Where-Object { @($_.blockers).Count -gt 0 }).Count -gt 0) { throw 'Require all six templates ready.' }
+if ((Export-ScheduledTask -TaskName $Task.TaskName -TaskPath $Task.TaskPath) -cne $TaskXml) { throw 'Task configuration changed.' }
+$Report | Select-Object ready, blockers, templates
+}
+```
+
+Rerun Section 2 after readiness. If the durability receipt requires renewal, use `mockupify-durability-verify` with the same authorized directory, confirm `admitted: true`, and rerun readiness. The catalog detail cache now lives alongside the worker database as `<worker database>.shopify-catalog.sqlite`. Existing journal backups and any legacy cache table stay in place. Allow disk space for the cached catalog and its SQLite rollback journal.
+
+## Verify one eligible Shopify creation
+
+With the task disabled and readiness passed, record a UTC baseline immediately before the first owner-authorized attempt. Review existing pending operations and reconcile uncertain claims first. Run from the existing task account after 10:00 PM Central and before the configured export margin and two-minute request reserve. The launcher and writer apply the existing window checks. The first invocation may select an eligible product automatically. Record its Product SKU from the newly created or advanced journal, then pass that exact SKU as `-Candidate` for any separately supervised continuation of the same product. The worker may advance only one durable stage per invocation. Review every result before the next invocation.
+
+```powershell
+. {
+if ($PreDeploymentDatabaseVerified -ne $true) { throw 'Pass Section 2 before a supervised cycle.' }
 Assert-WorkerIdle
 if ((Get-ScheduledTask -TaskName $Task.TaskName -TaskPath $Task.TaskPath).State -ne 'Disabled') { throw 'Task must be disabled.' }
 . .\scripts\production-task-triggers.ps1
 if (!(Test-Tees4UnattendedWindow)) { throw 'Wait for the production window.' }
 
-$Log = Join-Path $env:LOCALAPPDATA ('Tees4-Production-Worker\logs\cycle-' + (Get-Date -Format 'yyyy-MM-dd') + '.log')
+$CycleStarted = [DateTimeOffset]::UtcNow
+if (-not (Get-Variable -Name FirstAttemptUtc -ErrorAction SilentlyContinue)) { $FirstAttemptUtc = $CycleStarted }
+$LogDirectory = Join-Path $env:LOCALAPPDATA 'Tees4-Production-Worker\logs'
+$Log = Join-Path $LogDirectory ('cycle-' + (Get-Date -Format 'yyyy-MM-dd') + '.log')
 $PreviousLines = if (Test-Path -LiteralPath $Log) { @(Get-Content -LiteralPath $Log).Count } else { 0 }
-& powershell.exe -NoProfile -File .\scripts\invoke-production-cycle.ps1 -PhaseC -ActivationFile $Activation -Execute
+# For a continuation only, use @('-Candidate', $ProductSku) from the prior reviewed report.
+$CandidateArguments = @()
+& powershell.exe -NoProfile -File .\scripts\invoke-production-cycle.ps1 -PhaseC -ActivationFile $Activation -Execute @CandidateArguments
 $CycleExit = $LASTEXITCODE
 $CycleLines = @(Get-Content -LiteralPath $Log | Select-Object -Skip $PreviousLines)
 $CycleLines | Select-Object -Last 15
-if ($CycleExit -ne 0) { throw "Cycle exited with code $CycleExit. Review the log before another invocation." }
-$First = [Array]::IndexOf($CycleLines, '{')
-$Last = [Array]::LastIndexOf($CycleLines, '}')
-if ($First -ge 0 -and $Last -gt $First) {
-    $CycleReport = ($CycleLines[$First..$Last] -join "`n") | ConvertFrom-Json
-    $CycleReport | Select-Object outcome, summary
-    $CycleReport.metrics | ConvertTo-Json -Depth 6
-    $CycleReport.results | Where-Object { $_.exportId } | Select-Object sku, state, issue, exportId, productGid, productUrl
-} else {
-    $CycleLines | Select-String 'CYCLE_SKIPPED|CYCLE_DEFERRED|PRODUCTION_WINDOW'
-}
+$LaunchLine = $CycleLines | Where-Object { $_ -match 'CYCLE_NATIVE_STARTED cycleId=([0-9a-f]{32})' } | Select-Object -Last 1
+if ($LaunchLine -notmatch 'CYCLE_NATIVE_STARTED cycleId=([0-9a-f]{32})') { throw 'No native worker start was recorded. Review the launcher disposition.' }
+$Prefix = Join-Path $LogDirectory ('cycle-' + $Matches[1])
+Get-Content -LiteralPath ($Prefix + '.trace.jsonl')
+if ($CycleExit -ne 0) { throw "Cycle failed. Review $Prefix.stderr.log before another invocation." }
+$CycleReport = Get-Content -LiteralPath ($Prefix + '.stdout.json') -Raw | ConvertFrom-Json
+$CycleReport | Select-Object outcome, summary
+$CycleReport.metrics | ConvertTo-Json -Depth 6
+$CycleReport.results | Where-Object { $_.batchId -or $_.exportId } |
+    Select-Object sku, state, issue, batchId, designId, exportId, productGid, productUrl
 }
 ```
 
-Stop the supervised sequence when the current cycle reports a product in `metrics.shopifyVerifiedProducts` whose export ID was first acknowledged during this supervised sequence. Return its Product SKU, Mockupify export ID, Shopify Product GID and admin URL from the current report. Show the same ID in a fresh read from the authenticated Shopify API.
+Keep the original UTC baseline across continuations. The daily log identifies the launcher and native supervisor PIDs and the OS exit code. The per-cycle `.trace.jsonl` records the worker PID, OS exit status, and elapsed time. The `.stderr.log` records stage counts, memory, orderly worker exits, and application errors. A worker exit with code 1 and `command_failed` is an application failure. A signal or abnormal native exit without a worker exit record calls for OS or process investigation. Missing terminal records from both observers leave the cause unresolved. If an observer disappears, verify the recorded PIDs and database ownership before retrying. Keep any outstanding dispatch claim for provider reconciliation.
+
+### Independently verify the new product
+
+Stop further creation after the first new export with a Shopify verification result for the same Product SKU. Use the export ID, batch ID, design ID and Shopify Product GID reported for that product. Fetch the export and product in a fresh authenticated read. Compare the shop identity, linkage and creation timestamps to the baseline. A prior matched product, an export acknowledgement by itself, or a zero process exit cannot satisfy acceptance.
 
 ```powershell
-$ProductGid = Read-Host 'Shopify Product GID from the current verified cycle'
+# Run in the same PowerShell session to retain $FirstAttemptUtc.
+$ProductSku = Read-Host 'Product SKU from the reviewed new export result'
+$ExportId = Read-Host 'Mockupify export ID from the same result'
+$Row = @($CycleReport.results | Where-Object { $_.sku -ceq $ProductSku -and "$($_.exportId)" -ceq $ExportId -and $_.shopifyVerified })
+if ($Row.Count -ne 1 -or $ExportId -notmatch '^[1-9][0-9]*$') { throw 'Select the exact verified export result.' }
+$ProductGid = $Row[0].productGid
 if ($ProductGid -notmatch '^gid://shopify/Product/[1-9][0-9]*$') { throw 'Expected an exact Shopify Product GID.' }
 $ShopJson = & node.exe --disable-warning=ExperimentalWarning .\dist\src\cli.js shopify-auth
 if ($LASTEXITCODE -ne 0) { throw 'Shopify shop verification failed.' }
 $Shop = $ShopJson | Out-String | ConvertFrom-Json
 if ($Shop.domain -ne $Policy.shopDomain -or $Shop.id -ne $Policy.shopId) { throw 'Shopify shop identity differs from the approved policy.' }
+$ExportJson = & node.exe --disable-warning=ExperimentalWarning .\dist\src\cli.js mockupify-export $ExportId
+if ($LASTEXITCODE -ne 0) { throw 'Mockupify export readback failed.' }
+$Export = $ExportJson | Out-String | ConvertFrom-Json
+$NumericId = $ProductGid.Split('/')[-1]
+$Linked = @($Export.products | Where-Object {
+    $_.design.id -eq $Row[0].designId -and $_.status -ceq 'created' -and
+    ($_.shopifyProductGid -ceq $ProductGid -or $_.shopifyProductId -ceq $NumericId)
+})
+if ("$($Export.id)" -cne $ExportId -or $Export.batch.id -ne $Row[0].batchId -or $Linked.Count -ne 1 -or
+    ([DateTimeOffset]$Export.created) -lt $FirstAttemptUtc) { throw 'Review fresh Mockupify export, batch, design, product and creation evidence.' }
 $ProductJson = & node.exe --disable-warning=ExperimentalWarning .\dist\src\cli.js shopify-product $ProductGid
 if ($LASTEXITCODE -ne 0) { throw 'Shopify Product readback failed.' }
 $Product = $ProductJson | Out-String | ConvertFrom-Json
-if ($Product.id -ne $ProductGid) { throw 'Shopify Product ID mismatch.' }
-$Product | Select-Object id, title, handle, status, createdAt
-"https://$($Shop.domain)/admin/products/$(($Product.id -split '/')[-1])"
+if ($Product.id -cne $ProductGid -or ([DateTimeOffset]$Product.createdAt) -lt $FirstAttemptUtc) {
+    throw 'Shopify product identity or creation time does not establish a new product.'
+}
+[pscustomobject]@{
+    ProductSku = $ProductSku
+    ExportId = $Export.id
+    ProductGid = $Product.id
+    CreatedAt = $Product.createdAt
+    AdminUrl = "https://$($Shop.domain)/admin/products/$NumericId"
+}
 Get-ScheduledTask -TaskName $Task.TaskName -TaskPath $Task.TaskPath | Select-Object TaskName, State
 ```
+
+If the export detail omits the Shopify product identity, retain the existing claim and use the documented independent provider reconciliation to establish the export-to-product link before accepting the result.
 
 An acknowledged export has an export ID while Shopify readback may still be pending. `SHOPIFY_PRODUCT_VERIFIED` confirms the actual Shopify product, and `SHOPIFY_COMPLETION_VERIFIED` also confirms the final SKU stage. Retain holds and existing journals for review. In particular, treat uncertain dispatches as reconciliation work, and use the existing approved evidence path for uncertain batch creation or artwork uploads.

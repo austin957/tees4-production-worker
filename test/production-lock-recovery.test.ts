@@ -28,8 +28,12 @@ test('an interrupted worker releases ownership only after independent OS verific
     store.productionPipeline.record(lock, ${JSON.stringify(row)},
       { batch_created: '51', design_uploaded: '68', export_started: '93' }, null, ${now});
     const queue = new ProductionQueue(queuePath);
-    process.send({ run: queue.begin(${JSON.stringify(shopId)}, ${now}) });
-    setInterval(() => {}, 1000);
+    await store.shopifyCatalogCache.scan(${JSON.stringify(shopId)}, async cache => {
+      const run = queue.begin(${JSON.stringify(shopId)}, ${now});
+      cache.put({ id: 'interrupted-catalog-product', updatedAt: '2026-12-01T12:00:00Z', tags: [], variants: [] });
+      process.send({ run });
+      await new Promise(() => setInterval(() => {}, 1000));
+    });
   `, workerPath, queuePath], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'], windowsHide: true });
   const closed = once(child, 'close');
   try {
@@ -48,6 +52,9 @@ test('an interrupted worker releases ownership only after independent OS verific
     assert.equal(child.kill('SIGKILL'), true);
     await closed;
     assert.throws(() => queue.begin(shopId, now + 30_000), { code: 'PRODUCTION_SCAN_ALREADY_RUNNING' });
+    await store.shopifyCatalogCache.scan(shopId, async cache => {
+      assert.equal(cache?.get('interrupted-catalog-product', '2026-12-01T12:00:00Z'), undefined);
+    });
     const lock = ledger.acquire();
     assert.throws(() => ledger.acquire(), { code: 'PIPELINE_RUN_ACTIVE' });
     assert.deepEqual(ledger.status().rows[0]?.stages, { batch_created: '51', design_uploaded: '68', export_started: '93' });

@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { emptyCoverage, scanCatalog } from '../src/production-catalog.js';
 import type { ProductRead } from '../src/shopify-readonly.js';
@@ -39,7 +43,7 @@ test('versioned catalog reuse still reindexes the shop and rereads changed, appr
     assert.deepEqual(reads.sort(), ['approved', 'approved', 'changed', 'new']);
     assert.equal(result.get('changed')?.snapshot, 'duplicate');
     assert.equal(result.has('removed'), false);
-    assert.equal(store.shopifyCatalogCache.load(shop.id).has('removed'), false);
+    await store.shopifyCatalogCache.scan(shop.id, async cache => assert.equal(cache?.get('removed', version), undefined));
 
     // The authoritative export gate bypasses stored details, including updates
     // whose timestamps cannot distinguish changes.
@@ -48,4 +52,32 @@ test('versioned catalog reuse still reindexes the shop and rereads changed, appr
       product => product.variants[0]?.sku);
     assert.equal(fresh.get('stable')?.snapshot, 'new-conflict');
   } finally { store.close(); }
+});
+
+test('a failed cache scan rolls back and a completed scan leaves the durable journal admitted', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'tees4 cache '));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const path = join(directory, 'worker.sqlite');
+  const store = new Store(path);
+  try {
+    const receipt = await store.verifyMockupifyDurability(directory);
+    const product = { id: 'fixture', updatedAt: '2026-12-13T16:00:00Z', variants: [], tags: [] } as unknown as ProductRead;
+    await assert.rejects(store.shopifyCatalogCache.scan('fixture-shop', async cache => {
+      cache!.put(product);
+      throw Error('interrupted scan');
+    }), /interrupted scan/);
+    await store.shopifyCatalogCache.scan('fixture-shop', async cache => {
+      assert.equal(cache!.get(product.id, product.updatedAt), undefined);
+      cache!.put(product);
+      cache!.verified(new Set([product.id]));
+    });
+    await store.shopifyCatalogCache.scan('fixture-shop', async cache => {
+      assert.deepEqual(cache!.get(product.id, product.updatedAt), product);
+    });
+    using journal = new DatabaseSync(path, { readOnly: true });
+    assert.equal(journal.prepare("SELECT 1 FROM sqlite_schema WHERE name LIKE 'shopify_catalog_detail_cache%'").get(), undefined);
+    assert.deepEqual(store.mockupifyDurabilityStatus(), receipt);
+  } finally {
+    store.close();
+  }
 });

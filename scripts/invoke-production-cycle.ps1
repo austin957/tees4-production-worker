@@ -2,7 +2,8 @@ param(
     [switch]$PhaseC,
     [switch]$Execute,
     [string]$ActivationFile,
-    [switch]$VerifyReadiness
+    [switch]$VerifyReadiness,
+    [string]$Candidate
 )
 
 $ErrorActionPreference = "Stop"
@@ -17,6 +18,7 @@ $ArtworkMutex = $null
 $ArtworkLockHeld = $false
 try {
     . (Join-Path $PSScriptRoot 'production-task-triggers.ps1')
+    . (Join-Path $PSScriptRoot 'production-native-process.ps1')
     if ($VerifyReadiness -and ($Execute -or -not $PhaseC -or -not $ActivationFile)) { throw "CYCLE_READINESS_ARGUMENTS" }
     if (-not $VerifyReadiness -and -not (Test-Tees4UnattendedWindow)) {
         ("[{0}] CYCLE_SKIPPED PRODUCTION_WINDOW workerStarted=false" -f $Started.ToString("o")) |
@@ -24,6 +26,9 @@ try {
         exit 0
     }
     if ($Execute -and -not $PhaseC) { throw "CYCLE_PHASE_C_REQUIRED" }
+    if ($Candidate -and (-not $Execute -or -not $PhaseC -or -not $ActivationFile -or $Candidate -cnotmatch '^[A-Za-z0-9_-]+$')) {
+        throw 'CYCLE_PHASE_C_CANDIDATE_INVALID'
+    }
     ("[{0}] CYCLE_START phaseC={1} execute={2}" -f $Started.ToString("o"), $PhaseC.IsPresent, $Execute.IsPresent) |
         Out-File -FilePath $Log -Append
     if ($ActivationFile) {
@@ -86,6 +91,7 @@ try {
             $env:TEES4_ARTWORK_DRIVE_UPLOAD_ENABLED = 'true'
         }
         Remove-Item Env:TEES4_PHASE_C_CANDIDATE, Env:TEES4_PHASE_C_MANIFESTS -ErrorAction SilentlyContinue
+        if ($Candidate) { $env:TEES4_PHASE_C_CANDIDATE = $Candidate }
     }
     # Task Scheduler doesn't automatically inherit interactive PowerShell vars.
     if (-not $env:TEES4_DATABASE -or -not $env:TEES4_PRODUCTION_QUEUE_DATABASE) {
@@ -104,17 +110,14 @@ try {
     $CycleArguments = @()
     if ($PhaseC) { $CycleArguments += '--phase-c' }
     if ($Execute) { $CycleArguments += '--execute' }
-    # Native stderr can become a terminating PowerShell error with Stop preference.
-    # Keep native diagnostics in the log and explicitly record the exit code.
-    $PreviousErrorPreference = $ErrorActionPreference
-    try {
-        $ErrorActionPreference = 'Continue'
-        & node.exe (Join-Path $Root "scripts\production-worker-cycle.mjs") @CycleArguments *>> $Log
-        $CycleExitCode = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $PreviousErrorPreference
-    }
-    ("[{0}] CYCLE_NATIVE_EXIT code={1}" -f (Get-Date -Format o), $CycleExitCode) | Out-File -FilePath $Log -Append
+    # Give the native supervisor independent console lifetime and record its
+    # OS exit status without piping its output through Windows PowerShell.
+    $CycleId = [guid]::NewGuid().ToString('N')
+    $CyclePrefix = Join-Path $LogDirectory "cycle-$CycleId"
+    $env:TEES4_CYCLE_LOG_PREFIX = $CyclePrefix
+    $Node = (Get-Command node.exe -CommandType Application).Source
+    $CycleExitCode = Invoke-Tees4NativeCycle -Node $Node -Root $Root -Entrypoint (Join-Path $Root 'scripts\production-worker-cycle.mjs') `
+        -CycleArguments $CycleArguments -Log $Log -CycleId $CycleId
     if ($CycleExitCode -ne 0) { throw "CYCLE_EXECUTION_FAILED:$CycleExitCode" }
     ("[{0}] CYCLE_PROCESS_FINISHED elapsedSeconds={1}" -f (Get-Date -Format o), [Math]::Round(((Get-Date) - $Started).TotalSeconds, 1)) |
         Out-File -FilePath $Log -Append
