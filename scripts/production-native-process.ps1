@@ -1,6 +1,5 @@
 function Invoke-Tees4NativeCycle {
     param(
-        [string]$Node,
         [string]$Root,
         [string]$Entrypoint,
         [string[]]$CycleArguments,
@@ -8,7 +7,9 @@ function Invoke-Tees4NativeCycle {
         [string]$CycleId
     )
     $StartInfo = New-Object System.Diagnostics.ProcessStartInfo
-    $StartInfo.FileName = $Node
+    $Node = Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1
+    if (-not (Test-Path -LiteralPath $Node.Path -PathType Leaf)) { throw 'CYCLE_NODE_EXECUTABLE_REQUIRED' }
+    $StartInfo.FileName = $Node.Path
     $StartInfo.WorkingDirectory = $Root
     $StartInfo.UseShellExecute = $false
     $StartInfo.CreateNoWindow = $true

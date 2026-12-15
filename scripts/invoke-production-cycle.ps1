@@ -115,8 +115,7 @@ try {
     $CycleId = [guid]::NewGuid().ToString('N')
     $CyclePrefix = Join-Path $LogDirectory "cycle-$CycleId"
     $env:TEES4_CYCLE_LOG_PREFIX = $CyclePrefix
-    $Node = (Get-Command node.exe -CommandType Application).Source
-    $CycleExitCode = Invoke-Tees4NativeCycle -Node $Node -Root $Root -Entrypoint (Join-Path $Root 'scripts\production-worker-cycle.mjs') `
+    $CycleExitCode = Invoke-Tees4NativeCycle -Root $Root -Entrypoint (Join-Path $Root 'scripts\production-worker-cycle.mjs') `
         -CycleArguments $CycleArguments -Log $Log -CycleId $CycleId
     if ($CycleExitCode -ne 0) { throw "CYCLE_EXECUTION_FAILED:$CycleExitCode" }
     ("[{0}] CYCLE_PROCESS_FINISHED elapsedSeconds={1}" -f (Get-Date -Format o), [Math]::Round(((Get-Date) - $Started).TotalSeconds, 1)) |
