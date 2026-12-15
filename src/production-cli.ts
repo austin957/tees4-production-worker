@@ -1528,13 +1528,18 @@ export async function runProductionCommand(command: string, positionals: string[
   }
   if (supervised) return supervisedPhaseC(command, requiredText(positionals[0], 'Exact Product SKU'), values, path, workerPath, env, clock);
   if (command === 'production-artwork-run') {
-    if (values.scheduled !== true || values.upload !== true) return runArtworkOnly(values, env, clock, path, workerPath);
-    const store = new Store(workerPath, { existing: true });
-    try {
-      const lock = store.productionPipeline.acquire();
-      try { return await runArtworkOnly(values, env, clock, path, workerPath); }
-      finally { store.productionPipeline.release(lock); }
-    } finally { store.close(); }
+    const run = () => runArtworkOnly(values, env, clock, path, workerPath);
+    if (values.scheduled !== true) return run();
+    return runInUnattendedWindow(clock, async () => {
+      guardUnattendedRequest();
+      if (values.upload !== true) return run();
+      const store = new Store(workerPath, { existing: true });
+      try {
+        const lock = store.productionPipeline.acquire();
+        try { return await run(); }
+        finally { store.productionPipeline.release(lock); }
+      } finally { store.close(); }
+    });
   }
   const queueIdentity = fileIdentity(path);
   if (command === 'production-recover-discovery') {

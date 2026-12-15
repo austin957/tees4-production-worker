@@ -1,4 +1,4 @@
-import { assertProductionWindow } from './production-schedule.js';
+import { assertProductionWindow, guardUnattendedRequest } from './production-schedule.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { GoogleAuth, Impersonated, UserRefreshClient } from 'google-auth-library';
@@ -52,6 +52,7 @@ function authenticatedWriter(keyFilename: string): DriveWrite {
 
 function authenticatedRequest(getHeaders: (url: URL) => Promise<HeadersInit>): DriveWrite {
   return async (url, init) => {
+    guardUnattendedRequest();
     let authenticated: HeadersInit;
     try {
       authenticated = await artworkDeadline(20_000, new WorkerError('ARTWORK_UPLOAD_AUTH_TIMEOUT',
@@ -61,6 +62,7 @@ function authenticatedRequest(getHeaders: (url: URL) => Promise<HeadersInit>): D
       throw new WorkerError('ARTWORK_UPLOAD_AUTH_FAILED', 'Check the renewable Drive uploader credentials and connectivity.');
     }
     init.signal?.throwIfAborted();
+    guardUnattendedRequest();
     const headers = new Headers(authenticated);
     new Headers(init.headers).forEach((value, key) => headers.set(key, value));
     return fetch(url, { ...init, headers, redirect: 'error' });
