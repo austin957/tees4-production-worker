@@ -47,14 +47,13 @@ try {
             artworkConfig = 'TEES4_PRODUCTION_ARTWORK_CONFIG'
             colorMappings = 'TEES4_PHASE_C_COLOR_MAPPINGS'
         }
-        if ($Activation.automaticSkuPolicyFile -or $Activation.automaticSkuHextomFile) {
+        if ($Activation.automaticSkuPolicyFile) {
             $Paths.automaticSkuPolicyFile = 'TEES4_AUTOMATIC_SKU_POLICY_FILE'
-        }
-        if ($Activation.automaticSkuHextomFile) {
-            $Paths.automaticSkuHextomFile = 'TEES4_AUTOMATIC_SKU_HEXTOM_FILE'
         } else {
-            Remove-Item Env:TEES4_AUTOMATIC_SKU_HEXTOM_FILE -ErrorAction SilentlyContinue
+            Remove-Item Env:TEES4_AUTOMATIC_SKU_POLICY_FILE -ErrorAction SilentlyContinue
         }
+        # The owner-authorized scheduled route finalizes SKUs directly in Shopify.
+        Remove-Item Env:TEES4_AUTOMATIC_SKU_HEXTOM_FILE -ErrorAction SilentlyContinue
         $Margin = $Activation.exportMarginMinutes
         if (($Margin -isnot [int] -and $Margin -isnot [long]) -or $Margin -lt 60) { throw "CYCLE_EXPORT_MARGIN_REQUIRED" }
         foreach ($Name in $Paths.Keys) {
