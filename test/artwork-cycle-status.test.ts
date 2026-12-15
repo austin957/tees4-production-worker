@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { artworkCycleOutcome } from '../src/artwork-cycle-status.js';
+import { artworkCycleOutcome, scheduledArtworkGroupBudgetMs, scheduledArtworkHardBudgetMs } from '../src/artwork-cycle-status.js';
 
 test('scheduled discovery keeps protected and unchanged-ineligible artwork held without aborting eligible work', () => {
   const report = {
@@ -32,4 +32,10 @@ test('scheduled upload failures and unknown blockers always fail', () => {
   }
   assert.equal(artworkCycleOutcome({ status: 'BLOCKED', results: [] }, true).failed, true);
   assert.equal(artworkCycleOutcome({ results: [], blockers: [{ issue: 'UNKNOWN_BLOCKER' }] }, true).failed, true);
+});
+
+test('scheduled Artwork checkpoints unfinished backlog before the process backstop', () => {
+  assert.equal(scheduledArtworkGroupBudgetMs + 2 * 60_000, scheduledArtworkHardBudgetMs);
+  const report = { results: [{ status: 'UPLOADED' }, { status: 'DEFERRED', issue: 'ARTWORK_CYCLE_BUDGET', remainingGroups: 11 }] };
+  assert.deepEqual(artworkCycleOutcome(report, true), { failed: false, held: 0, records: 2 });
 });

@@ -1,4 +1,4 @@
-import { artworkCycleOutcome } from './artwork-cycle-status.js';
+import { artworkCycleOutcome, scheduledArtworkHardBudgetMs } from './artwork-cycle-status.js';
 import { parseArgs } from 'node:util';
 import { writeSync } from 'node:fs';
 import { batchStages, isBatchStageTimeout } from './batch-stages.js';
@@ -272,7 +272,7 @@ async function main(): Promise<void> {
   if (Object.hasOwn(productionCommands, command)) {
     if (command === 'production-artwork-run' && 'scheduled' in values && values.scheduled) {
       // Keep this backstop armed until process exit, even if a provider leaves a socket alive after the result.
-      const budgetMs = 13 * 60_000;
+      const budgetMs = scheduledArtworkHardBudgetMs;
       diagnostic({ event: 'artwork_cycle', state: 'started', budgetMs });
       setTimeout(() => {
         diagnostic({ event: 'artwork_cycle', state: 'failed', code: 'ARTWORK_CYCLE_TIMEOUT', budgetMs });

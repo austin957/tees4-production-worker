@@ -1,3 +1,4 @@
+import { scheduledArtworkGroupBudgetMs } from './artwork-cycle-status.js';
 import { isDeepStrictEqual } from 'node:util';
 import { assertTemplateEvidenceGrant, projectedTemplateTags, readTemplateEvidence, verifyTemplateCatalog,
   verifyTemplateReference, verifyTemplateSupplierEvidence } from './production-template-evidence.js';
@@ -344,6 +345,7 @@ async function runArtworkOnly(values: Record<string, unknown>, env: NodeJS.Proce
   const scope = config.automaticProduction;
   const upload = values.upload === true;
   const scheduled = values.scheduled === true;
+  const groupDeadline = scheduled && upload ? clock() + scheduledArtworkGroupBudgetMs : undefined;
   if (!scope || (!admission && scope.filenameTemplate !== '{ArtworkSKU}.png')) {
     throw new WorkerError('ARTWORK_AUTOMATIC_CONFIGURATION', 'Use the authorized Tees-4 original and finished artwork folders and approved filenames.');
   }
@@ -420,7 +422,7 @@ async function runArtworkOnly(values: Record<string, unknown>, env: NodeJS.Proce
       } : undefined;
       return await runAutomaticArtwork({ config, readRows: () => readMasterInputArtworkCreditRows(...sourceHeaders, readSheets),
         readiness: () => ({ snapshot: queue.snapshot(), registry: readRegistry() }), drive,
-        journal, clock, writer, selected, ...(admission ? { selectedVariation: admission.variation, standingAdmission: admission.creationWindow === true } : {}), knownOutput: scheduled ? priorElectricianOutput : undefined, verifySchedule, progress: diagnostic });
+        journal, clock, writer, selected, ...(admission ? { selectedVariation: admission.variation, standingAdmission: admission.creationWindow === true } : {}), knownOutput: scheduled ? priorElectricianOutput : undefined, verifySchedule, groupDeadline, progress: diagnostic });
     } finally {
       journal.close();
     }

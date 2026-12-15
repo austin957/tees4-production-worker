@@ -110,8 +110,8 @@ function setup(path: string) {
     readQueue: (sku?: string) => runProductionCommand('production-artwork-source-queue', [], { 'artwork-sku': sku },
       { TEES4_ARTWORK_UPLOAD_JOURNAL: path }),
     downloads: () => downloads,
-    run: (live = false, readRows = async () => rows, knownOutput?: Parameters<typeof runAutomaticArtwork>[0]['knownOutput'], progress?: ArtworkProgress, standingAdmission = false) => runAutomaticArtwork({ config, readRows, drive, journal,
-      readiness: () => ({ snapshot, registry }), writer: live ? writer : undefined, knownOutput, progress, standingAdmission, clock: () => now }),
+    run: (live = false, readRows = async () => rows, knownOutput?: Parameters<typeof runAutomaticArtwork>[0]['knownOutput'], progress?: ArtworkProgress, standingAdmission = false, groupDeadline?: number) => runAutomaticArtwork({ config, readRows, drive, journal,
+      readiness: () => ({ snapshot, registry }), writer: live ? writer : undefined, knownOutput, progress, standingAdmission, groupDeadline, clock: () => now }),
     reconcileVersion(newVersion: string) {
       const original = files.get('fixture-original-id')!;
       const checksum = digest(original.bytes);
@@ -925,4 +925,17 @@ test('a timed-out create and unavailable readback reconcile from the journal aft
     [{ status: 'UPLOADED', driveFileId: 'generated-1' }]);
   assert.deepEqual(f.sends, ['generated-1']);
   assert.ok(stageEvents.some(event => event.stage === 'JOURNAL_VERIFIED_OUTPUT_COMMIT' && event.state === 'completed'));
+}));
+
+test('scheduled upload saves a deferred backlog and resumes it without duplicate Drive creates', () => fixture(async f => {
+  const paused = await f.run(true, undefined, undefined, undefined, false, time);
+  assert.deepEqual(paused.results, [{ status: 'DEFERRED', issue: 'ARTWORK_CYCLE_BUDGET', remainingGroups: 1 }]);
+  assert.deepEqual(f.sends, []);
+  assert.equal(f.downloads(), 0);
+  f.reopen();
+  const resumed = await f.run(true, undefined, undefined, undefined, false, time + 60_000);
+  assert.equal((resumed.results[0] as { status: string }).status, 'UPLOADED');
+  assert.deepEqual(f.sends, ['generated-1']);
+  await f.run(true, undefined, undefined, undefined, false, time + 60_000);
+  assert.deepEqual(f.sends, ['generated-1']);
 }));

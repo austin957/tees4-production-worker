@@ -131,10 +131,14 @@ export async function verifyExistingArtwork(drive: Drive, destination: FinishedA
   return { ...artwork, status: 'REUSED' as const };
 }
 
+function artworkClaimKey(destination: FinishedArtwork['destination'], name: string) {
+  return JSON.stringify([destination.driveId, destination.id, driveArtworkNameKey(name)]);
+}
+
 async function deliver(options: { plan: UploadPlan; drive: Drive; bytes: Buffer; journal: ArtworkUploadJournal;
   writer?: ArtworkCreateWriter | undefined; clock: () => number; assertCurrent: () => Promise<void>; knownOutput?: VerifiedArtwork | undefined; stage: RunBatchStage }): Promise<Reconciliation> {
   const { plan, drive, bytes, journal, writer, clock, assertCurrent, knownOutput, stage } = options;
-  const key = JSON.stringify([plan.destination.driveId, plan.destination.id, driveArtworkNameKey(plan.name)]);
+  const key = artworkClaimKey(plan.destination, plan.name);
   let claim = journal.read(key);
   const verifyClaim = (current: ArtworkUploadClaim | undefined) => {
     const expectedId = current?.verifiedId ?? current?.reservedId;
@@ -204,8 +208,9 @@ export async function runAutomaticArtwork(options: {
   selectedVariation?: ArtworkVariation;
   standingAdmission?: boolean;
   knownOutput?: VerifiedArtwork | undefined; verifySchedule?: (() => Promise<unknown>) | undefined; progress?: ArtworkProgress | undefined;
+  groupDeadline?: number | undefined;
 }) {
-  const { config, readRows, readiness, journal, clock, writer, selected, knownOutput, verifySchedule, progress } = options;
+  const { config, readRows, readiness, journal, clock, writer, selected, knownOutput, verifySchedule, progress, groupDeadline } = options;
   const phase = artworkStages(progress);
   const drive = options.drive;
   const policy = config.automaticProduction;
@@ -280,7 +285,19 @@ export async function runAutomaticArtwork(options: {
         explicitReferences.set(id, skus);
       }
     }
-    for (const [key, group] of groups) {
+    const deliveryGroups = [...groups];
+    if (groupDeadline !== undefined) {
+      // Scheduled uploads use a SKU-only filename. Prioritize unverified outputs
+      // on the next run, while retaining ordinary Drive readback for reused files.
+      const verified = new Set(deliveryGroups.filter(([, group]) =>
+        journal.read(artworkClaimKey(policy.destination, `${group.artworkSku}.png`))?.verifiedId).map(([key]) => key));
+      deliveryGroups.sort(([a], [b]) => Number(verified.has(a)) - Number(verified.has(b)));
+    }
+    for (const [index, [key, group]] of deliveryGroups.entries()) {
+      if (groupDeadline !== undefined && clock() >= groupDeadline) {
+        report.results.push({ status: 'DEFERRED', issue: 'ARTWORK_CYCLE_BUDGET', remainingGroups: deliveryGroups.length - index });
+        break;
+      }
       const { artworkSku, variation, assignments } = group;
       if (options.selectedVariation && options.selectedVariation !== variation) continue;
       const stage = artworkStages(progress, { artworkSku, variation });

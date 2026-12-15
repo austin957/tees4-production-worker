@@ -1,3 +1,8 @@
+export const scheduledArtworkHardBudgetMs = 13 * 60_000;
+
+// Leave time for the current provider request, its durable evidence, and the run receipt.
+export const scheduledArtworkGroupBudgetMs = scheduledArtworkHardBudgetMs - 2 * 60_000;
+
 // A scheduled artwork cycle may encounter ineligible or intentionally held items.
 // Those holds must remain visible but must not stop eligible, independently approved
 // artwork from being processed. Unknown failures still fail the scheduler.
