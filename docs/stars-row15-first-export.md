@@ -120,7 +120,7 @@ function Invoke-StarsSupervisedOperation([ValidateSet('create_batch','upload_des
 }
 ```
 
-Run these individually. Stop after each and advance only after the journal shows the expected settled result. A protected-window deferral or expired observation requires a fresh preview and owner approval. The export window protects 4:20 PM inclusive to 9:10 PM exclusive America/Chicago. The worker requires more than 60 minutes before both the next cutoff and the verified Hextom hold end.
+Run these individually. Stop after each and advance only after the journal shows the expected settled result. A protected-window deferral or expired observation requires a fresh preview and owner approval. The export window protects 4:15 PM inclusive to 10:00 PM exclusive America/Chicago. The worker requires more than 60 minutes before both the next cutoff and the verified Hextom hold end.
 
 ```powershell
 Invoke-StarsSupervisedOperation create_batch

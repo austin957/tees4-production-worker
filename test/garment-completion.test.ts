@@ -20,8 +20,8 @@ const sheet = readJson('examples/sheet-input.json', 'sheet fixture') as {
   rows: { rowNumber: number; cells: unknown[] }[];
 };
 const morning = Date.parse('2026-07-11T15:00:00Z');
-const open = Date.parse('2026-07-12T02:10:00Z');
-const closed = Date.parse('2026-07-11T21:20:00Z');
+const open = Date.parse('2026-07-12T03:00:00Z');
+const closed = Date.parse('2026-07-11T21:15:00Z');
 
 async function fixture(t: TestContext, init?: (rows: typeof sheet.rows, products: ReturnType<typeof parseShopifyCatalog>) => void) {
   const dir = mkdtempSync(join(tmpdir(), 'tees4-complete-'));
@@ -191,11 +191,11 @@ test('resumes after an interrupted Sheets write and retains the other row checkp
   }
 });
 
-test('defers only guarded SKU work at 4:20 PM and resumes at 9:10 PM Central', async t => {
+test('defers only guarded SKU work at 4:15 PM and resumes at 10:00 PM Central', async t => {
   const { store, artwork, shopify, cells } = await fixture(t, (_, products) => {
     for (const variant of products[1]!.variants) variant.sku = '000711';
   });
-  let now = closed - 1;
+  let now = closed - 31_000;
   let writes = 0;
   const guarded = {
     ...shopify,

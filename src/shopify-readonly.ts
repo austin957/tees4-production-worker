@@ -1,3 +1,4 @@
+import { guardUnattendedRequest } from './production-schedule.js';
 import { setTimeout as sleepFor } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { requiredText } from './config.js';
@@ -141,7 +142,15 @@ const exportMediaQuery = `query Tees4ReadExportMedia($id: ID!) {
   product(id: $id) { id featuredMedia { id mediaContentType status } }
 }`;
 
+const finalSkuOwnersQuery = `query Tees4FinalSkuOwners($search: String!, $after: String) {
+  productVariants(first: 100, query: $search, after: $after) {
+    nodes { id sku product { id } }
+    pageInfo { hasNextPage endCursor }
+  }
+}`;
+
 const queries = {
+  finalSkuOwners: finalSkuOwnersQuery,
   identity: shopQuery, writeIdentity: writeIdentityQuery, products: productsQuery, adjustCandidates: adjustCandidatesQuery,
   catalog: catalogQuery, catalogDetails: catalogDetailsQuery, product: productReadQuery(false), exportProduct: productReadQuery(true), provenance: provenanceQuery,
   checkPublicationRead: checkPublicationReadQuery,
@@ -313,6 +322,7 @@ class ShopifyReadTransport {
         else await this.sleep(wait);
         waited += wait;
       }
+      guardUnattendedRequest();
       if (graphql) this.pacer.debit(queryKey, this.clock());
       delay = 250 * 2 ** Math.min(attempt, 5);
       code = 'SHOPIFY_TRANSIENT';
@@ -571,6 +581,37 @@ export class ShopifyReadonlyClient {
       after = next.endCursor;
     }
     throw new WorkerError('SHOPIFY_PAGINATION', 'The Shopify catalog reached its pagination limit. Coverage is incomplete.');
+  }
+
+  async assertFinalSkuOwners(productId: string, expected: ReadonlyMap<string, string>): Promise<void> {
+    shopifyGid(productId, 'Product');
+    const skus = [...expected.keys()];
+    for (let offset = 0; offset < skus.length; offset += 20) {
+      const group = skus.slice(offset, offset + 20);
+      const search = group.map(sku => `sku:${JSON.stringify(sku)}`).join(' OR ');
+      const seen = new Set<string>();
+      let after: string | null = null;
+      for (;;) {
+        const result = await this.verifiedQuery('finalSkuOwners', { search, after });
+        const connection = record(result.productVariants);
+        const nodes = array(connection.nodes);
+        if (nodes.length > 100) invalidResponse();
+        for (const value of nodes) {
+          const variant = record(value);
+          const sku = nullableString(variant.sku);
+          if (sku !== null && expected.has(sku) &&
+              (record(variant.product).id !== productId || variant.id !== expected.get(sku))) {
+            throw new WorkerError('FINAL_SKU_DUPLICATE', 'A final SKU is already assigned to another Shopify variant.');
+          }
+        }
+        const next = record(connection.pageInfo);
+        if (next.hasNextPage === false) break;
+        if (next.hasNextPage !== true || !nodes.length || typeof next.endCursor !== 'string' ||
+            !next.endCursor || seen.has(next.endCursor) || seen.size >= 24) invalidResponse();
+        after = next.endCursor;
+        seen.add(after);
+      }
+    }
   }
 
   async adjustCandidates(): Promise<TaggedProduct[]> {

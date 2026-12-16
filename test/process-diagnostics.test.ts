@@ -17,6 +17,18 @@ test('compacts a complete 407,761-variant catalog under a deliberately small hea
   assert.equal(result.digest, '876fe8023297595175eb9ca05ed7a0772dccf3956f29234509ace3a4d0eee01b');
 });
 
+test('production discovery scans and reuses 407,761 variants on bounded heap without retaining the catalog', () => {
+  const run = spawnSync(process.execPath, ['--max-old-space-size=96', fixture, 'production'], { encoding: 'utf8', timeout: 120_000 });
+  assert.ifError(run.error);
+  assert.equal(run.status, 0, run.stderr);
+  const result = JSON.parse(run.stdout);
+  assert.equal(result.status, 'complete');
+  assert.equal(result.first.inspectedProducts, 4147);
+  assert.equal(result.first.complete, true);
+  assert.equal(result.second.reusedProductDetails, 4147);
+  assert.equal(result.second.complete, true);
+});
+
 test('process diagnostics report a fatal exception without serializing its details', () => {
   const run = spawnSync(process.execPath, ['--input-type=module', '-e', `
     import { observeWorkerProcess, reportWorkerStage } from ${JSON.stringify(diagnostics)};

@@ -1,12 +1,11 @@
 import { requiredText } from './config.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
-import { authenticatedCompletionValues, completeMasterInputRow, finalShopifyCompletionEvidence } from './master-input-completion.js';
 import { readUnpublishedSkuProduct, skuEvidenceDigest, validateMockupifySkuReplacement, verifiedExport, verifySkuSource } from './mockupify-sku-replacement.js';
 import { mockupifyCorrelation } from './mockupify-preparation.js';
 import type { parseExportDetail } from './mockupify-readonly.js';
 import type { SkuReplacementEvidence } from './mockupify-sku-replacement.js';
 import { WorkerError } from './model.js';
-import { assertSkuWindow, protectedUntil } from './production-schedule.js';
+import { assertSkuWindow, skuWriteDeferredUntil } from './production-schedule.js';
 import { adjustTag, readStableShopifyProduct } from './shopify-readonly.js';
 import { verifyHextom } from './shopify-hextom.js';
 import type { ProductRead } from './shopify-readonly.js';
@@ -77,7 +76,7 @@ export async function dryRunSkuReplacement(
   store: PlanStore, bindingId: string, evidence: SkuReplacementEvidence, clock = Date.now, readExport?: LiveEvidence['readExport'],
 ) {
   const { plan, request } = await buildPlan(store, bindingId, evidence, false, readExport);
-  const until = protectedUntil(clock());
+  const until = skuWriteDeferredUntil(clock());
   return {
     mode: 'dry_run', liveWritesEnabled: false, executionAuthorized: false,
     status: until === undefined ? 'ELIGIBLE_FOR_REVIEW' : 'DEFERRED_PROTECTED_WINDOW',
@@ -143,26 +142,7 @@ export async function executeSkuReplacement(
   if (plan.bindingId !== options.bindingId || evidence.readPublicationProduct && !plan.hextomShapeDigest) {
     throw new WorkerError('SKU_EXECUTION_PLAN_CHANGED', 'Live execution requires the exact binding and reviewed publication evidence.');
   }
-  const outcome = await dispatchSkuReplacement(store, options.planId, options.approvalSequence, evidence, writer, clock, undefined, evidence);
-  // Manual supervised SKU execution is a separate completion path from the
-  // automatic writer. Both must verify the final Shopify variants before I=Yes.
-  if ((process.env.TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED === 'true' &&
-      !store.inspectMockupifyJournal(plan.provenance.correlationId).journal.plan.stars &&
-      !store.inspectMockupifyJournal(plan.provenance.correlationId).journal.plan.productionRow) && plan.postExportHandoff &&
-      (outcome.status === 'AWAITING_HEXTOM' || outcome.status === 'VERIFIED_COMPLETE')) {
-    const product = await readUnpublishedSkuProduct(evidence, plan.productId);
-    const completion = finalShopifyCompletionEvidence({
-      sourceRow: plan.rowNumber, productSku: plan.productSku, artworkSku: plan.artworkSku,
-      verificationReference: mockupifyDigest({ planId: options.planId, productId: plan.productId, skuReadback: outcome }),
-    }, product);
-    try {
-      await completeMasterInputRow(completion, authenticatedCompletionValues());
-    } catch (error) {
-      const issue = error instanceof WorkerError ? error.code : 'MASTER_INPUT_COMPLETION_WRITE_FAILED';
-      return { ...outcome, completion: 'WRITE_FAILED' as const, completionIssue: issue };
-    }
-  }
-  return outcome;
+  return dispatchSkuReplacement(store, options.planId, options.approvalSequence, evidence, writer, clock, undefined, evidence);
 }
 
 async function dispatchSkuReplacement(

@@ -1,11 +1,11 @@
-import { randomUUID } from 'node:crypto';
+import { lockOwnerStatus, processLockToken } from './process-identity.js';
 import type { DatabaseSync } from 'node:sqlite';
 import type { ProductionItem } from './production-discovery.js';
 import type { MockupifyJournal, MockupifyOperation } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
 
 export const pipelineStages = ['discovered', 'source_verified', 'artwork_ready', 'batch_created', 'design_uploaded',
-  'export_started', 'shopify_verified', 'base_sku_verified', 'hextom_verified', 'completed'] as const;
+  'export_started', 'shopify_verified', 'base_sku_verified', 'hextom_verified', 'final_skus_verified', 'completed'] as const;
 type Stage = typeof pipelineStages[number];
 export type PipelineEvidence = Partial<Record<Stage, string>>;
 export type PipelineRow = { productSku: string; artworkSku: string; row: number; sourceDigest: string };
@@ -29,7 +29,7 @@ export function nextPipelineOperation(journal: MockupifyJournal): MockupifyOpera
   return journal.claims.create_batch ? 'upload_design' : 'create_batch';
 }
 
-export const pipelineSchema = `
+export const pipelineLedgerSchema = `
   CREATE TABLE IF NOT EXISTS production_pipeline_control (
     id INTEGER PRIMARY KEY CHECK (id = 1), paused INTEGER NOT NULL, token TEXT, operator_evidence TEXT
   ) STRICT;
@@ -41,6 +41,14 @@ export const pipelineSchema = `
     sequence INTEGER PRIMARY KEY, product_sku TEXT NOT NULL, body TEXT NOT NULL
   ) STRICT;
 `;
+
+export const pipelineRecoverySchema = `
+  CREATE TABLE IF NOT EXISTS production_pipeline_recovery (
+    token TEXT PRIMARY KEY, recovered_at INTEGER NOT NULL, reason TEXT NOT NULL, operator_evidence TEXT
+  ) STRICT;
+`;
+
+export const pipelineSchema = pipelineLedgerSchema + pipelineRecoverySchema;
 
 export class ProductionPipeline {
   constructor(private db: DatabaseSync, private transaction: <T>(work: () => T) => T) {}
@@ -71,23 +79,32 @@ export class ProductionPipeline {
   resume(stoppedEvidence?: string) {
     this.transaction(() => {
       this.db.exec(pipelineSchema);
-      if (this.control().token && !stoppedEvidence?.trim()) {
-        throw new WorkerError('PIPELINE_RUN_ACTIVE', 'Wait for the active run, or record evidence that its dispatcher stopped before clearing the lock.');
-      }
-      this.db.prepare('UPDATE production_pipeline_control SET paused = 0, token = NULL, operator_evidence = ? WHERE id = 1')
+      const { token } = this.control();
+      if (token) this.recover(token, stoppedEvidence);
+      this.db.prepare('UPDATE production_pipeline_control SET paused = 0, token = NULL, operator_evidence = COALESCE(?, operator_evidence) WHERE id = 1')
         .run(stoppedEvidence ?? null);
     });
   }
 
   acquire() {
+    const lock = processLockToken();
     return this.transaction(() => {
       this.db.exec(pipelineSchema);
       const { paused, token } = this.control();
-      if (paused || token) throw new WorkerError(paused ? 'PIPELINE_PAUSED' : 'PIPELINE_RUN_ACTIVE', 'The production runner is paused or locked.');
-      const lock = randomUUID();
+      if (paused) throw new WorkerError('PIPELINE_PAUSED', 'The production runner is paused.');
+      if (token) this.recover(token);
       this.db.prepare('UPDATE production_pipeline_control SET token = ? WHERE id = 1').run(lock);
       return lock;
     });
+  }
+
+  private recover(token: string, stoppedEvidence?: string) {
+    const status = lockOwnerStatus(token);
+    if (status !== 'process_exited' && status !== 'pid_reused' && !(status === 'legacy' && stoppedEvidence?.trim())) {
+      throw new WorkerError('PIPELINE_RUN_ACTIVE', 'The current pipeline owner has not been verified stopped.');
+    }
+    this.db.prepare('INSERT INTO production_pipeline_recovery VALUES (?, ?, ?, ?)').run(token, Date.now(),
+      status === 'legacy' ? 'operator_verified_legacy' : status, stoppedEvidence ?? null);
   }
 
   guard(lock: string) {
@@ -113,7 +130,7 @@ export class ProductionPipeline {
     });
   }
 
-  record(lock: string, row: PipelineRow, stages: PipelineEvidence, issue: string | null, at: number) {
+  record(lock: string, row: PipelineRow, stages: PipelineEvidence, issue: string | null, at: number, trackAttempt = false) {
     return this.transaction(() => {
       const { token } = this.control();
       if (token !== lock) throw new WorkerError('PIPELINE_PAUSED_OR_LOCK_LOST', 'The runner lost its exclusive lock.');
@@ -127,7 +144,11 @@ export class ProductionPipeline {
       const entry: PipelineEntry = { row, stages: { ...before?.stages, ...Object.fromEntries(Object.entries(stages).filter(([key]) =>
         before?.stages[key as Stage] === undefined)) }, issue, at,
         ...(before?.completionClaim ? { completionClaim: before.completionClaim } : {}) };
-      if (before && JSON.stringify({ ...before, at }) === JSON.stringify(entry)) return before;
+      if (before && JSON.stringify({ ...before, at }) === JSON.stringify(entry)) {
+        if (!trackAttempt || before.at === at) return before;
+        this.db.prepare('UPDATE production_pipeline_rows SET body = ? WHERE product_sku = ?').run(JSON.stringify(entry), row.productSku);
+        return entry;
+      }
       const body = JSON.stringify(entry);
       this.db.prepare(`INSERT INTO production_pipeline_rows VALUES (?, ?)
         ON CONFLICT(product_sku) DO UPDATE SET body = excluded.body`).run(row.productSku, body);

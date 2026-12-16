@@ -19,6 +19,34 @@ import { FakeMockupify, initialTime, input, png, prepare, productGid, readyToExp
 
 const { initialDescriptionEvidence: _initialHtmlEvidence, ...reviewWithoutHtmlEvidence } = review;
 
+test('batch creation and design upload checkpoint at cutoff and resume without duplicate writes', async t => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const api = new FakeMockupify();
+  const id = await prepare(store, api);
+  const writer = api.writer(store);
+  const cutoff = Date.parse('2026-01-02T22:15:00Z');
+  const resume = Date.parse('2026-01-03T04:00:00Z');
+
+  api.now = cutoff - 90_000;
+  const batchApproval = api.approve(store, id, 'create_batch');
+  api.beforeRead = () => { api.now = cutoff; };
+  await assert.rejects(writer.dispatch(id, 'create_batch', batchApproval), { code: 'MOCKUPIFY_WINDOW', retryAt: resume });
+  assert.equal(store.getMockupifyJournal(id).claims.create_batch, undefined);
+  assert.deepEqual(api.posts, []);
+
+  api.beforeRead = () => {};
+  api.now = resume;
+  await writer.dispatch(id, 'create_batch', api.approve(store, id, 'create_batch'));
+  api.now = cutoff + 24 * 60 * 60_000 - 15_000;
+  await assert.rejects(writer.dispatch(id, 'upload_design', api.approve(store, id, 'upload_design'), png),
+    { code: 'MOCKUPIFY_WINDOW', retryAt: resume + 24 * 60 * 60_000 });
+  assert.equal(store.getMockupifyJournal(id).claims.upload_design, undefined);
+  api.now = resume + 24 * 60 * 60_000;
+  await writer.dispatch(id, 'upload_design', api.approve(store, id, 'upload_design'), png);
+  assert.deepEqual(api.posts, ['/api/batches/', '/api/designs/']);
+});
+
 test('an existing Shopify export candidate blocks the supervised request before a durable claim', async t => {
   const store = new Store(':memory:');
   t.after(() => store.close());
@@ -707,13 +735,13 @@ test('wrong batch members, wrong shop, changed source and restricted times block
   api.rows[0]!.description = 'changed';
   await reject('MOCKUPIFY_SOURCE_CHANGED');
   api.rows[0]!.description = 'Fixture description';
-  api.now = Date.parse('2026-01-02T22:20:00Z');
+  api.now = Date.parse('2026-01-02T22:15:00Z');
   await reject('MOCKUPIFY_WINDOW');
   api.now = Date.parse('2026-01-02T21:50:00Z');
   await reject('EXPORT_SAFETY_MARGIN');
 
   api.now = initialTime;
-  api.beforeRead = path => { if (path === '/api/designs/') api.now = Date.parse('2026-01-02T22:20:00Z'); };
+  api.beforeRead = path => { if (path === '/api/designs/') api.now = Date.parse('2026-01-02T22:15:00Z'); };
   await reject('MOCKUPIFY_WINDOW');
 });
 

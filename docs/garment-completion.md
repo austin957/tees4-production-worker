@@ -12,7 +12,7 @@ In production, operators mark column I, **Tees-4 Completed**, as `Yes` after a g
 4. Assign the exact column H value to blank variants in simulate mode. Recheck the physical row, Shopify product ID, and every variant in the transaction that sets the blank column I cell to `Yes`. Other columns, including TeeInBlue and Flash Transfers statuses, are independent.
 5. Keep a checkpoint for each garment. If an interruption occurs after a Shopify write, the retry skips SKUs already set. If it occurs after a Sheets write, the retry recognizes the stored `Yes`. One garment's review, retry, or deferral leaves the others eligible to proceed.
 
-The existing **4:20 PM inclusive to 9:10 PM exclusive America/Chicago** window protects Mockupify exports and initial variant SKU writes. Protected SKU work is deferred to 9:10 PM without spending a retry. An already verified garment can still complete its simulated column I update during that window.
+The existing **4:15 PM inclusive to 10:00 PM exclusive America/Chicago** window protects Mockupify exports and initial variant SKU writes. Protected SKU work is deferred to 10:00 PM without spending a retry. An already verified garment can still complete its simulated column I update during that window.
 
 ## Run the simulator
 

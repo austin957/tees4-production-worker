@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "approval": {
+    "source": "owner_chat_2026-12-08",
+    "scope": "exact_four_product_skus_only",
+    "evidence": "Owner explicitly approved Adult Long Sleeve $21.99, Youth T-Shirt $17.99, Youth Sweatshirt $29.99 and Adult Sweatshirt $33.99 on December 8, 2026. No product export permission."
+  },
+  "prices": [
+    {
+      "productSku": "7216454957-202LS",
+      "price": "21.99"
+    },
+    {
+      "productSku": "2874528761-235",
+      "price": "17.99"
+    },
+    {
+      "productSku": "2874528761-320Y",
+      "price": "29.99"
+    },
+    {
+      "productSku": "7216454957-320",
+      "price": "33.99"
+    }
+  ]
+}

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
 import { mockupifyDigest } from '../src/mockupify-writer-model.js';
+import { verifyLegacyDiscoveryProcesses } from '../src/discovery-process.js';
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -307,14 +308,14 @@ test('status and next actions are offline and defer future writes at the Chicago
     assert.equal(report.executionAuthorized, false);
     return report;
   };
-  const protectedStart = await at('2026-07-10T21:20:00Z');
-  assert.equal(protectedStart.protectedUntil, '2026-07-11T02:10:00.000Z');
+  const protectedStart = await at('2026-07-10T21:15:00Z');
+  assert.equal(protectedStart.protectedUntil, '2026-07-11T03:00:00.000Z');
   assert.equal(protectedStart.items.find(item => item.productSku === base)?.writeDeferral?.code, 'HEXTOM_WINDOW');
   assert.equal(protectedStart.items.find(item => item.productSku === '00017-G2')?.writeDeferral?.code, 'MOCKUPIFY_WINDOW');
-  const beforeStart = await at('2026-07-10T21:19:59Z');
+  const beforeStart = await at('2026-07-10T21:14:59Z');
   assert.equal(beforeStart.protectedUntil, null);
   assert.equal(beforeStart.items.find(item => item.productSku === '00017-G2')?.writeDeferral?.code, 'EXPORT_SAFETY_MARGIN');
-  assert.ok((await at('2026-07-11T02:10:00Z')).items.every(item => item.writeDeferral === null));
+  assert.ok((await at('2026-07-11T03:00:00Z')).items.every(item => item.writeDeferral === null));
   assert.deepEqual(readFileSync(path), before);
   assert.equal(existsSync(worker), false);
   const cli = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(new URL('../src/cli.js', import.meta.url)),
@@ -323,19 +324,98 @@ test('status and next actions are offline and defer future writes at the Chicago
   assert.deepEqual(JSON.parse(cli.stdout).summary, status.summary);
 });
 
-test('interrupted and concurrent scans preserve the last complete snapshot and suppress stale next actions', async t => {
-  const { path, run, state, evidence, env } = fixture(t);
+test('recovers an exited process without reusing the prior successful coverage', async t => {
+  const { path, run, state, env } = fixture(t);
   const baseline = await run();
-  const abandoned = new ProductionQueue(path);
-  const abandonedRun = abandoned.begin(shopId);
-  abandoned.close();
-  let plan = await runProductionCommand('production-next', [], {}, env, () => date);
+  using db = new DatabaseSync(path, { readOnly: true });
+  const prior = db.prepare('SELECT * FROM production_catalog_scan WHERE run = 1').get();
+  const interrupted = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', '--input-type=module', '-e', `
+    const { ProductionQueue } = await import(process.argv[1]);
+    const queue = new ProductionQueue(process.argv[2]);
+    const run = queue.begin(process.argv[3], Number(process.argv[4]));
+    queue.captureSource(run, new Map([[null, [JSON.parse(process.argv[5])]]]), Number(process.argv[4]));
+    process.exit(17);
+  `, new URL('../src/production-queue.js', import.meta.url).href, path, shopId, String(date), JSON.stringify({ ...sourceRow(15), productSku: null })], { encoding: 'utf8' });
+  assert.equal(interrupted.status, 17, interrupted.stderr);
+  const evidence = db.prepare('SELECT * FROM production_source_evidence ORDER BY digest').all();
+  const plan = await runProductionCommand('production-next', [], {}, env, () => date);
   assert.ok('protectedUntil' in plan);
   assert.match(plan.items[0]!.nextAction, /^Refresh discovery/);
+  await assert.rejects(run(), { code: 'PRODUCTION_SCAN_ALREADY_RUNNING' });
+  await assert.rejects(runProductionCommand('production-recover-discovery', [], { run: '1' }, env, () => date + 61_000),
+    { code: 'PRODUCTION_SCAN_RECOVERY_MISMATCH' });
+  await assert.rejects(runProductionCommand('production-recover-discovery', [], { run: '2', legacy: true }, env, () => date),
+    { code: 'PRODUCTION_SCAN_LEASE_ACTIVE' });
+  const recoveryTime = date + 61_000;
+  assert.deepEqual(await runProductionCommand('production-recover-discovery', [], { run: '2' }, env, () => recoveryTime), {
+    run: 2, status: 'failed', finishedAt: recoveryTime, coverage: null, reason: 'PRODUCTION_SCAN_INTERRUPTED', ownerRecorded: true,
+  });
   using opened = new DisposableStack();
   const recovered = opened.adopt(new ProductionQueue(path), queue => queue.close());
-  assert.deepEqual(await run(), baseline);
-  assert.throws(() => recovered.publish(abandonedRun, [], date, emptyCoverage()), { code: 'PRODUCTION_SCAN_SUPERSEDED' });
+  assert.equal(recovered.snapshot().coverage, null);
+  assert.equal(recovered.snapshot().scan?.lastCompleteAt, date);
+  assert.deepEqual(recovered.snapshot().items, baseline);
+  assert.ok(recovered.snapshot().pending.some(entry => entry.rows.some(row => row.sourceRow === 15)));
+  assert.deepEqual(db.prepare('SELECT * FROM production_source_evidence ORDER BY digest').all(), evidence);
+  assert.deepEqual(db.prepare('SELECT * FROM production_catalog_scan WHERE run = 1').get(), prior);
+  assert.throws(() => recovered.publish(2, [], recoveryTime, emptyCoverage()), { code: 'PRODUCTION_SCAN_SUPERSEDED' });
+  state.now = recoveryTime;
+  await run();
+  assert.equal(recovered.snapshot().scan?.run, 3);
+  assert.equal(recovered.snapshot().scan?.status, 'complete');
+  assert.equal(recovered.snapshot().coverage?.complete, true);
+  assert.equal(db.prepare('SELECT reason FROM production_discovery_recovery WHERE run = 2').get()?.reason, 'PRODUCTION_SCAN_INTERRUPTED');
+});
+
+test('a concurrent discovery cannot replace, finalize or recover an active owner', async t => {
+  const { path, run, state } = fixture(t);
+  const release = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  const ongoing = run({ async readSource() {
+    started.resolve();
+    await release.promise;
+    return structuredClone(state.rows);
+  } });
+  try {
+    await started.promise;
+    await assert.rejects(run({ async readSource() { assert.fail('A conflicting scan attempted live reads'); } }),
+      { code: 'PRODUCTION_SCAN_ALREADY_RUNNING' });
+    using opened = new DisposableStack();
+    const other = opened.adopt(new ProductionQueue(path), queue => queue.close());
+    assert.throws(() => other.renew(1, date + 61_000), { code: 'PRODUCTION_SCAN_SUPERSEDED' });
+    assert.throws(() => other.publish(1, [], date, emptyCoverage()), { code: 'PRODUCTION_SCAN_SUPERSEDED' });
+    other.fail(1, new WorkerError('FAILED', 'fixture'), date, emptyCoverage());
+    assert.throws(() => other.recoverAbandoned(1, date + 61_000, true), { code: 'PRODUCTION_SCAN_PROCESS_ACTIVE' });
+    assert.equal(other.snapshot().scan?.status, 'running');
+    assert.equal(other.snapshot().coverage, null);
+  } finally {
+    release.resolve();
+    await ongoing;
+  }
+  using db = new DatabaseSync(path, { readOnly: true });
+  assert.equal(db.prepare('SELECT status FROM production_scan WHERE run = 1').get()?.status, 'complete');
+});
+
+test('the recorded owner can extend its lease and recovery refuses a different host', t => {
+  const { path } = fixture(t);
+  using opened = new DisposableStack();
+  const owner = opened.adopt(new ProductionQueue(path), queue => queue.close());
+  const other = opened.adopt(new ProductionQueue(path), queue => queue.close());
+  const run = owner.begin(shopId, date);
+  owner.renew(run, date + 30_000);
+  owner.renew(run, date + 10_000);
+  assert.throws(() => other.recoverAbandoned(run, date + 61_000), { code: 'PRODUCTION_SCAN_LEASE_ACTIVE' });
+  using db = new DatabaseSync(path);
+  db.prepare('UPDATE production_discovery_owner SET host = ? WHERE run = ?').run('different-fixture-host', run);
+  assert.throws(() => other.recoverAbandoned(run, date + 91_000), { code: 'PRODUCTION_SCAN_OWNER_HOST' });
+  assert.equal(other.snapshot().scan?.status, 'running');
+});
+
+test('a failed consistency check preserves the last completed assignments and blocks next actions', async t => {
+  const { path, run, state, evidence, env } = fixture(t);
+  const baseline = await run();
+  using opened = new DisposableStack();
+  const recovered = opened.adopt(new ProductionQueue(path), queue => queue.close());
   let sheetsReads = 0;
   await assert.rejects(run({ async readSource() { return ++sheetsReads === 1 ? state.rows : []; } }), { code: 'PRODUCTION_SOURCE_CHANGED' });
   assert.deepEqual(recovered.snapshot().items, baseline);
@@ -346,7 +426,7 @@ test('interrupted and concurrent scans preserve the last complete snapshot and s
     if (++registryReads > 1) registry.dispatches.push({ id: 'arrived', productId, kind: 'recovery', settled: false });
     return registry;
   } }), { code: 'PRODUCTION_REGISTRY_CHANGED' });
-  plan = await runProductionCommand('production-next', [], {}, env, () => date);
+  const plan = await runProductionCommand('production-next', [], {}, env, () => date);
   assert.ok('protectedUntil' in plan);
   assert.match(plan.items[0]!.nextAction, /^Refresh discovery/);
 });
@@ -910,7 +990,7 @@ test('migrates a populated Phase A queue without changing legacy records and kee
   assert.equal(review.counts.SCAN_INCOMPLETE, 1);
   assert.equal(db.prepare('PRAGMA user_version').get()?.user_version, 1);
   new ProductionQueue(path).close();
-  assert.equal(db.prepare('PRAGMA user_version').get()?.user_version, 2);
+  assert.equal(db.prepare('PRAGMA user_version').get()?.user_version, 3);
   assert.deepEqual(legacyRows(db), original);
   using restored = new DatabaseSync(backupPath, { readOnly: true });
   assert.equal(restored.prepare('PRAGMA user_version').get()?.user_version, 1);
@@ -924,6 +1004,48 @@ test('migrates a populated Phase A queue without changing legacy records and kee
   assert.deepEqual(readFileSync(worker), workerBytes);
 });
 
+test('legacy run recovery fails closed until Windows process state can be verified', async t => {
+  const { path, env, run } = fixture(t);
+  createPhaseAQueue(path);
+  using db = new DatabaseSync(path);
+  db.exec("UPDATE production_scan SET run = 41, status = 'running', finished_at = NULL");
+  const original = legacyRows(db);
+  await assert.rejects(runProductionCommand('production-recover-discovery', [], { run: '41' }, env, () => date),
+    { code: 'PRODUCTION_SCAN_LEGACY_CONFIRMATION' });
+  assert.throws(() => new ProductionQueue(path), { code: 'PRODUCTION_SCAN_LEGACY_CONFIRMATION' });
+  if (process.platform !== 'win32') {
+    await assert.rejects(runProductionCommand('production-recover-discovery', [], { run: '41', legacy: true }, env, () => date),
+      { code: 'PRODUCTION_SCAN_LEGACY_HOST' });
+  }
+  assert.equal(db.prepare('PRAGMA user_version').get()?.user_version, 1);
+  assert.deepEqual(legacyRows(db), original);
+
+  // Simulate a migrated queue with a run still lacking an ownership record.
+  db.exec("UPDATE production_scan SET status = 'complete', finished_at = last_complete_at");
+  using opened = new DisposableStack();
+  const queue = opened.adopt(new ProductionQueue(path), value => value.close());
+  db.exec("UPDATE production_scan SET status = 'running', finished_at = NULL");
+  const before = queue.snapshot();
+  const processList = [{ ProcessId: 123, CommandLine: 'node cli.js production-recover-discovery --run 41 --legacy' }];
+  for (const [command, code] of [
+    ['node cli.js production-artwork-run --scheduled', 'PRODUCTION_SCAN_PROCESS_ACTIVE'],
+    ['node cli.js production-discover --summary', 'PRODUCTION_SCAN_PROCESS_ACTIVE'],
+    [null, 'PRODUCTION_SCAN_PROCESS_UNVERIFIED'],
+  ] as const) {
+    assert.throws(() => queue.recoverAbandoned(41, date, true,
+      () => verifyLegacyDiscoveryProcesses([...processList, { ProcessId: 456, CommandLine: command }], 123)), { code });
+    assert.deepEqual(queue.snapshot(), before);
+  }
+  assert.equal(queue.recoverAbandoned(41, date, true, () => verifyLegacyDiscoveryProcesses(processList, 123)).ownerRecorded, false);
+  assert.equal(queue.snapshot().coverage, null);
+  assert.deepEqual(queue.snapshot().pending, before.pending);
+  assert.deepEqual(queue.snapshot().items, before.items);
+  await run();
+  assert.equal(queue.snapshot().scan?.run, 42);
+  assert.equal(queue.snapshot().scan?.status, 'complete');
+  assert.equal(queue.snapshot().coverage?.complete, true);
+});
+
 test('an interrupted queue migration rolls back schema, version and data and can be retried', t => {
   const { path } = fixture(t);
   createPhaseAQueue(path);
@@ -934,7 +1056,7 @@ test('an interrupted queue migration rolls back schema, version and data and can
     const execute = DatabaseSync.prototype.exec;
     DatabaseSync.prototype.exec = function (sql) {
       const result = execute.call(this, sql);
-      if (sql.includes('PRAGMA user_version = 2;')) process.exit(17);
+      if (sql.includes('PRAGMA user_version = 3;')) process.exit(17);
       return result;
     };
     const { ProductionQueue } = await import(process.argv[1]);
@@ -945,7 +1067,7 @@ test('an interrupted queue migration rolls back schema, version and data and can
   assert.equal(db.prepare("SELECT name FROM sqlite_schema WHERE name = 'production_catalog_scan'").get(), undefined);
   assert.deepEqual(legacyRows(db), original);
   new ProductionQueue(path).close();
-  assert.equal(db.prepare('PRAGMA user_version').get()?.user_version, 2);
+  assert.equal(db.prepare('PRAGMA user_version').get()?.user_version, 3);
   assert.deepEqual(legacyRows(db), original);
 });
 

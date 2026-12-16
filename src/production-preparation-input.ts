@@ -9,7 +9,12 @@ import { mockupifyDigest } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
 import type { VerifiedLossyArtwork } from './production-artwork-cli.js';
 
+import type { VerifiedStagedPhaseCArtwork } from './production-phase-c-artwork-evidence.js';
+
 export interface PreparationEvidence {
+  stagedMockup?: VerifiedStagedPhaseCArtwork;
+  approvedRetailPrice?: string;
+  stagedCatalogDigest?: string;
   driveArtwork?: { manifestPath: string; manifestDigest: string; snapshot: string; provenance: Record<string, unknown> };
   artworkSku: string;
   sheetArtworkName: string;

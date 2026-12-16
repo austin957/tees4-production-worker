@@ -6,7 +6,7 @@ import type { SheetsCompletionAdapter } from './garment-completion.js';
 import { asWorkerError, completionAction, isProduction, isWrite, skuAction, WorkerError } from './model.js';
 import type { Job, StageResult } from './model.js';
 import { parseJobArtwork } from './sheets.js';
-import { assertExportWindow, ProductionWriteDeferred, protectedUntil } from './production-schedule.js';
+import { assertExportWindow, ProductionWriteDeferred, skuWriteDeferredUntil } from './production-schedule.js';
 import { assignSkus } from './shopify-skus.js';
 import type { ShopifySkuAdapter } from './shopify-skus.js';
 import type { Claim, Store } from './store.js';
@@ -134,7 +134,7 @@ export class Worker {
       if (action !== skuAction) throw new WorkerError('WORKFLOW_INPUT_MISMATCH', 'This action requires Phase 1 fixture artwork.');
       const skuAssignments = await assignSkus(job.artwork, job.mode, this.shopifySkus, this.clock);
       const dryRun = job.mode === 'dry-run';
-      const blockedUntil = dryRun ? protectedUntil(this.clock()) : undefined;
+      const blockedUntil = dryRun ? skuWriteDeferredUntil(this.clock()) : undefined;
       return {
         stageId, outcome: dryRun ? 'planned' : skuAssignments.some(variant => variant.outcome === 'assigned') ? 'applied' : 'reused',
         ...(blockedUntil === undefined ? {} : { details: { skuWritesProtectedUntil: new Date(blockedUntil).toISOString() } }),

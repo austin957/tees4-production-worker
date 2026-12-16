@@ -46,6 +46,11 @@ export function inspectArtworkPng(bytes: Buffer, options?: PngInspectionOptions)
   return { width, height };
 }
 
+export function inspectArtworkPngResolution(bytes: Buffer) {
+  const { width, height, resolution } = parseArtworkPng(bytes, { staticOnly: true });
+  return { width, height, resolution };
+}
+
 function parseArtworkPng(bytes: Buffer, options?: PngInspectionOptions) {
   if (bytes.length < 45 || !bytes.subarray(0, 8).equals(signature) || bytes.readUInt32BE(8) !== 13 ||
       bytes.toString('ascii', 12, 16) !== 'IHDR') return invalid();
@@ -63,6 +68,7 @@ function parseArtworkPng(bytes: Buffer, options?: PngInspectionOptions) {
   let imageDataEnded = false;
   let ended = false;
   let densityVerified = false;
+  let resolution: { xDpi: number; yDpi: number } | null = null;
   for (let offset = 8; offset + 12 <= bytes.length;) {
     const length = bytes.readUInt32BE(offset);
     const end = offset + 12 + length;
@@ -73,11 +79,17 @@ function parseArtworkPng(bytes: Buffer, options?: PngInspectionOptions) {
     if (options?.staticOnly && ['acTL', 'fcTL', 'fdAT'].includes(name)) {
       throw new WorkerError('ARTWORK_ANIMATED_PNG', 'Production resizing requires a single-frame original.');
     }
-    if (name === 'pHYs' && options?.expectedDpi !== undefined) {
-      const pixelsPerMeter = Math.round(options.expectedDpi / 0.0254);
-      if (densityVerified || data.length || length !== 9 || bytes[offset + 16] !== 1 ||
-          bytes.readUInt32BE(offset + 8) !== pixelsPerMeter || bytes.readUInt32BE(offset + 12) !== pixelsPerMeter) return invalid();
-      densityVerified = true;
+    if (name === 'pHYs') {
+      const metric = length === 9 && bytes[offset + 16] === 1;
+      if (options?.expectedDpi !== undefined) {
+        const pixelsPerMeter = Math.round(options.expectedDpi / 0.0254);
+        if (densityVerified || data.length || !metric || bytes.readUInt32BE(offset + 8) !== pixelsPerMeter ||
+            bytes.readUInt32BE(offset + 12) !== pixelsPerMeter) return invalid();
+        densityVerified = true;
+      }
+      if (metric && !data.length) {
+        resolution = { xDpi: bytes.readUInt32BE(offset + 8) * 0.0254, yDpi: bytes.readUInt32BE(offset + 12) * 0.0254 };
+      }
     }
     if (name === 'PLTE') {
       if (paletteEntries || data.length || length < 3 || length > 768 || length % 3 || type === 0 || type === 4 ||
@@ -125,7 +137,7 @@ function parseArtworkPng(bytes: Buffer, options?: PngInspectionOptions) {
       if (output[offset]! > 4) return invalid();
     }
   }
-  return { width, height, type, depth, paletteEntries, transparency, passes, scanlines: output, bytesPerPixel: Math.ceil(channels[type]! * depth / 8),
+  return { width, height, resolution, type, depth, paletteEntries, transparency, passes, scanlines: output, bytesPerPixel: Math.ceil(channels[type]! * depth / 8),
     prefix: bytes.subarray(0, imageStart), suffix: bytes.subarray(imageEnd) };
 }
 

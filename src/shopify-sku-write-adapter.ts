@@ -1,5 +1,6 @@
 import { object, requiredText } from './config.js';
-import { authorizeShopifySkuWriter, shopifyReadConfig } from './shopify-readonly.js';
+import { adjustTag, authorizeShopifySkuWriter, shopifyGid, shopifyReadConfig } from './shopify-readonly.js';
+import { guardUnattendedRequest } from './production-schedule.js';
 import { WorkerError } from './model.js';
 import type { ShopIdentity } from './shopify-readonly.js';
 
@@ -42,11 +43,19 @@ export interface SkuWriter {
   updateSkus(request: ReturnType<typeof skuBulkUpdateRequest>): Promise<SkuBulkResponse>;
 }
 
+export interface FinalSkuWriter extends SkuWriter {
+  removeAdjustTag(productId: string): Promise<void>;
+}
+
+const removeAdjust = `mutation Tees4RetireAdjustTag($id: ID!, $tags: [String!]!) {
+  tagsRemove(id: $id, tags: $tags) { node { id } userErrors { field } }
+}`;
+
 export interface SimulatedSkuWriter extends SkuWriter {
   hextomPaused(productId: string): boolean;
 }
 
-export function shopifySkuWriter(env: NodeJS.ProcessEnv, fetcher = fetch, clock = Date.now): SkuWriter {
+export function shopifySkuWriter(env: NodeJS.ProcessEnv, fetcher = fetch, clock = Date.now): FinalSkuWriter {
   const reader = shopifyReadConfig(env);
   const config = shopifyReadConfig({
     ...env,
@@ -65,12 +74,41 @@ export function shopifySkuWriter(env: NodeJS.ProcessEnv, fetcher = fetch, clock 
     throw new WorkerError('SKU_EXECUTION_INSTALLATION_UNAUTHORIZED', 'Configure the authorized SKU writer app installation GID.');
   }
   let grant: Awaited<ReturnType<typeof authorizeShopifySkuWriter>> | undefined;
+  const send = (body: object, token: string) => {
+    guardUnattendedRequest();
+    return fetcher(`https://${config.domain}/admin/api/${config.version}/graphql.json`, {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(mutationTimeoutMs),
+      headers: { 'Content-Type': 'application/json', 'X-Shopify-Access-Token': token },
+      body: JSON.stringify(body),
+    });
+  };
   return {
     async verifyShop() {
       grant = undefined;
       const verified = await authorizeShopifySkuWriter(config, installationId, skuWriteScope, fetcher, clock);
       grant = verified;
       return { id: verified.id, domain: config.domain, scopes: verified.scopes, installationId };
+    },
+    async removeAdjustTag(productId) {
+      const authorized = grant;
+      grant = undefined;
+      if (!authorized || authorized.expiresAt <= clock() + mutationTimeoutMs) {
+        throw new WorkerError('SKU_EXECUTION_INSTALLATION_UNAUTHORIZED', 'The verified Shopify writer credential is unavailable or expires too soon.');
+      }
+      const response = await send({ query: removeAdjust, variables: {
+        id: shopifyGid(productId, 'Product'), tags: [adjustTag],
+      } }, authorized.token);
+      if (response.ok && response.headers.get('X-Shopify-API-Version') === config.version) {
+        const body = object(await response.json(), 'Shopify tag response');
+        if (!body.errors && body.data) {
+          const result = object(object(body.data, 'Shopify tag data').tagsRemove, 'Shopify tag payload');
+          if (Array.isArray(result.userErrors) && !result.userErrors.length &&
+              object(result.node, 'Shopify tag node').id === productId) return;
+        }
+      } else {
+        await response.body?.cancel().catch(() => {});
+      }
+      throw new WorkerError('FINAL_SKU_TAG_UNCERTAIN', 'Read Shopify again before retrying the adjust tag removal.');
     },
     async updateSkus(request) {
       const authorized = grant;
@@ -81,11 +119,7 @@ export function shopifySkuWriter(env: NodeJS.ProcessEnv, fetcher = fetch, clock 
       const fixedRequest = skuBulkUpdateRequest(request.variables.productId, request.variables.variants.map(variant => ({
         variantId: variant.id, targetSku: variant.inventoryItem.sku,
       })));
-      const response = await fetcher(`https://${config.domain}/admin/api/${config.version}/graphql.json`, {
-        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(mutationTimeoutMs),
-        headers: { 'Content-Type': 'application/json', 'X-Shopify-Access-Token': authorized.token },
-        body: JSON.stringify(fixedRequest),
-      });
+      const response = await send(fixedRequest, authorized.token);
       const requestId = response.headers.get('X-Request-ID');
       const metadata = { httpStatus: response.status, ...(requestId && /^[a-zA-Z0-9-]{1,128}$/.test(requestId) ? { requestId } : {}) };
       if (!response.ok || response.headers.get('X-Shopify-API-Version') !== config.version) {

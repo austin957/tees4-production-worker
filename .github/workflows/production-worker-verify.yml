@@ -1,0 +1,59 @@
+name: Production worker verification
+
+on:
+  pull_request:
+  push:
+    branches:
+      - fix-18-accepted-shopify-output
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+  windows-task-identity:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - shell: powershell
+        run: ./test/artwork-task-identity.ps1
+  windows-recovery:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Verify process interruption, repeat-safe recovery, and catalog readback
+        run: node --disable-warning=ExperimentalWarning --test --test-concurrency=1 dist/test/production-lock-recovery.test.js dist/test/production-discovery.test.js dist/test/production-pipeline.test.js dist/test/production-worker-cycle.test.js dist/test/production-mockupify-authorized-cycle.test.js dist/test/production-preparation.test.js dist/test/shopify-catalog-cache.test.js
+      - name: Verify the pipeline schema migration and durability readback
+        run: node --disable-warning=ExperimentalWarning --test --test-name-pattern="pipeline migration" dist/test/mockupify-durability.test.js
+      - name: Verify production catalog discovery on a bounded heap
+        run: node --disable-warning=ExperimentalWarning --test --test-name-pattern="production discovery scans" dist/test/process-diagnostics.test.js
+      - name: Verify task triggers and protected hours
+        shell: powershell
+        run: ./test/production-task-triggers.ps1
+      - name: Verify WMI-independent rollout process identities
+        shell: powershell
+        run: ./test/production-worker-idle.ps1
+      - name: Verify native Windows launcher exit reporting
+        shell: powershell
+        run: ./test/production-native-process.ps1

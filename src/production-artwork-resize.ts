@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import sharp from 'sharp';
 import { inspectArtworkPng } from './artwork-png.js';
+import { assertProductionWindow } from './production-schedule.js';
 import { WorkerError } from './model.js';
 import type { ArtworkVariation } from './production-artwork-config.js';
 
@@ -8,7 +9,8 @@ export const productionWidths: Record<ArtworkVariation, number> = { Adult: 3300,
 const dpi = 300;
 const maxPixels = 32_000_000;
 
-export async function resizeProductionArtwork(source: Buffer, variation: ArtworkVariation, allowUpscale: boolean) {
+export async function resizeProductionArtwork(source: Buffer, variation: ArtworkVariation, allowUpscale: boolean, clock?: () => number) {
+  if (clock) assertProductionWindow(clock(), 90_000);
   const original = inspectArtworkPng(source, { staticOnly: true });
   const width = productionWidths[variation];
   if (original.width < width && !allowUpscale) {
@@ -22,7 +24,8 @@ export async function resizeProductionArtwork(source: Buffer, variation: Artwork
     const image = sharp(source, { failOn: 'warning', limitInputPixels: maxPixels });
     const input = await image.metadata();
     if (input.bitsPerSample === 16) image.toColourspace('rgb16');
-    const bytes = await image.resize({ width }).withDensity(dpi).png({ compressionLevel: 9 }).toBuffer();
+    if (clock) assertProductionWindow(clock(), 90_000);
+    const bytes = await image.timeout({ seconds: 75 }).resize({ width }).withDensity(dpi).png({ compressionLevel: 9 }).toBuffer();
     const output = await sharp(bytes, { limitInputPixels: maxPixels }).metadata();
     const verified = inspectArtworkPng(bytes, { staticOnly: true, expectedDpi: dpi });
     if (output.format !== 'png' || output.density !== dpi || verified.width !== width || verified.height !== height ||

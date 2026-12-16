@@ -1,0 +1,303 @@
+import { isAbsolute } from 'node:path';
+import { integer, object, onlyKeys, requiredText } from './config.js';
+import { mockupifyDigest } from './mockupify-writer-model.js';
+import type { MockupifyJournal } from './mockupify-writer-model.js';
+import { previewMockupifyOperation } from './mockupify-writer.js';
+import type { SupervisedMockupifyWriter } from './mockupify-writer.js';
+import { WorkerError } from './model.js';
+import { nextProductionMockupifyOperation } from './production-mockupify-operation-sequencer.js';
+import { isRegistrationPilotSku } from './production-mockupify-registration.js';
+import type { StarsProviderObservation, SupervisedSourceRow } from './mockupify-writer-model.js';
+import type { PipelineEntry } from './production-pipeline.js';
+import { assertExportWindow, ProductionWriteDeferred } from './production-schedule.js';
+
+const firstPilotSku = '7216454957-320';
+const week = 7 * 24 * 60 * 60_000;
+const digest = (value: unknown, name: string) => {
+  const text = requiredText(value, name);
+  if (!/^[a-f0-9]{64}$/u.test(text)) throw new WorkerError('PHASE_C_POLICY_INVALID', 'Supply a reviewed SHA-256 digest.');
+  return text;
+};
+
+export function parseAuthorizedCyclePolicy(value: unknown, now: number) {
+  const row = object(value, 'Owner Phase C automation policy');
+  onlyKeys(row, ['schemaVersion', 'enabled', 'owner', 'evidence', 'shopId', 'approvedAt', 'expiresAt', 'pilot', 'targets'], 'Owner Phase C automation policy');
+  const approvedAt = integer(row.approvedAt, 'Policy approval time', 1, now);
+  const expiresAt = integer(row.expiresAt, 'Policy expiration', now + 1, approvedAt + week);
+  if (row.schemaVersion !== 1 || row.enabled !== true || !Array.isArray(row.targets) || !row.targets.length || row.targets.length > 3) {
+    throw new WorkerError('PHASE_C_POLICY_INVALID', 'Enable an exact, time-limited policy for up to three reviewed follow-up products.');
+  }
+  const pilot = object(row.pilot, 'Verified supervised pilot');
+  onlyKeys(pilot, ['productSku', 'exportId', 'productGid'], 'Verified supervised pilot');
+  if (pilot.productSku !== firstPilotSku) throw new WorkerError('PHASE_C_POLICY_INVALID', 'Bind the verified Christmas Kittens Adult Hoodie pilot.');
+  const targets = row.targets.map(value => {
+    const target = object(value, 'Exact reviewed Phase C target');
+    onlyKeys(target, ['productSku', 'planDigest', 'observation'], 'Exact reviewed Phase C target');
+    const productSku = requiredText(target.productSku, 'Exact Product SKU');
+    const observation = requiredText(target.observation, 'Absolute current provider observation path');
+    if (!isRegistrationPilotSku(productSku) || productSku === firstPilotSku || !isAbsolute(observation)) {
+      throw new WorkerError('PHASE_C_POLICY_INVALID', 'Authorize distinct follow-up pilot products with an absolute independent observation path.');
+    }
+    return { productSku, planDigest: digest(target.planDigest, 'Finalized execution plan digest'), observation };
+  });
+  if (new Set(targets.map(target => target.productSku)).size !== targets.length) {
+    throw new WorkerError('PHASE_C_POLICY_INVALID', 'The same Product SKU cannot appear twice in the policy.');
+  }
+  return { approvedAt, expiresAt, owner: requiredText(row.owner, 'Approving owner'),
+    evidence: requiredText(row.evidence, 'Owner authorization reference'), shopId: requiredText(row.shopId, 'Exact Shopify shop GID'),
+    pilot: { productSku: firstPilotSku, exportId: integer(pilot.exportId, 'Verified export ID', 1, Number.MAX_SAFE_INTEGER),
+      productGid: requiredText(pilot.productGid, 'Verified Shopify Product GID') }, targets };
+}
+
+export type AuthorizedCyclePolicy = ReturnType<typeof parseAuthorizedCyclePolicy>;
+
+export function isSkippableAdmissionIssue(issue: string | null) {
+  return issue !== null && rowAdmissionHolds.has(issue);
+}
+
+const rowAdmissionHolds = new Set([
+  'ARTWORK_ORIGINAL_NOT_FOUND', 'PHASE_C_ARTWORK_RECEIPT_REQUIRED', 'ARTWORK_ORIGINAL_AMBIGUOUS',
+  'ARTWORK_SOURCE_APPROVAL_REQUIRED', 'ARTWORK_UPSCALE_APPROVAL_REQUIRED', 'ARTWORK_ATTRIBUTION_APPROVAL_REQUIRED',
+  'ARTWORK_ATTRIBUTION_MISMATCH', 'ARTWORK_SHEET_REFERENCE_CONFLICT', 'ARTWORK_LOCAL_METADATA_CONFLICT',
+  'ARTWORK_REVISION_CHANGED', 'ARTWORK_SOURCE_CHANGED_SINCE_DISCOVERY', 'ARTWORK_UNSUPPORTED_TYPE',
+  'ARTWORK_DESTINATION_CONFLICT', 'ARTWORK_FILENAME_VARIATION_COLLISION', 'ARTWORK_LEGACY_OUTPUT_REVIEW_REQUIRED',
+  'ARTWORK_EXISTING_PRODUCT_OR_DISPATCH', 'MOCKUP_ASSET_REVIEW_REQUIRED',
+  'PREPARATION_COLOR_EVIDENCE', 'SUPPLIER_COLOR_CODE_MAPPING_REQUIRED', 'SUPPLIER_COLOR_UNAVAILABLE',
+]);
+
+export type ProductionCycleRow = {
+  sku: string | null;
+  state: string;
+  issue: string | null;
+  productGid?: string;
+  productUrl?: string;
+  shopifyVerified?: boolean;
+  batchId?: number;
+  designId?: number;
+  exportId?: number;
+  exportStatus?: MockupifyJournal['exportStatus'];
+  operation?: string | null;
+  verificationDigest?: string;
+  baseVerified?: boolean;
+  issues?: string[];
+  preview?: unknown;
+  sourceRows?: number[];
+  retryAt?: number;
+};
+
+export function productionCycleMetrics(evaluated: Set<string>, results: ProductionCycleRow[], before: Map<string, MockupifyJournal>,
+  after: Map<string, MockupifyJournal>) {
+  const totals = { productsEvaluated: evaluated.size, productsCreatedInMockupify: 0, exportsAcknowledged: 0,
+    productsExported: 0, productsVerifiedInShopify: 0,
+    productsVerifiedCompleteInShopify: 0, productsHeld: 0, productsAwaitingDependencies: 0 };
+  const holdsByReason: Record<string, number> = {};
+  const awaitingByReason: Record<string, number> = {};
+  const verifiedProducts = [];
+  const shopifyVerifiedProducts = [];
+  const createdProducts = [];
+  const exportedProducts = [];
+  const heldProducts = [];
+  const exportConfirmed = (journal?: MockupifyJournal) => journal?.skuHandoff || journal?.creationQualityReview || journal?.shopifyCreationVerification;
+  for (const [sku, journal] of after) {
+    const previous = before.get(sku);
+    if (journal.designId !== null && previous?.designId == null) {
+      totals.productsCreatedInMockupify++;
+      createdProducts.push({ productSku: sku, batchId: journal.batchId, designId: journal.designId });
+    }
+    if (journal.exportId !== null && previous?.exportId == null) totals.exportsAcknowledged++;
+    if (journal.exportId !== null && exportConfirmed(journal) && !exportConfirmed(previous)) {
+      totals.productsExported++;
+      exportedProducts.push({ productSku: sku, exportId: journal.exportId });
+    }
+  }
+  const count = (counts: Record<string, number>, reason: string) => { counts[reason] = (counts[reason] ?? 0) + 1; };
+  const reportedShopify = new Set<string>();
+  for (const row of results) {
+    if (row.shopifyVerified && row.productGid && row.productUrl && !reportedShopify.has(row.productGid)) {
+      reportedShopify.add(row.productGid);
+      totals.productsVerifiedInShopify++;
+      shopifyVerifiedProducts.push({ productSku: row.sku, productGid: row.productGid, productUrl: row.productUrl });
+    }
+    if (row.verificationDigest && row.productGid && row.productUrl) {
+      totals.productsVerifiedCompleteInShopify++;
+      verifiedProducts.push({ productSku: row.sku, productGid: row.productGid, productUrl: row.productUrl });
+    }
+    if (row.state === 'held' || row.state === 'failed' || row.state === 'created_needs_review') {
+      totals.productsHeld++;
+      const issue = row.issue ?? 'PIPELINE_RECONCILE_REQUIRED';
+      count(holdsByReason, issue);
+      heldProducts.push({ productSku: row.sku, issue });
+    }
+    if (['waiting_hextom', 'waiting_dependency', 'pending', 'deferred', 'ready_completion'].includes(row.state)) {
+      totals.productsAwaitingDependencies++;
+      count(awaitingByReason, row.issue ?? 'EXPORT_AND_SHOPIFY_READBACK_PENDING');
+    }
+  }
+  return { ...totals, holdsByReason, awaitingByReason, createdProducts, exportedProducts, shopifyVerifiedProducts,
+    verifiedProducts, heldProducts };
+}
+
+export function orderStandingCandidates(rows: SupervisedSourceRow[], attempts: ReadonlyMap<string, Pick<PipelineEntry, 'at'>>,
+  artworkReady: (row: SupervisedSourceRow) => boolean = () => false) {
+  return [...rows].sort((a, b) => Number(artworkReady(b)) - Number(artworkReady(a)) ||
+    (attempts.get(a.productSku!)?.at ?? 0) - (attempts.get(b.productSku!)?.at ?? 0) ||
+    a.sourceRow - b.sourceRow);
+}
+
+export function continuousBacklog(journals: MockupifyJournal[],
+  attempts: ReadonlyMap<string, Pick<PipelineEntry, 'issue' | 'at'>>,
+  exportWindow?: { now: number; marginMinutes: number | undefined }) {
+  const unfinished = journals.filter(journal => !journal.skuHandoff && !journal.creationQualityReview)
+    .sort((a, b) => (attempts.get(a.plan.correlation.productSku)?.at ?? 0) - (attempts.get(b.plan.correlation.productSku)?.at ?? 0) ||
+      a.plan.source.sourceRow - b.plan.source.sourceRow);
+  const pendingExport = unfinished.find(journal => journal.claims.start_export);
+  if (!pendingExport && exportWindow) {
+    const windowDeferred = unfinished.find(journal =>
+      attempts.get(journal.plan.correlation.productSku)?.issue === 'EXPORT_SAFETY_MARGIN' &&
+      nextProductionMockupifyOperation(journal).stage === 'EXPORT_WINDOW_PREFLIGHT');
+    if (windowDeferred) {
+      try {
+        assertExportWindow(exportWindow.now, exportWindow.marginMinutes);
+        return { priority: windowDeferred, deferred: unfinished[0] };
+      } catch (error) {
+        if (!(error instanceof ProductionWriteDeferred)) throw error;
+      }
+    }
+  }
+  return { priority: pendingExport ??
+    unfinished.find(journal => !attempts.get(journal.plan.correlation.productSku)?.issue), deferred: unfinished[0] };
+}
+
+export function selectStandingJournal(journals: MockupifyJournal[], productSku: string) {
+  const selected = journals.find(journal => journal.plan.correlation.productSku === productSku);
+  const pendingExport = journals.some(journal => journal !== selected && journal.claims.start_export &&
+    !journal.skuHandoff && !journal.creationQualityReview && !journal.shopifyCreationVerification);
+  if (pendingExport) {
+    throw new WorkerError('PHASE_C_CANDIDATE_UNAVAILABLE', 'Reconcile the other pending export before advancing this product.');
+  }
+  return selected;
+}
+
+export async function advanceAuthorizedPhaseC(journal: MockupifyJournal, options: {
+  execute: boolean;
+  policy: Omit<AuthorizedCyclePolicy, 'pilot'> & Partial<Pick<AuthorizedCyclePolicy, 'pilot'>>;
+  guard: () => void;
+  verifyPilot: () => Promise<void>;
+  readObservation: () => StarsProviderObservation;
+  writer: (observation?: StarsProviderObservation) => Pick<SupervisedMockupifyWriter, 'dispatch' | 'reconcile'>;
+  verifyArtwork: () => Promise<Uint8Array>;
+  exportMarginMinutes?: number;
+  verifyCompletion: () => Promise<{ baseVerified: boolean; hextomVerified: boolean; finalSkuVerified?: boolean; digest?: string; skuStage?: string; shopifyVerified?: boolean }>;
+  complete?: () => Promise<unknown>;
+  directSku?: () => Promise<unknown>;
+  automaticSku?: {
+    verifyAuthority: () => void;
+    advance: () => Promise<{ status: string; issue?: string }>;
+  };
+  clock: () => number;
+}) {
+  const { plan } = journal;
+  const id = plan.correlation.correlationId;
+  const sku = plan.correlation.productSku;
+  const report = (state: string, issue: string | null = null): ProductionCycleRow => ({ sku, state, issue });
+  const shopifyIdentity = (productGid: string) => ({ productGid,
+    productUrl: `https://${plan.review.shop.domain}/admin/products/${productGid.split('/').at(-1)}` });
+  const handoffResult = (current: MockupifyJournal) => ({
+    ...report('waiting_dependency', 'PIPELINE_SKU_VERIFICATION_PENDING'),
+    ...shopifyIdentity(current.skuHandoff!.assignment.productId), shopifyVerified: true,
+  });
+  if (journal.registrationState !== 'finalized' || !journal.phaseCOperationReview) {
+    return report('held', 'PHASE_C_REGISTERED_PENDING_OPERATION_REVIEW');
+  }
+  const target = options.policy.targets.find(target => target.productSku === sku);
+  if (!target || plan.review.shop.id !== options.policy.shopId || target.planDigest !== mockupifyDigest(plan)) {
+    return report('held', 'PHASE_C_POLICY_PLAN_MISMATCH');
+  }
+  const next = nextProductionMockupifyOperation(journal);
+  if (journal.publicationObserved) return report('held', 'SHOPIFY_EXPORT_REQUIRES_RECONCILIATION');
+  if (plan.productionRow?.continuousCreation && journal.creationQualityReview) {
+    return { ...report('created_needs_review', 'SHOPIFY_CREATION_QUALITY_REVIEW'), ...journal.creationQualityReview,
+      ...shopifyIdentity(journal.creationQualityReview.productGid) };
+  }
+  if (journal.skuHandoff) {
+    const continuous = plan.productionRow?.continuousCreation === true;
+    const productIdentity = shopifyIdentity(journal.skuHandoff.assignment.productId);
+    if (journal.trackedCompletion?.completedAt !== undefined) return { ...report('complete'), ...productIdentity };
+    let result = await options.verifyCompletion();
+    if (result.finalSkuVerified === false) {
+      if (!options.execute || !options.directSku) {
+        return { ...report('waiting_dependency', 'PIPELINE_FINAL_SKUS_PENDING'), ...productIdentity, shopifyVerified: true };
+      }
+      options.guard();
+      await options.directSku();
+      result = await options.verifyCompletion();
+      if (!result.finalSkuVerified) return { ...report('held', 'PIPELINE_FINAL_SKUS_UNVERIFIED'), ...productIdentity, shopifyVerified: true };
+    }
+    const identity = { ...productIdentity, ...(result.shopifyVerified || result.hextomVerified || result.finalSkuVerified ? { shopifyVerified: true } : {}) };
+    if (result.finalSkuVerified || result.hextomVerified) {
+      const finalSkuEvidence = result.digest && options.execute ? { verificationDigest: result.digest } : {};
+      if (!options.execute || !options.complete) {
+        return { ...report('ready_completion', 'MASTER_INPUT_COMPLETION_APPROVAL_REQUIRED'), ...identity,
+          ...(continuous ? finalSkuEvidence : {}) };
+      }
+      options.guard();
+      await options.complete();
+      return { ...report('complete'), ...identity, ...finalSkuEvidence };
+    }
+    if (result.baseVerified) return { ...report('waiting_hextom', 'PIPELINE_HEXTOM_PENDING'), ...identity, baseVerified: true };
+    if (continuous && result.skuStage === 'hextom') {
+      return { ...report('waiting_dependency', 'PIPELINE_BASE_SKU_READBACK_REQUIRED'), ...identity };
+    }
+    if (!options.execute || !options.automaticSku) {
+      return { ...report(continuous ? 'waiting_dependency' : 'held', 'PIPELINE_BASE_SKU_APPROVAL_REQUIRED'), ...identity };
+    }
+    options.guard();
+    await options.verifyPilot();
+    options.guard();
+    const outcome = await options.automaticSku.advance();
+    if (outcome.status === 'AWAITING_HEXTOM') {
+      return { ...report('waiting_hextom', 'PIPELINE_HEXTOM_PENDING'), ...identity, baseVerified: true };
+    }
+    const issue = outcome.issue ?? outcome.status;
+    return { ...report(continuous && ['SKU_EXECUTION_HEXTOM_HOLD', 'AUTOMATIC_SKU_DISABLED'].includes(issue) ?
+      'waiting_dependency' : 'held', issue), ...identity };
+
+  }
+  if (!options.execute) return { ...report('preview', next.blockers[0] ?? null), next: next.stage, operation: next.operation };
+  options.guard();
+  if (journal.claims.start_export || next.stage === 'RECONCILE_REMOTE_OPERATION') {
+    const holdUntil = journal.claims.start_export?.starsObservation?.hextom?.holdUntil;
+    if (!plan.productionRow?.continuousCreation && holdUntil !== undefined && options.clock() >= holdUntil) {
+      return report('held', 'MOCKUPIFY_PUBLICATION_WINDOW');
+    }
+    const result = await options.writer().reconcile(id);
+    if (plan.productionRow?.continuousCreation && result.publicationObserved) return report('held', 'PHASE_C_UNEXPECTED_PUBLICATION');
+    if (plan.productionRow?.continuousCreation && result.creationQualityReview) {
+      return { ...report('created_needs_review', 'SHOPIFY_CREATION_QUALITY_REVIEW'), ...result.creationQualityReview,
+        ...shopifyIdentity(result.creationQualityReview.productGid) };
+    }
+    if (result.skuHandoff) return plan.productionRow?.continuousCreation ? handoffResult(result) :
+      { ...report('created'), ...shopifyIdentity(result.skuHandoff.assignment.productId), shopifyVerified: true };
+    if (result.shopifyCreationVerification?.journalRevision === result.revision && result.revision !== journal.revision) {
+      return { ...report('held', 'PIPELINE_SKU_HANDOFF_REVIEW_REQUIRED'),
+        ...shopifyIdentity(result.shopifyCreationVerification.productGid), shopifyVerified: true };
+    }
+    return result.exportStatus === 'pending' ? report('pending', 'EXPORT_AND_SHOPIFY_READBACK_PENDING') :
+      report('held', 'PIPELINE_RECONCILE_REQUIRED');
+  }
+  if (!next.operation || next.stage === 'HOLD') return report('held', next.blockers[0] ?? 'PIPELINE_RECONCILE_REQUIRED');
+
+  if (!plan.productionRow?.continuousCreation) await options.verifyPilot();
+  const observation = options.readObservation();
+  const operation = next.operation;
+  if (operation === 'start_export') options.automaticSku?.verifyAuthority();
+  const candidate = previewMockupifyOperation(journal, operation, undefined, observation, options.exportMarginMinutes);
+  const png = operation === 'upload_design' ? await options.verifyArtwork() : undefined;
+  options.guard();
+  const result = await options.writer(observation).dispatch(id, operation, {
+    operation, digest: candidate.approvalDigest, by: options.policy.owner, evidence: `${options.policy.evidence} (policy ${mockupifyDigest(options.policy)})`,
+    expiresAt: options.policy.expiresAt,
+  }, png);
+  if (result.claims[operation]?.state === 'uncertain') return report('held', 'PIPELINE_RECONCILE_REQUIRED');
+  return { ...report('advanced'), operation };
+}

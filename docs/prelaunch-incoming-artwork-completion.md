@@ -1,5 +1,11 @@
 # Tees-4 pre-launch incoming artwork and completion writeback
 
+> The pre-launch SKU readback writeback described here is historical. The
+> current [tracked completion procedure](unattended-production-rollout.md#complete-a-source-row-and-preserve-the-backlog)
+> requires verified post-Hextom SKUs and a read-back Pending Integrations
+> row before any Master Input completion update.
+
+
 ## Implemented on PR #13
 
 - Incoming shared-drive folder: `Imported Artwork` ID `1Dy_xUy5Q5Q9RZnqJyf2hCdG02bcXv8j_` on drive `0ANRupME4E-UlUk9PVA`.

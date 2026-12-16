@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { batchStages, withoutBatchStages } from './batch-stages.js';
 import type { RunBatchStage } from './batch-stages.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
+import type { CatalogDetailScan, ShopifyCatalogCache } from './shopify-catalog-cache.js';
 import { WorkerError } from './model.js';
 import { adjustTag, readStableShopifyProduct } from './shopify-readonly.js';
 import type { CatalogProduct, ProductRead, ShopifyReadContext, ShopifyReadonlyClient, ShopifyReadMetrics } from './shopify-readonly.js';
@@ -23,6 +24,7 @@ export type CatalogCoverage = {
   verificationProducts: number;
   knownProductsOutsideCatalog: number;
   issue: string | null;
+  reusedProductDetails?: number;
   drift?: { appeared: DriftGroup; disappeared: DriftGroup; updatedAtChanged: DriftGroup };
   reconciliation?: { rounds: number; attemptedProducts: number; verifiedProducts: number };
 };
@@ -69,9 +71,9 @@ export type CatalogReader = Pick<ShopifyReadonlyClient, 'verifyShop' | 'catalog'
 
 export function observeCatalog(
   shopify: CatalogReader, shopId: string, knownIds: string[], approvedIds: Set<string>, coverage: CatalogCoverage, clock: () => number,
-  stage?: RunBatchStage,
+  stage?: RunBatchStage, cache?: ShopifyCatalogCache,
 ) {
-  return scanCatalog(shopify, shopId, knownIds, approvedIds, coverage, clock, product => product, stage);
+  return scanCatalog(shopify, shopId, knownIds, approvedIds, coverage, clock, product => product, stage, cache);
 }
 
 // Project each verified product before reading the next batch. Keep the full snapshot digest and
@@ -79,12 +81,21 @@ export function observeCatalog(
 export async function scanCatalog<T>(
   shopify: CatalogReader,
   shopId: string, knownIds: string[], approvedIds: Set<string>, coverage: CatalogCoverage, clock: () => number,
-  project: (product: ProductRead) => T, stage: RunBatchStage = withoutBatchStages,
+  project: (product: ProductRead) => T, stage: RunBatchStage = withoutBatchStages, cache?: ShopifyCatalogCache,
 ) {
   const detailStage = stage === withoutBatchStages ? batchStages(() => {}) : stage;
   if ((await stage('SHOPIFY_CATALOG_IDENTITY', signal => shopify.verifyShop({ signal }))).id !== shopId) {
     throw new WorkerError('SHOPIFY_SHOP_MISMATCH', 'The discovery connection returned a different Shopify shop.');
   }
+  const scan = (details?: CatalogDetailScan) =>
+    scanCatalogDetails(shopify, knownIds, approvedIds, coverage, clock, project, stage, detailStage, details);
+  return cache ? cache.scan(shopId, scan) : scan();
+}
+
+async function scanCatalogDetails<T>(shopify: CatalogReader, knownIds: string[], approvedIds: Set<string>,
+  coverage: CatalogCoverage, clock: () => number, project: (product: ProductRead) => T,
+  stage: RunBatchStage, detailStage: RunBatchStage, cache?: CatalogDetailScan) {
+  const scanStartedAt = clock();
   const initial = await stage('SHOPIFY_INITIAL_INDEX', signal => shopify.catalog((pages, count) => {
     coverage.initialPages = pages;
     coverage.catalogProducts = count;
@@ -115,6 +126,13 @@ export async function scanCatalog<T>(
       title: snapshot?.title ?? null, hasExactAdjustTag: snapshot ? snapshot.tags.includes(adjustTag) : null });
     return snapshot?.variants.length ?? 0;
   };
+  const recordRead = (id: string, initialRead: boolean, product: ProductRead | null, issue: string | null) => {
+    const variants = saveObservation(id, initialRead, product, issue);
+    // Avoid reusing a snapshot read during Shopify's timestamp granularity interval.
+    if (product && variants && Date.parse(product.updatedAt) + 1000 <= scanStartedAt) cache?.put(product);
+    else cache?.delete(id);
+    return variants;
+  };
   const inspect = async (productId: string, initialRead: boolean, context: ShopifyReadContext) => {
     let snapshot: ProductRead | null = null;
     let lastError: string | null = null;
@@ -128,7 +146,7 @@ export async function scanCatalog<T>(
       lastError = error.code;
     }
     context.signal?.throwIfAborted();
-    return saveObservation(productId, initialRead, snapshot, lastError);
+    return recordRead(productId, initialRead, snapshot, lastError);
   };
   const inspectDetails = async (productIds: string[], initialRead: boolean, signal: AbortSignal,
     report: (counts: Record<string, number>) => void) => {
@@ -154,7 +172,7 @@ export async function scanCatalog<T>(
         individualIds = productIds.filter(needsIndividualRead);
         for await (const { id, snapshot, issue } of shopify.catalogDetails(productIds.filter(id => !needsIndividualRead(id)), context)) {
           signal.throwIfAborted();
-          completeRead(saveObservation(id, initialRead, snapshot, issue ?? (snapshot ? null : 'SHOPIFY_PRODUCT_CHANGED')));
+          completeRead(recordRead(id, initialRead, snapshot, issue ?? (snapshot ? null : 'SHOPIFY_PRODUCT_CHANGED')));
         }
       }
       let nextProduct = 0;
@@ -190,8 +208,16 @@ export async function scanCatalog<T>(
       coverage.verificationProducts = count;
     }, { signal });
   };
-  await detailStage('SHOPIFY_PRODUCT_DETAILS', (signal, progress) =>
-    inspectDetails([...new Set([...byId.keys(), ...known])], true, signal, progress));
+  const needsDetails = [...new Set([...byId.keys(), ...known])].filter(id => {
+    const updatedAt = byId.get(id);
+    if (updatedAt === undefined || approvedIds.has(id)) return true;
+    const product = cache?.get(id, updatedAt);
+    if (!product) return true;
+    if (!saveObservation(id, true, product, null)) return true;
+    coverage.reusedProductDetails = (coverage.reusedProductDetails ?? 0) + 1;
+    return false;
+  });
+  await detailStage('SHOPIFY_PRODUCT_DETAILS', (signal, progress) => inspectDetails(needsDetails, true, signal, progress));
   let verified = await stage('SHOPIFY_VERIFICATION_INDEX', verifyIndex);
   while (!isDeepStrictEqual(indexed, verified)) {
     const { changedIds, drift } = catalogDrift(byId, verified);
@@ -235,5 +261,6 @@ export async function scanCatalog<T>(
     throw new WorkerError('SHOPIFY_CATALOG_CHANGED', 'Shopify catalog details still conflict after reconciliation.');
   }
   coverage.complete = coverage.issue === null && verifiedProducts === indexed.length;
+  if (coverage.complete) cache?.verified(new Set(byId.keys()));
   return products;
 }

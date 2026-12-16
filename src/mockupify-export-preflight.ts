@@ -1,3 +1,4 @@
+import type { ShopifyCatalogCache } from './shopify-catalog-cache.js';
 import { isDeepStrictEqual } from 'node:util';
 import type { RunBatchStage } from './batch-stages.js';
 import { electricianPilot } from './electrician-mockupify-pilot.js';
@@ -29,7 +30,7 @@ export function matchesVerifiedSiblingSnapshot(product: ProductRead, sibling: Pr
 }
 
 export async function inspectMockupifyShopifyDuplicates(plan: SupervisedMockupifyPlan, designId: number | null, shopify: CatalogReader,
-  clock: () => number, stage: RunBatchStage, siblings?: ReadonlyMap<string, ProductRead>) {
+  clock: () => number, stage: RunBatchStage, siblings?: ReadonlyMap<string, ProductRead>, cache?: ShopifyCatalogCache) {
   const { productSku, artworkSku, mockupifyTemplateId } = plan.correlation;
   const template = readApprovedMockupifyConfig().config.mappings.find(mapping => mapping.templateId === mockupifyTemplateId);
   if (!template) throw new WorkerError('MOCKUPIFY_CATALOG_CHANGED', 'The approved export template is unavailable.');
@@ -49,7 +50,7 @@ export async function inspectMockupifyShopifyDuplicates(plan: SupervisedMockupif
       reasons.add('MOCKUPIFY_SKU_OR_DESIGN_PREFIX');
     }
     return [...reasons].sort();
-  }, stage);
+  }, stage, cache);
   const candidates = [...products.values()].flatMap(product =>
     product.snapshot?.length ? [{ productId: product.productId, reasons: product.snapshot }] : []);
   return { checkedAt: clock(), coverage, candidateCount: candidates.length, candidates: candidates.slice(0, 20) };

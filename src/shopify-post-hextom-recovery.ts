@@ -3,7 +3,7 @@ import type { MasterInputSkuRow } from './google-sheets.js';
 import { mockupifyPilot } from './mockupify-pilot.js';
 import { mockupifyDigest, mockupifyInitialSku } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
-import { protectedUntil } from './production-schedule.js';
+import { skuWriteDeferredUntil } from './production-schedule.js';
 import { masterInput } from './sheets.js';
 import { adjustTag, readStableShopifyProduct, shopifyGid } from './shopify-readonly.js';
 import type { ProductRead, ShopifyReadonlyClient } from './shopify-readonly.js';
@@ -129,7 +129,7 @@ export async function capturePostHextomSkuRecovery(
     spreadsheetId, rowNumber, artworkSku, productSku, observedUpdatedAt: product.updatedAt,
     bindingDigest: mockupifyDigest(binding), sourceDigest: mockupifyDigest(source), variantCount: variants.length, variants,
   };
-  const until = protectedUntil(clock());
+  const until = skuWriteDeferredUntil(clock());
   return {
     snapshot: product,
     report: {

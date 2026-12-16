@@ -25,6 +25,13 @@ In environments that route HTTPS through a proxy, set `NODE_USE_ENV_PROXY=1` to 
 
 The [Mockupify API documentation](https://mockupify.io/docs/api/) requires a dashboard session. Request the [OpenAPI schema](https://mockupify.io/api/schema/) with `Accept: application/json` for the machine-readable contract. The list commands follow numbered pages. The live API has returned `http:` pagination links. The client validates the next page and reconstructs the request on the fixed HTTPS origin. HTTP 429 responses use `Retry-After` when available, with bounded retries and waits.
 
+`mockupify-template-review <id>` reports the fields returned by the authenticated
+product catalog and the specific blockers for standing admission. The installed
+Hoodie `10681` product list entry and detail response omit description and tags.
+The dashboard edit page exposes both settings for independent review. See the
+[Hoodie standing evidence proposal](unattended-production-rollout.md#proposed-standing-evidence-for-hoodie-10681).
+
+
 The client preserves explicit Shopify Product GIDs and represents missing Shopify IDs as null.
 
 ## Preview live-catalog mappings
@@ -45,7 +52,7 @@ The preview preserves the physical row, Artwork SKU, Product SKU, original color
 
 The OpenAPI export request accepts one batch ID and one list of color IDs. Mockupify applies the selected templates and colors to every design in the batch. A shared batch can represent an identical template and color selection for every design. It cannot express different selections per design. Combining different per-design lists would export unwanted products or colors.
 
-The preview recommends one future isolated batch per Product SKU, containing exactly one intended design and the row's exact color IDs from one template. Multiple Product SKUs can reference the same artwork and have separate isolated batches. The configured Design Input batch is inspected only. Every current member is treated as outside the proposed export because a preview has no verified design placement. An empty observation does not reserve the batch. Immediately before any separately authorized future dispatch, require verified exclusive control of the isolated batch, recheck that its sole member is the exact expected design, revalidate the source row, approved mapping, catalog selections and registry, and apply the existing 4:20–9:10 PM America/Chicago write restriction and export safety margin.
+The preview recommends one future isolated batch per Product SKU, containing exactly one intended design and the row's exact color IDs from one template. Multiple Product SKUs can reference the same artwork and have separate isolated batches. The configured Design Input batch is inspected only. Every current member is treated as outside the proposed export because a preview has no verified design placement. An empty observation does not reserve the batch. Immediately before any separately authorized future dispatch, require verified exclusive control of the isolated batch, recheck that its sole member is the exact expected design, revalidate the source row, approved mapping, catalog selections and registry, and apply the existing 4:15–10:00 PM America/Chicago write restriction and export safety margin.
 
 ### Export-to-binding evidence
 
@@ -69,7 +76,7 @@ The preparer reads the live catalog and checks all approved IDs, titles, types a
 | Upload one design | `POST /api/designs/` with multipart `batch`, `title`, `design_id` and `file` | Use the verified new numeric batch ID, the recorded design reference and the reviewed PNG. Confirm designer attribution and final Shopify metadata before the upload. The observed Design Input batch is for reference. |
 | Start export | `POST /api/exports/` with JSON `batch` and `colors` | Require a fresh read showing exactly the intended design ID in the isolated batch, exclusive control while the export runs, and the exact ordered reviewed color IDs from one template. Color IDs select the template. |
 
-The generated JSON has `executionAuthorized: false` and leaves the batch and file placeholders unset. The prep command uses the existing GET-only client. The future write flow must recheck the live catalog, selected colors, current source row and registry immediately before dispatch. Apply the 4:20 PM inclusive to 9:10 PM exclusive America/Chicago restriction for exports and initial Shopify SKU writes and the configured export safety margin.
+The generated JSON has `executionAuthorized: false` and leaves the batch and file placeholders unset. The prep command uses the existing GET-only client. The future write flow must recheck the live catalog, selected colors, current source row and registry immediately before dispatch. Apply the 4:15 PM inclusive to 10:00 PM exclusive America/Chicago restriction for exports and initial Shopify SKU writes and the configured export safety margin.
 
 ### Design file size
 
@@ -105,7 +112,7 @@ These commands default to a dry-run plan. To exercise the simulator, add `--mode
 
 ## Dispatch and reconciliation
 
-The export queue is stored in the worker's SQLite database. `run-export` processes a specific export independently of the existing completion queue. Identical submissions reuse their export ID. A simulated export reserves each Product SKU and refuses to dispatch if a Shopify binding already exists. Before dispatch, the adapter must durably claim the export and pass the **4:20 PM inclusive to 9:10 PM exclusive America/Chicago** guard and the configured margin check. The claim is committed before dispatch and the time is checked again before returning permission to start.
+The export queue is stored in the worker's SQLite database. `run-export` processes a specific export independently of the existing completion queue. Identical submissions reuse their export ID. A simulated export reserves each Product SKU and refuses to dispatch if a Shopify binding already exists. Before dispatch, the adapter must durably claim the export and pass the **4:15 PM inclusive to 10:00 PM exclusive America/Chicago** guard and the configured margin check. The claim is committed before dispatch and the time is checked again before returning permission to start.
 
 An interrupted dispatch stays `dispatching`. Lost responses, invalid acknowledgments, and partial results leave it `uncertain`. Neither state can dispatch again. The worker does not assume an external export can be cancelled. A trusted result can be recorded incrementally using `reconcile-export EXPORT_ID EVIDENCE_JSON`. Evidence has this shape, with an entry for each garment verified so far.
 

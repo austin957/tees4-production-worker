@@ -8,7 +8,7 @@ import { WorkerError } from './model.js';
 import { sameBindingProductSnapshot } from './product-bindings.js';
 import type { BindingAssignment, ProductBinding } from './product-bindings.js';
 import { starsRow15 } from './stars-supervised.js';
-import { protectedUntil } from './production-schedule.js';
+import { skuWriteDeferredUntil } from './production-schedule.js';
 import { masterInput } from './sheets.js';
 import { adjustTag, readStableShopifyProduct, shopifyGid } from './shopify-readonly.js';
 import type { ProductRead, ShopifyReadonlyClient } from './shopify-readonly.js';
@@ -122,8 +122,22 @@ export function postExportSkuHandoff(journal: MockupifyJournal, product: Product
   const assignment = { spreadsheetId, rowNumber, productSku, artworkSku, shopId: review.shop.id, productId: shopifyGid(product.id, 'Product') };
   const priceReview = journal.plan.stars && productSku === starsRow15.productSku ? 'owner' as const : undefined;
   return { exportId, assignment, ...(priceReview ? { priceReview } : {}), productSnapshotDigest: handoffSnapshotDigest(product, priceReview),
+    ...(journal.claims.start_export?.starsObservation?.creationWindow && product.descriptionHtml ? {
+      completionIdentityDigest: completionIdentityDigest(product),
+      completionDescriptionPrefix: { length: product.descriptionHtml.length, digest: mockupifyDigest(product.descriptionHtml) },
+    } : {}),
     variants: mapVariants(product, review.product.variants, journal.designId!, productSku)
     .sort((a, b) => a.variantId.localeCompare(b.variantId)) };
+}
+
+export function completionIdentityDigest(product: ProductRead) {
+  const { id, title, vendor, productType, handle, createdAt, options, variants } = product;
+  return mockupifyDigest({ id, title, vendor, productType, handle, createdAt,
+    tags: product.tags.filter(tag => tag !== adjustTag).sort(),
+    options: options.map(option => ({ ...option, values: [...option.values].sort() })).sort((a, b) => a.position - b.position),
+    variants: variants.map(({ id, selectedOptions }) => ({ id,
+      selectedOptions: [...selectedOptions].sort((a, b) => a.name.localeCompare(b.name)) }))
+      .sort((a, b) => (a.id ?? '').localeCompare(b.id ?? '')) });
 }
 
 export function handoffSnapshotDigest({ updatedAt: _timestamp, ...product }: ProductRead,
@@ -194,7 +208,7 @@ export async function previewExportSkuReplacement(store: Pick<Store, 'inspectMoc
       !isDeepStrictEqual(record, store.inspectMockupifyJournal(correlation.correlationId))) {
     throw new WorkerError('SKU_REPLACEMENT_SOURCE_CHANGED', 'The source or export journal changed during preview.');
   }
-  const until = protectedUntil(clock());
+  const until = skuWriteDeferredUntil(clock());
   return { mode: 'read_only', executionAuthorized: false, bindingAssignment, provenance, variantCount: variants.length, variants,
     request: skuBulkUpdateRequest(target.productId, variants),
     status: until === undefined ? 'ELIGIBLE_FOR_BINDING_REVIEW' : 'DEFERRED_PROTECTED_WINDOW',
@@ -263,7 +277,7 @@ export async function previewMockupifySkuReplacement(
 ) {
   const { binding, provenance, variants } = await validateMockupifySkuReplacement(store, bindingId, evidence);
   const checkedAt = clock();
-  const until = protectedUntil(checkedAt);
+  const until = skuWriteDeferredUntil(checkedAt);
   const eligibility = until === undefined ? 'ELIGIBLE_FOR_REVIEW' : 'DEFERRED_PROTECTED_WINDOW';
   return {
     mode: 'read_only', executionAuthorized: false, status: eligibility, checkedAt,

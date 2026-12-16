@@ -86,7 +86,7 @@ test('plans deterministic recovery for all 14 approved variants and reports prot
   assert.deepEqual(subject.reads, ['binding', 'source', 'shop', 'product', 'product', 'shop', 'source', 'binding']);
   assert.equal(report.mode, 'read_only');
   assert.equal(report.executionAuthorized, false);
-  assert.equal(report.futureWritesProtectedUntil, '2026-11-30T03:10:00.000Z');
+  assert.equal(report.futureWritesProtectedUntil, '2026-11-30T04:00:00.000Z');
   assert.equal(report.plan.variantCount, 14);
   assert.match(report.plan.operationId, /^post_hextom_sku_recovery:v1:[a-f0-9]{64}$/);
   assert.match(report.plan.digest, /^[a-f0-9]{64}$/);
@@ -358,7 +358,7 @@ test('rejects an expired approval, protected hours, stale snapshots and missing 
   f.subject.product.variants[0]!.price = '10.01';
   await assert.rejects(f.execute(), { code: 'SKU_RECOVERY_PLAN_CHANGED' });
   f.subject.product.variants[0]!.price = '10.00';
-  const protectedTime = Date.parse('2026-11-29T22:20:00Z');
+  const protectedTime = Date.parse('2026-11-29T22:15:00Z');
   const approval = f.journal().approvals[0]!;
   const { sequence: _sequence, ...previous } = approval;
   f.options.approvalSequence = f.store.shopifyRecoveryJournal.approve({
