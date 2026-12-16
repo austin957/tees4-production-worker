@@ -297,3 +297,52 @@ test('direct Shopify finalization verifies again before completing in the same c
   assert.equal(result.state, 'complete');
   assert.equal(result.verificationDigest, 'final-evidence');
 });
+
+test('scheduled direct completion uses the reconciled handoff in the same cycle and recovers only once', async () => {
+  const { policy, journal } = fixture();
+  const plan = { ...journal.plan, productionRow: { ...journal.plan.productionRow!, continuousCreation: true as const } };
+  policy.targets[0]!.planDigest = mockupifyDigest(plan);
+  const productGid = 'gid://shopify/Product/1234';
+  const pending = { ...journal, plan, batchId: 1, designId: 2, exportId: 3, exportStatus: 'pending' as const,
+    claims: { start_export: { state: 'uncertain' } as MockupifyClaim } };
+  const handoff = { ...pending, skuHandoff: { assignment: { productId: productGid } } as NonNullable<typeof journal.skuHandoff> };
+  const unexpected = () => assert.fail('Unexpected export dispatch or legacy write');
+  const calls: string[] = [];
+  let shopifyReady = false;
+  let finalSkus = false;
+  let reconciled = false;
+  let now = Date.parse('2026-12-16T15:00:00-06:00');
+  const options: Parameters<typeof advanceAuthorizedPhaseC>[1] = {
+    execute: true, policy, clock: () => now, guard: () => {}, verifyPilot: unexpected,
+    readObservation: unexpected, verifyArtwork: unexpected,
+    writer: () => ({ dispatch: unexpected, reconcile: async () => {
+      calls.push('reconcile');
+      reconciled = shopifyReady;
+      return shopifyReady ? handoff : pending;
+    } }),
+    verifyCompletion: async () => {
+      assert.equal(reconciled, true);
+      calls.push('read');
+      return { baseVerified: false, hextomVerified: false, finalSkuVerified: finalSkus, digest: 'final-evidence' };
+    },
+    directSku: async () => { calls.push('sku'); finalSkus = true; },
+    complete: async () => { assert.ok(finalSkus); calls.push('sheets'); },
+  };
+  assert.equal((await advanceAuthorizedPhaseC(pending, options)).state, 'pending');
+  assert.deepEqual(calls.splice(0), ['reconcile']);
+  shopifyReady = true;
+  now = Date.parse('2026-12-16T16:13:01-06:00');
+  const parked = await advanceAuthorizedPhaseC(pending, options);
+  assert.equal(parked.state, 'waiting_dependency');
+  assert.equal(parked.productGid, productGid);
+  assert.deepEqual(calls.splice(0), ['reconcile']);
+  now = Date.parse('2026-12-16T22:00:00-06:00');
+  const completed = await advanceAuthorizedPhaseC(handoff, options);
+  assert.equal(completed.state, 'complete');
+  assert.deepEqual(calls.splice(0), ['read', 'sku', 'read', 'sheets']);
+  finalSkus = false;
+  const sameCycle = await advanceAuthorizedPhaseC(pending, options);
+  assert.equal(sameCycle.state, 'complete');
+  assert.equal(sameCycle.productGid, productGid);
+  assert.deepEqual(calls, ['reconcile', 'read', 'sku', 'read', 'sheets']);
+});

@@ -9,7 +9,7 @@ import { nextProductionMockupifyOperation } from './production-mockupify-operati
 import { isRegistrationPilotSku } from './production-mockupify-registration.js';
 import type { StarsProviderObservation, SupervisedSourceRow } from './mockupify-writer-model.js';
 import type { PipelineEntry } from './production-pipeline.js';
-import { assertExportWindow, ProductionWriteDeferred } from './production-schedule.js';
+import { assertExportWindow, ProductionWriteDeferred, unattendedDeferredUntil } from './production-schedule.js';
 
 const firstPilotSku = '7216454957-320';
 const week = 7 * 24 * 60 * 60_000;
@@ -219,10 +219,10 @@ export async function advanceAuthorizedPhaseC(journal: MockupifyJournal, options
     return { ...report('created_needs_review', 'SHOPIFY_CREATION_QUALITY_REVIEW'), ...journal.creationQualityReview,
       ...shopifyIdentity(journal.creationQualityReview.productGid) };
   }
-  if (journal.skuHandoff) {
+  const finishHandoff = async (current: MockupifyJournal) => {
     const continuous = plan.productionRow?.continuousCreation === true;
-    const productIdentity = shopifyIdentity(journal.skuHandoff.assignment.productId);
-    if (journal.trackedCompletion?.completedAt !== undefined) return { ...report('complete'), ...productIdentity };
+    const productIdentity = shopifyIdentity(current.skuHandoff!.assignment.productId);
+    if (current.trackedCompletion?.completedAt !== undefined) return { ...report('complete'), ...productIdentity };
     let result = await options.verifyCompletion();
     if (result.finalSkuVerified === false) {
       if (!options.execute || !options.directSku) {
@@ -261,8 +261,9 @@ export async function advanceAuthorizedPhaseC(journal: MockupifyJournal, options
     const issue = outcome.issue ?? outcome.status;
     return { ...report(continuous && ['SKU_EXECUTION_HEXTOM_HOLD', 'AUTOMATIC_SKU_DISABLED'].includes(issue) ?
       'waiting_dependency' : 'held', issue), ...identity };
+  };
+  if (journal.skuHandoff) return finishHandoff(journal);
 
-  }
   if (!options.execute) return { ...report('preview', next.blockers[0] ?? null), next: next.stage, operation: next.operation };
   options.guard();
   if (journal.claims.start_export || next.stage === 'RECONCILE_REMOTE_OPERATION') {
@@ -276,8 +277,13 @@ export async function advanceAuthorizedPhaseC(journal: MockupifyJournal, options
       return { ...report('created_needs_review', 'SHOPIFY_CREATION_QUALITY_REVIEW'), ...result.creationQualityReview,
         ...shopifyIdentity(result.creationQualityReview.productGid) };
     }
-    if (result.skuHandoff) return plan.productionRow?.continuousCreation ? handoffResult(result) :
-      { ...report('created'), ...shopifyIdentity(result.skuHandoff.assignment.productId), shopifyVerified: true };
+    if (result.skuHandoff) {
+      if (plan.productionRow?.continuousCreation && options.directSku && unattendedDeferredUntil(options.clock()) === undefined) {
+        return finishHandoff(result);
+      }
+      return plan.productionRow?.continuousCreation ? handoffResult(result) :
+        { ...report('created'), ...shopifyIdentity(result.skuHandoff.assignment.productId), shopifyVerified: true };
+    }
     if (result.shopifyCreationVerification?.journalRevision === result.revision && result.revision !== journal.revision) {
       return { ...report('held', 'PIPELINE_SKU_HANDOFF_REVIEW_REQUIRED'),
         ...shopifyIdentity(result.shopifyCreationVerification.productGid), shopifyVerified: true };
