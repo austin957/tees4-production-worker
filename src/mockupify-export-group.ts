@@ -19,18 +19,26 @@ import type { PendingIntegration, TrackedCompletionSheet } from './pending-integ
 
 type Reads = Pick<ReturnType<typeof mockupifyReadOnly>, 'listBatches' | 'listDesigns' | 'listProducts' | 'listExports' | 'getExport'>;
 type Detail = Awaited<ReturnType<Reads['getExport']>>;
-type Provider = Reads & { mode: 'simulate'; send(request: MockupifyPost, png?: Uint8Array): Promise<number> };
+export type GroupProvider = Reads & { mode: GroupPilot['mode'];
+  send(request: MockupifyPost, png: Uint8Array | undefined, dispatch: GroupDispatch): Promise<number>;
+  verifyDesign?(group: ExportGroup, plan: SupervisedMockupifyPlan): Promise<void>;
+};
+export interface GroupDispatch {
+  group: ExportGroup;
+  plans: readonly SupervisedMockupifyPlan[];
+  guard: () => void;
+}
 export interface GroupEvidence {
   shopId: string;
   readSource(): Promise<SupervisedSourceRow[]>;
   readProduct(gid: string): Promise<ProductRead>;
-  verifyPreflight(plans: readonly SupervisedMockupifyPlan[], operation: MockupifyOperation): Promise<void>;
+  verifyPreflight(plans: readonly SupervisedMockupifyPlan[], operation: MockupifyOperation): Promise<number | void>;
   verifyArtwork(plan: SupervisedMockupifyPlan): Promise<void>;
   assertSkuOwners(gid: string, expected: ReadonlyMap<string, string>): Promise<void>;
 }
-type SkuWriter = { mode: 'simulate'; removeAdjustTag(gid: string): Promise<void>;
+type SkuWriter = { mode: GroupPilot['mode']; removeAdjustTag(gid: string): Promise<void>;
   updateSkus(request: ReturnType<typeof skuBulkUpdateRequest>): Promise<void> };
-type Sheet = TrackedCompletionSheet & { mode: 'simulate' };
+type Sheet = TrackedCompletionSheet & { mode: GroupPilot['mode'] };
 
 function stop(code: string, message: string): never { throw new WorkerError(code, message); }
 
@@ -50,30 +58,34 @@ function observedProductId(row: Detail['products'][number]) {
 
 export class MockupifyExportGroupWorker {
   constructor(private readonly journal: MockupifyExportGroupJournal, private readonly pilot: GroupPilot,
-    private readonly provider: Provider, private readonly evidence: GroupEvidence, private readonly clock = Date.now) {}
+    private readonly provider: GroupProvider, private readonly evidence: GroupEvidence, private readonly clock = Date.now,
+    private readonly guardAuthority = () => {}, private readonly masterInputHeaderRow = 1) {}
 
-  private authorize(id: string) {
+  private authorize(id: string, writing = true) {
     const state = this.journal.read(id);
     const targets = state.children.map(child => ({ productSku: child.journal.plan.correlation.productSku, templateId: child.templateId }));
-    if (!this.pilot.enabled || this.pilot.mode !== 'simulate' || this.provider.mode !== 'simulate' ||
-        !Number.isFinite(this.pilot.expiresAt) || this.pilot.expiresAt <= this.clock() ||
-        this.pilot.manifestDigest !== state.group.digest || !isDeepStrictEqual(targets,
+    if (this.pilot.enabled !== true || this.pilot.mode !== this.journal.mode || this.provider.mode !== this.journal.mode ||
+        !Number.isFinite(this.pilot.expiresAt) || (writing && this.pilot.expiresAt <= this.clock()) ||
+        this.pilot.manifestDigest !== state.group.digest || this.pilot.reviewedSiblingDigest !== state.group.reviewedSiblingDigest ||
+        !isDeepStrictEqual(targets,
           [...this.pilot.targets].sort((a, b) => a.productSku.localeCompare(b.productSku))) ||
         state.children.some(child => child.journal.plan.review.shop.id !== this.evidence.shopId)) {
-      stop('EXPORT_GROUP_PILOT_REQUIRED', 'Require the exact current simulated pilot and shop.');
+      stop('EXPORT_GROUP_PILOT_REQUIRED', 'Require the exact authorized pilot and shop.');
     }
     return state;
   }
 
   register(plans: readonly SupervisedMockupifyPlan[]) {
-    if (this.provider.mode !== 'simulate' || plans.some(plan => plan.review.shop.id !== this.evidence.shopId)) {
-      stop('EXPORT_GROUP_PILOT_REQUIRED', 'Require the simulated adapter and exact shop.');
+    if (this.provider.mode !== this.journal.mode || plans.some(plan => plan.review.shop.id !== this.evidence.shopId)) {
+      stop('EXPORT_GROUP_PILOT_REQUIRED', 'Require the authorized adapter and exact shop.');
     }
+    this.guardAuthority();
     return this.journal.register(plans, this.pilot, this.clock());
   }
 
   private protect(id: string, exportStart = false) {
     const { children } = this.authorize(id);
+    this.guardAuthority();
     const now = this.clock();
     if (exportStart) {
       assertExportWindow(now, 60);
@@ -124,6 +136,7 @@ export class MockupifyExportGroupWorker {
         options: { Color: color.name, Size: size }, price: (Number(color.price) + Number(extra)).toFixed(2),
       })));
       if (templates.length !== 1 || !sameSelection(selected.map(color => color.id), ids) || !sameCatalog ||
+          ids.some(id => catalog.flatMap(template => template.colors).filter(color => color.id === id).length !== 1) ||
           selected.length !== plan.catalogColors.length || new Set(variants.map(variant => mockupifyDigest(variant.options))).size !== variants.length ||
           !/^-?\d+(?:\.\d{1,2})?$/.test(extra) || !isDeepStrictEqual(variants.map(mockupifyDigest).sort(),
             plan.review.product.variants!.map(mockupifyDigest).sort())) {
@@ -133,7 +146,8 @@ export class MockupifyExportGroupWorker {
   }
 
   async advance(id: string, png?: Uint8Array) {
-    const { group, children } = this.authorize(id);
+    const { group, children } = this.authorize(id, false);
+    this.guardAuthority();
     if (group.exportId !== null) return this.observe(id);
     const plans = children.map(child => child.journal.plan);
     const op = group.batchId === null ? 'create_batch' : group.designId === null ? 'upload_design' : 'start_export';
@@ -158,7 +172,15 @@ export class MockupifyExportGroupWorker {
     await this.verifySources(plans);
     for (const child of plans) await this.evidence.verifyArtwork(child);
     await this.verifyTemplates(plans);
-    await this.evidence.verifyPreflight(plans, op);
+    const safeUntil = await this.evidence.verifyPreflight(plans, op);
+    const guard = () => {
+      this.protect(id, op === 'start_export');
+      const reserve = op === 'start_export' ? 60 * 60_000 : unattendedCheckpointReserveMs;
+      if (this.pilot.mode === 'production' && (typeof safeUntil !== 'number' || !Number.isSafeInteger(safeUntil) ||
+          safeUntil - this.clock() <= reserve)) {
+        stop('EXPORT_GROUP_PUBLICATION_WINDOW', 'Independent isolation must still cover the operation at dispatch.');
+      }
+    };
     await this.verifySources(plans);
     if (op === 'create_batch' && (await this.provider.listBatches()).some(row => row.name === group.batchName)) {
       stop('EXPORT_GROUP_PROVIDER_DUPLICATE', 'A batch with this group identity already exists.');
@@ -166,6 +188,7 @@ export class MockupifyExportGroupWorker {
     if (op === 'upload_design') await this.checkBatch(group, 0);
     if (op === 'start_export') {
       await this.checkBatch(group, 1);
+      await this.provider.verifyDesign?.(group, plan);
       if ((await this.provider.listExports()).some(row => row.batch?.id === group.batchId ||
           row.status === 'generating_images' || row.status === 'exporting')) {
         stop('EXPORT_GROUP_PROVIDER_DUPLICATE', 'Reconcile existing or active provider exports before dispatch.');
@@ -173,16 +196,20 @@ export class MockupifyExportGroupWorker {
     }
     const requestDigest = mockupifyRequestDigest(request);
     const claim: MockupifyClaim = { request, requestDigest, claimedAt: this.clock(), designId: group.designId, state: 'dispatching',
-      approval: { operation: op, digest: this.pilot.manifestDigest, by: 'simulated group pilot', evidence: 'Exact allowlisted manifest',
-        expiresAt: this.pilot.expiresAt } };
-    const dispatch = this.journal.claim(group, claim, () => this.protect(id, op === 'start_export'));
+      approval: { operation: op, digest: this.pilot.manifestDigest,
+        by: this.pilot.approval?.by ?? 'simulated group pilot',
+        evidence: this.pilot.approval ? `${this.pilot.approval.evidence} (reviewed siblings ${this.pilot.reviewedSiblingDigest})` :
+          'Exact allowlisted manifest', expiresAt: this.pilot.expiresAt } };
+    const dispatch = this.journal.claim(group, claim, guard);
     let remote: number;
     try {
-      this.protect(id, op === 'start_export');
-      remote = await this.provider.send(request, op === 'upload_design' ? png : undefined);
+      guard();
+      remote = await this.provider.send(request, op === 'upload_design' ? png : undefined, {
+        group: dispatch, plans, guard,
+      });
       if (!Number.isSafeInteger(remote) || remote <= 0) stop('EXPORT_GROUP_ACK_INVALID', 'The response did not identify a provider record.');
     } catch {
-      this.journal.updateGroup({ ...dispatch, claims: { ...dispatch.claims, [op]: { ...claim, state: 'uncertain' } } },
+      this.journal.updateGroup({ ...dispatch, claims: { ...dispatch.claims, [op]: { ...dispatch.claims[op]!, state: 'uncertain' } } },
         { event: 'uncertain', operation: op, at: this.clock() });
       return stop('EXPORT_GROUP_UNCERTAIN', 'Verify the existing provider claim before continuing.');
     }
@@ -210,6 +237,10 @@ export class MockupifyExportGroupWorker {
         Date.parse(row.created) >= after).map(row => row.id);
     }
     if (ids.length !== 1) stop('EXPORT_GROUP_UNCERTAIN', 'No unique matching provider record. Hold this group without another POST.');
+    const children = this.journal.read(group.id).children;
+    if (op === 'upload_design') await this.provider.verifyDesign?.({ ...group, designId: ids[0]! }, children[0]!.journal.plan);
+    if (op === 'start_export') await this.exportDetail({ ...group, exportId: ids[0]! }, children);
+    this.guardAuthority();
     return this.acknowledge(group, op, ids[0]!, 'recovered');
   }
 
@@ -230,7 +261,8 @@ export class MockupifyExportGroupWorker {
   }
 
   async observe(id: string) {
-    const { group, children } = this.authorize(id);
+    const { group, children } = this.authorize(id, false);
+    this.guardAuthority();
     if (group.exportId === null) stop('EXPORT_GROUP_EXPORT_REQUIRED', 'Recover the shared export ID first.');
     if (group.terminal) return group;
     const detail = await this.exportDetail(group, children);
@@ -253,12 +285,12 @@ export class MockupifyExportGroupWorker {
   async finish(id: string, sku: string, writer: SkuWriter, sheet: Sheet) {
     const { group, children } = this.authorize(id);
     let child = children.find(item => item.journal.plan.correlation.productSku === sku);
-    if (!child || !group.terminal || child.issue || !child.journal.shopifyProductGid || writer.mode !== 'simulate' || sheet.mode !== 'simulate') {
-      return stop('EXPORT_GROUP_CHILD_UNVERIFIED', 'Require a verified group member and simulated downstream adapters.');
+    if (!child || !group.terminal || child.issue || !child.journal.shopifyProductGid || writer.mode !== this.pilot.mode || sheet.mode !== this.pilot.mode) {
+      return stop('EXPORT_GROUP_CHILD_UNVERIFIED', 'Require a verified group member and authorized downstream adapters.');
     }
     if (child.journal.trackedCompletion?.completedAt !== undefined) return child;
-    const guard = () => this.protect(id);
     const plan = child.journal.plan;
+    const guard = () => this.protect(id);
     const gid = child.journal.shopifyProductGid!;
     const detail = await this.exportDetail(group, children);
     const published = detail.products.find(row => row.product.id === child!.templateId);
@@ -291,7 +323,7 @@ export class MockupifyExportGroupWorker {
       child = this.journal.updateChild({ ...child, journal: { ...j, skuHandoff: handoff } }, { event: 'sku_handoff', at: this.clock() });
     }
     const skuHandoff = child.journal.skuHandoff!;
-    const expected = new Map(skuHandoff.variants.map(row => [row.targetSku, row.variantId]));
+    const expected = new Map(skuHandoff.variants.map(row => [`${sku}-${row.color}-${row.size}`, row.variantId]));
     const current = () => this.journal.read(id).children.find(c => c.templateId === child!.templateId)!;
     const verify = async () => {
       const latest = current();
@@ -357,7 +389,7 @@ export class MockupifyExportGroupWorker {
     }
     await verifyPendingIntegration(record, sheet);
     await this.verifySources([plan], true);
-    await markTrackedMasterInput(record, sheet, guard);
+    await markTrackedMasterInput(record, sheet, guard, this.masterInputHeaderRow);
     return this.journal.updateChild({ ...child, journal: { ...child.journal, trackedCompletion: {
       ...trackedCompletion, completedAt: this.clock(),
     } } }, { event: 'tracked_master_input_completion', at: this.clock() });

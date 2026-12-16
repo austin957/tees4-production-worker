@@ -81,11 +81,19 @@ export class Store {
     }
   }
 
-  openMockupifyExportGroups(mode: 'simulate') {
-    if (this.readOnly || mode !== 'simulate') {
-      throw new WorkerError('EXPORT_GROUP_PILOT_REQUIRED', 'Open the additive group journal only for an explicit writable simulation.');
+  openMockupifyExportGroups(mode: 'simulate' | 'production') {
+    if (this.readOnly || (mode !== 'simulate' && mode !== 'production') ||
+        (mode === 'production' && (!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'mockupify_export_groups'").get() ||
+          !this.hasVerifiedMockupifyDurability()))) {
+      throw new WorkerError('EXPORT_GROUP_PILOT_REQUIRED', 'Require an explicitly migrated writable journal and fresh durability admission for production.');
     }
-    return new MockupifyExportGroupJournal(this.db, run => this.transaction(run));
+    return new MockupifyExportGroupJournal(this.db, run => this.transaction(run), mode,
+      mode === 'production' ? (at, exporting) => this.takeMockupifyRequest(at, exporting) : undefined);
+  }
+
+  migrateMockupifyExportGroups(directory: string, guard: () => void) {
+    if (this.readOnly) throw new WorkerError('MOCKUPIFY_DURABILITY_VERIFICATION', 'Group migration requires the existing writable journal.');
+    return migratePipelineRecovery(this.db, this.path, this.openedIdentity, directory, { guard });
   }
 
   close(): void {

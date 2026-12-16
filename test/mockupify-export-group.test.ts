@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -9,8 +10,10 @@ import { masterInput } from '../src/sheets.js';
 import { mockupifyCorrelation } from '../src/mockupify-preparation.js';
 import { mockupifyDigest, mockupifyInitialSku, sha256 } from '../src/mockupify-writer-model.js';
 import type { MockupifyPost, SupervisedMockupifyPlan } from '../src/mockupify-writer-model.js';
-import { exportGroupDigest } from '../src/mockupify-export-group-journal.js';
+import { exportGroupDigest, exportGroupIdentity } from '../src/mockupify-export-group-journal.js';
 import type { GroupPilot } from '../src/mockupify-export-group-journal.js';
+import { mockupifyGroupProvider } from '../src/mockupify-export-group-provider.js';
+import { openLiveMockupifyGroup, verifyGroupPublication, verifyGroupSibling } from '../src/mockupify-export-group-live.js';
 import { MockupifyExportGroupWorker } from '../src/mockupify-export-group.js';
 import type { GroupEvidence } from '../src/mockupify-export-group.js';
 import type { parseExportDetail } from '../src/mockupify-readonly.js';
@@ -53,11 +56,20 @@ async function plans() {
     });
 }
 
-async function fixture(path = ':memory:') {
+async function fixture(path = ':memory:', liveDirectory?: string) {
   const targetPlans = await plans();
+  const mode = liveDirectory ? 'production' : 'simulate';
+  for (const plan of targetPlans) plan.mode = mode;
   let store = new Store(path);
-  let journal = store.openMockupifyExportGroups('simulate');
-  const pilot: GroupPilot = { enabled: true, mode: 'simulate', manifestDigest: exportGroupDigest(targetPlans),
+  if (liveDirectory) {
+    await store.verifyMockupifyDurability(liveDirectory);
+    await store.migrateMockupifyExportGroups(liveDirectory, () => {});
+    await store.verifyMockupifyDurability(liveDirectory);
+  }
+  let journal = store.openMockupifyExportGroups(mode);
+  const pilot: GroupPilot = { enabled: true, mode,
+    ...(liveDirectory ? { approval: { by: 'Fixture', evidence: 'Synthetic provider integration' },
+      reviewedSiblingDigest: mockupifyDigest([]) } : {}), manifestDigest: exportGroupDigest(targetPlans),
     targets: targetPlans.map(p => ({ productSku: p.correlation.productSku, templateId: p.correlation.mockupifyTemplateId })),
     expiresAt: initialTime + 24 * 3600_000 };
   let now = initialTime;
@@ -104,16 +116,18 @@ async function fixture(path = ':memory:') {
     variants: [{ id: `gid://shopify/ProductVariant/${9101 + index}`, sku: mockupifyInitialSku(72, 'Black', 'M'),
       price: p.review.product.variants![0]!.price!, selectedOptions: [{ name: 'Color', value: 'Black' }, { name: 'Size', value: 'M' }] }] }));
   const sources = targetPlans.map(p => structuredClone(p.source));
+  const owners: string[][] = [];
   const evidence: GroupEvidence = { shopId: shop.id, readSource: async () => structuredClone(sources),
-    readProduct: async gid => structuredClone(product.find(p => p.id === gid)!), verifyPreflight: async () => {},
+    readProduct: async gid => structuredClone(product.find(p => p.id === gid)!), verifyPreflight: async () => initialTime + 5 * 3600_000,
     verifyArtwork: async () => {}, assertSkuOwners: async (gid, expected) => {
+      owners.push([...expected.keys()]);
       for (const p of product.filter(other => other.id !== gid)) assert.ok(p.variants.every(v => !expected.has(v.sku ?? '')));
     } };
   const backlog: unknown[][] = [[...pendingIntegrationHeaders]];
   const writes: string[] = [];
   let loseSkuResponse = false;
   let rejectSourceWrite = false;
-  const writer: Writer = { mode: 'simulate', removeAdjustTag: async gid => {
+  const writer: Writer = { mode, removeAdjustTag: async gid => {
     product.find(p => p.id === gid)!.tags = ['test', 'audit'];
   }, updateSkus: async request => {
     const { productId, variants } = request.variables;
@@ -122,7 +136,7 @@ async function fixture(path = ':memory:') {
     writes.push(productId);
     if (loseSkuResponse) throw Error('lost SKU response');
   } };
-  const sheet: Sheet = { mode: 'simulate', ensureBacklog: async () => {}, readBacklog: async () => structuredClone(backlog),
+  const sheet: Sheet = { mode, ensureBacklog: async () => {}, readBacklog: async () => structuredClone(backlog),
     insertBacklog: async (_key, row) => { backlog.push([...row]); },
     updateBacklog: async (row, cells) => { for (const cell of cells) backlog[row - 1]![cell.column] = cell.value; },
     get: async range => {
@@ -136,13 +150,67 @@ async function fixture(path = ':memory:') {
         assert.ok(source); source.completion = cell.value;
       }
     } };
-  const makeWorker = () => new MockupifyExportGroupWorker(journal, pilot, provider, evidence, () => now);
+  const requests: { path: string; method: string; body: unknown }[] = [];
+  let badAcknowledgement = false;
+  const batchWire = (row: NonNullable<typeof batch>) => ({ id: row.id, name: row.name, designs_count: row.designsCount });
+  const designWire = (row: NonNullable<typeof design>) => ({ ...targetPlans[0]!.review.design, id: row.id, title: row.title,
+    batch: row.batchId, batch_name: row.batchName, design_id: row.designReference, created: row.created });
+  const exportWire = (row: Detail) => ({ id: row.id, batch: row.batch && batchWire(row.batch), product_status: 'active',
+    created: row.created, status: row.status, images: row.images,
+    products: row.products.map(p => ({ design: { id: p.design.id, title: p.design.title, design_id: p.design.designReference },
+      product: p.product, colors: p.colorIds, status: p.status, shopify_product_id: p.shopifyProductId, shopify_product_gid: p.shopifyProductGid })),
+    errors: row.errors.map(e => ({ design: e.designId, product: e.productId, at: e.at, message: 'synthetic failure' })) });
+  const transport: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    assert.equal(url.origin, 'https://mockupify.io');
+    assert.equal(init?.redirect, 'error');
+    assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer synthetic-http-key');
+    assert.ok(init?.signal);
+    const method = init?.method ?? '';
+    if (method === 'GET') {
+      requests.push({ path: url.pathname, method, body: null });
+      const results = url.pathname === '/api/batches/' ? batch ? [batchWire(batch)] : [] :
+        url.pathname === '/api/designs/' ? design ? [designWire(design)] : [] :
+        url.pathname === '/api/products/' ? catalog : detail ? [exportWire(detail)] : [];
+      if (url.pathname === '/api/exports/301/') return Response.json(exportWire(detail!));
+      return Response.json({ count: results.length, results, next: null });
+    }
+    assert.equal(method, 'POST');
+    if (url.pathname === '/api/designs/') {
+      const form = await new Response(init?.body, { headers: { 'content-type': new Headers(init?.headers).get('content-type')! } }).formData();
+      const file = form.get('file') as File;
+      const bytes = Buffer.from(await file.arrayBuffer());
+      assert.equal(file.name, 'review.png');
+      assert.equal(file.type, 'image/png');
+      const fields = { ...targetPlans[0]!.review.design, batch: Number(form.get('batch')), design_id: String(form.get('design_id')) };
+      for (const [field, value] of Object.entries(fields)) assert.equal(form.get(field), String(value));
+      requests.push({ path: url.pathname, method, body: fields });
+      await provider.send({ operation: 'upload_design', path: '/api/designs/', fields,
+        file: { name: 'review.png', type: 'image/png', sha256: sha256(bytes) } }, bytes, null!);
+      return Response.json(designWire(design!), { status: 201 });
+    }
+    assert.equal(new Headers(init?.headers).get('content-type'), 'application/json');
+    const json = JSON.parse(String(init?.body));
+    requests.push({ path: url.pathname, method, body: json });
+    if (url.pathname === '/api/batches/') {
+      await provider.send({ operation: 'create_batch', path: '/api/batches/', json }, undefined, null!);
+      return Response.json(batchWire(batch!), { status: 201 });
+    }
+    assert.equal(url.pathname, '/api/exports/');
+    await provider.send({ operation: 'start_export', path: '/api/exports/', json }, undefined, null!);
+    if (badAcknowledgement) return Response.json({ ...exportWire(detail!), batch: { ...batchWire(batch!), id: 999 } }, { status: 202 });
+    return Response.json(exportWire(detail!), { status: 202 });
+  };
+  const makeWorker = () => new MockupifyExportGroupWorker(journal, pilot, liveDirectory ?
+    mockupifyGroupProvider({ TEES4_MOCKUPIFY_API_KEY: 'synthetic-http-key' }, store, () => now, transport) : provider,
+  evidence, () => now);
   let worker = makeWorker();
   return { plans: targetPlans, get worker() { return worker; }, get store() { return store; }, get journal() { return journal; },
     get detail() { return detail!; }, pilot, provider, products: product, catalog, sources, backlog, posts, writes, writer, sheet,
+    requests, owners, breakAcknowledgement() { badAcknowledgement = true; },
     setNow(value: number) { now = value; }, loseExport() { responseLost = true; }, loseSku() { loseSkuResponse = true; },
     setSourceWriteBlocked(value: boolean) { rejectSourceWrite = value; },
-    restart() { store.close(); store = new Store(path, { existing: true }); journal = store.openMockupifyExportGroups('simulate'); worker = makeWorker(); },
+    restart() { store.close(); store = new Store(path, { existing: true }); journal = store.openMockupifyExportGroups(mode); worker = makeWorker(); },
     async stage() { const id = worker.register(targetPlans).id; await worker.advance(id); await worker.advance(id, png); return id; },
     finishProvider(failIndex?: number) {
       detail!.status = 'finished';
@@ -306,4 +374,123 @@ test('explicit additive migration preserves legacy history and blocks duplicate 
   const fresh = await fixture(); t.after(() => fresh.store.close());
   fresh.worker.register(fresh.plans);
   assert.throws(() => fresh.store.registerMockupifyPlan(fresh.plans[0]!), /Mockupify export group owns this assignment/);
+});
+
+test('live adapter uses authenticated batch, multipart design and one export request through partial completion', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'tees4-live-group-'));
+  const f = await fixture(join(directory, 'fixture.sqlite'), directory);
+  t.after(() => { f.store.close(); rmSync(directory, { recursive: true, force: true }); });
+  const id = await f.stage();
+  const exported = await f.worker.advance(id);
+  assert.equal(exported.exportId, 301);
+  assert.ok(exported.claims.start_export?.budgetSequence);
+  assert.equal(exported.claims.start_export?.approval.by, 'Fixture');
+  f.finishProvider(1);
+  await f.worker.observe(id);
+  f.restart();
+  await f.worker.finish(id, f.plans[0]!.correlation.productSku, f.writer, f.sheet);
+  await assert.rejects(f.worker.finish(id, f.plans[1]!.correlation.productSku, f.writer, f.sheet), { code: 'EXPORT_GROUP_CHILD_UNVERIFIED' });
+  await f.worker.advance(id);
+  const posts = f.requests.filter(request => request.method === 'POST');
+  assert.deepEqual(posts.map(request => request.path), ['/api/batches/', '/api/designs/', '/api/exports/']);
+  assert.deepEqual(posts[2]!.body, { batch: 71, colors: [301, 300] });
+  assert.ok(f.owners.length > 0);
+  assert.ok(f.owners.every(keys => keys.every(key => /000123-320-Black-M/.test(key))));
+  assert.equal(f.sources[0]!.completion, 'Yes');
+  assert.equal(f.sources[1]!.completion, null);
+  assert.deepEqual(f.backlog.slice(1).map(row => [row[1], row[5]]), [['000123-320', productIds[0]]]);
+  assert.equal(f.journal.read(id).children.find(child => child.issue)?.journal.shopifyProductGid, productIds[1]);
+});
+
+test('malformed live acknowledgement reconciles after restart without another export and completes both sheets', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'tees4-live-recovery-'));
+  const f = await fixture(join(directory, 'fixture.sqlite'), directory);
+  t.after(() => { f.store.close(); rmSync(directory, { recursive: true, force: true }); });
+  const id = await f.stage();
+  f.breakAcknowledgement();
+  await assert.rejects(f.worker.advance(id), { code: 'EXPORT_GROUP_UNCERTAIN' });
+  assert.equal(f.journal.read(id).group.exportId, null);
+  assert.ok(f.journal.read(id).group.claims.start_export?.budgetSequence);
+  f.restart();
+  assert.equal((await f.worker.advance(id)).claims.start_export?.state, 'recovered');
+  f.finishProvider();
+  await f.worker.observe(id);
+  for (const plan of f.plans) await f.worker.finish(id, plan.correlation.productSku, f.writer, f.sheet);
+  assert.equal(f.requests.filter(req => req.method === 'POST' && req.path === '/api/exports/').length, 1);
+  assert.deepEqual(f.products.map(p => [p.variants[0]!.sku, p.variants[0]!.price]),
+    [['000123-320-Black-M', '33.99'], ['000123-202LS-Black-M', '21.99']]);
+  assert.deepEqual(f.sources.map(row => row.completion), ['Yes', 'Yes']);
+  assert.deepEqual(f.backlog.slice(1).map(row => row[5]), productIds);
+});
+
+test('group migration is explicit and additive, invalidates old receipts and renews without touching legacy journals', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'tees4-group-migrate-'));
+  const store = new Store(join(directory, 'fixture.sqlite'));
+  t.after(() => { store.close(); rmSync(directory, { recursive: true, force: true }); });
+  const legacy = await prepare(store, new FakeMockupify());
+  const historical = store.inspectMockupifyJournal(legacy);
+  await store.verifyMockupifyDurability(directory);
+  assert.throws(() => store.openMockupifyExportGroups('production'), { code: 'EXPORT_GROUP_PILOT_REQUIRED' });
+  await assert.rejects(store.migrateMockupifyExportGroups(directory, () => { throw Error('idle guard'); }),
+    { code: 'MOCKUPIFY_DURABILITY_VERIFICATION' });
+  assert.equal(store.hasVerifiedMockupifyDurability(), true);
+  const migration = await store.migrateMockupifyExportGroups(directory, () => {});
+  assert.equal(migration.migrated, true);
+  assert.equal(createHash('sha256').update(readFileSync(migration.backupPath!)).digest('hex'), migration.backupSha256);
+  using before = new DatabaseSync(migration.backupPath!, { readOnly: true });
+  assert.equal(before.prepare("SELECT name FROM sqlite_schema WHERE name = 'mockupify_export_groups'").get(), undefined);
+  assert.equal(before.prepare('SELECT body FROM mockupify_writer_journal').get()?.body, JSON.stringify(historical.journal));
+  assert.throws(() => store.openMockupifyExportGroups('production'), { code: 'EXPORT_GROUP_PILOT_REQUIRED' });
+  assert.equal((await store.migrateMockupifyExportGroups(directory, () => {})).migrated, false);
+  await store.verifyMockupifyDurability(directory);
+  assert.equal(store.openMockupifyExportGroups('production').mode, 'production');
+  assert.deepEqual(store.inspectMockupifyJournal(legacy), historical);
+  assert.throws(() => openLiveMockupifyGroup({ env: {} } as Parameters<typeof openLiveMockupifyGroup>[0]),
+    { code: 'EXPORT_GROUP_PILOT_REQUIRED' });
+});
+
+test('same-title sibling must match exact source hash, distinct template, journal, provider and final Shopify SKUs', async t => {
+  const f = await fixture();
+  t.after(() => f.store.close());
+  const id = await f.stage();
+  await f.worker.advance(id);
+  f.finishProvider();
+  await f.worker.observe(id);
+  const sku = f.plans[0]!.correlation.productSku;
+  const child = await f.worker.finish(id, sku, f.writer, f.sheet);
+  const journal = structuredClone(child.journal);
+  const detail = structuredClone(f.detail);
+  detail.products = [detail.products[0]!];
+  journal.plan.correlation.batchName = detail.batch!.name;
+  journal.plan.correlation.designReference = detail.products[0]!.design.designReference!;
+  const record = { productSku: sku, templateId: child.templateId, batchId: 71, designId: 72, exportId: 301,
+    shopifyGid: productIds[0]!, productionSha256: assetHash };
+  const provider = { getExport: async () => detail };
+  const read = async () => f.products[0]!;
+  const targets = [f.plans[1]!];
+  assert.equal((await verifyGroupSibling(record, targets, journal, provider, read)).id, record.shopifyGid);
+  await assert.rejects(verifyGroupSibling(record, f.plans, journal, provider, read), { code: 'EXPORT_GROUP_SIBLING_CONFLICT' });
+  await assert.rejects(verifyGroupSibling({ ...record, productionSha256: 'wrong' }, targets, journal, provider, read),
+    { code: 'EXPORT_GROUP_SIBLING_CONFLICT' });
+  f.products[0]!.variants[0]!.sku = sku;
+  await assert.rejects(verifyGroupSibling(record, targets, journal, provider, read), { code: 'EXPORT_GROUP_SIBLING_CONFLICT' });
+});
+
+test('independent publication evidence must match both templates and leave the full margin', async () => {
+  const approved = await plans();
+  const group = { batchId: 71, designId: 72 };
+  const observation = { ...group, correlationId: exportGroupIdentity(approved), shopId: shop.id, shopDomain: shop.domain,
+    observedAt: initialTime, connectionEvidence: 'fixture shop', exclusiveBatchControlEvidence: 'fixture isolated batch',
+    publication: { verifiedAt: initialTime, evidence: 'fixture publication check', livePublications: 0, stagedPublications: 0 },
+    creationIsolation: { verifiedAt: initialTime, validUntil: initialTime + 61 * 60_000, evidence: 'fixture isolation',
+      verifiedBy: 'Fixture operator', templateIds: [10681, 10683], publicationTasksExcluded: true,
+      skuAndTagTasksExcluded: true, noPendingWork: true, noInFlightWork: true } };
+  assert.equal(verifyGroupPublication(observation, approved, initialTime, group, 60 * 60_000),
+    observation.creationIsolation.validUntil);
+  assert.throws(() => verifyGroupPublication(observation, approved, initialTime + 60_000, group, 60 * 60_000),
+    { code: 'EXPORT_GROUP_PUBLICATION_EVIDENCE' });
+  assert.throws(() => verifyGroupPublication({ ...observation, creationIsolation: { ...observation.creationIsolation, templateIds: [10681] } },
+    approved, initialTime, group, 60 * 60_000), { code: 'EXPORT_GROUP_PUBLICATION_EVIDENCE' });
+  assert.throws(() => verifyGroupPublication(observation, approved, initialTime, { ...group, designId: 73 }, 60 * 60_000),
+    { code: 'EXPORT_GROUP_PUBLICATION_EVIDENCE' });
 });

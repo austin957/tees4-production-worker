@@ -9,7 +9,9 @@ import type { MockupifyClaim, MockupifyJournal, MockupifyOperation, SupervisedMo
 
 export interface GroupPilot {
   enabled: true;
-  mode: 'simulate';
+  mode: 'simulate' | 'production';
+  approval?: { by: string; evidence: string };
+  reviewedSiblingDigest?: string;
   manifestDigest: string;
   targets: readonly { productSku: string; templateId: number }[];
   expiresAt: number;
@@ -18,6 +20,7 @@ export interface GroupPilot {
 export interface ExportGroup {
   id: string;
   digest: string;
+  reviewedSiblingDigest?: string;
   batchName: string;
   designReference: string;
   batchId: number | null;
@@ -73,6 +76,12 @@ const legacyGid = `json_extract(body, '$.shopifyProductGid') = NEW.shopify_gid O
 function guards(): string {
   const sql: string[] = [];
   for (const event of ['INSERT', 'UPDATE']) {
+    const newClaim = event === 'INSERT' ? '' : "json_type(OLD.body, '$.claims.start_export') IS NULL AND ";
+    sql.push(`CREATE TRIGGER IF NOT EXISTS export_group_single_dispatch_${event.toLowerCase()} BEFORE ${event} ON mockupify_writer_journal
+      WHEN ${newClaim}json_type(NEW.body, '$.claims.start_export') IS NOT NULL
+        AND EXISTS (SELECT 1 FROM mockupify_export_groups WHERE json_type(body, '$.claims.start_export') IS NOT NULL
+          AND json_extract(body, '$.terminal') = 0)
+      BEGIN SELECT RAISE(ABORT, 'A grouped Mockupify export requires reconciliation'); END;`);
     const suffix = event.toLowerCase();
     for (const table of legacySkuTables) {
       const extra = table === 'mockupify_writer_journal' ? ` OR source_row = json_extract(NEW.body, '$.plan.correlation.sourceRow')
@@ -99,21 +108,27 @@ function guards(): string {
         BEGIN SELECT RAISE(ABORT, 'Mockupify provider identity is already reserved'); END;`);
     }
   }
-  sql.push(`CREATE TRIGGER IF NOT EXISTS export_group_single_dispatch BEFORE UPDATE OF body ON mockupify_writer_journal
-    WHEN json_type(OLD.body, '$.claims.start_export') IS NULL AND json_type(NEW.body, '$.claims.start_export') IS NOT NULL
-      AND EXISTS (SELECT 1 FROM mockupify_export_groups WHERE json_type(body, '$.claims.start_export') IS NOT NULL
-        AND json_extract(body, '$.terminal') = 0)
-    BEGIN SELECT RAISE(ABORT, 'A grouped Mockupify export requires reconciliation'); END;`);
   return sql.join('\n');
+}
+
+export function exportGroupSchema() {
+  return claimsSchema + guards();
 }
 
 export function exportGroupDigest(plans: readonly SupervisedMockupifyPlan[]) {
   return mockupifyDigest([...plans].sort((a, b) => a.correlation.productSku.localeCompare(b.correlation.productSku)));
 }
 
+export function exportGroupIdentity(plans: readonly SupervisedMockupifyPlan[]) {
+  const first = plans[0]!;
+  return mockupifyDigest(['export-group-v1', first.review.shop.id, first.source.artworkSku, exportGroupDigest(plans)]);
+}
+
 export class MockupifyExportGroupJournal {
-  constructor(private readonly db: DatabaseSync, private readonly transaction: <T>(run: () => T) => T) {
-    transaction(() => db.exec(claimsSchema + guards()));
+  constructor(private readonly db: DatabaseSync, private readonly transaction: <T>(run: () => T) => T,
+    readonly mode: GroupPilot['mode'] = 'simulate',
+    private readonly reserveRequest?: (at: number, exporting: boolean) => number) {
+    if (mode === 'simulate') transaction(() => db.exec(exportGroupSchema()));
   }
 
   register(plans: readonly SupervisedMockupifyPlan[], pilot: GroupPilot, now: number) {
@@ -121,10 +136,11 @@ export class MockupifyExportGroupJournal {
     const first = sorted[0];
     const digest = exportGroupDigest(sorted);
     const targets = sorted.map(p => ({ productSku: p.correlation.productSku, templateId: p.correlation.mockupifyTemplateId }));
-    if (!first || sorted.length !== 2 || !pilot.enabled || pilot.mode !== 'simulate' || !Number.isFinite(pilot.expiresAt) ||
+    if (!first || sorted.length !== 2 || pilot.enabled !== true || pilot.mode !== this.mode || !Number.isFinite(pilot.expiresAt) ||
+        (pilot.mode === 'production' && (!pilot.approval?.by.trim() || !pilot.approval.evidence.trim() || !/^[a-f0-9]{64}$/.test(pilot.reviewedSiblingDigest ?? ''))) ||
         pilot.expiresAt <= now || pilot.manifestDigest !== digest || !isDeepStrictEqual(targets,
           [...pilot.targets].sort((a, b) => a.productSku.localeCompare(b.productSku)))) {
-      fail('EXPORT_GROUP_PILOT_REQUIRED', 'Require the current approval of the exact simulated two-garment manifest.');
+      fail('EXPORT_GROUP_PILOT_REQUIRED', 'Require the current approval of the exact two-garment manifest.');
     }
     const asset = first.productionRow?.mockupAsset;
     const approvedTemplates = readApprovedMockupifyConfig().config.mappings;
@@ -139,7 +155,7 @@ export class MockupifyExportGroupJournal {
           const row = p.source;
           const expected = p.review.product.variants;
           const receipt = p.productionRow?.mockupAsset;
-          return p.mode !== 'simulate' || p.stars || p.electricianBatch || p.productionRow?.continuousCreation !== true ||
+          return p.mode !== this.mode || p.stars || p.electricianBatch || p.productionRow?.continuousCreation !== true ||
             row.artworkSku !== first.source.artworkSku ||
             c.spreadsheetId !== masterInput.spreadsheetId || c.correlationId !== mockupifyCorrelation(c.spreadsheetId, c.productSku).correlationId ||
             c.sourceRow !== row.sourceRow || row.sourceRow < 12 || c.productSku !== row.productSku || c.artworkSku !== row.artworkSku ||
@@ -153,11 +169,18 @@ export class MockupifyExportGroupJournal {
             receipt?.mockupSha256 !== p.artwork.preparedSha256 || !isDeepStrictEqual(p.review.design, first.review.design) ||
             p.review.designerAttribution !== first.review.designerAttribution || !isDeepStrictEqual(p.review.shop, first.review.shop);
         })) fail('EXPORT_GROUP_INCOMPATIBLE', 'Require two distinct approved templates, exact source rows, and one shared reviewed artwork and design payload.');
-    const id = mockupifyDigest(['export-group-v1', first.review.shop.id, first.source.artworkSku, digest]);
-    const group: ExportGroup = { id, digest, batchName: `tees4-group-${id.slice(0, 32)}`, designReference: id.slice(0, 32),
+    const id = exportGroupIdentity(sorted);
+    const group: ExportGroup = { id, digest,
+      ...(pilot.reviewedSiblingDigest ? { reviewedSiblingDigest: pilot.reviewedSiblingDigest } : {}), batchName: `tees4-group-${id.slice(0, 32)}`, designReference: id.slice(0, 32),
       batchId: null, designId: null, exportId: null, claims: {}, terminal: false, revision: 0 };
     return this.transaction(() => {
-      if (this.db.prepare('SELECT 1 FROM mockupify_export_groups WHERE id = ?').get(id)) return this.read(id).group;
+      if (this.db.prepare('SELECT 1 FROM mockupify_export_groups WHERE id = ?').get(id)) {
+        const existing = this.read(id).group;
+        if (existing.reviewedSiblingDigest !== pilot.reviewedSiblingDigest) {
+          fail('EXPORT_GROUP_PILOT_REQUIRED', 'The approved sibling identity manifest changed.');
+        }
+        return existing;
+      }
       this.db.prepare('INSERT INTO mockupify_export_groups (id,revision,body) VALUES (?,0,?)').run(id, JSON.stringify(group));
       for (const plan of sorted) {
         const journal: MockupifyJournal = { plan, revision: 0, batchId: null, designId: null, exportId: null,
@@ -191,7 +214,9 @@ export class MockupifyExportGroupJournal {
         fail('EXPORT_GROUP_CAPACITY', 'Reconcile other Mockupify export claims before starting a group.');
       }
       guard();
-      return this.saveGroup({ ...group, claims: { ...group.claims, [op]: claim } }, { event: 'claimed', op, at: claim.claimedAt });
+      const budgetSequence = this.reserveRequest?.(claim.claimedAt, op === 'start_export');
+      const recorded = budgetSequence === undefined ? claim : { ...claim, budgetSequence };
+      return this.saveGroup({ ...group, claims: { ...group.claims, [op]: recorded } }, { event: 'claimed', op, at: claim.claimedAt });
     });
   }
 

@@ -104,7 +104,7 @@ function assertFinalizationWindow(plan: SupervisedMockupifyPlan, now: number) {
   }
 }
 
-function assertReview(source: SupervisedSourceRow, review: MockupifyReviewInput, pending = false, ownerRetailReview = false, dispatchHold = false) {
+export function assertReview(source: SupervisedSourceRow, review: MockupifyReviewInput, pending = false, ownerRetailReview = false, dispatchHold = false) {
   const { design, product, shop } = review;
   if (!nonblank(source.vendor) || design.vendor !== source.vendor || product.vendor !== source.vendor) {
     stop('MOCKUPIFY_VENDOR_MISMATCH', 'The design vendor and expected Shopify vendor must exactly match the nonblank Master Input Column D vendor.');
