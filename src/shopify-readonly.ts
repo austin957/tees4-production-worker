@@ -8,6 +8,7 @@ const targetVersion = '2026-10';
 const pageSize = 100;
 const detailBatchSize = 24;
 const detailVariantPageSize = 250;
+const continuationSlots = [0, 1, 2, 3] as const;
 const requestTimeoutMs = 15_000;
 const discoveryLimit = 5;
 const maxConnectionPages = 250;
@@ -126,6 +127,13 @@ const catalogDetailsQuery = `query Tees4ReadProductDetailsBatch($ids: [ID!]!, $f
   nodes(ids: $ids) { ... on Product { ${productReadFields(false, '')} } }
 }`;
 
+const catalogContinuationQuery = `query Tees4ReadCatalogContinuations($first: Int!,
+  ${continuationSlots.map(slot => `$id${slot}: ID!, $after${slot}: String!, $include${slot}: Boolean!`).join(', ')}) {
+  ${continuationSlots.map(slot => `page${slot}: product(id: $id${slot}) @include(if: $include${slot}) {
+    ${productReadFields(false, `, after: $after${slot}`)}
+  }`).join(' ')}
+}`;
+
 const provenanceQuery = `query Tees4ReadProvenance($id: ID!) {
   product(id: $id) {
     id
@@ -152,7 +160,7 @@ const finalSkuOwnersQuery = `query Tees4FinalSkuOwners($search: String!, $after:
 const queries = {
   finalSkuOwners: finalSkuOwnersQuery,
   identity: shopQuery, writeIdentity: writeIdentityQuery, products: productsQuery, adjustCandidates: adjustCandidatesQuery,
-  catalog: catalogQuery, catalogDetails: catalogDetailsQuery, product: productReadQuery(false), exportProduct: productReadQuery(true), provenance: provenanceQuery,
+  catalog: catalogQuery, catalogDetails: catalogDetailsQuery, catalogContinuations: catalogContinuationQuery, product: productReadQuery(false), exportProduct: productReadQuery(true), provenance: provenanceQuery,
   checkPublicationRead: checkPublicationReadQuery,
   exportMedia: exportMediaQuery,
 };
@@ -422,9 +430,11 @@ class ShopifyReadTransport {
   query(token: string, operation: keyof typeof queries, variables: Record<string, unknown>, context?: ShopifyReadContext) {
     context?.signal?.throwIfAborted();
     // Keep retries in the same lane so queued reads cannot spend the capacity needed by a retry.
+    const batchSize = Array.isArray(variables.ids) ? variables.ids.length :
+      operation === 'catalogContinuations' ? continuationSlots.filter(slot => variables[`include${slot}`] === true).length : '';
     const result = this.queryTail.then(() => this.request(`https://${this.config.domain}/admin/api/${this.config.version}/graphql.json`, {
       'Content-Type': 'application/json', 'X-Shopify-Access-Token': token,
-    }, JSON.stringify({ query: queries[operation], variables }), `${operation}:${variables.first ?? ''}:${Array.isArray(variables.ids) ? variables.ids.length : ''}`, context));
+    }, JSON.stringify({ query: queries[operation], variables }), `${operation}:${variables.first ?? ''}:${batchSize}`, context));
     this.queryTail = result.then(() => undefined, () => undefined);
     return context?.signal ? untilAborted(context.signal, () => result) : result;
   }
@@ -695,6 +705,47 @@ export class ShopifyReadonlyClient {
     hasSalesChannelPublication(record(sample[0]));
   }
 
+  private catalogContinuationReader(context: ShopifyReadContext) {
+    type Page = Record<string, unknown>;
+    type Request = { id: string; after: string; resolve: (page: Page) => void; reject: (error: unknown) => void };
+    let queued: Request[] = [];
+    const load = async (batch: Request[]) => {
+      try {
+        const first = detailVariantPageSize;
+        if (batch.length === 1) {
+          const { id, after, resolve } = batch[0]!;
+          resolve(this.productRecord(await this.verifiedQuery('product', { id, first, after }, context), id));
+          return;
+        }
+        const variables: Record<string, unknown> = { first };
+        for (const slot of continuationSlots) {
+          const request = batch[slot] ?? batch[0]!;
+          variables[`id${slot}`] = request.id;
+          variables[`after${slot}`] = request.after;
+          variables[`include${slot}`] = slot < batch.length;
+        }
+        const data = await this.verifiedQuery('catalogContinuations', variables, context);
+        if (Object.keys(data).length !== batch.length) return invalidResponse();
+        for (const [slot, request] of batch.entries()) {
+          try { request.resolve(this.productRecord({ product: data[`page${slot}`] }, request.id)); }
+          catch (error) { request.reject(error); }
+        }
+      } catch (error) {
+        for (const request of batch) request.reject(error);
+      }
+    };
+    return (id: string, after: string) => new Promise<Page>((resolve, reject) => {
+      if (!queued.length) queueMicrotask(() => {
+        const requests = queued;
+        queued = [];
+        for (let offset = 0; offset < requests.length; offset += continuationSlots.length) {
+          void load(requests.slice(offset, offset + continuationSlots.length));
+        }
+      });
+      queued.push({ id, after, resolve, reject });
+    });
+  }
+
   async *catalogDetails(ids: string[], context: ShopifyReadContext): AsyncGenerator<{
     id: string; snapshot: ProductRead | null; issue?: string;
   }> {
@@ -703,32 +754,36 @@ export class ShopifyReadonlyClient {
       const data = await this.verifiedQuery('catalogDetails', { ids: requested, first: detailVariantPageSize }, context);
       const nodes = array(data.nodes);
       if (nodes.length !== requested.length) return invalidResponse();
-      for (const [index, id] of requested.entries()) {
-        context.signal?.throwIfAborted();
-        const node = nodes[index];
-        if (node === null) {
-          yield { id, snapshot: null, issue: 'SHOPIFY_PRODUCT_NOT_FOUND' };
-          continue;
-        }
+      const initial = nodes.map((node, index) => {
+        if (node === null) return null;
         const product = record(node);
-        if (product.id !== id) {
+        if (product.id !== requested[index]) {
           throw new WorkerError('SHOPIFY_PRODUCT_MISMATCH', 'Shopify returned mismatched product IDs in a catalog detail batch.');
         }
-        let snapshot: ProductRead;
+        return product;
+      });
+      const continuation = this.catalogContinuationReader(context);
+      // Keep one bounded batch in memory and yield in index order. Drain queued reads before failing the scan.
+      const pages = await Promise.allSettled(initial.map(async (product, index) => {
+        const id = requested[index]!;
+        context.signal?.throwIfAborted();
+        if (!product) return { id, snapshot: null, issue: 'SHOPIFY_PRODUCT_NOT_FOUND' };
         try {
-          snapshot = await this.readProduct(id, 'product', context, product);
+          return { id, snapshot: await this.readProduct(id, 'product', context, product, after => continuation(id, after)) };
         } catch (error) {
           if (!(error instanceof WorkerError) || !['SHOPIFY_PRODUCT_NOT_FOUND', 'SHOPIFY_PRODUCT_CHANGED'].includes(error.code)) throw error;
-          yield { id, snapshot: null, issue: error.code };
-          continue;
+          return { id, snapshot: null, issue: error.code };
         }
-        yield { id, snapshot };
+      }));
+      for (const page of pages) {
+        if (page.status === 'rejected') throw page.reason;
+        yield page.value;
       }
     }
   }
 
   private async readProduct(id: string, operation: 'product' | 'exportProduct', context?: ShopifyReadContext,
-    initial?: Record<string, unknown>): Promise<ProductRead> {
+    initial?: Record<string, unknown>, continuePage?: (after: string) => Promise<Record<string, unknown>>): Promise<ProductRead> {
     shopifyGid(id, 'Product');
     const first = initial ? detailVariantPageSize : pageSize;
     let result: ProductRead | undefined;
@@ -737,7 +792,8 @@ export class ShopifyReadonlyClient {
     for (let pageNumber = 0; pageNumber < maxConnectionPages; pageNumber += 1) {
       context?.signal?.throwIfAborted();
       const firstPage = pageNumber === 0 ? initial : undefined;
-      const product = firstPage ?? this.productRecord(await this.verifiedQuery(operation, { id, first, after }, context), id);
+      const product = firstPage ?? (continuePage && after !== null ? await continuePage(after) :
+        this.productRecord(await this.verifiedQuery(operation, { id, first, after }, context), id));
       const updatedAt = string(product.updatedAt);
       const publication = operation === 'exportProduct' ? hasSalesChannelPublication(product) : undefined;
       if (result && result.hasSalesChannelPublication !== publication) {
