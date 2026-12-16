@@ -494,3 +494,36 @@ test('independent publication evidence must match both templates and leave the f
   assert.throws(() => verifyGroupPublication(observation, approved, initialTime, { ...group, designId: 73 }, 60 * 60_000),
     { code: 'EXPORT_GROUP_PUBLICATION_EVIDENCE' });
 });
+
+test('restoring a grouped journal preserves the uncertain claim, verified child and duplicate guards', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'tees4-group-restore-'));
+  const f = await fixture(join(directory, 'seed.sqlite'), directory);
+  t.after(() => { f.store.close(); rmSync(directory, { recursive: true, force: true }); });
+  const id = await f.stage();
+  f.breakAcknowledgement();
+  await assert.rejects(f.worker.advance(id), { code: 'EXPORT_GROUP_UNCERTAIN' });
+  const unknown = join(directory, 'unknown.sqlite');
+  await f.store.backupTo(unknown);
+  f.restart();
+  assert.equal((await f.worker.advance(id)).exportId, 301);
+  f.finishProvider(1);
+  await f.worker.observe(id);
+  await f.worker.finish(id, f.plans[0]!.correlation.productSku, f.writer, f.sheet);
+  const recovered = join(directory, 'partial.sqlite');
+  await f.store.backupTo(recovered);
+  for (const [path, partial] of [[unknown, false], [recovered, true]] as const) {
+    const restored = new Store(path, { existing: true });
+    try {
+      assert.equal(restored.hasVerifiedMockupifyDurability(), false);
+      await restored.verifyMockupifyDurability(directory);
+      const group = restored.openMockupifyExportGroups('production').read(id);
+      assert.equal(group.group.claims.start_export?.state, partial ? 'recovered' : 'uncertain');
+      assert.ok(group.group.claims.start_export?.budgetSequence);
+      assert.equal(group.group.exportId, partial ? 301 : null);
+      assert.equal(group.children.filter(child => child.journal.trackedCompletion?.completedAt !== undefined).length, partial ? 1 : 0);
+      const conflict = structuredClone(f.plans[0]!);
+      assert.throws(() => restored.registerMockupifyPlan(conflict, initialTime), /Mockupify export group owns this assignment/);
+    } finally { restored.close(); }
+  }
+  assert.equal(f.posts.filter(post => post.operation === 'start_export').length, 1);
+});
