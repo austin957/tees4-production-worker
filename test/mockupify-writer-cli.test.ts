@@ -14,7 +14,7 @@ import type { MockupifyOperation } from '../src/mockupify-writer-model.js';
 import { masterInput } from '../src/sheets.js';
 import { ShopifyReadonlyClient } from '../src/shopify-readonly.js';
 import { Store } from '../src/store.js';
-import { FakeMockupify, input, png, readyToExport, review } from './mockupify-writer-fixture.js';
+import { FakeMockupify, initialTime, input, png, readyToExport, review } from './mockupify-writer-fixture.js';
 
 function localFiles(t: TestContext) {
   const directory = mkdtempSync(join(tmpdir(), 'tees4 writer cli '));
@@ -184,6 +184,7 @@ test('registration requires the exact combined Shopify tags while preserving the
 });
 
 test('production CLI stages a pilot and records export evidence against its acknowledged claims', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: initialTime });
   const { directory, database, json, artwork } = localFiles(t);
   t.mock.property(mockupifyPilot, 'pngSha256', input.png.preparedSha256);
   const { api, source, correlation, metadata, preparation } = pilotFixture();

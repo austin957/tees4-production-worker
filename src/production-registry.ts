@@ -5,12 +5,15 @@ import type { MockupifyJournal } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
 import type { ProductBinding } from './product-bindings.js';
 import { masterInput } from './sheets.js';
+import { legacySettlementShopId, legacySettlementTarget, legacyTerminalAcknowledgment } from './shopify-sku-journal.js';
 
 export type DispatchEvidence = {
   productId: string;
   id: string;
   kind: 'initial' | 'recovery';
   settled: boolean;
+  /** Operations may be terminal while their historical product workflow stays held. */
+  terminalAcknowledged?: true;
 };
 
 // This connection only inventories existing evidence. It never initializes or migrates the worker DB.
@@ -43,13 +46,23 @@ export function readProductionRegistry(path: string, shopId: string, includePrep
     const dispatches: DispatchEvidence[] = [];
     if (tables.has('shopify_sku_dispatches')) {
       for (const row of db.prepare(`
-        SELECT d.id, d.product_id, EXISTS (
+        SELECT d.id, d.plan_id, d.product_id, EXISTS (
           SELECT 1 FROM shopify_sku_events e WHERE e.plan_id = d.plan_id
             AND json_extract(e.body, '$.dispatchId') = d.id AND json_extract(e.body, '$.event') = 'readback'
             AND json_extract(e.body, '$.status') IN ('VERIFIED_COMPLETE', 'VERIFIED_REJECTED')
-        ) AS settled FROM shopify_sku_dispatches d WHERE d.shop_id = ? AND d.cancelled_before_send = 0 ORDER BY d.id
-      `).all(shopId)) {
-        dispatches.push({ productId: row.product_id as string, id: row.id as string, kind: 'initial', settled: row.settled === 1 });
+        ) AS settled, (
+          SELECT CASE WHEN COUNT(*) = 1 THEN MAX(json_extract(e.body, '$.exportId')) END
+          FROM shopify_sku_events e WHERE e.plan_id = d.plan_id
+            AND json_extract(e.body, '$.event') = ? AND json_extract(e.body, '$.dispatchId') = d.id
+            AND json_extract(e.body, '$.productGid') = d.product_id
+        ) AS terminal_export_id
+        FROM shopify_sku_dispatches d WHERE d.shop_id = ? AND d.cancelled_before_send = 0 ORDER BY d.id
+      `).all(legacyTerminalAcknowledgment, shopId)) {
+        const target = legacySettlementTarget(row.id as string);
+        const terminalAcknowledged = shopId === legacySettlementShopId && target?.planId === row.plan_id &&
+          target?.productGid === row.product_id && target?.exportId === row.terminal_export_id;
+        dispatches.push({ productId: row.product_id as string, id: row.id as string, kind: 'initial', settled: row.settled === 1,
+          ...(terminalAcknowledged ? { terminalAcknowledged: true as const } : {}) });
       }
     }
     if (tables.has('shopify_recovery_dispatches')) {

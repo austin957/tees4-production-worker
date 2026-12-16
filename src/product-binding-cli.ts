@@ -1,4 +1,5 @@
 import { integer, readJson, requiredText } from './config.js';
+import { legacySkuSettlementStatus, parseLegacySettlementApproval, settleLegacySkuDispatch } from './legacy-sku-settlement.js';
 import { readMasterInputSkuRows } from './google-sheets.js';
 import { previewExportSkuReplacement, previewMockupifySkuReplacement } from './mockupify-sku-replacement.js';
 import { mockupifyReadOnly } from './mockupify-readonly.js';
@@ -45,6 +46,8 @@ export const bindingCommands = {
   'mockupify-sku-replacement-inspect': {},
   'mockupify-sku-replacement-pilot-report': { 'header-row': { type: 'string' } },
   'mockupify-sku-replacement-reconcile': {},
+  'mockupify-sku-replacement-legacy-settlement': { execute: { type: 'boolean' }, approval: { type: 'string' }, backup: { type: 'string' } },
+  'mockupify-sku-replacement-settlement-status': {},
   'binding-propose': { by: { type: 'string' } },
   'binding-review': {
     by: { type: 'string' }, source: { type: 'string' }, reason: { type: 'string' }, 'header-row': { type: 'string' },
@@ -133,11 +136,26 @@ async function runSkuExecution(store: Store, bindingId: string, values: Record<s
 }
 
 export async function runBindingCommand(store: Store, command: string, args: string[], values: Record<string, unknown>) {
-  const expectedCount = command === 'binding-list' ? 0 : command === 'mockupify-sku-replacement-preview-export' ? 3 :
+  const expectedCount = ['binding-list', 'mockupify-sku-replacement-settlement-status'].includes(command) ? 0 : command === 'mockupify-sku-replacement-preview-export' ? 3 :
     ['binding-review', 'mockupify-sku-replacement-approve'].includes(command) ? 2 : 1;
   if (args.length !== expectedCount) throw new WorkerError('CLI_USAGE', 'Wrong number of binding arguments. Run worker help for usage.');
   if (command.startsWith('shopify-post-hextom-recovery-')) return runRecoveryCommand(store, command, args[0]!, values);
   if (command === 'binding-list') return store.listProductBindings();
+  if (command === 'mockupify-sku-replacement-settlement-status') {
+    const report = legacySkuSettlementStatus(store, requiredText(process.env.TEES4_DATABASE, 'Existing worker database path'));
+    if (!report.registryGatePassed) process.exitCode = 1;
+    return report;
+  }
+  if (command === 'mockupify-sku-replacement-legacy-settlement') {
+    if (values.execute !== true && (values.approval !== undefined || values.backup !== undefined)) {
+      throw new WorkerError('CLI_USAGE', 'Use --approval and --backup only with --execute.');
+    }
+    const execution = values.execute === true ? {
+      approval: parseLegacySettlementApproval(readJson(requiredText(values.approval, 'Owner approval file'), 'Legacy dispatch settlement approval')),
+      backupPath: requiredText(values.backup, 'New SQLite backup path'),
+    } : undefined;
+    return settleLegacySkuDispatch(store, args[0]!, new ShopifyReadonlyClient(shopifyExportReadConfig(process.env)), execution);
+  }
   if (command === 'binding-inspect') return store.inspectProductBinding(args[0]!);
   if (command === 'mockupify-sku-replacement-inspect') return store.shopifySkuJournal.inspect(args[0]!);
   if (command === 'mockupify-sku-replacement-pilot-report') {

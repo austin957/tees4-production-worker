@@ -177,6 +177,8 @@ $PreDeploymentDatabaseVerified = $true
 
 An identity-bearing lock can be recovered automatically only on the recorded host after the original process has exited or the OS shows its PID has been reassigned. Discovery also waits for the recorded heartbeat lease to expire. If a legacy scan is still running or any process identity is uncertain, return its status for review before clearing a lock.
 
+When a rollout depends on the three reviewed legacy Shopify SKU dispatches, use the reviewed [legacy settlement registry check](legacy-sku-dispatch-settlement.md#check-deployment-readiness-separately-from-product-completion) in addition to these checks. Require a passing registry gate and preserve the existing product holds, original claim fences, and every other deployment guard. A terminal dispatch receipt supplies no product completion or installation authorization.
+
 ## Deploy the reviewed PR head with the task disabled
 
 Proceed after the idle and pre-deployment database checks have passed, the pre-update evidence has been reviewed, and Windows Actions verification has passed. Enter the full reviewed SHA supplied for PR #19. This switches the installed checkout to that exact commit without changing the task or its activation files.
