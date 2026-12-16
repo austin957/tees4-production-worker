@@ -11,6 +11,7 @@ import { WorkerError } from './model.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
 import type { MockupifyClaim } from './mockupify-writer-model.js';
 import { catalogDetailCacheSchema } from './shopify-catalog-cache.js';
+import { exportGroupSchema } from './mockupify-export-group-journal.js';
 import { shopifyRecoverySchema, shopifySkuSchema, workerSchema } from './store-schema.js';
 
 const evidenceLifetime = 24 * 60 * 60 * 1000;
@@ -87,7 +88,8 @@ export function checkSchema(db: DatabaseSync, evidence?: boolean, legacyPipeline
     actual.some(row => String(row.name).startsWith('production_pipeline_')) ? pipelineSchema : '';
   // Older workers stored this exact cache table in the journal itself.
   const legacyCache = actual.some(row => row.name === 'shopify_catalog_detail_cache_v1') ? catalogDetailCacheSchema : '';
-  reference.exec(workerSchema + skuSchema + recoverySchema + pipeline + legacyCache + (evidence === false ? '' : evidenceSchema));
+  const group = actual.some(row => /^(mockupify_export_group|export_group_)/.test(String(row.name))) ? exportGroupSchema() : '';
+  reference.exec(workerSchema + skuSchema + recoverySchema + pipeline + legacyCache + group + (evidence === false ? '' : evidenceSchema));
   const expected = schema(reference);
   const comparable = actual.some(row => row.name === 'mockupify_durability') || evidence !== undefined
     ? expected : expected.filter(row => row.name !== 'mockupify_durability');
@@ -131,27 +133,32 @@ function artifact(path: string) {
   return new DatabaseSync(pathToFileURL(path).href + '?mode=ro&immutable=1', { readOnly: true });
 }
 
-export async function migratePipelineRecovery(db: DatabaseSync, path: string, identity: string | null, directory: string) {
+export async function migratePipelineRecovery(db: DatabaseSync, path: string, identity: string | null, directory: string,
+  groups?: { guard: () => void }) {
   // Hold the writer reservation through snapshot verification and the schema change.
   // The independent reader can back up the committed WAL while this transaction waits.
   db.exec('BEGIN IMMEDIATE');
   try {
+    groups?.guard();
     checkDatabase(db, path, identity);
     checkIntegrity(db);
     const schemaVersion = db.prepare('PRAGMA schema_version').get()?.schema_version;
-    if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'production_pipeline_recovery'").get()) {
+    const recovery = !!db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'production_pipeline_recovery'").get();
+    if (groups && !recovery) fail('Install and verify pipeline recovery before group migration.');
+    const installed = groups ? !!db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'mockupify_export_groups'").get() : recovery;
+    if (installed) {
       checkSchema(db);
       db.exec('COMMIT');
       return { migrated: false, schemaVersion };
     }
 
-    checkSchema(db, undefined, true);
+    checkSchema(db, undefined, !groups);
     const control = db.prepare('SELECT token FROM production_pipeline_control WHERE id = 1').get();
     if (!control || control.token !== null) {
       fail('Migration requires the existing pipeline control row with no recorded owner.');
     }
 
-    const directoryPath = mkdtempSync(join(realpathSync.native(directory), 'tees4-pipeline-migration-'));
+    const directoryPath = mkdtempSync(join(realpathSync.native(directory), groups ? 'tees4-group-migration-' : 'tees4-pipeline-migration-'));
     const backupPath = join(directoryPath, 'before.sqlite');
     {
       const source = pathToFileURL(path);
@@ -162,12 +169,13 @@ export async function migratePipelineRecovery(db: DatabaseSync, path: string, id
     }
     {
       using snapshot = artifact(backupPath);
-      checkSchema(snapshot, undefined, true);
+      checkSchema(snapshot, undefined, !groups);
       checkIntegrity(snapshot);
     }
     const backupSha256 = fileDigest(backupPath);
     checkIdentity(path, identity);
-    db.exec(pipelineRecoverySchema);
+    groups?.guard();
+    db.exec(groups ? exportGroupSchema() : pipelineRecoverySchema);
     checkSchema(db);
     const migratedSchemaVersion = db.prepare('PRAGMA schema_version').get()?.schema_version;
     db.exec('COMMIT');

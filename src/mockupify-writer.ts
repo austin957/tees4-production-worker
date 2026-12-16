@@ -104,7 +104,7 @@ function assertFinalizationWindow(plan: SupervisedMockupifyPlan, now: number) {
   }
 }
 
-function assertReview(source: SupervisedSourceRow, review: MockupifyReviewInput, pending = false, ownerRetailReview = false, dispatchHold = false) {
+export function assertReview(source: SupervisedSourceRow, review: MockupifyReviewInput, pending = false, ownerRetailReview = false, dispatchHold = false) {
   const { design, product, shop } = review;
   if (!nonblank(source.vendor) || design.vendor !== source.vendor || product.vendor !== source.vendor) {
     stop('MOCKUPIFY_VENDOR_MISMATCH', 'The design vendor and expected Shopify vendor must exactly match the nonblank Master Input Column D vendor.');
@@ -216,7 +216,7 @@ function planHasApprovedDescription(plan: SupervisedMockupifyPlan): boolean {
     matchesInitialDescription(plan.review.product.descriptionHtml, plan.review.design.description);
 }
 
-function checkProduct(product: ProductRead | null, gid: string, plan: SupervisedMockupifyPlan, designId: number, createdAt: string,
+export function checkProduct(product: ProductRead | null, gid: string, plan: SupervisedMockupifyPlan, designId: number, createdAt: string,
   descriptionMatches: boolean, requireUnpublished = true): boolean {
   if (!product || product.id !== gid || product.status !== 'ACTIVE' || product.status !== plan.review.product.status ||
     requireUnpublished && (product.publishedAt !== null || product.hasSalesChannelPublication !== false)) return false;

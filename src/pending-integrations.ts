@@ -167,8 +167,9 @@ export async function markTrackedMasterInput(record: PendingIntegration, sheet: 
   }
 }
 
-export function authenticatedTrackedCompletionSheet(): TrackedCompletionSheet {
-  const auth = new GoogleAuth({ scopes: ['https://www.googleapis.com/auth/spreadsheets'] });
+export function authenticatedTrackedCompletionSheet(
+  auth: Pick<GoogleAuth, 'getClient'> = new GoogleAuth({ scopes: ['https://www.googleapis.com/auth/spreadsheets'] }),
+): TrackedCompletionSheet {
   const root = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(masterInput.spreadsheetId)}`;
   const request = async <T>(path: string, method: 'GET' | 'POST', data?: Record<string, unknown>) => {
     const client = await auth.getClient();
