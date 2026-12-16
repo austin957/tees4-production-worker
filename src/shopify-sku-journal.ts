@@ -15,6 +15,42 @@ type VariantResult = {
   status: 'AT_TARGET' | 'AT_ORIGINAL' | 'UNEXPECTED' | 'MISSING' | 'DUPLICATE';
 };
 
+// This acknowledges a completed external dispatch. It is deliberately not a
+// product completion or a replacement for an existing readback.
+export const legacyTerminalAcknowledgment = 'legacy_dispatch_terminal_acknowledged';
+export const legacySettlementShopId = 'gid://shopify/Shop/76973965603';
+const legacySettlementTargets = [
+  { dispatchId: 'f4c69e96-934e-4e4e-a5af-ef199123bb1e', planId: '0be6b60eb3b91a617a1d5a5488db945fb01e32bb4e59bc7f3fc27a3188281bd3',
+    correlationId: 'ef9c9c4c0562372b853f1f34d3efcc1026899ca0e4c8cd48b9745a7b485b2fc4',
+    exportId: 20220, sku: '7941046079-320', productGid: 'gid://shopify/Product/10521617400099', count: 9 },
+  { dispatchId: '48abbddd-6160-42e6-8adc-c2cb7869dd6b', planId: '6953c1fad2d74dac777f9bfca59495db08279ab4044f12487d116cd5c12ff518',
+    correlationId: 'ced0c5fb5cf84e39f7ac7c0fd503ac12a84c47aafcdbb7f14d377d9a8be6b47a',
+    exportId: 20216, sku: '7216454957-320', productGid: 'gid://shopify/Product/10504471642403', count: 18 },
+  { dispatchId: '44639b35-a225-4ae6-bc61-b55c3231ae7c', planId: 'f2d91a7565d18e1e25c3a3d9d919a8e96d1e1d065afd74789c5dcb8c7504cb45',
+    correlationId: '2bc2130b15f534bdaa8f7bbc78399bb3e67614657772e01f6637d3aebcb67f86',
+    exportId: 20212, sku: '7392638536-202', productGid: 'gid://shopify/Product/10484926873891', count: 140 },
+] as const;
+
+export function legacySettlementTarget(dispatchId: string) {
+  return legacySettlementTargets.find(target => target.dispatchId === dispatchId);
+}
+
+export type LegacySettlementEvent = {
+  event: typeof legacyTerminalAcknowledgment;
+  at: number;
+  dispatchId: string;
+  productGid: string;
+  exportId: number;
+  evidenceDigest: string;
+  shopifyDigest: string;
+  durableHashes: Record<'dispatch' | 'skuJournal' | 'binding' | 'exportJournal' | 'exportHistory', string>;
+  backupSha256: string;
+  by: string;
+  source: string;
+  approvedAt: number;
+  expiresAt: number;
+};
+
 type JournalEvent =
   | { event: 'approved'; at: number; approvalSequence: number }
   | { event: 'blocked'; at: number; code: string }
@@ -22,7 +58,8 @@ type JournalEvent =
   | { event: 'cancelled_before_send'; at: number; dispatchId: string; code: string }
   | { event: 'shopify_response'; at: number; dispatchId: string; response: SkuBulkResponse }
   | { event: 'dispatch_error' | 'readback_error'; at: number; dispatchId: string; code: string }
-  | { event: 'readback'; at: number; dispatchId: string; status: string; variants: VariantResult[]; hextomPauseVerified?: boolean };
+  | { event: 'readback'; at: number; dispatchId: string; status: string; variants: VariantResult[]; hextomPauseVerified?: boolean }
+  | LegacySettlementEvent;
 
 export class ShopifySkuJournal {
   constructor(private readonly db: DatabaseSync, private readonly transaction: <T>(run: () => T) => T) {}
@@ -126,6 +163,20 @@ export class ShopifySkuJournal {
 
   append(planId: string, event: JournalEvent): void {
     this.db.prepare('INSERT INTO shopify_sku_events(plan_id, body) VALUES (?, ?)').run(planId, JSON.stringify(event));
+  }
+
+  acknowledgeLegacyDispatch(planId: string, event: LegacySettlementEvent, assertCurrent: () => void): void {
+    const target = legacySettlementTarget(event.dispatchId);
+    if (!target || target.planId !== planId || target.productGid !== event.productGid || target.exportId !== event.exportId) {
+      throw new WorkerError('LEGACY_SETTLEMENT_SCOPE', 'The receipt does not match a reviewed legacy dispatch.');
+    }
+    this.transaction(() => {
+      assertCurrent();
+      if (this.inspect(planId).events.some(prior => prior.event === legacyTerminalAcknowledgment)) {
+        throw new WorkerError('LEGACY_SETTLEMENT_ALREADY_ACKNOWLEDGED', 'The legacy dispatch already has a terminal receipt.');
+      }
+      this.append(planId, event);
+    });
   }
 
   inspect(planId: string) {

@@ -4,7 +4,7 @@ import { writeSync } from 'node:fs';
 import { batchStages, isBatchStageTimeout } from './batch-stages.js';
 import type { ParseArgsConfig } from 'node:util';
 import { simulatedAdapters } from './adapters.js';
-import { object, onlyKeys, parseMode, readJson, settings } from './config.js';
+import { object, onlyKeys, parseMode, readJson, requiredText, settings } from './config.js';
 import { googleSheets, parseSheetPolicy, previewSheetArtwork } from './google-sheets.js';
 import { runMockupifyExport } from './export-runner.js';
 import { mockupifyCommands, previewMockupifyPlan, previewMockupifyPreparation, runMockupifyCommand } from './mockupify-cli.js';
@@ -106,6 +106,8 @@ const help = `Tees-4 Production Worker
   mockupify-sku-replacement-inspect <plan-id>
   mockupify-sku-replacement-pilot-report <plan-id> [--header-row <number>]
   mockupify-sku-replacement-reconcile <plan-id>
+  mockupify-sku-replacement-legacy-settlement <dispatch-id> [--execute --approval <file> --backup <new-absolute-path>]
+  mockupify-sku-replacement-settlement-status
   binding-propose <assignment.json> --by <operator>
   binding-review <binding-id> approve --by <owner> --source <evidence-ref> [--header-row <number>]
   binding-review <binding-id> reject --by <operator> --reason <reason>
@@ -349,8 +351,11 @@ async function main(): Promise<void> {
     selectedArtwork = preview.artwork;
   }
   const skuReplacement = command.startsWith('mockupify-sku-replacement-');
+  if (command === 'mockupify-sku-replacement-legacy-settlement' || command === 'mockupify-sku-replacement-settlement-status') {
+    requiredText(process.env.TEES4_DATABASE, 'Existing worker database path');
+  }
   const skuJournalWrites = ['mockupify-sku-replacement-approve', 'mockupify-sku-replacement-reconcile'].includes(command) ||
-    (['mockupify-sku-replacement-run', 'mockupify-sku-replacement-handoff'].includes(command) && values.execute === true);
+    (['mockupify-sku-replacement-run', 'mockupify-sku-replacement-handoff', 'mockupify-sku-replacement-legacy-settlement'].includes(command) && values.execute === true);
   const recovery = command.startsWith('shopify-post-hextom-recovery-');
   const recoveryJournalWrites = command === 'shopify-post-hextom-recovery-approve' ||
     (command === 'shopify-post-hextom-recovery-execute' && values.execute === true &&
