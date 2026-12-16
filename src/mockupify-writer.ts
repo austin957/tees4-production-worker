@@ -216,7 +216,7 @@ function planHasApprovedDescription(plan: SupervisedMockupifyPlan): boolean {
     matchesInitialDescription(plan.review.product.descriptionHtml, plan.review.design.description);
 }
 
-function checkProduct(product: ProductRead | null, gid: string, plan: SupervisedMockupifyPlan, designId: number, createdAt: string,
+export function checkProduct(product: ProductRead | null, gid: string, plan: SupervisedMockupifyPlan, designId: number, createdAt: string,
   descriptionMatches: boolean, requireUnpublished = true): boolean {
   if (!product || product.id !== gid || product.status !== 'ACTIVE' || product.status !== plan.review.product.status ||
     requireUnpublished && (product.publishedAt !== null || product.hasSalesChannelPublication !== false)) return false;

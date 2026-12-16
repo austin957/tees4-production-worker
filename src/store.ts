@@ -23,6 +23,7 @@ import { ShopifyCatalogCache } from './shopify-catalog-cache.js';
 import { ShopifySkuJournal } from './shopify-sku-journal.js';
 import { ShopifyRecoveryJournal } from './shopify-recovery-journal.js';
 import { workerSchema } from './store-schema.js';
+import { MockupifyExportGroupJournal } from './mockupify-export-group-journal.js';
 import type { Artwork, Details, GarmentCompletion, Job, Mode, StageResult, Workflow, WriteAction } from './model.js';
 
 export interface Claim {
@@ -78,6 +79,13 @@ export class Store {
       db?.close();
       throw new WorkerError('DATABASE_OPEN', `Could not initialize the worker database: ${error instanceof Error ? error.message : 'unknown error'}`);
     }
+  }
+
+  openMockupifyExportGroups(mode: 'simulate') {
+    if (this.readOnly || mode !== 'simulate') {
+      throw new WorkerError('EXPORT_GROUP_PILOT_REQUIRED', 'Open the additive group journal only for an explicit writable simulation.');
+    }
+    return new MockupifyExportGroupJournal(this.db, run => this.transaction(run));
   }
 
   close(): void {
