@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { WorkerError } from './model.js';
 import { masterInput } from './sheets.js';
-import { mockupifyDigest, mockupifyRequestDigest } from './mockupify-writer-model.js';
+import { mockupifyDigest, mockupifyInitialSku, mockupifyRequestDigest } from './mockupify-writer-model.js';
 import type { MockupifyClaim, MockupifyOperation, MockupifyPost, SupervisedMockupifyPlan, SupervisedSourceRow } from './mockupify-writer-model.js';
 import type { GroupChild, ExportGroup, GroupPilot, MockupifyExportGroupJournal } from './mockupify-export-group-journal.js';
 import type { mockupifyReadOnly } from './mockupify-readonly.js';
@@ -46,6 +46,15 @@ function sameSelection(left: readonly number[], right: readonly number[]) {
   return left.length === right.length && new Set(left).size === left.length && left.every(id => right.includes(id));
 }
 
+export function groupedTemporarySkuOverlap(plans: readonly SupervisedMockupifyPlan[]) {
+  const identity = (plan: SupervisedMockupifyPlan) => new Set((plan.review.product.variants ?? [])
+    // Both garments share the provider-assigned design ID. Its value has no effect on a collision.
+    .map(({ options }) => mockupifyInitialSku(1, options.Color!, options.Size!)));
+  const [first, second] = plans.map(identity);
+  const shared = first && second ? [...first].filter(sku => second.has(sku)).sort() : [];
+  return { count: shared.length, digest: mockupifyDigest(['mockupify-initial-sku-overlap-v1', shared]) };
+}
+
 function observedProductId(row: Detail['products'][number]) {
   const gid = row.shopifyProductGid;
   const numeric = row.shopifyProductId;
@@ -80,7 +89,20 @@ export class MockupifyExportGroupWorker {
       stop('EXPORT_GROUP_PILOT_REQUIRED', 'Require the authorized adapter and exact shop.');
     }
     this.guardAuthority();
+    this.reviewTemporarySkuOverlap(plans);
     return this.journal.register(plans, this.pilot, this.clock());
+  }
+
+  private reviewTemporarySkuOverlap(plans: readonly SupervisedMockupifyPlan[]) {
+    if (this.pilot.mode !== 'production') return;
+    const overlap = groupedTemporarySkuOverlap(plans);
+    if (!overlap.count) return;
+    const review = this.pilot.temporarySkuEvidence;
+    if (!review || review.overlapDigest !== overlap.digest || review.reviewedBy !== this.pilot.approval?.by ||
+        !review.providerEvidence?.trim() || !review.reviewedBy?.trim()) {
+      stop('EXPORT_GROUP_TEMP_SKU_OVERLAP_UNVERIFIED', 'Require reviewed provider evidence for these exact overlapping temporary SKUs.');
+    }
+    return review;
   }
 
   private protect(id: string, exportStart = false) {
@@ -152,6 +174,7 @@ export class MockupifyExportGroupWorker {
     const plans = children.map(child => child.journal.plan);
     const op = group.batchId === null ? 'create_batch' : group.designId === null ? 'upload_design' : 'start_export';
     if (group.claims[op]) return this.recover(group, op);
+    const temporarySkuReview = op === 'start_export' ? this.reviewTemporarySkuOverlap(plans) : undefined;
     this.protect(id, op === 'start_export');
     const plan = plans[0]!;
     let request: MockupifyPost;
@@ -198,7 +221,8 @@ export class MockupifyExportGroupWorker {
     const claim: MockupifyClaim = { request, requestDigest, claimedAt: this.clock(), designId: group.designId, state: 'dispatching',
       approval: { operation: op, digest: this.pilot.manifestDigest,
         by: this.pilot.approval?.by ?? 'simulated group pilot',
-        evidence: this.pilot.approval ? `${this.pilot.approval.evidence} (reviewed siblings ${this.pilot.reviewedSiblingDigest})` :
+        evidence: this.pilot.approval ? `${this.pilot.approval.evidence} (reviewed siblings ${this.pilot.reviewedSiblingDigest})` +
+          (temporarySkuReview ? ` (temporary SKU overlap ${temporarySkuReview.overlapDigest}: ${temporarySkuReview.providerEvidence})` : '') :
           'Exact allowlisted manifest', expiresAt: this.pilot.expiresAt } };
     const dispatch = this.journal.claim(group, claim, guard);
     let remote: number;
@@ -256,7 +280,11 @@ export class MockupifyExportGroupWorker {
       stop('EXPORT_GROUP_LINKAGE', 'Provider results contain unexpected or ambiguous group members.');
     }
     const gids = detail.products.map(observedProductId).filter(Boolean);
-    if (gids.length !== new Set(gids).size) stop('EXPORT_GROUP_LINKAGE', 'A Shopify product cannot belong to two group members.');
+    if (gids.length !== new Set(gids).size || detail.products.some(row => {
+      const prior = children.find(child => child.templateId === row.product.id)?.journal.shopifyProductGid;
+      const reported = observedProductId(row);
+      return prior && reported && prior !== reported;
+    })) stop('EXPORT_GROUP_LINKAGE', 'Provider product GIDs conflict with the durable garment assignments.');
     return detail;
   }
 

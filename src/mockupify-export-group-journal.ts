@@ -12,6 +12,7 @@ export interface GroupPilot {
   mode: 'simulate' | 'production';
   approval?: { by: string; evidence: string };
   reviewedSiblingDigest?: string;
+  temporarySkuEvidence?: { overlapDigest: string; reviewedBy: string; providerEvidence: string };
   manifestDigest: string;
   targets: readonly { productSku: string; templateId: number }[];
   expiresAt: number;
@@ -251,6 +252,13 @@ export class MockupifyExportGroupJournal {
   private saveChild(child: GroupChild, event: object) {
     const j = child.journal;
     const sku = j.plan.correlation.productSku;
+    if (j.skuHandoff) {
+      const variantIds = new Set(j.skuHandoff.variants.map(variant => variant.variantId));
+      const sibling = this.read(child.groupId).children.find(member => member.templateId !== child.templateId);
+      if (sibling?.journal.skuHandoff?.variants.some(variant => variantIds.has(variant.variantId))) {
+        fail('EXPORT_GROUP_VARIANT_COLLISION', 'A Shopify variant GID is already assigned to the other garment.');
+      }
+    }
     const next = { ...child, journal: { ...j, revision: j.revision + 1 } };
     const result = this.db.prepare(`UPDATE mockupify_export_group_children SET shopify_gid=COALESCE(?,shopify_gid),revision=?,body=?
       WHERE group_id=? AND product_sku=? AND revision=? AND (shopify_gid IS NULL OR ? IS NULL OR shopify_gid=?)`)

@@ -14,7 +14,7 @@ import { exportGroupDigest, exportGroupIdentity } from '../src/mockupify-export-
 import type { GroupPilot } from '../src/mockupify-export-group-journal.js';
 import { mockupifyGroupProvider } from '../src/mockupify-export-group-provider.js';
 import { openLiveMockupifyGroup, verifyGroupPublication, verifyGroupSibling } from '../src/mockupify-export-group-live.js';
-import { MockupifyExportGroupWorker } from '../src/mockupify-export-group.js';
+import { groupedTemporarySkuOverlap, MockupifyExportGroupWorker } from '../src/mockupify-export-group.js';
 import type { GroupEvidence } from '../src/mockupify-export-group.js';
 import type { parseExportDetail } from '../src/mockupify-readonly.js';
 import type { ProductRead } from '../src/shopify-readonly.js';
@@ -28,7 +28,9 @@ type Sheet = Parameters<MockupifyExportGroupWorker['finish']>[3];
 const assetHash = sha256(png);
 const productIds = ['gid://shopify/Product/8101', 'gid://shopify/Product/8102'];
 
-async function plans() {
+const sharedSizes = ['Small', 'Medium', 'Large', 'X-Small', 'X-Large', '2X-Large', '3X-Large', '4X-Large'];
+
+async function plans(fullMatrix = false) {
   const fixture = new Store(':memory:');
   let base: SupervisedMockupifyPlan;
   try { base = fixture.getMockupifyJournal(await prepare(fixture, new FakeMockupify())).plan; }
@@ -37,13 +39,15 @@ async function plans() {
     ([template, suffix, garment, price], index): SupervisedMockupifyPlan => {
       const productSku = `000123-${suffix}`;
       const source = { ...base.source, sourceRow: 31 + index, garment: String(garment), productSku };
-      const colorId = 300 + index;
+      const names = fullMatrix ? ['White', 'Black', 'Heather Charcoal', 'Heather Grey', ...(index ? ['Vintage White'] : [])] : ['Black'];
+      const catalogColors = names.map((name, colorIndex) => ({ id: 300 + index + colorIndex * 2, name,
+        sizes: fullMatrix ? [...sharedSizes, ...(index ? [] : ['5X-Large'])] : ['M'], price: String(price) }));
       return { ...base, mode: 'simulate', source, sourceEvidence: mockupifyDigest([masterInput, [source]]),
         correlation: { ...base.correlation, ...mockupifyCorrelation(masterInput.spreadsheetId, productSku),
           spreadsheetId: masterInput.spreadsheetId, sourceRow: source.sourceRow, productSku,
-          mockupifyTemplateId: Number(template), mockupifyColorIds: [colorId] },
+          mockupifyTemplateId: Number(template), mockupifyColorIds: catalogColors.map(color => color.id) },
         artwork: { ...base.artwork, originalSha256: assetHash, preparedSha256: assetHash },
-        catalogColors: [{ id: colorId, name: 'Black', sizes: ['M'], price: String(price) }],
+        catalogColors,
         productionRow: { continuousCreation: true, phaseCPlanDigest: 'phase-c-fixture', artworkApprovalDigest: 'artwork-fixture',
           exportEvidenceDigest: 'export-fixture', preparationEvidenceDigest: 'preparation-fixture', variation: 'Adult', mockupAsset: {
             status: 'MOCKUP_ASSET_METHOD_APPROVED', policy: 'mockup-only-resize-palette-v1', mockupSha256: assetHash,
@@ -51,13 +55,13 @@ async function plans() {
           } },
         review: { ...review, publicationSafety: { evidence: 'fixture publication interval', minimumMinutes: 60,
           startsAt: initialTime - 60_000, endsAt: initialTime + 24 * 3600_000 },
-        product: { ...review.product, title: `Fixture ${garment}`, variants: [{ options: { Color: 'Black', Size: 'M' }, price: String(price) }] } },
+        product: { ...review.product, title: `Fixture ${garment}`, variants: catalogColors.flatMap(color => color.sizes.map(size => ({ options: { Color: color.name, Size: size }, price: color.price }))) } },
       };
     });
 }
 
-async function fixture(path = ':memory:', liveDirectory?: string) {
-  const targetPlans = await plans();
+async function fixture(path = ':memory:', liveDirectory?: string, fullMatrix = false) {
+  const targetPlans = await plans(fullMatrix);
   const mode = liveDirectory ? 'production' : 'simulate';
   for (const plan of targetPlans) plan.mode = mode;
   let store = new Store(path);
@@ -69,7 +73,10 @@ async function fixture(path = ':memory:', liveDirectory?: string) {
   let journal = store.openMockupifyExportGroups(mode);
   const pilot: GroupPilot = { enabled: true, mode,
     ...(liveDirectory ? { approval: { by: 'Fixture', evidence: 'Synthetic provider integration' },
-      reviewedSiblingDigest: mockupifyDigest([]) } : {}), manifestDigest: exportGroupDigest(targetPlans),
+      reviewedSiblingDigest: mockupifyDigest([]), temporarySkuEvidence: {
+        overlapDigest: groupedTemporarySkuOverlap(targetPlans).digest, reviewedBy: 'Fixture',
+        providerEvidence: 'Synthetic provider issued independent GIDs for overlapping temporary SKUs',
+      } } : {}), manifestDigest: exportGroupDigest(targetPlans),
     targets: targetPlans.map(p => ({ productSku: p.correlation.productSku, templateId: p.correlation.mockupifyTemplateId })),
     expiresAt: initialTime + 24 * 3600_000 };
   let now = initialTime;
@@ -100,7 +107,7 @@ async function fixture(path = ':memory:', liveDirectory?: string) {
         return design.id;
       }
       assert.equal(req.json.batch, 71);
-      assert.deepEqual([...req.json.colors].sort(), [300, 301]);
+      assert.deepEqual([...req.json.colors].sort(), targetPlans.flatMap(plan => plan.correlation.mockupifyColorIds).sort());
       detail = { id: 301, batch: { ...batch! }, created: new Date(now).toISOString(), status: 'exporting', images: { done: 0, total: 2 },
         products: targetPlans.map((p, index) => ({ design: { id: 72, title: design!.title, designReference: design!.designReference },
           product: { id: p.correlation.mockupifyTemplateId, title: p.source.garment! }, colorIds: p.correlation.mockupifyColorIds,
@@ -112,9 +119,13 @@ async function fixture(path = ':memory:', liveDirectory?: string) {
     tags: [...p.review.product.tags], vendor: p.review.product.vendor, descriptionHtml: p.review.product.descriptionHtml!,
     status: 'ACTIVE', publishedAt: null, hasSalesChannelPublication: false, handle: `fixture-${index}`, productType: 'fixture',
     createdAt: new Date(now).toISOString(), updatedAt: new Date(now).toISOString(),
-    options: [{ id: 'color', name: 'Color', position: 1, values: ['Black'] }, { id: 'size', name: 'Size', position: 2, values: ['M'] }],
-    variants: [{ id: `gid://shopify/ProductVariant/${9101 + index}`, sku: mockupifyInitialSku(72, 'Black', 'M'),
-      price: p.review.product.variants![0]!.price!, selectedOptions: [{ name: 'Color', value: 'Black' }, { name: 'Size', value: 'M' }] }] }));
+    options: [{ id: 'color', name: 'Color', position: 1, values: p.catalogColors.map(color => color.name) },
+      { id: 'size', name: 'Size', position: 2, values: [...new Set(p.catalogColors.flatMap(color => color.sizes))] }],
+    variants: p.review.product.variants!.map(({ options, price }, variantIndex) => ({
+      id: `gid://shopify/ProductVariant/${9101 + index + variantIndex * 2}`,
+      sku: mockupifyInitialSku(72, options.Color!, options.Size!), price: price!,
+      selectedOptions: [{ name: 'Color', value: options.Color! }, { name: 'Size', value: options.Size! }],
+    })) }));
   const sources = targetPlans.map(p => structuredClone(p.source));
   const owners: string[][] = [];
   const evidence: GroupEvidence = { shopId: shop.id, readSource: async () => structuredClone(sources),
@@ -208,7 +219,7 @@ async function fixture(path = ':memory:', liveDirectory?: string) {
   return { plans: targetPlans, get worker() { return worker; }, get store() { return store; }, get journal() { return journal; },
     get detail() { return detail!; }, pilot, provider, products: product, catalog, sources, backlog, posts, writes, writer, sheet,
     requests, owners, breakAcknowledgement() { badAcknowledgement = true; },
-    setNow(value: number) { now = value; }, loseExport() { responseLost = true; }, loseSku() { loseSkuResponse = true; },
+    setNow(value: number) { now = value; }, loseExport() { responseLost = true; }, loseSku() { loseSkuResponse = true; }, restoreSkuResponse() { loseSkuResponse = false; },
     setSourceWriteBlocked(value: boolean) { rejectSourceWrite = value; },
     restart() { store.close(); store = new Store(path, { existing: true }); journal = store.openMockupifyExportGroups(mode); worker = makeWorker(); },
     async stage() { const id = worker.register(targetPlans).id; await worker.advance(id); await worker.advance(id, png); return id; },
@@ -525,5 +536,100 @@ test('restoring a grouped journal preserves the uncertain claim, verified child 
       assert.throws(() => restored.registerMockupifyPlan(conflict, initialTime), /Mockupify export group owns this assignment/);
     } finally { restored.close(); }
   }
+  assert.equal(f.posts.filter(post => post.operation === 'start_export').length, 1);
+});
+
+test('all 76 variants retain independent product and variant identity across 32 shared temporary SKUs and a lost acknowledgement', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'tees4-full-sku-matrix-'));
+  const f = await fixture(join(directory, 'fixture.sqlite'), directory, true);
+  t.after(() => { f.store.close(); rmSync(directory, { recursive: true, force: true }); });
+  assert.deepEqual(f.products.map(product => product.variants.length), [36, 40]);
+  const temporary = f.products.map(product => new Set(product.variants.map(variant => variant.sku)));
+  assert.equal([...temporary[0]!].filter(sku => temporary[1]!.has(sku)).length, 32);
+  assert.equal(groupedTemporarySkuOverlap(f.plans).count, 32);
+  assert.equal(new Set(f.products.flatMap(product => product.variants.map(variant => variant.id))).size, 76);
+  const id = await f.stage();
+  f.breakAcknowledgement();
+  await assert.rejects(f.worker.advance(id), { code: 'EXPORT_GROUP_UNCERTAIN' });
+  f.restart();
+  const recovered = await f.worker.advance(id);
+  assert.equal(recovered.exportId, 301);
+  assert.match(recovered.claims.start_export?.approval.evidence ?? '', /temporary SKU overlap/);
+  f.finishProvider();
+  await f.worker.observe(id);
+  const otherBefore = structuredClone(f.products[1]);
+  f.loseSku();
+  await assert.rejects(f.worker.finish(id, f.plans[0]!.correlation.productSku, f.writer, f.sheet), /lost SKU response/);
+  assert.deepEqual(f.products[1], otherBefore);
+  f.restart();
+  f.restoreSkuResponse();
+  await f.worker.finish(id, f.plans[0]!.correlation.productSku, f.writer, f.sheet);
+  assert.equal(f.sources[1]!.completion, null);
+  assert.deepEqual(f.products[1], otherBefore);
+  await f.worker.finish(id, f.plans[1]!.correlation.productSku, f.writer, f.sheet);
+  assert.deepEqual(f.writes, productIds);
+  assert.equal(f.requests.filter(req => req.method === 'POST' && req.path === '/api/exports/').length, 1);
+  assert.equal(new Set(f.products.flatMap(product => product.variants.map(variant => variant.sku))).size, 76);
+  for (const [index, product] of f.products.entries()) {
+    const plan = f.plans[index]!;
+    const expected = new Set(plan.review.product.variants!.map(({ options }) => `${plan.source.productSku}-${options.Color}-${options.Size}`));
+    assert.deepEqual(new Set(product.variants.map(variant => variant.sku)), expected);
+    assert.ok(product.variants.every(variant => variant.price === (index ? '21.99' : '33.99')));
+    assert.ok(f.owners.some(checked => checked.length === expected.size && checked.every(sku => expected.has(sku))));
+  }
+  assert.deepEqual(f.sources.map(source => source.completion), ['Yes', 'Yes']);
+  assert.deepEqual(f.backlog.slice(1).map(row => row[5]), productIds);
+});
+
+test('production group cannot reserve or dispatch overlapping temporary SKUs without proof for this matrix', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'tees4-sku-overlap-proof-'));
+  const f = await fixture(join(directory, 'fixture.sqlite'), directory, true);
+  t.after(() => { f.store.close(); rmSync(directory, { recursive: true, force: true }); });
+  const proof = f.pilot.temporarySkuEvidence!;
+  delete f.pilot.temporarySkuEvidence;
+  assert.throws(() => f.worker.register(f.plans), { code: 'EXPORT_GROUP_TEMP_SKU_OVERLAP_UNVERIFIED' });
+  assert.equal(f.posts.length, 0);
+  f.pilot.temporarySkuEvidence = proof;
+  const id = await f.stage();
+  f.pilot.temporarySkuEvidence = { ...proof, overlapDigest: mockupifyDigest(['wrong matrix']) };
+  await assert.rejects(f.worker.advance(id), { code: 'EXPORT_GROUP_TEMP_SKU_OVERLAP_UNVERIFIED' });
+  assert.equal(f.journal.read(id).group.claims.start_export, undefined);
+  assert.equal(f.posts.filter(post => post.operation === 'start_export').length, 0);
+});
+
+test('a variant GID previously assigned to a completed child cannot be reused by the sibling', async t => {
+  const f = await fixture(':memory:', undefined, true);
+  t.after(() => f.store.close());
+  const id = await f.stage();
+  await f.worker.advance(id);
+  f.finishProvider();
+  await f.worker.observe(id);
+  await f.worker.finish(id, f.plans[0]!.correlation.productSku, f.writer, f.sheet);
+  const completed = structuredClone(f.products[0]);
+  f.products[1]!.variants[0]!.id = f.products[0]!.variants[0]!.id!;
+  await assert.rejects(f.worker.finish(id, f.plans[1]!.correlation.productSku, f.writer, f.sheet), { code: 'EXPORT_GROUP_VARIANT_COLLISION' });
+  assert.deepEqual(f.products[0], completed);
+  assert.deepEqual(f.writes, [productIds[0]]);
+  assert.deepEqual(f.sources.map(source => source.completion), ['Yes', null]);
+});
+
+test('provider detail cannot reassign an existing single-product GID to a grouped garment', async t => {
+  const f = await fixture(':memory:', undefined, true);
+  t.after(() => f.store.close());
+  const legacyId = await prepare(f.store, new FakeMockupify());
+  const legacy = f.store.getMockupifyJournal(legacyId);
+  const priorGid = 'gid://shopify/Product/12345';
+  f.store.updateMockupifyJournal({ ...legacy, shopifyProductGid: priorGid, observedProductGids: [priorGid],
+    exportTerminal: true }, { event: 'fixture_historical_product' });
+  const id = await f.stage();
+  await f.worker.advance(id);
+  f.finishProvider();
+  Object.assign(f.detail.products[1]!, { shopifyProductId: '12345', shopifyProductGid: priorGid });
+  await assert.rejects(f.worker.observe(id), /Existing production record owns this assignment/);
+  assert.equal(f.journal.read(id).group.terminal, false);
+  await assert.rejects(f.worker.finish(id, f.plans[1]!.correlation.productSku, f.writer, f.sheet), { code: 'EXPORT_GROUP_CHILD_UNVERIFIED' });
+  assert.equal(f.store.getMockupifyJournal(legacyId).shopifyProductGid, priorGid);
+  assert.deepEqual(f.writes, []);
+  assert.equal(f.backlog.length, 1);
   assert.equal(f.posts.filter(post => post.operation === 'start_export').length, 1);
 });
