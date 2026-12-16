@@ -9,6 +9,7 @@ import { nextProductionMockupifyOperation } from './production-mockupify-operati
 import { isRegistrationPilotSku } from './production-mockupify-registration.js';
 import type { StarsProviderObservation, SupervisedSourceRow } from './mockupify-writer-model.js';
 import type { PipelineEntry } from './production-pipeline.js';
+import { assertExportWindow, ProductionWriteDeferred } from './production-schedule.js';
 
 const firstPilotSku = '7216454957-320';
 const week = 7 * 24 * 60 * 60_000;
@@ -143,11 +144,27 @@ export function orderStandingCandidates(rows: SupervisedSourceRow[], attempts: R
     a.sourceRow - b.sourceRow);
 }
 
-export function continuousBacklog(journals: MockupifyJournal[], attempts: ReadonlyMap<string, Pick<PipelineEntry, 'issue' | 'at'>>) {
+export function continuousBacklog(journals: MockupifyJournal[],
+  attempts: ReadonlyMap<string, Pick<PipelineEntry, 'issue' | 'at'>>,
+  exportWindow?: { now: number; marginMinutes: number | undefined }) {
   const unfinished = journals.filter(journal => !journal.skuHandoff && !journal.creationQualityReview)
     .sort((a, b) => (attempts.get(a.plan.correlation.productSku)?.at ?? 0) - (attempts.get(b.plan.correlation.productSku)?.at ?? 0) ||
       a.plan.source.sourceRow - b.plan.source.sourceRow);
-  return { priority: unfinished.find(journal => journal.claims.start_export) ??
+  const pendingExport = unfinished.find(journal => journal.claims.start_export);
+  if (!pendingExport && exportWindow) {
+    const windowDeferred = unfinished.find(journal =>
+      attempts.get(journal.plan.correlation.productSku)?.issue === 'EXPORT_SAFETY_MARGIN' &&
+      nextProductionMockupifyOperation(journal).stage === 'EXPORT_WINDOW_PREFLIGHT');
+    if (windowDeferred) {
+      try {
+        assertExportWindow(exportWindow.now, exportWindow.marginMinutes);
+        return { priority: windowDeferred, deferred: unfinished[0] };
+      } catch (error) {
+        if (!(error instanceof ProductionWriteDeferred)) throw error;
+      }
+    }
+  }
+  return { priority: pendingExport ??
     unfinished.find(journal => !attempts.get(journal.plan.correlation.productSku)?.issue), deferred: unfinished[0] };
 }
 

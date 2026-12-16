@@ -1063,7 +1063,8 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
       const active = owned.filter(journal => !journal.skuHandoff);
       previousAttempts = store.productionPipeline.status().rows;
       const attempts = new Map(previousAttempts.map(entry => [entry.row.productSku, entry]));
-      const backlog = standing.continuous ? continuousBacklog(active, attempts) : undefined;
+      const backlog = standing.continuous ? continuousBacklog(active, attempts,
+        standing.creationWindow ? { now: clock(), marginMinutes: exportMarginMinutes } : undefined) : undefined;
       const journalTarget = (journal: MockupifyJournal) => ({ productSku: journal.plan.correlation.productSku,
         planDigest: mockupifyDigest(journal.plan), observation: standing.observation });
       if (!standing.continuous && active.length > 1) admissionHold('PHASE_C_ADMISSION_CONFLICT', 'Reconcile the active standing registrations before admitting another row.');

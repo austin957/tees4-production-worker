@@ -44,6 +44,29 @@ test('continuous creation rotates pre-export holds and fences unresolved exports
   assert.deepEqual(continuousBacklog([complete], attempts), { priority: undefined, deferred: undefined });
 });
 
+test('continuous creation resumes a staged export held by the safety margin when the window reopens', () => {
+  const { journal, sku } = fixture();
+  const held = { ...journal, batchId: 11, designId: 12, claims: {
+    create_batch: { state: 'acknowledged' } as MockupifyClaim,
+    upload_design: { state: 'acknowledged' } as MockupifyClaim,
+  } };
+  const fresh = { ...journal, plan: { ...journal.plan, source: { ...journal.plan.source, sourceRow: 22 },
+    correlation: { ...journal.plan.correlation, productSku: 'fixture-fresh-sku' } } };
+  const attempts = new Map([[sku, { at: 10, issue: 'EXPORT_SAFETY_MARGIN' }]]);
+  const select = (time: string, journals = [fresh, held], marginMinutes: number | undefined = 60) =>
+    continuousBacklog(journals, attempts, { now: Date.parse(time), marginMinutes }).priority;
+  assert.equal(select('2026-12-15T15:14:00-06:00'), held);
+  assert.equal(select('2026-12-15T15:15:00-06:00'), fresh);
+  assert.equal(select('2026-12-15T21:59:59-06:00'), fresh);
+  assert.equal(select('2026-12-15T22:00:00-06:00'), held);
+  assert.equal(select('2026-12-16T07:45:00-06:00', [held, fresh]), held);
+  assert.equal(select('2026-12-16T07:45:00-06:00', [held, fresh], 0), fresh);
+  const pending = { ...fresh, claims: { start_export: { state: 'uncertain' } as MockupifyClaim } };
+  assert.equal(select('2026-12-16T07:45:00-06:00', [held, pending]), pending);
+  const uncertainUpload = { ...held, claims: { ...held.claims, upload_design: { state: 'uncertain' } as MockupifyClaim } };
+  assert.equal(select('2026-12-16T07:45:00-06:00', [uncertainUpload, fresh]), fresh);
+});
+
 test('supervised selection resumes the exact journal and preserves another pending export', () => {
   const { journal, sku } = fixture();
   const other = { ...journal, plan: { ...journal.plan, correlation: { ...journal.plan.correlation, productSku: 'other-sku' } },
