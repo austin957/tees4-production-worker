@@ -5,6 +5,7 @@ import { assertTemplateEvidenceGrant, projectedTemplateTags, readTemplateEvidenc
 import type { TemplateReview } from './production-template-evidence.js';
 import { completeTrackedProduction } from './pipeline-sheet-completion.js';
 import { authenticatedTrackedCompletionSheet } from './pending-integrations.js';
+import { withMasterInputCoordination } from './master-input-coordination.js';
 import { admissionHold, admissionTemplate, standingRowAdmission, assertStandingAdmissionPlan, parseAdmissionPolicy, reviewedTemplateMetadata } from './production-admission-policy.js';
 import { originalFromPlan, originalFromRun, standingArtwork, standingArtworkPriority, standingOriginalProbe } from './production-admission-artwork.js';
 import type { AdmissionPolicy } from './production-admission-policy.js';
@@ -1550,7 +1551,10 @@ export async function runProductionCommand(command: string, positionals: string[
       const store = new Store(workerPath, { existing: true });
       try {
         const lock = store.productionPipeline.acquire();
-        try { return await run(); }
+        try {
+          const result = await withMasterInputCoordination('artwork', run);
+          return result.acquired ? result.value : { outcome: 'MASTER_INPUT_BUSY', holder: result.holder, heldSince: result.heldSince };
+        }
         finally { store.productionPipeline.release(lock); }
       } finally { store.close(); }
     });
