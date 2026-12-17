@@ -5,6 +5,7 @@ import { assertTemplateEvidenceGrant, projectedTemplateTags, readTemplateEvidenc
 import type { TemplateReview } from './production-template-evidence.js';
 import { completeTrackedProduction } from './pipeline-sheet-completion.js';
 import { authenticatedTrackedCompletionSheet } from './pending-integrations.js';
+import { withMasterInputCoordination } from './master-input-coordination.js';
 import { admissionHold, admissionTemplate, standingRowAdmission, assertStandingAdmissionPlan, parseAdmissionPolicy, reviewedTemplateMetadata } from './production-admission-policy.js';
 import { originalFromPlan, originalFromRun, standingArtwork, standingArtworkPriority, standingOriginalProbe } from './production-admission-artwork.js';
 import type { AdmissionPolicy } from './production-admission-policy.js';
@@ -1531,7 +1532,13 @@ export async function runProductionCommand(command: string, positionals: string[
   const workerPath = resolve(requiredText(env.TEES4_DATABASE ?? '.tees4/worker.sqlite', 'TEES4_DATABASE'));
   const path = separateQueuePath(configuredPath, workerPath);
   if (command === 'production-mockupify-authorized-cycle') {
-    const cycle = () => authorizedPhaseCCycle(values, path, workerPath, env, clock);
+    const cycle = async () => {
+      const run = () => authorizedPhaseCCycle(values, path, workerPath, env, clock);
+      if (values.execute !== true) return run();
+      const result = await withMasterInputCoordination('worker', run);
+      return result.acquired ? result.value : { mode: 'unattended', summary: { deferred: 1 },
+        results: [{ sku: null, state: 'deferred', issue: 'MASTER_INPUT_BUSY', holder: result.holder, heldSince: result.heldSince }] };
+    };
     if (env.TEES4_SCHEDULED_PRODUCT_CYCLE === 'true' || values.execute === true && values.admit === true && values['festive-recovery'] === undefined) {
       const retryAt = unattendedDeferredUntil(clock());
       if (retryAt !== undefined) return { mode: 'unattended', summary: { deferred: 1 },
@@ -1550,7 +1557,10 @@ export async function runProductionCommand(command: string, positionals: string[
       const store = new Store(workerPath, { existing: true });
       try {
         const lock = store.productionPipeline.acquire();
-        try { return await run(); }
+        try {
+          const result = await withMasterInputCoordination('artwork', run);
+          return result.acquired ? result.value : { outcome: 'MASTER_INPUT_BUSY', holder: result.holder, heldSince: result.heldSince };
+        }
         finally { store.productionPipeline.release(lock); }
       } finally { store.close(); }
     });

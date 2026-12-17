@@ -1,0 +1,132 @@
+diff --git a/portal-before/AffiliateProduction.gs b/portal-after/AffiliateProduction.gs
+index 216f53c..1bf0184 100644
+--- a/portal-before/AffiliateProduction.gs
++++ b/portal-after/AffiliateProduction.gs
+@@ -29,6 +29,10 @@ function showAffiliateProductionResult_(submissionId) {
+   const ui = SpreadsheetApp.getUi();
+   try {
+     const result = importStagedAffiliateArtwork_(SpreadsheetApp.getActiveSpreadsheet(), submissionId);
++    if (result.deferred) {
++      ui.alert('Master Input is in use. Try the affiliate import again later.');
++      return;
++    }
+     if (result.alreadyImported) {
+       ui.alert('This submission is already marked Production Imported.');
+       return;
+@@ -44,10 +48,11 @@ function showAffiliateProductionResult_(submissionId) {
+ // during initial rollout. A manual menu run is available on a test copy.
+ function processStagedAffiliateArtwork() {
+   const properties = PropertiesService.getScriptProperties();
+-  if (properties.getProperty('TEES4_AFFILIATE_AUTO_PRODUCTION') !== 'true') return;
++  if (properties.getProperty('TEES4_AFFILIATE_AUTO_PRODUCTION') !== 'true' || !affiliateWorkbookWindowOpen_()) return;
+   const id = properties.getProperty('TEES4_PRODUCTION_SPREADSHEET_ID');
+   if (!id) throw new Error('Set TEES4_PRODUCTION_SPREADSHEET_ID for the approved workbook.');
+   const result = importStagedAffiliateArtwork_(SpreadsheetApp.openById(id));
++  if (result.deferred) console.info(result.deferred);
+   if (result.errors.length) console.warn(JSON.stringify(result.errors));
+ }
+ 
+@@ -214,7 +219,7 @@ function affiliateCommittedAt_(workbook, artwork) {
+   return new Date(committedAt);
+ }
+ 
+-function importAffiliateQueuePage_(workbook, sheet, properties, secret) {
++function importAffiliateQueuePage_(workbook, sheet, properties, secret, writeBatch) {
+   const key = AFFILIATE_QUEUE_CURSOR_PREFIX + workbook.getId();
+   const saved = properties.getProperty(key);
+   const cursor = saved ? JSON.parse(saved) : { row: 2 };
+@@ -255,13 +260,13 @@ function importAffiliateQueuePage_(workbook, sheet, properties, secret) {
+         return entry.cells[12] === 'Production Imported' && Date.parse(entry.cells[15]) !== committedAt.getTime();
+       })) throw new Error('Affiliate staging timestamp disagrees with the production ledger.');
+       const requests = affiliateProductionStatusRequests_(sheet, pending, committedAt);
+-      if (requests.length) Sheets.Spreadsheets.batchUpdate({ requests: requests }, workbook.getId());
++      if (requests.length) writeBatch(requests);
+     } else if (pending.length !== entries.length) {
+       throw new Error('Affiliate staging claims a commit without complete ledger evidence.');
+     } else if (!interrupted) {
+       const written = writeArtworkProduction_(workbook, artwork, function(now) {
+         return affiliateProductionStatusRequests_(sheet, entries, now);
+-      }, true);
++      }, true, writeBatch);
+       result.added = written.added;
+     }
+   } catch (error) {
+@@ -279,29 +284,31 @@ function importStagedAffiliateArtwork_(workbook, submissionId) {
+     throw new Error('Enter a valid affiliate submission ID.');
+   }
+   return withArtworkProductionLock_(function() {
+-    const properties = PropertiesService.getScriptProperties();
+-    const secret = properties.getProperty('ARTWORK_AFFILIATE_RELEASE_SECRET');
+-    if (!/^[0-9a-f]{64}$/.test(secret || '')) throw new Error('Configure the affiliate release verification secret.');
+-    const sheet = productionTab_(workbook, AFFILIATE_PRODUCTION_TAB);
+-    verifyProductionHeaders_(sheet, 1, AFFILIATE_PRODUCTION_HEADERS);
+-    if (submissionId === undefined) return importAffiliateQueuePage_(workbook, sheet, properties, secret);
++    return withAffiliateMasterInputCoordination_(workbook, function(writeBatch) {
++      const properties = PropertiesService.getScriptProperties();
++      const secret = properties.getProperty('ARTWORK_AFFILIATE_RELEASE_SECRET');
++      if (!/^[0-9a-f]{64}$/.test(secret || '')) throw new Error('Configure the affiliate release verification secret.');
++      const sheet = productionTab_(workbook, AFFILIATE_PRODUCTION_TAB);
++      verifyProductionHeaders_(sheet, 1, AFFILIATE_PRODUCTION_HEADERS);
++      if (submissionId === undefined) return importAffiliateQueuePage_(workbook, sheet, properties, secret, writeBatch);
+ 
+-    const entries = affiliateSubmissionRows_(sheet, submissionId);
+-    if (!entries.length) throw new Error('No staging rows match this submission ID.');
+-    if (entries.every(function(entry) {
+-      return entry.cells[12] === 'Production Imported' && Number.isFinite(Date.parse(entry.cells[15]));
+-    })) return { added: 0, errors: [], alreadyImported: true };
+-    if (!entries.some(function(entry) { return entry.cells[12] === 'staged'; })) {
+-      throw new Error('This submission has no staged rows eligible for production.');
+-    }
+-    try {
+-      const artwork = affiliateProductionPayload_(entries, workbook.getId(), secret);
+-      const write = writeArtworkProduction_(workbook, artwork, function(now) {
+-        return affiliateProductionStatusRequests_(sheet, entries, now);
+-      });
+-      return { added: write.added, errors: [] };
+-    } catch (error) {
+-      return { added: 0, errors: [{ submission: submissionId, message: error.message }] };
+-    }
++      const entries = affiliateSubmissionRows_(sheet, submissionId);
++      if (!entries.length) throw new Error('No staging rows match this submission ID.');
++      if (entries.every(function(entry) {
++        return entry.cells[12] === 'Production Imported' && Number.isFinite(Date.parse(entry.cells[15]));
++      })) return { added: 0, errors: [], alreadyImported: true };
++      if (!entries.some(function(entry) { return entry.cells[12] === 'staged'; })) {
++        throw new Error('This submission has no staged rows eligible for production.');
++      }
++      try {
++        const artwork = affiliateProductionPayload_(entries, workbook.getId(), secret);
++        const write = writeArtworkProduction_(workbook, artwork, function(now) {
++          return affiliateProductionStatusRequests_(sheet, entries, now);
++        }, false, writeBatch);
++        return { added: write.added, errors: [] };
++      } catch (error) {
++        return { added: 0, errors: [{ submission: submissionId, message: error.message }] };
++      }
++    });
+   });
+ }
+diff --git a/portal-before/ArtworkProduction.gs b/portal-after/ArtworkProduction.gs
+index e10331f..3006db7 100644
+--- a/portal-before/ArtworkProduction.gs
++++ b/portal-after/ArtworkProduction.gs
+@@ -394,7 +394,7 @@ function assertAffiliateHistoryReconciled_(artworkId, state, ledger) {
+ 
+ // Both callers must hold the same bound script's lock. Google Sheets applies
+ // all requests together. Durable ledger keys survive the VA menu's row cleanup.
+-function writeArtworkProduction_(workbook, artwork, complete, bounded) {
++function writeArtworkProduction_(workbook, artwork, complete, bounded, writeBatch) {
+   if (!artwork.products.length || !artwork.artworkName || !artwork.designName ||
+       !artwork.description || !artwork.designer || !artwork.contributorId) {
+     throw new Error('Incomplete artwork production details.');
+@@ -465,6 +465,9 @@ function writeArtworkProduction_(workbook, artwork, complete, bounded) {
+     })));
+   }
+   if (complete) requests.push.apply(requests, complete(now));
+-  if (requests.length) Sheets.Spreadsheets.batchUpdate({ requests: requests }, workbook.getId());
++  if (requests.length) {
++    if (writeBatch) writeBatch(requests);
++    else Sheets.Spreadsheets.batchUpdate({ requests: requests }, workbook.getId());
++  }
+   return { added: pending.length, skus: skus };
+ }
