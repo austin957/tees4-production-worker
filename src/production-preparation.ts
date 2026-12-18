@@ -189,6 +189,7 @@ type Evidence = {
   batchStage?: RunBatchStage | undefined;
   catalogCache?: ShopifyCatalogCache | undefined;
   supervisedSiblings?: ReadonlyMap<string, ProductRead> | undefined;
+  verifyCompletedTitleMatch?: ((journal: MockupifyJournal) => Promise<boolean>) | undefined;
   exportMarginMinutes: number | undefined;
 };
 
@@ -306,14 +307,52 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
     matchingBatches[0]!.name === batchName && matchingBatches[0]!.designsCount === 0;
   if (!validBatch ||
       designs.some(design => (existingBatchId !== null && design.batchId === existingBatchId) ||
-        design.designReference === designReference || design.batchName === batchName || design.title === row.title &&
-        !registry.exports.some(({ journal }) => journal.skuHandoff?.assignment.artworkSku === row.artworkSku &&
-          journal.plan.correlation.productSku !== productSku && journal.shopifyProductGid &&
-          evidence.supervisedSiblings?.has(journal.shopifyProductGid) && journal.designId === design.id &&
-          journal.batchId === design.batchId && journal.plan.correlation.designReference === design.designReference &&
-          journal.plan.correlation.batchName === design.batchName)) ||
+        design.designReference === designReference || design.batchName === batchName) ||
       exports.some(entry => (existingBatchId !== null && entry.batch?.id === existingBatchId) ||
         entry.batch?.name === batchName || entry.status === 'generating_images' || entry.status === 'exporting')) {
+    return blocked('PREPARATION_MOCKUPIFY_RECONCILIATION_REQUIRED', 'Reconcile matching Mockupify records and any active exports before preparing.');
+  }
+  const titleMatches = designs.filter(design => design.title === row.title &&
+    !registry.exports.some(({ journal }) => journal.skuHandoff?.assignment.artworkSku === row.artworkSku &&
+      journal.plan.correlation.productSku !== productSku && journal.shopifyProductGid &&
+      evidence.supervisedSiblings?.has(journal.shopifyProductGid) && journal.designId === design.id &&
+      journal.batchId === design.batchId && journal.plan.correlation.designReference === design.designReference &&
+      journal.plan.correlation.batchName === design.batchName));
+  if (titleMatches.length) {
+    // A completed distinct product makes this hold local to the candidate. Its IDs
+    // remain reserved, and this candidate still requires reconciliation to proceed.
+    const verify = evidence.verifyCompletedTitleMatch;
+    const targetTemplate = evidence.approved.config.mappings.find(mapping => mapping.garment === row.garment)?.templateId;
+    if (verify && existingBatchId === null && targetTemplate !== undefined) {
+      const completed: MockupifyJournal[] = [];
+      for (const design of titleMatches) {
+        const owners = registry.exports.filter(({ journal }) =>
+          journal.designId === design.id || journal.batchId === design.batchId ||
+          journal.plan.correlation.designReference === design.designReference || journal.plan.correlation.batchName === design.batchName);
+        const journal = owners.length === 1 ? owners[0]!.journal : undefined;
+        const batch = batches.find(candidate => candidate.id === design.batchId);
+        const batchExports = exports.filter(entry => entry.batch?.id === design.batchId || entry.batch?.name === design.batchName);
+        if (!journal || !batch || batch.name !== design.batchName || batch.designsCount !== 1 ||
+            journal.batchId !== design.batchId || journal.designId !== design.id ||
+            journal.plan.correlation.designReference !== design.designReference || journal.plan.correlation.batchName !== design.batchName ||
+            journal.plan.correlation.productSku === productSku || journal.plan.source.sourceRow === row.sourceRow ||
+            journal.plan.source.garment === row.garment || journal.plan.correlation.mockupifyTemplateId === targetTemplate ||
+            journal.trackedCompletion?.completedAt === undefined ||
+            batchExports.length !== 1 || batchExports[0]!.id !== journal.exportId || batchExports[0]!.status !== 'finished' ||
+            batchExports[0]!.batch?.id !== batch.id || batchExports[0]!.batch?.name !== batch.name) break;
+        completed.push(journal);
+      }
+      if (completed.length === titleMatches.length) {
+        let verified = true;
+        for (const journal of completed) {
+          if (!await stage('COMPLETED_TITLE_MATCH_READBACK', () => verify(journal))) {
+            verified = false;
+            break;
+          }
+        }
+        if (verified) return blocked('PREPARATION_COMPLETED_TITLE_MATCH', 'Keep this row held for its distinct garment identity and continue evaluating independent candidates.');
+      }
+    }
     return blocked('PREPARATION_MOCKUPIFY_RECONCILIATION_REQUIRED', 'Reconcile matching Mockupify records and any active exports before preparing.');
   }
   const catalog = await stage('PHASE_C_TEMPLATES', mockupify.listProducts);
