@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 import test from 'node:test';
-import { advanceAuthorizedPhaseC, continuousBacklog, parseAuthorizedCyclePolicy, productionCycleMetrics, selectStandingJournal } from '../src/production-mockupify-authorized-cycle.js';
+import { advanceAuthorizedPhaseC, advanceBoundedPhaseCCreation, continuousBacklog, parseAuthorizedCyclePolicy, productionCycleMetrics, selectStandingJournal } from '../src/production-mockupify-authorized-cycle.js';
 import { mockupifyDigest, phaseCRegistrationScope, standingRegistrationScope, unclaimedMockupifyJournal } from '../src/mockupify-writer-model.js';
-import type { MockupifyClaim, MockupifyJournal, StarsProviderObservation, SupervisedMockupifyPlan } from '../src/mockupify-writer-model.js';
+import type { MockupifyClaim, MockupifyJournal, MockupifyOperation, StarsProviderObservation, SupervisedMockupifyPlan } from '../src/mockupify-writer-model.js';
 import { WorkerError } from '../src/model.js';
+import { nextProductionMockupifyOperation } from '../src/production-mockupify-operation-sequencer.js';
+import type { PhaseCCreationStep, ProductionCycleRow } from '../src/production-mockupify-authorized-cycle.js';
 import { assertStarsObservation, parseStarsObservation } from '../src/stars-supervised.js';
 import { initialTime, review, shop } from './mockupify-writer-fixture.js';
 
@@ -345,4 +347,133 @@ test('scheduled direct completion uses the reconciled handoff in the same cycle 
   assert.equal(sameCycle.state, 'complete');
   assert.equal(sameCycle.productGid, productGid);
   assert.deepEqual(calls, ['reconcile', 'read', 'sku', 'read', 'sheets']);
+});
+
+
+function boundedFixture() {
+  const { journal, sku } = fixture();
+  const operations: (MockupifyOperation | null)[] = [];
+  const steps: PhaseCCreationStep[] = [];
+  const remoteId = { create_batch: 'batchId', upload_design: 'designId', start_export: 'exportId' } as const;
+  const start = Date.parse('2026-12-18T06:00:00-06:00');
+  let time = start;
+  let saved = journal as MockupifyJournal;
+  const run = (action: (operation: MockupifyOperation | null, guard?: () => void) => ProductionCycleRow) =>
+    advanceBoundedPhaseCCreation(saved, {
+      readJournal: () => structuredClone(saved), clock: () => time, deadline: start + 600_000, exportMarginMinutes: 60,
+      record: step => steps.push(step),
+      advance: async (current, guard) => {
+        assert.deepEqual(current, saved);
+        const { operation } = nextProductionMockupifyOperation(current);
+        operations.push(operation);
+        time += 1000;
+        return action(operation, guard);
+      },
+    });
+  const ack = (operation: MockupifyOperation | null): ProductionCycleRow => {
+    assert.ok(operation);
+    saved = { ...saved, revision: saved.revision + 1, [remoteId[operation]]: 100 + operations.length,
+      claims: { ...saved.claims, [operation]: { state: 'acknowledged' } as MockupifyClaim } };
+    return { sku, state: 'advanced', issue: null, operation };
+  };
+  return { sku, operations, steps, run, ack, time: (value: number) => { time = value; },
+    journal: () => saved, save: (value: MockupifyJournal) => { saved = value; } };
+}
+
+test('bounded scheduled progression requires a persisted acknowledgment at each step and stops at a single export', async () => {
+  const f = boundedFixture();
+  const result = await f.run((operation, guard) => {
+    guard!();
+    return f.ack(operation);
+  });
+  assert.equal(result.operation, 'start_export');
+  assert.deepEqual(f.operations, ['create_batch', 'upload_design', 'start_export']);
+  assert.equal(f.journal().exportId, 103);
+  assert.deepEqual(f.steps.map(step => [step.operation, step.elapsedMs, step.acknowledged]),
+    [['create_batch', 1000, true], ['upload_design', 1000, true], ['start_export', 1000, true]]);
+});
+
+test('bounded progression leaves a lost design acknowledgment and later reconciliation on separate invocations', async () => {
+  const f = boundedFixture();
+  const result = await f.run(operation => {
+    if (operation === 'create_batch') return f.ack(operation);
+    const journal = f.journal();
+    f.save({ ...journal, revision: journal.revision + 1,
+      claims: { ...journal.claims, upload_design: { state: 'uncertain' } as MockupifyClaim } });
+    return { sku: f.sku, state: 'held', issue: 'PIPELINE_RECONCILE_REQUIRED' };
+  });
+  assert.equal(result.issue, 'PIPELINE_RECONCILE_REQUIRED');
+  assert.deepEqual(f.operations, ['create_batch', 'upload_design']);
+  assert.equal(f.steps[1]?.acknowledged, false);
+  const reconciled = await f.run((operation, guard) => {
+    assert.equal(operation, 'upload_design');
+    assert.equal(guard, undefined);
+    f.ack(operation);
+    return { sku: f.sku, state: 'held', issue: 'PIPELINE_RECONCILE_REQUIRED' };
+  });
+  assert.equal(reconciled.issue, 'PIPELINE_RECONCILE_REQUIRED');
+  assert.equal(f.journal().claims.start_export, undefined);
+  assert.deepEqual(f.operations, ['create_batch', 'upload_design', 'upload_design']);
+});
+
+test('bounded progression stops on fresh source changes and provider-wide reconciliation', async () => {
+  for (const code of ['PRODUCTION_SOURCE_CHANGED', 'MOCKUPIFY_RECONCILIATION_REQUIRED']) {
+    const f = boundedFixture();
+    await assert.rejects(f.run(operation => {
+      if (operation === 'create_batch') return f.ack(operation);
+      throw new WorkerError(code, 'Fixture failed an existing fresh provider or source guard.');
+    }), { code });
+    assert.deepEqual(f.operations, ['create_batch', 'upload_design']);
+    assert.equal(f.journal().claims.start_export, undefined);
+  }
+});
+
+test('bounded progression will not treat a response without a journal update as progress', async () => {
+  const f = boundedFixture();
+  await assert.rejects(f.run(operation => ({ sku: f.sku, state: 'advanced', issue: null, operation })),
+    { code: 'PHASE_C_PROGRESS_CHANGED' });
+  assert.deepEqual(f.operations, ['create_batch']);
+});
+
+test('bounded progression yields before a new step at deadline or export margin and guards the dispatch boundary', async () => {
+  const f = boundedFixture();
+  const result = await f.run(operation => {
+    f.time(Date.parse('2026-12-18T06:10:00-06:00'));
+    return f.ack(operation);
+  });
+  assert.equal(result.issue, 'PHASE_C_PROGRESSION_BUDGET');
+  assert.deepEqual(f.operations, ['create_batch']);
+  const afterRead = boundedFixture();
+  await assert.rejects(afterRead.run((operation, guard) => {
+    afterRead.time(Date.parse('2026-12-18T06:10:00-06:00'));
+    guard!();
+    return afterRead.ack(operation);
+  }), { code: 'PHASE_C_PROGRESSION_BUDGET' });
+  assert.deepEqual(afterRead.journal().claims, {});
+  const late = boundedFixture();
+  late.time(Date.parse('2026-12-18T15:15:00-06:00'));
+  // A new invocation near cutoff still has time budget but cannot spend the export safety margin.
+  const initial = late.journal();
+  await assert.rejects(advanceBoundedPhaseCCreation(initial, {
+    readJournal: () => initial, advance: async () => assert.fail('operation must not begin'),
+    clock: () => Date.parse('2026-12-18T15:15:00-06:00'), deadline: Date.parse('2026-12-18T15:25:00-06:00'),
+    exportMarginMinutes: 60, record: () => assert.fail('no stage ran'),
+  }), { code: 'EXPORT_SAFETY_MARGIN' });
+});
+
+test('bounded progression preserves a pending export and rejects an unacknowledged prior batch identity', async () => {
+  const pending = boundedFixture();
+  pending.save({ ...pending.journal(), batchId: 11, designId: 12, exportId: 13, exportStatus: 'pending',
+    claims: { start_export: { state: 'acknowledged' } as MockupifyClaim } });
+  const status = await pending.run((operation, guard) => {
+    assert.equal(operation, null);
+    assert.equal(guard, undefined);
+    return { sku: pending.sku, state: 'pending', issue: 'EXPORT_AND_SHOPIFY_READBACK_PENDING' };
+  });
+  assert.equal(status.state, 'pending');
+  assert.equal(pending.operations.length, 1);
+  const missing = boundedFixture();
+  missing.save({ ...missing.journal(), batchId: 11 });
+  const held = await missing.run(() => assert.fail('No design upload without the prior durable acknowledgment'));
+  assert.equal(held.issue, 'PIPELINE_RECONCILE_REQUIRED');
 });
