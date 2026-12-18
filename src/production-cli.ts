@@ -544,7 +544,7 @@ async function queuePlan(snapshot: Snapshot, queue: ProductionQueue | undefined,
 
 function phaseCReads(values: Record<string, unknown>, env: NodeJS.ProcessEnv, queue: ProductionQueue, workerPath: string,
   clock: () => number, options: Pick<Parameters<typeof prepareProduction>[1],
-    'inputs' | 'approved' | 'attributions' | 'electricianJournal' | 'batchStage' | 'supervisedSiblings'>): Parameters<typeof prepareProduction>[1] {
+    'inputs' | 'approved' | 'attributions' | 'electricianJournal' | 'batchStage' | 'supervisedSiblings' | 'verifyCompletedTitleMatch'>): Parameters<typeof prepareProduction>[1] {
   const { batchStage, approved } = options;
   const config = shopifyReadConfig(env);
   const readSource = readConfiguredSource(values);
@@ -794,7 +794,10 @@ async function admitStandingRow(options: {
   let candidate: Awaited<ReturnType<typeof standingArtwork>> | undefined;
   try {
     const preview = () => previewPhaseCRegistration(sku, {
-      ...phaseCReads(values, env, queue, workerPath, clock, { inputs: new Map(), approved, batchStage: stage }),
+      ...phaseCReads(values, env, queue, workerPath, clock, {
+        inputs: new Map(), approved, batchStage: stage,
+        ...(policy.continuous && policy.creationWindow ? { verifyCompletedTitleMatch: completedTitleMatchVerifier(store, env, readSource) } : {}),
+      }),
       catalogCache: store.shopifyCatalogCache,
       readStaged: async (_sku, row) => {
         const colors = await verifyCatalog(row);
@@ -818,6 +821,28 @@ async function admitStandingRow(options: {
       evidence: options.recovery ? festiveRegistrationEvidence(options.recovery) : `${policy.evidence} (standing grant ${policy.digest})`,
     }, async () => (await preview()).plan);
   } finally { queue.close(); }
+}
+
+function completedTitleMatchVerifier(store: Store, env: NodeJS.ProcessEnv, readSource: () => Promise<SupervisedSourceRow[]>) {
+  return async (journal: MockupifyJournal) => {
+    try {
+      const config = shopifyExportReadConfig(env);
+      const shopify = new ShopifyReadonlyClient(config);
+      const verify = journal.directFinalization ? verifyDirectSkuCompletion : verifyPipelineCompletion;
+      const verified = await verify(store, journal.plan.correlation.correlationId, {
+        shopId: config.shopId, readSource, readPublicationProduct: id => shopify.productForExport(id),
+        readExport: mockupifyReadOnly(env).getExport,
+      });
+      const finalSkus = 'finalSkuVerified' in verified ? verified.finalSkuVerified : verified.hextomVerified;
+      return finalSkus && verified.source.completion === 'Yes' &&
+        verified.assignment.productId === journal.shopifyProductGid &&
+        verified.assignment.productSku === journal.plan.correlation.productSku &&
+        verified.digest === journal.trackedCompletion?.verificationDigest;
+    } catch (error) {
+      if (!(error instanceof WorkerError)) throw error;
+      return false;
+    }
+  };
 }
 
 async function previewStandingRow(options: {
@@ -856,7 +881,12 @@ async function previewStandingRow(options: {
   const queue = new ProductionQueue(queuePath, true);
   try {
     const report = await previewPhaseCRegistration(sku, {
-      ...phaseCReads(values, env, queue, workerPath, clock, { inputs: new Map(), approved, batchStage: stage }),
+      ...phaseCReads(values, env, queue, workerPath, clock, {
+        inputs: new Map(), approved, batchStage: stage,
+        ...(policy.continuous && policy.creationWindow ? {
+          verifyCompletedTitleMatch: completedTitleMatchVerifier(store, env, readConfiguredSource(values)),
+        } : {}),
+      }),
       readStaged: async (_sku, row) => {
         const reviewedColors = await readColors(row);
         const candidate = await standingArtwork(row, pin, artwork, undefined, true);
