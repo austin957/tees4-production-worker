@@ -14,7 +14,7 @@ import { eligiblePipelineRow } from './production-pipeline.js';
 import { object, onlyKeys } from './config.js';
 import type { ArtworkVariation } from './production-artwork-config.js';
 import { diagnoseRegisteredMockupifySource } from './mockupify-source-diagnostic.js';
-import { advanceAuthorizedPhaseC, advanceBoundedPhaseCCreation, continuousBacklog, isSkippableAdmissionIssue, orderStandingCandidates, productionCycleMetrics,
+import { advanceAuthorizedPhaseC, advanceBoundedPhaseCCreation, assertCompletionOnlyExport, continuousBacklog, isSkippableAdmissionIssue, orderStandingCandidates, productionCycleMetrics,
   parseAuthorizedCyclePolicy, selectStandingJournal } from './production-mockupify-authorized-cycle.js';
 import type { PhaseCCreationStep, ProductionCycleRow } from './production-mockupify-authorized-cycle.js';
 import type { PipelineEvidence } from './production-pipeline.js';
@@ -120,7 +120,7 @@ export const productionCommands = {
   'production-mockupify-template-evidence': { 'color-mappings': { type: 'string' } },
   'production-mockupify-template-readiness': { policy: { type: 'string' }, 'color-mappings': { type: 'string' } },
   'production-mockupify-authorized-cycle': { ...phaseCOptions, admit: { type: 'boolean' }, candidate: { type: 'string' }, execute: { type: 'boolean' },
-    policy: { type: 'string' }, 'festive-recovery': { type: 'string' } },
+    policy: { type: 'string' }, 'festive-recovery': { type: 'string' }, 'completion-only-export': { type: 'string' } },
   'production-mockupify-supervised-review': { ...phaseCOptions, review: { type: 'string' }, preview: { type: 'boolean' } },
   'production-mockupify-supervised-step': { ...phaseCOptions, operation: { type: 'string' }, observation: { type: 'string' },
     execute: { type: 'boolean' }, approval: { type: 'string' } },
@@ -939,6 +939,14 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
   const selectedSku = values.candidate === undefined ? undefined : requiredText(values.candidate, 'Exact candidate Product SKU');
   if (selectedSku && !standing) admissionHold('CLI_USAGE', 'Candidate selection requires the standing admission policy.');
   const completionWriteEnabled = execute && env.TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED === 'true';
+  const completionExport = values['completion-only-export'];
+  const completionExportId = completionExport === undefined ? undefined : integer(
+    typeof completionExport === 'string' && /^[1-9]\d*$/u.test(completionExport) ? Number(completionExport) : NaN,
+    'Exact acknowledged export ID', 1, Number.MAX_SAFE_INTEGER);
+  if (completionExportId !== undefined && (!selectedSku || !standing?.creationWindow || !standing.continuous ||
+      !completionWriteEnabled || recoveryPath || env.TEES4_SCHEDULED_PRODUCT_CYCLE !== 'true')) {
+    admissionHold('PHASE_C_COMPLETION_MODE_REQUIRED', 'Use the scheduled direct-completion route with the exact SKU and acknowledged export ID.');
+  }
   if (execute && standing?.continuous && !standing.creationWindow &&
       (completionWriteEnabled || env.TEES4_ARTWORK_DRIVE_UPLOAD_ENABLED === 'true')) {
     admissionHold('PHASE_C_CREATION_SCOPE', 'Use standing row selection and the authorized creation window for live artwork handoff.');
@@ -964,6 +972,18 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
     mockupifyDigest(readJson(standing.observation, 'Independent standing provider observation')) : undefined;
   const store = new Store(workerPath, { existing: true, readOnly: !execute });
   const id = (sku: string) => mockupifyCorrelation(masterInput.spreadsheetId, sku).correlationId;
+  const completionOnly = completionExportId !== undefined && selectedSku ? {
+    sku: selectedSku, correlationId: id(selectedSku), exportId: completionExportId,
+    read() {
+      const entries = store.mockupifyJournalsForExport(this.exportId);
+      if (entries.length !== 1 || entries[0]?.plan.correlation.correlationId !== this.correlationId) {
+        admissionHold('PHASE_C_COMPLETION_EXPORT_REQUIRED', 'The export must belong to exactly one journal for the specified SKU.');
+      }
+      const record = store.inspectMockupifyJournal(this.correlationId);
+      assertCompletionOnlyExport(this, record.journal, record.history);
+      return record;
+    },
+  } : undefined;
   let lock: string | undefined;
   try {
     if (execute) lock = store.productionPipeline.acquire();
@@ -988,6 +1008,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
     const guard = () => {
       guardUnattendedRequest();
       if (lock) store.productionPipeline.guard(lock);
+      completionOnly?.read();
       if (execute && standing?.continuous) store.assertContinuousPublicationClear(standing.shopId);
       if (mockupifyDigest(loadPolicy()) !== policyDigest) {
         throw new WorkerError('PHASE_C_POLICY_CHANGED', 'The owner authorization changed during the cycle.');
@@ -1088,7 +1109,11 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
     const probeOriginal = (row: SupervisedSourceRow) => (originalProbe ??=
       standingOriginalProbe(standingArtworkOptions(values, env, journalPath, clock, dirname(workerPath))))(row);
     let targets = 'targets' in policy ? policy.targets : [];
-    if (standing) {
+    if (completionOnly && standing) {
+      guard();
+      const { journal } = completionOnly.read();
+      targets = [{ productSku: completionOnly.sku, planDigest: mockupifyDigest(journal.plan), observation: standing.observation }];
+    } else if (standing) {
       const records = readProductionRegistry(workerPath, policy.shopId, true);
       const journals = records.exports.map(entry => entry.journal);
       const owned = journals.filter(journal => journal.plan.productionRow?.standingPolicyDigest === standing.digest);
@@ -1285,6 +1310,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
         const writer = (operationGuard: () => void): Parameters<typeof advanceAuthorizedPhaseC>[1]['writer'] => observation =>
           new SupervisedMockupifyWriter({ store, env, clock, readSource, shopify, phaseCSupervised: true,
             mode: 'production', guardDispatch: operationGuard, authorizeProductionRow: operationGuard, batchStage: batchStages(reportWorkerStage),
+            ...(completionOnly ? { completionOnly } : {}),
             ...(execute ? { catalogCache: store.shopifyCatalogCache } : {}),
             ...(authorizeStandingPlan ? { authorizeStandingPlan } : {}),
             ...(exportMarginMinutes === undefined ? {} : { exportMarginMinutes }),
@@ -1321,6 +1347,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
           };
           return advanceAuthorizedPhaseC(journal, {
             execute, policy: cyclePolicy, guard: operationGuard, writer: writer(operationGuard), clock,
+            ...(completionOnly ? { completionOnly } : {}),
             ...(exportMarginMinutes === undefined ? {} : { exportMarginMinutes }),
             readObservation: () => {
               if (!standing) return parseStarsObservation(readJson(target.observation, 'Current independent provider observation'));
@@ -1345,7 +1372,8 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
               }),
             } : {}),
             ...(useDirectSkus && skuEvidence ? { directSku: () => finalizeShopifySkus(store, id(sku), {
-              ...skuEvidence, readSource, assertSkuOwners: (productId, targets) => shopify.assertFinalSkuOwners(productId, targets),
+              ...skuEvidence, readSource, ...(completionOnly ? { completionOnly: true } : {}),
+              assertSkuOwners: (productId, targets) => shopify.assertFinalSkuOwners(productId, targets),
             }, () => shopifySkuWriter(env, fetch, clock), clock) } : {}),
             ...(skuEvidence ? { automaticSku: {
               verifyAuthority: () => {
@@ -1440,7 +1468,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
       return completedAt === undefined || before.get(sku)?.trackedCompletion?.completedAt !== undefined || !journal.shopifyProductGid
         ? [] : [{ sku, completedAt, productGid: journal.shopifyProductGid }];
     });
-    return { mode: execute ? standing?.continuous ? 'continuous_creation' : 'owner_policy' : 'read_only', summary, metrics,
+    return { mode: completionOnly ? 'completion_only' : execute ? standing?.continuous ? 'continuous_creation' : 'owner_policy' : 'read_only', summary, metrics,
       throughput: { observedAt: clock(), productiveSteps, verifiedCompletions, lockDeferrals: 0 },
       outcome: metrics.productsVerifiedCompleteInShopify ? 'SHOPIFY_COMPLETION_VERIFIED' :
         metrics.productsVerifiedInShopify ? 'SHOPIFY_PRODUCT_VERIFIED' : 'ZERO_SHOPIFY_COMPLETIONS', results };

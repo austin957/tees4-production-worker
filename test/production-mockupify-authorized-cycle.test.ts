@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 import test from 'node:test';
 import { advanceAuthorizedPhaseC, advanceBoundedPhaseCCreation, continuousBacklog, parseAuthorizedCyclePolicy, productionCycleMetrics, selectStandingJournal } from '../src/production-mockupify-authorized-cycle.js';
-import { mockupifyDigest, phaseCRegistrationScope, standingRegistrationScope, unclaimedMockupifyJournal } from '../src/mockupify-writer-model.js';
+import { mockupifyDigest, mockupifyRequestDigest, phaseCRegistrationScope, standingRegistrationScope, unclaimedMockupifyJournal } from '../src/mockupify-writer-model.js';
 import type { MockupifyClaim, MockupifyJournal, MockupifyOperation, StarsProviderObservation, SupervisedMockupifyPlan } from '../src/mockupify-writer-model.js';
 import { WorkerError } from '../src/model.js';
 import { nextProductionMockupifyOperation } from '../src/production-mockupify-operation-sequencer.js';
@@ -30,6 +30,81 @@ function fixture() {
   };
   return { raw, policy, journal, observation, sku };
 }
+
+function completionFixture() {
+  const { journal, policy, sku } = fixture();
+  const plan = { ...journal.plan, source: { ...journal.plan.source, productSku: sku },
+    correlation: { ...journal.plan.correlation, mockupifyColorIds: [101] },
+    productionRow: { ...journal.plan.productionRow!, continuousCreation: true as const } };
+  policy.targets[0]!.planDigest = mockupifyDigest(plan);
+  const request: MockupifyClaim['request'] = { operation: 'start_export', path: '/api/exports/', json: { batch: 1, colors: [101] } };
+  const claim: MockupifyClaim = { request, requestDigest: mockupifyRequestDigest(request), designId: 2,
+    claimedAt: initialTime - 1000, state: 'acknowledged',
+    approval: { operation: 'start_export', digest: 'fixture', by: 'Fixture', evidence: 'Fixture', expiresAt: initialTime + 1000 } };
+  const history = [
+    { event: 'claim', ...claim, state: 'dispatching', budgetSequence: 3 },
+    { event: 'acknowledged', operation: 'start_export', at: initialTime, batchId: 1, designId: 2, exportId: 3 },
+  ];
+  const pending: MockupifyJournal = { ...journal, plan, batchId: 1, designId: 2, exportId: 3, exportStatus: 'pending',
+    claims: { start_export: claim } };
+  let current = pending;
+  const calls: string[] = [];
+  const forbidden = () => assert.fail('Completion-only tried to prepare or dispatch a Mockupify mutation');
+  const options: Parameters<typeof advanceAuthorizedPhaseC>[1] = {
+    policy, execute: true, clock: () => initialTime, guard() {}, verifyPilot: forbidden,
+    readObservation: forbidden, verifyArtwork: forbidden,
+    completionOnly: { sku, correlationId: plan.correlation.correlationId, exportId: 3,
+      read: () => ({ journal: current, history }) },
+    writer: () => ({ dispatch: forbidden, reconcile: async () => { calls.push('reconcile'); return current; } }),
+    verifyCompletion: async () => ({ baseVerified: false, hextomVerified: false, finalSkuVerified: true, digest: 'final' }),
+    directSku: async () => { calls.push('sku'); },
+    complete: async () => { calls.push('sheets'); },
+  };
+  return { options, pending, calls, history, setJournal: (value: MockupifyJournal) => { current = value; } };
+}
+
+test('completion-only rejects pre-export, uncertain, mismatched and missing receipt evidence without a claim', async () => {
+  const { options, pending, history, calls, setJournal } = completionFixture();
+  const preExport = { ...pending, exportId: null, claims: {} };
+  const uncertain = { ...pending, claims: { start_export: { ...pending.claims.start_export!, state: 'uncertain' as const } } };
+  for (const invalid of [preExport, uncertain, { ...pending, exportId: 4 }]) {
+    setJournal(invalid);
+    await assert.rejects(advanceAuthorizedPhaseC(invalid, options), { code: 'PHASE_C_COMPLETION_EXPORT_REQUIRED' });
+  }
+  setJournal(pending);
+  history.pop();
+  await assert.rejects(advanceAuthorizedPhaseC(pending, options), { code: 'PHASE_C_COMPLETION_EXPORT_REQUIRED' });
+  assert.deepEqual(calls, []);
+});
+
+test('completion-only reconciles an acknowledged export and never redispatches it', async () => {
+  const { options, pending, calls, setJournal } = completionFixture();
+  const handoff = { ...pending, exportTerminal: true, exportStatus: 'validated_for_binding_review' as const,
+    skuHandoff: { assignment: { productId: 'gid://shopify/Product/1234' } } as NonNullable<MockupifyJournal['skuHandoff']> };
+  assert.equal((await advanceAuthorizedPhaseC(pending, options)).state, 'pending');
+  let verified = false;
+  options.writer = () => ({
+    dispatch: () => assert.fail('Completion-only called dispatch'),
+    reconcile: async () => { calls.push('reconcile'); setJournal(handoff); return handoff; },
+  });
+  options.verifyCompletion = async () => ({ baseVerified: false, hextomVerified: false, finalSkuVerified: verified, digest: 'final' });
+  options.directSku = async () => { calls.push('sku'); verified = true; };
+  assert.equal((await advanceAuthorizedPhaseC(pending, options)).state, 'complete');
+  assert.deepEqual(calls, ['reconcile', 'reconcile', 'sku', 'sheets']);
+});
+
+test('completion-only rechecks an already completed export and stops on changed source without writes', async () => {
+  const { options, pending, calls, setJournal } = completionFixture();
+  const completed = { ...pending,
+    skuHandoff: { assignment: { productId: 'gid://shopify/Product/1234' } } as NonNullable<MockupifyJournal['skuHandoff']>,
+    trackedCompletion: { key: 'fixture', verificationDigest: 'final', firstVerifiedAt: initialTime,
+      backlogVerifiedAt: initialTime, completedAt: initialTime } };
+  setJournal(completed);
+  assert.equal((await advanceAuthorizedPhaseC(completed, options)).state, 'complete');
+  options.verifyCompletion = async () => { throw new WorkerError('PIPELINE_SOURCE_CHANGED', 'Fixture source changed'); };
+  await assert.rejects(advanceAuthorizedPhaseC(completed, options), { code: 'PIPELINE_SOURCE_CHANGED' });
+  assert.deepEqual(calls, []);
+});
 
 test('continuous creation rotates pre-export holds and fences unresolved exports ahead of new work', () => {
   const { journal } = fixture();
