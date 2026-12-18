@@ -1,7 +1,7 @@
 import { isAbsolute } from 'node:path';
 import { integer, object, onlyKeys, requiredText } from './config.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
-import type { MockupifyJournal } from './mockupify-writer-model.js';
+import type { MockupifyJournal, MockupifyOperation } from './mockupify-writer-model.js';
 import { previewMockupifyOperation } from './mockupify-writer.js';
 import type { SupervisedMockupifyWriter } from './mockupify-writer.js';
 import { WorkerError } from './model.js';
@@ -176,6 +176,73 @@ export function selectStandingJournal(journals: MockupifyJournal[], productSku: 
     throw new WorkerError('PHASE_C_CANDIDATE_UNAVAILABLE', 'Reconcile the other pending export before advancing this product.');
   }
   return selected;
+}
+
+const creationOperations = ['create_batch', 'upload_design', 'start_export'] as const;
+const operationId = { create_batch: 'batchId', upload_design: 'designId', start_export: 'exportId' } as const;
+
+export type PhaseCCreationStep = { operation: MockupifyOperation; elapsedMs: number; acknowledged: boolean };
+
+// The ordinary writer owns operation approval, claims, fresh source checks and remote readback.
+export async function advanceBoundedPhaseCCreation(initial: MockupifyJournal, options: {
+  readJournal: () => MockupifyJournal;
+  advance: (journal: MockupifyJournal, guard?: () => void) => Promise<ProductionCycleRow>;
+  clock: () => number;
+  deadline: number;
+  exportMarginMinutes: number;
+  record: (step: PhaseCCreationStep) => void;
+}): Promise<ProductionCycleRow> {
+  const planDigest = mockupifyDigest(initial.plan);
+  const sku = initial.plan.correlation.productSku;
+  const next = nextProductionMockupifyOperation(initial);
+  // Observe existing exports and uncertain claims using the original single-step path.
+  if (initial.skuHandoff || next.stage === 'RECONCILE_REMOTE_OPERATION' || !next.operation) {
+    return options.advance(initial);
+  }
+  const guard = () => {
+    const now = options.clock();
+    if (now >= options.deadline) {
+      throw new WorkerError('PHASE_C_PROGRESSION_BUDGET', 'Leave the next stage for the next scheduled invocation.');
+    }
+    assertExportWindow(now, options.exportMarginMinutes);
+  };
+  const first = creationOperations.indexOf(next.operation);
+  const settled = (journal: MockupifyJournal, operation: MockupifyOperation) => {
+    const state = journal.claims[operation]?.state;
+    const remoteId = journal[operationId[operation]];
+    return (state === 'acknowledged' || state === 'recovered') && remoteId !== null && Number.isSafeInteger(remoteId) && remoteId > 0;
+  };
+  if (!creationOperations.slice(0, first).every(operation => settled(initial, operation))) {
+    return { sku, state: 'held', issue: 'PIPELINE_RECONCILE_REQUIRED' };
+  }
+  let journal = initial;
+  for (const operation of creationOperations.slice(first)) {
+    const started = options.clock();
+    if (started >= options.deadline) return { sku, state: 'waiting_dependency', issue: 'PHASE_C_PROGRESSION_BUDGET' };
+    guard();
+    let acknowledged = false;
+    try {
+      const result = await options.advance(journal, guard);
+      if (result.state !== 'advanced') return result;
+      const current = options.readJournal();
+      if (result.operation !== operation || current.revision <= journal.revision ||
+          mockupifyDigest(current.plan) !== planDigest) {
+        throw new WorkerError('PHASE_C_PROGRESS_CHANGED', 'Reconcile the current journal before advancing the next operation.');
+      }
+      acknowledged = current.claims[operation]?.state === 'acknowledged' && settled(current, operation);
+      if (!acknowledged) return { sku, state: 'held', issue: 'PIPELINE_RECONCILE_REQUIRED', operation };
+      if (operation === 'start_export') return result;
+      journal = current;
+      const nextOperation = creationOperations[creationOperations.indexOf(operation) + 1];
+      const decision = nextProductionMockupifyOperation(journal);
+      if (decision.operation !== nextOperation || decision.stage === 'RECONCILE_REMOTE_OPERATION') {
+        return { sku, state: 'held', issue: 'PIPELINE_RECONCILE_REQUIRED', operation };
+      }
+    } finally {
+      options.record({ operation, elapsedMs: options.clock() - started, acknowledged });
+    }
+  }
+  throw new WorkerError('PHASE_C_PROGRESS_CHANGED', 'The next production operation was not recognized.');
 }
 
 export async function advanceAuthorizedPhaseC(journal: MockupifyJournal, options: {
