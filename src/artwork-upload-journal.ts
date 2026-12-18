@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { WorkerError } from './model.js';
 import type { ApprovedArtworkLink, ArtworkVariation } from './production-artwork-config.js';
+import type { AuthorizedArtworkFolder } from './google-drive-artwork.js';
 import type { ArtworkSourceReview, SourceInspection } from './production-artwork-intake.js';
 
 export type VisualAction = 'approve' | 'reject' | 'correction' | 'upscale';
@@ -35,6 +36,10 @@ export interface ArtworkUploadClaim {
   attempts: number;
   retryAt: number;
 }
+
+export type ArtworkUploadEvidence = {
+  destination: AuthorizedArtworkFolder; name: string; artworkSku: string; variation: string; outputSha256: string;
+};
 
 type SourceReconciliation = {
   now: number; folderId: string; artworkSku: string; previous: string; current: string;
@@ -129,6 +134,42 @@ export class ArtworkUploadJournal {
     `);
   }
 
+  initializeWorkbookRecovery() {
+    this.db.exec(
+      `CREATE TABLE IF NOT EXISTS artwork_workbook_owners (
+        owner TEXT PRIMARY KEY, process_token TEXT NOT NULL, workbook_write INTEGER NOT NULL DEFAULT 0
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS artwork_workbook_uploads (
+        owner TEXT NOT NULL, destination_key TEXT NOT NULL, operation_id TEXT NOT NULL, reserved_id TEXT NOT NULL,
+        evidence TEXT NOT NULL, PRIMARY KEY (owner, destination_key)
+      ) STRICT;`);
+  }
+
+  recordWorkbookOwner(owner: string, token: string) {
+    this.db.prepare('INSERT INTO artwork_workbook_owners (owner, process_token) VALUES (?, ?)').run(owner, token);
+  }
+
+  recordWorkbookWrite(owner: string) {
+    if (this.db.prepare('UPDATE artwork_workbook_owners SET workbook_write = 1 WHERE owner = ?').run(owner).changes !== 1) {
+      throw new WorkerError('ARTWORK_WORKBOOK_EVIDENCE_MISSING', 'The scheduled Artwork workbook owner is missing from the journal.');
+    }
+  }
+
+  workbookOwner(owner: string) {
+    return this.db.prepare('SELECT process_token AS token, workbook_write AS workbookWrite FROM artwork_workbook_owners WHERE owner = ?')
+      .get(owner) as { token: string; workbookWrite: number } | undefined;
+  }
+
+  pendingWorkbookUploads(owner: string) {
+    return this.db.prepare(
+      `SELECT u.destination_key AS key, u.operation_id AS operationId, u.reserved_id AS reservedId,
+        u.evidence, c.operation_id AS claimOperationId, c.reserved_id AS claimReservedId
+      FROM artwork_workbook_uploads u LEFT JOIN artwork_upload_claims c USING (destination_key)
+      WHERE u.owner = ? AND (c.verified_id IS NOT u.reserved_id OR c.operation_id IS NOT u.operation_id OR c.reserved_id IS NOT u.reserved_id)`)
+      .all(owner) as { key: string; operationId: string; reservedId: string; evidence: string;
+        claimOperationId: string | null; claimReservedId: string | null }[];
+  }
+
   read(key: string) {
     return this.db.prepare(`SELECT operation_id AS operationId, reserved_id AS reservedId,
       verified_id AS verifiedId, attempts, retry_at AS retryAt FROM artwork_upload_claims WHERE destination_key = ?`)
@@ -141,13 +182,31 @@ export class ArtworkUploadJournal {
     return this.read(key)!;
   }
 
-  beginAttempt(key: string, claim: ArtworkUploadClaim, now: number) {
+  beginAttempt(key: string, claim: ArtworkUploadClaim, now: number,
+    workbook?: { owner: string; evidence: ArtworkUploadEvidence }) {
     // Longer than the HTTP deadline. A killed process leaves the same create ID and a bounded retry time.
     const retryAt = now + Math.min(3_600_000, 180_000 * 2 ** Math.min(claim.attempts, 5));
-    return this.db.prepare(`UPDATE artwork_upload_claims SET attempts = attempts + 1, retry_at = ?
+    const begin = () => this.db.prepare(`UPDATE artwork_upload_claims SET attempts = attempts + 1, retry_at = ?
       WHERE destination_key = ? AND operation_id = ? AND reserved_id = ?
       AND attempts = ? AND retry_at <= ? AND verified_id IS NULL`)
       .run(retryAt, key, claim.operationId, claim.reservedId, claim.attempts, now).changes === 1;
+    if (!workbook) return begin();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (!this.workbookOwner(workbook.owner)) {
+        throw new WorkerError('ARTWORK_WORKBOOK_EVIDENCE_MISSING', 'The scheduled Artwork workbook owner is missing from the journal.');
+      }
+      const claimed = begin();
+      if (claimed) {
+        this.db.prepare('INSERT INTO artwork_workbook_uploads VALUES (?, ?, ?, ?, ?)')
+          .run(workbook.owner, key, claim.operationId, claim.reservedId, JSON.stringify(workbook.evidence));
+      }
+      this.db.exec('COMMIT');
+      return claimed;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   verify(key: string, operationId: string, id: string) {

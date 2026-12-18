@@ -5,7 +5,7 @@ import { assertTemplateEvidenceGrant, projectedTemplateTags, readTemplateEvidenc
 import type { TemplateReview } from './production-template-evidence.js';
 import { completeTrackedProduction } from './pipeline-sheet-completion.js';
 import { authenticatedTrackedCompletionSheet } from './pending-integrations.js';
-import { withMasterInputCoordination } from './master-input-coordination.js';
+import { withRecoverableArtworkLock } from './artwork-workbook-recovery.js';
 import { admissionHold, admissionTemplate, standingRowAdmission, assertStandingAdmissionPlan, parseAdmissionPolicy, reviewedTemplateMetadata } from './production-admission-policy.js';
 import { originalFromPlan, originalFromRun, standingArtwork, standingOriginalProbe } from './production-admission-artwork.js';
 import type { AdmissionPolicy } from './production-admission-policy.js';
@@ -340,7 +340,8 @@ const priorElectricianOutput = {
 };
 
 async function runArtworkOnly(values: Record<string, unknown>, env: NodeJS.ProcessEnv, clock: () => number,
-  queuePath: string, workerPath: string, admission?: { variation: ArtworkVariation; guard: () => void; creationWindow?: true }) {
+  queuePath: string, workerPath: string, admission?: { variation: ArtworkVariation; guard: () => void; creationWindow?: true },
+  workbookOwner?: string) {
   const stage = artworkStages(diagnostic);
   const config = readArtworkConfig(requiredText(values.config ?? env.TEES4_PRODUCTION_ARTWORK_CONFIG, 'Artwork configuration path'));
   const scope = config.automaticProduction;
@@ -423,7 +424,7 @@ async function runArtworkOnly(values: Record<string, unknown>, env: NodeJS.Proce
       } : undefined;
       return await runAutomaticArtwork({ config, readRows: () => readMasterInputArtworkCreditRows(...sourceHeaders, readSheets),
         readiness: () => ({ snapshot: queue.snapshot(), registry: readRegistry() }), drive,
-        journal, clock, writer, selected, ...(admission ? { selectedVariation: admission.variation, standingAdmission: admission.creationWindow === true } : {}), knownOutput: scheduled ? priorElectricianOutput : undefined, verifySchedule, groupDeadline, progress: diagnostic });
+        journal, clock, writer, selected, ...(admission ? { selectedVariation: admission.variation, standingAdmission: admission.creationWindow === true } : {}), knownOutput: scheduled ? priorElectricianOutput : undefined, verifySchedule, groupDeadline, progress: diagnostic, workbookOwner });
     } finally {
       journal.close();
     }
@@ -1545,12 +1546,28 @@ export async function runProductionCommand(command: string, positionals: string[
     return runInUnattendedWindow(clock, async () => {
       guardUnattendedRequest();
       if (values.upload !== true) return run();
+      if (env.TEES4_ARTWORK_DRIVE_UPLOAD_ENABLED !== 'true' || env.TEES4_PIPELINE_UNATTENDED_ENABLED !== 'false') {
+        throw new WorkerError('ARTWORK_UPLOAD_DISABLED', 'Scheduled Artwork recovery requires the artwork-only activation profile.');
+      }
       const store = new Store(workerPath, { existing: true });
       try {
         const lock = store.productionPipeline.acquire();
         try {
-          const result = await withMasterInputCoordination('artwork', run);
-          return result.acquired ? result.value : { outcome: 'MASTER_INPUT_BUSY', holder: result.holder, heldSince: result.heldSince };
+          const configuredJournal = env.TEES4_ARTWORK_UPLOAD_JOURNAL;
+          if (!configuredJournal || !isAbsolute(configuredJournal)) {
+            throw new WorkerError('ARTWORK_SCHEDULE_STATE', 'Use the existing artwork upload journal.');
+          }
+          const journalPath = separateQueuePath(separateQueuePath(resolve(configuredJournal), workerPath), path);
+          const journal = new ArtworkUploadJournal(journalPath, false, true);
+          try {
+            const destination = { id: scheduledArtworkFolders.finished, driveId: scheduledArtworkFolders.drive };
+            const result = await withRecoverableArtworkLock(journal, destination,
+              () => googleDriveArtwork([destination]),
+              owner => runArtworkOnly(values, env, clock, path, workerPath, undefined, owner));
+            return result.acquired ? result.value : { outcome: 'MASTER_INPUT_BUSY', holder: result.holder, heldSince: result.heldSince };
+          } finally {
+            journal.close();
+          }
         }
         finally { store.productionPipeline.release(lock); }
       } finally { store.close(); }

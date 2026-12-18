@@ -9,6 +9,7 @@ import { GoogleAuth } from 'google-auth-library';
 import { trackCoordinatedWorkbookWrite, withMasterInputCoordination } from '../src/master-input-coordination.js';
 import { runProductionCommand } from '../src/production-cli.js';
 import { runInUnattendedWindow } from '../src/production-schedule.js';
+import { ArtworkUploadJournal } from '../src/artwork-upload-journal.js';
 import { Store } from '../src/store.js';
 
 const metadataId = 2_147_483_647;
@@ -50,13 +51,14 @@ function fixture(initial?: Metadata) {
   return { call, requests, owner: () => owner };
 }
 
-test('the scheduled Artwork upload defers before discovery, upload, or journal writes while the importer owns the workbook', async context => {
+test('the scheduled Artwork upload defers before discovery or an upload attempt while the importer owns the workbook', async context => {
   const scratch = mkdtempSync(join(tmpdir(), 'tees4-artwork-lock-'));
   context.after(() => rmSync(scratch, { recursive: true, force: true }));
   const database = join(scratch, 'worker.sqlite');
   const queue = join(scratch, 'queue.sqlite');
   const journal = join(scratch, 'artwork.sqlite');
   new Store(database).close();
+  new ArtworkUploadJournal(journal).close();
   const original = { metadataId, metadataKey, metadataValue: `affiliate:1000000000000:${randomUUID()}` };
   const sheets = fixture(original);
   context.mock.method(GoogleAuth.prototype, 'getClient', async () => ({
@@ -67,12 +69,15 @@ test('the scheduled Artwork upload defers before discovery, upload, or journal w
   }));
   const result = await runProductionCommand('production-artwork-run', [], { scheduled: true, upload: true }, {
     TEES4_DATABASE: database, TEES4_PRODUCTION_QUEUE_DATABASE: queue, TEES4_ARTWORK_UPLOAD_JOURNAL: journal,
+    TEES4_ARTWORK_DRIVE_UPLOAD_ENABLED: 'true', TEES4_PIPELINE_UNATTENDED_ENABLED: 'false',
   }, clock);
   assert.deepEqual(result, { outcome: 'MASTER_INPUT_BUSY', holder: 'affiliate', heldSince: 1_000_000_000_000 });
   assert.deepEqual(sheets.requests, ['create', 'search']);
   assert.deepEqual(sheets.owner(), original);
   assert.equal(existsSync(queue), false);
-  assert.equal(existsSync(journal), false);
+  const persisted = new ArtworkUploadJournal(journal, true);
+  try { assert.equal(persisted.workbookOwner(original.metadataValue), undefined); }
+  finally { persisted.close(); }
   const registry = new Store(database, { existing: true });
   try {
     const lock = registry.productionPipeline.acquire();

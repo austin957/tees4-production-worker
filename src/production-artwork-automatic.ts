@@ -7,7 +7,7 @@ import { artworkDeadline } from './artwork-network.js';
 import { artworkStages } from './artwork-progress.js';
 import type { ArtworkProgress } from './artwork-progress.js';
 import { conflictingDriveCredit } from './artwork-attribution.js';
-import type { ArtworkUploadClaim, ArtworkUploadJournal } from './artwork-upload-journal.js';
+import type { ArtworkUploadClaim, ArtworkUploadEvidence, ArtworkUploadJournal } from './artwork-upload-journal.js';
 import { resolveMasterInputArtworkCredit } from './master-input-artwork-credit.js';
 import type { MasterInputArtworkRow } from './google-sheets.js';
 import type { DriveArtworkFile, googleDriveArtwork } from './google-drive-artwork.js';
@@ -86,7 +86,7 @@ function assignmentPlan(rows: MasterInputArtworkRow[], { snapshot, registry }: R
   return { groups, blockers };
 }
 
-type FinishedArtwork = Pick<UploadPlan, 'destination' | 'name' | 'artworkSku' | 'variation' | 'outputSha256'>;
+type FinishedArtwork = ArtworkUploadEvidence;
 export type VerifiedArtwork = Omit<FinishedArtwork, 'destination'> & { driveFileId: string };
 
 async function verifyDestination(drive: Drive, plan: FinishedArtwork, expectedId?: string | null, requireExisting = false) {
@@ -136,8 +136,8 @@ function artworkClaimKey(destination: FinishedArtwork['destination'], name: stri
 }
 
 async function deliver(options: { plan: UploadPlan; drive: Drive; bytes: Buffer; journal: ArtworkUploadJournal;
-  writer?: ArtworkCreateWriter | undefined; clock: () => number; assertCurrent: () => Promise<void>; knownOutput?: VerifiedArtwork | undefined; stage: RunBatchStage }): Promise<Reconciliation> {
-  const { plan, drive, bytes, journal, writer, clock, assertCurrent, knownOutput, stage } = options;
+  writer?: ArtworkCreateWriter | undefined; clock: () => number; assertCurrent: () => Promise<void>; knownOutput?: VerifiedArtwork | undefined; stage: RunBatchStage; workbookOwner?: string | undefined }): Promise<Reconciliation> {
+  const { plan, drive, bytes, journal, writer, clock, assertCurrent, knownOutput, stage, workbookOwner } = options;
   const key = artworkClaimKey(plan.destination, plan.name);
   let claim = journal.read(key);
   const verifyClaim = (current: ArtworkUploadClaim | undefined) => {
@@ -178,7 +178,9 @@ async function deliver(options: { plan: UploadPlan; drive: Drive; bytes: Buffer;
   const reservedId = attempt.reservedId;
   if (!reservedId || !await stage('JOURNAL_UPLOAD_ATTEMPT_COMMIT', () => {
     assertProductionWindow(clock(), driveCreateReserveMs);
-    return journal.beginAttempt(key, attempt, clock());
+    const { destination, name, artworkSku, variation, outputSha256 } = plan;
+    return journal.beginAttempt(key, attempt, clock(), workbookOwner ?
+      { owner: workbookOwner, evidence: { destination, name, artworkSku, variation, outputSha256 } } : undefined);
   })) {
     return { status: 'RETRY_WAIT' };
   }
@@ -209,6 +211,7 @@ export async function runAutomaticArtwork(options: {
   standingAdmission?: boolean;
   knownOutput?: VerifiedArtwork | undefined; verifySchedule?: (() => Promise<unknown>) | undefined; progress?: ArtworkProgress | undefined;
   groupDeadline?: number | undefined;
+  workbookOwner?: string | undefined;
 }) {
   const { config, readRows, readiness, journal, clock, writer, selected, knownOutput, verifySchedule, progress, groupDeadline } = options;
   const phase = artworkStages(progress);
@@ -490,17 +493,19 @@ export async function runAutomaticArtwork(options: {
         await stage('JOURNAL_SOURCE_REVIEW_RESOLUTION', () => journal.resolveSourceReview(clock(), policy.sourceFolderId, artworkSku, variation));
         try {
           const delivery = await deliver({ plan, drive: tracedDrive, bytes, journal, writer, clock, assertCurrent, stage,
-            knownOutput: knownOutput && driveArtworkNameKey(knownOutput.name) === driveArtworkNameKey(plan.name) ? knownOutput : undefined });
+            workbookOwner: options.workbookOwner, knownOutput: knownOutput && driveArtworkNameKey(knownOutput.name) === driveArtworkNameKey(plan.name) ? knownOutput : undefined });
           report.results.push({ ...evidence, operationId: plan.operationId, ...delivery });
         } catch (error) {
           if (error instanceof ProductionWriteDeferred) throw error;
           if (!(error instanceof WorkerError)) throw error;
           report.results.push({ ...evidence, operationId: plan.operationId, status: 'BLOCKED', issue: error.code });
+          if (options.workbookOwner && journal.pendingWorkbookUploads(options.workbookOwner).length) break;
         }
       } catch (error) {
         if (!(error instanceof WorkerError)) throw error;
         if (error instanceof ProductionWriteDeferred) {
           report.results.push({ ...result, status: 'DEFERRED', issue: error.code, retryAt: error.retryAt });
+          if (options.workbookOwner && journal.pendingWorkbookUploads(options.workbookOwner).length) break;
           continue;
         }
         let inspectionIssue: string | null = null;
