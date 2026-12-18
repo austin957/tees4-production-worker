@@ -1,6 +1,6 @@
 import { isAbsolute } from 'node:path';
 import { integer, object, onlyKeys, requiredText } from './config.js';
-import { mockupifyDigest } from './mockupify-writer-model.js';
+import { mockupifyDigest, mockupifyRequestDigest } from './mockupify-writer-model.js';
 import type { MockupifyJournal, MockupifyOperation } from './mockupify-writer-model.js';
 import { previewMockupifyOperation } from './mockupify-writer.js';
 import type { SupervisedMockupifyWriter } from './mockupify-writer.js';
@@ -246,6 +246,38 @@ export async function advanceBoundedPhaseCCreation(initial: MockupifyJournal, op
   throw new WorkerError('PHASE_C_PROGRESS_CHANGED', 'The next production operation was not recognized.');
 }
 
+export type CompletionOnlyExport = { sku: string; correlationId: string; exportId: number };
+
+export function assertCompletionOnlyExport(scope: CompletionOnlyExport, journal: MockupifyJournal, history: unknown[]) {
+  const { plan, batchId, designId, exportId } = journal;
+  const claim = journal.claims.start_export;
+  const expected = { operation: 'start_export', path: '/api/exports/',
+    json: { batch: batchId, colors: plan.correlation.mockupifyColorIds } };
+  const events = history.filter((event): event is Record<string, unknown> => !!event && typeof event === 'object');
+  const receipts = events.filter(event => event.event === 'acknowledged' && event.operation === 'start_export');
+  const receipt = receipts[0];
+  const claims = events.filter(event => event.event === 'claim' && event.request && mockupifyDigest(event.request) === mockupifyDigest(expected) &&
+    event.claimedAt === claim?.claimedAt);
+  const recordedClaim = claims[0];
+  if (!plan.productionRow?.continuousCreation || plan.mode !== 'production' || journal.registrationState !== 'finalized' ||
+      !journal.phaseCOperationReview || plan.correlation.correlationId !== scope.correlationId ||
+      plan.correlation.productSku !== scope.sku || plan.source.productSku !== scope.sku ||
+      exportId !== scope.exportId || !Number.isSafeInteger(exportId) || exportId <= 0 ||
+      batchId === null || !Number.isSafeInteger(batchId) || batchId <= 0 ||
+      designId === null || !Number.isSafeInteger(designId) || designId <= 0 ||
+      claim?.state !== 'acknowledged' || claim.designId !== designId || claim.request.operation !== 'start_export' ||
+      !Number.isSafeInteger(claim.claimedAt) || claim.requestDigest !== mockupifyDigest({ method: 'POST', request: expected }) ||
+      claim.requestDigest !== mockupifyRequestDigest(claim.request) || claims.length !== 1 || !recordedClaim ||
+      mockupifyDigest(recordedClaim) !== mockupifyDigest({ event: 'claim', ...claim,
+        budgetSequence: recordedClaim.budgetSequence, state: 'dispatching' }) ||
+      receipts.length !== 1 || !receipt || receipt.exportId !== exportId || receipt.batchId !== batchId ||
+      receipt.designId !== designId || typeof receipt.at !== 'number' || !Number.isSafeInteger(receipt.at) ||
+      receipt.at < claim.claimedAt || journal.publicationObserved || journal.creationQualityReview || journal.automaticSkuClaim ||
+      Object.values(journal.claims).some(entry => entry.state !== 'acknowledged' && entry.state !== 'recovered')) {
+    throw new WorkerError('PHASE_C_COMPLETION_EXPORT_REQUIRED', 'Require the exact acknowledged export claim and durable acknowledgment under the existing journal.');
+  }
+}
+
 export async function advanceAuthorizedPhaseC(journal: MockupifyJournal, options: {
   execute: boolean;
   policy: Omit<AuthorizedCyclePolicy, 'pilot'> & Partial<Pick<AuthorizedCyclePolicy, 'pilot'>>;
@@ -258,6 +290,7 @@ export async function advanceAuthorizedPhaseC(journal: MockupifyJournal, options
   verifyCompletion: () => Promise<{ baseVerified: boolean; hextomVerified: boolean; finalSkuVerified?: boolean; digest?: string; skuStage?: string; shopifyVerified?: boolean }>;
   complete?: () => Promise<unknown>;
   directSku?: () => Promise<unknown>;
+  completionOnly?: CompletionOnlyExport & { read: () => { journal: MockupifyJournal; history: unknown[] } };
   automaticSku?: {
     verifyAuthority: () => void;
     advance: () => Promise<{ status: string; issue?: string }>;
@@ -290,7 +323,15 @@ export async function advanceAuthorizedPhaseC(journal: MockupifyJournal, options
   const finishHandoff = async (current: MockupifyJournal) => {
     const continuous = plan.productionRow?.continuousCreation === true;
     const productIdentity = shopifyIdentity(current.skuHandoff!.assignment.productId);
-    if (current.trackedCompletion?.completedAt !== undefined) return { ...report('complete'), ...productIdentity };
+    if (current.trackedCompletion?.completedAt !== undefined) {
+      if (options.completionOnly) {
+        const verified = await options.verifyCompletion();
+        if (!verified.finalSkuVerified || verified.digest !== current.trackedCompletion.verificationDigest) {
+          return report('held', 'PIPELINE_FINAL_SKUS_UNVERIFIED');
+        }
+      }
+      return { ...report('complete'), ...productIdentity };
+    }
     let result = await options.verifyCompletion();
     if (result.finalSkuVerified === false) {
       if (!options.execute || !options.directSku) {
@@ -302,6 +343,7 @@ export async function advanceAuthorizedPhaseC(journal: MockupifyJournal, options
       if (!result.finalSkuVerified) return { ...report('held', 'PIPELINE_FINAL_SKUS_UNVERIFIED'), ...productIdentity, shopifyVerified: true };
     }
     const identity = { ...productIdentity, ...(result.shopifyVerified || result.hextomVerified || result.finalSkuVerified ? { shopifyVerified: true } : {}) };
+    if (options.completionOnly && !result.finalSkuVerified) return report('held', 'PIPELINE_FINAL_SKUS_UNVERIFIED');
     if (result.finalSkuVerified || result.hextomVerified) {
       const finalSkuEvidence = result.digest && options.execute ? { verificationDigest: result.digest } : {};
       if (!options.execute || !options.complete) {
@@ -330,6 +372,24 @@ export async function advanceAuthorizedPhaseC(journal: MockupifyJournal, options
     return { ...report(continuous && ['SKU_EXECUTION_HEXTOM_HOLD', 'AUTOMATIC_SKU_DISABLED'].includes(issue) ?
       'waiting_dependency' : 'held', issue), ...identity };
   };
+  if (options.completionOnly) {
+    const scope = options.completionOnly;
+    if (!options.execute || !options.directSku || !options.complete) return report('held', 'PHASE_C_COMPLETION_MODE_REQUIRED');
+    const read = (expected: MockupifyJournal) => {
+      options.guard();
+      const current = scope.read();
+      assertCompletionOnlyExport(scope, current.journal, current.history);
+      if (mockupifyDigest(current.journal) !== mockupifyDigest(expected)) {
+        throw new WorkerError('PHASE_C_COMPLETION_EXPORT_CHANGED', 'The exact export journal changed during completion.');
+      }
+      return current.journal;
+    };
+    const current = read(journal);
+    const verified = current.skuHandoff ? current : read(await options.writer().reconcile(id));
+    if (verified.skuHandoff) return finishHandoff(verified);
+    return verified.exportStatus === 'pending' ? report('pending', 'EXPORT_AND_SHOPIFY_READBACK_PENDING') :
+      report('held', 'PIPELINE_RECONCILE_REQUIRED');
+  }
   if (journal.skuHandoff) return finishHandoff(journal);
 
   if (!options.execute) return { ...report('preview', next.blockers[0] ?? null), next: next.stage, operation: next.operation };

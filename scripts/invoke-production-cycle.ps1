@@ -3,7 +3,8 @@ param(
     [switch]$Execute,
     [string]$ActivationFile,
     [switch]$VerifyReadiness,
-    [string]$Candidate
+    [string]$Candidate,
+    [string]$CompletionOnlyExport
 )
 
 $ErrorActionPreference = "Stop"
@@ -28,6 +29,9 @@ try {
     if ($Execute -and -not $PhaseC) { throw "CYCLE_PHASE_C_REQUIRED" }
     if ($Candidate -and (-not $Execute -or -not $PhaseC -or -not $ActivationFile -or $Candidate -cnotmatch '^[A-Za-z0-9_-]+$')) {
         throw 'CYCLE_PHASE_C_CANDIDATE_INVALID'
+    }
+    if ($PSBoundParameters.ContainsKey('CompletionOnlyExport') -and (!$Candidate -or $CompletionOnlyExport -cnotmatch '^[1-9][0-9]*$')) {
+        throw 'CYCLE_PHASE_C_COMPLETION_EXPORT_INVALID'
     }
     ("[{0}] CYCLE_START phaseC={1} execute={2}" -f $Started.ToString("o"), $PhaseC.IsPresent, $Execute.IsPresent) |
         Out-File -FilePath $Log -Append
@@ -109,10 +113,11 @@ try {
                 }
                 $env:GOOGLE_APPLICATION_CREDENTIALS = $ArtworkProfile.Environment['GOOGLE_APPLICATION_CREDENTIALS']
             }
-            $env:TEES4_ARTWORK_DRIVE_UPLOAD_ENABLED = 'true'
+            if (!$CompletionOnlyExport) { $env:TEES4_ARTWORK_DRIVE_UPLOAD_ENABLED = 'true' }
         }
-        Remove-Item Env:TEES4_PHASE_C_CANDIDATE, Env:TEES4_PHASE_C_MANIFESTS -ErrorAction SilentlyContinue
+        Remove-Item Env:TEES4_PHASE_C_CANDIDATE, Env:TEES4_PHASE_C_MANIFESTS, Env:TEES4_PHASE_C_COMPLETION_ONLY_EXPORT -ErrorAction SilentlyContinue
         if ($Candidate) { $env:TEES4_PHASE_C_CANDIDATE = $Candidate }
+        if ($CompletionOnlyExport) { $env:TEES4_PHASE_C_COMPLETION_ONLY_EXPORT = $CompletionOnlyExport }
     }
     # Task Scheduler doesn't automatically inherit interactive PowerShell vars.
     if (-not $env:TEES4_DATABASE -or -not $env:TEES4_PRODUCTION_QUEUE_DATABASE) {

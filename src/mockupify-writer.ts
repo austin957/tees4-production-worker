@@ -363,6 +363,7 @@ export class SupervisedMockupifyWriter {
     authorizeProductionRow?: () => void;
     authorizeStandingPlan?: (plan: SupervisedMockupifyPlan) => void;
     phaseCSupervised?: boolean;
+    completionOnly?: { correlationId: string; exportId: number };
     starsPreflight?: { observation: StarsProviderObservation; verifyArtwork: (plan: SupervisedMockupifyPlan) => Promise<unknown> };
   }) {
     this.mode = options.mode ?? 'dry_run';
@@ -943,6 +944,7 @@ export class SupervisedMockupifyWriter {
 
   private async dispatchOperation(journal: MockupifyJournal, operation: MockupifyOperation,
     approval?: MockupifyApproval, png?: Uint8Array, register = false, pilot?: ElectricianExportPilot): Promise<MockupifyJournal> {
+    if (this.options.completionOnly) stop('PHASE_C_COMPLETION_DISPATCH_FORBIDDEN', 'Completion-only execution cannot claim or dispatch a Mockupify mutation.');
     if (this.options.store.readOnly) stop('MOCKUPIFY_DRY_RUN', 'A read-only journal cannot dispatch.');
     const { plan } = journal;
     const { stage, preview, starsObservation, checkWindow, checkElectricianPlan, checkDurability,
@@ -1073,6 +1075,11 @@ export class SupervisedMockupifyWriter {
 
   async reconcile(id: string, proof?: MockupifyRecoveryEvidence): Promise<MockupifyJournal> {
     const journal = this.options.store.getMockupifyJournal(id);
+    const completion = this.options.completionOnly;
+    if (completion && (id !== completion.correlationId || journal.exportId !== completion.exportId ||
+        journal.claims.start_export?.state !== 'acknowledged')) {
+      stop('PHASE_C_COMPLETION_EXPORT_REQUIRED', 'Reconcile only the exact acknowledged export selected for completion.');
+    }
     if (journal.plan.mode === 'simulate' && this.mode !== 'simulate') {
       stop('MOCKUPIFY_MODE_MISMATCH', 'Simulation evidence requires the same fake transport.');
     }
@@ -1139,6 +1146,10 @@ export class SupervisedMockupifyWriter {
       exportId = candidates[0]!.id;
     }
     const detail = await this.reads.getExport(exportId);
+    if (this.options.completionOnly && (detail.id !== exportId || detail.batch?.id !== journal.batchId ||
+        detail.batch.name !== journal.plan.correlation.batchName)) {
+      stop('MOCKUPIFY_EXPORT_MISMATCH', 'The provider did not return the exact journal-bound export and batch.');
+    }
     const continuous = journal.plan.productionRow?.continuousCreation === true;
     const related = detail.batch?.id === journal.batchId && detail.batch?.name === journal.plan.correlation.batchName &&
       Date.parse(detail.created) >= claim.claimedAt - 1000 && detail.products.length === 1 && relatedProduct(detail.products[0]!, journal);

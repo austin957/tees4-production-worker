@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
+import { GoogleAuth } from 'google-auth-library';
 import { trackCoordinatedWorkbookWrite, withMasterInputCoordination } from '../src/master-input-coordination.js';
+import { runProductionCommand } from '../src/production-cli.js';
 import { runInUnattendedWindow } from '../src/production-schedule.js';
 
 const affiliateSource = readFileSync(new URL('../../docs/affiliate-master-input-coordination/MasterInputCoordination.gs', import.meta.url), 'utf8');
@@ -70,6 +73,25 @@ function workbook() {
     metadata, rows,
   };
 }
+
+test('the scheduled completion-only route defers before opening the journal when Artwork owns the workbook', async t => {
+  const sheets = workbook();
+  const now = () => Date.parse('2026-12-19T10:00:00-06:00');
+  t.mock.method(GoogleAuth.prototype, 'getClient', async () => ({
+    request: async ({ url, data }: { url: string; data: unknown }) => ({ data: await sheets.call(url, data) }),
+  }));
+  await runInUnattendedWindow(now, () => withMasterInputCoordination('artwork', async () => {
+    const owner = sheets.metadata.get(coordinationId)?.metadataValue;
+    assert.match(owner ?? '', /^artwork:/);
+    const result = await runProductionCommand('production-mockupify-authorized-cycle', [], {
+      execute: true, admit: true, candidate: 'fixture-sku', 'completion-only-export': '3',
+    }, { TEES4_SCHEDULED_PRODUCT_CYCLE: 'true', TEES4_DATABASE: resolve('fixture-worker.sqlite'),
+      TEES4_PRODUCTION_QUEUE_DATABASE: resolve('fixture-queue.sqlite') }, now);
+    assert.partialDeepStrictEqual(result, { results: [{ state: 'deferred', issue: 'MASTER_INPUT_BUSY', holder: 'artwork' }] });
+    assert.equal(sheets.metadata.get(coordinationId)?.metadataValue, owner);
+  }, sheets.call));
+  assert.equal(sheets.metadata.size, 0);
+});
 
 test('long Worker discovery excludes the actual Apps Script implementation and Artwork, then the importer can retry', async () => {
   const sheets = workbook();
