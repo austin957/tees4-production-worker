@@ -13,7 +13,8 @@ import type { SupervisedSourceRow } from '../src/mockupify-writer-model.js';
 import { WorkerError } from '../src/model.js';
 import { emptyCoverage, observeCatalog } from '../src/production-catalog.js';
 import { runProductionCommand } from '../src/production-cli.js';
-import { discoverProduction } from '../src/production-discovery.js';
+import { discoverProduction, prepareArtworkCatalog } from '../src/production-discovery.js';
+import { withoutBatchStages } from '../src/batch-stages.js';
 import { ProductionQueue } from '../src/production-queue.js';
 import type { planProductionQueue } from '../src/production-queue-plan.js';
 import { readProductionRegistry } from '../src/production-registry.js';
@@ -88,6 +89,33 @@ function fixture(t: TestContext) {
   };
   return { dir, path, worker, env, state, evidence, run };
 }
+
+test('Artwork catalog preparation leaves the queue untouched and rechecks index and source before publishing', async t => {
+  const { state, evidence, path } = fixture(t);
+  state.products.set(productId, product());
+  const queue = new ProductionQueue(path);
+  try {
+    const clock = () => state.now;
+    const before = queue.snapshot();
+    const prepared = await prepareArtworkCatalog(queue, evidence, clock, withoutBatchStages);
+    assert.deepEqual(queue.snapshot(), before);
+    assert.equal(state.calls.length, 1);
+    const snapshot = await discoverProduction(queue, evidence, clock, withoutBatchStages, prepared);
+    assert.equal(snapshot.scan?.status, 'complete');
+    assert.equal(state.calls.length, 1, 'the fenced phase repeats the index without the wide product scan');
+
+    const stale = await prepareArtworkCatalog(queue, evidence, clock, withoutBatchStages);
+    state.products.set(productId, { ...product(), updatedAt: '2026-07-10T19:00:00Z' });
+    await assert.rejects(discoverProduction(queue, evidence, clock, withoutBatchStages, stale), { code: 'SHOPIFY_CATALOG_CHANGED' });
+    const current = await prepareArtworkCatalog(queue, evidence, clock, withoutBatchStages);
+    state.registry.bindings.push(binding());
+    await assert.rejects(discoverProduction(queue, evidence, clock, withoutBatchStages, current), { code: 'PRODUCTION_REGISTRY_CHANGED' });
+    const sourcePrepared = await prepareArtworkCatalog(queue, evidence, clock, withoutBatchStages);
+    let reads = 0;
+    await assert.rejects(discoverProduction(queue, { ...evidence, readSource: async () => [sourceRow(++reads)] },
+      clock, withoutBatchStages, sourcePrepared), { code: 'PRODUCTION_SOURCE_CHANGED' });
+  } finally { queue.close(); }
+});
 
 test('discovers independent garments across artwork, using exact SKU strings and stable work IDs', async t => {
   const { state, run, path } = fixture(t);
