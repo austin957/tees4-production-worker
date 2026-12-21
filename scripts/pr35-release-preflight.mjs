@@ -7,7 +7,7 @@ import { backup, DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { legacyDispatch, legacyDispatchIds, legacyEvidence, verifiedLegacySettlement,
-  verifiedWorkerLegacyDispatches } from './pr35-legacy-artwork-settlement.mjs';
+  verifiedHistoricalSheetHolds, verifiedWorkerLegacyDispatches } from './pr35-legacy-artwork-settlement.mjs';
 
 export const release = 'c47d33f105eac9274dfd2d6cf7a50be1201ba2e8';
 export const rollback = 'fd36bc787430ac356de261b524ac390668c1505a';
@@ -110,6 +110,9 @@ function inspectDatabase(db, name, settledDispatches = []) {
     userVersion === (kind === 'workerQueue' ? 3 : 1), name + ': SQLITE_DATABASE_IDENTITY');
   const blockers = {};
   if (kind === 'worker') {
+    const historicalHolds = name === 'worker' && db.prepare(
+      "SELECT 1 FROM pragma_table_info('mockupify_writer_journal') WHERE name='correlation_id'").get() ?
+      verifiedHistoricalSheetHolds(db, settledDispatches) : [];
     const control = db.prepare('SELECT token IS NOT NULL AS held, paused FROM production_pipeline_control WHERE id=1').get();
     requireThat(control && [0, 1].includes(control.paused), name + ': SQLITE_PIPELINE_CONTROL');
     blockers.pipelineLease = control.held;
@@ -119,7 +122,8 @@ function inspectDatabase(db, name, settledDispatches = []) {
       const journal = JSON.parse(body);
       return Object.values(journal.claims ?? {}).some(claim => !['acknowledged', 'recovered'].includes(claim.state)) ||
         (journal.claims?.start_export && !journal.exportTerminal) ||
-        ((journal.directFinalization || journal.skuHandoff || journal.trackedCompletion) && !journal.trackedCompletion?.completedAt);
+        ((journal.directFinalization || journal.skuHandoff || journal.trackedCompletion) && !journal.trackedCompletion?.completedAt &&
+          !historicalHolds.includes(journal.plan?.correlation?.correlationId));
     }).length;
     blockers.unsettledWorkbook = count(db, `SELECT COUNT(*) AS total FROM production_pipeline_rows p
       WHERE json_type(p.body, '$.completionClaim') IS NOT NULL AND json_extract(p.body, '$.stages.completed') IS NULL

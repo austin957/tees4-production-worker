@@ -1152,10 +1152,19 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
     let originalProbe: ReturnType<typeof standingOriginalProbe> | undefined;
     const probeOriginal = (row: SupervisedSourceRow) => (originalProbe ??=
       standingOriginalProbe(standingArtworkOptions(values, env, journalPath, clock, dirname(workerPath))))(row);
+    const artworkWorkerPath = env.TEES4_LEGACY_ARTWORK_WORKER_DATABASE;
+    const readSheetRegistry = (shopId: string) => readProductionRegistry(workerPath, shopId, true,
+      artworkWorkerPath ? { artworkWorkerPath } : {});
     let targets = 'targets' in policy ? policy.targets : [];
     if (spreadsheetFirst && standing) {
-      const registry = readProductionRegistry(workerPath, standing.shopId, true);
-      const outstanding = outstandingQueueExports(registry.exports.map(record => record.journal));
+      const registry = readSheetRegistry(standing.shopId);
+      for (const { journal } of registry.exports) {
+        if (registry.historicalSheetHolds?.includes(journal.plan.correlation.correlationId) &&
+            journal.trackedCompletion?.completedAt === undefined) {
+          results.push({ sku: journal.plan.correlation.productSku, state: 'held', issue: 'HISTORICAL_SHEET_COMPLETION_REQUIRED' });
+        }
+      }
+      const outstanding = outstandingQueueExports(registry.exports.map(record => record.journal), registry.historicalSheetHolds);
       if (outstanding.length > 1) admissionHold('PHASE_C_OUTSTANDING_EXPORT_LIMIT', 'Reconcile the existing export backlog before allowing another claim.');
       const journal = outstanding[0];
       if (journal) {
@@ -1231,7 +1240,8 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
         }
         const queue = new ProductionQueue(queuePath, !execute);
         try {
-          const registry = () => readProductionRegistry(workerPath, standing.shopId, true);
+          const registry = () => spreadsheetFirst ? readSheetRegistry(standing.shopId) :
+            readProductionRegistry(workerPath, standing.shopId, true);
           const last = queue.snapshot();
           const maintenanceDue = identityCatalog && (!identityCatalog.snapshot(standing.shopId, clock(), []) || discoveryIssue(last, clock()));
           const snapshot = execute && !recovery && (!spreadsheetFirst || maintenanceDue) ? await discoverProduction(queue, {
@@ -1406,10 +1416,10 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
             ...(completionOnly ? { completionOnly } : {}),
             ...(spreadsheetFirst && completionOnly ? { allowMovedCompletionSource: true } : {}),
             ...(spreadsheetFirst && standing ? { beforeNewExport: async (current: MockupifyJournal) => {
-              const readRegistry = () => readProductionRegistry(workerPath, standing.shopId, true);
+              const readRegistry = () => readSheetRegistry(standing.shopId);
               const registry = readRegistry();
               assertQueueRegistry(registry);
-              if (outstandingQueueExports(registry.exports.map(entry => entry.journal)).length) {
+              if (outstandingQueueExports(registry.exports.map(entry => entry.journal), registry.historicalSheetHolds).length) {
                 admissionHold('PHASE_C_OUTSTANDING_EXPORT_LIMIT', 'An existing export must finish before another export claim.');
               }
               if (current.designId === null) admissionHold('PHASE_C_CANDIDATE_UNAVAILABLE', 'Require the acknowledged design before export.');

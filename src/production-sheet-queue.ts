@@ -30,8 +30,10 @@ export function assertQueueSource(expected: SupervisedSourceRow, current: Superv
 }
 
 
-export function outstandingQueueExports(journals: MockupifyJournal[]) {
+export function outstandingQueueExports(journals: MockupifyJournal[], historicalSheetHolds: readonly string[] = []) {
   return journals.filter(journal => journal.trackedCompletion?.completedAt === undefined &&
+    (!historicalSheetHolds.includes(journal.plan.correlation.correlationId) || !journal.exportTerminal ||
+      Object.values(journal.claims).some(claim => claim.state === 'dispatching' || claim.state === 'uncertain')) &&
     (journal.claims.start_export !== undefined || journal.exportId !== null || journal.skuHandoff));
 }
 

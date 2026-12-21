@@ -66,14 +66,29 @@ test('rebinds a moved row but refuses duplicate, newly changed, and completed so
 });
 
 test('an outstanding export occupies the slot through spreadsheet completion and unresolved writes stop admission', () => {
-  const open = { claims: { start_export: { state: 'acknowledged' } }, exportId: 101, skuHandoff: {} } as MockupifyJournal;
-  const uncertain = { claims: { start_export: { state: 'uncertain' } }, exportId: null } as MockupifyJournal;
+  const open = { plan: { correlation: { correlationId: 'fixture' } },
+    claims: { start_export: { state: 'acknowledged' } }, exportId: 101, skuHandoff: {} } as MockupifyJournal;
+  const uncertain = { ...open, claims: { start_export: { state: 'uncertain' } }, exportId: null } as MockupifyJournal;
   const complete = { ...open, trackedCompletion: { completedAt: 123 } } as MockupifyJournal;
   assert.deepEqual(outstandingQueueExports([open, uncertain, complete]), [open, uncertain]);
   assert.throws(() => assertQueueRegistry({ ...registry, exports: [{ journal: uncertain, history: [] }] }),
     { code: 'PIPELINE_RECONCILE_REQUIRED' });
   assert.throws(() => assertQueueRegistry({ ...registry, dispatches: [{ id: 'd', productId: 'p', kind: 'initial', settled: false }] }),
     { code: 'PIPELINE_RECONCILE_REQUIRED' });
+});
+
+test('only exactly verified terminal historical holds remain outside the active export slot', () => {
+  const old = {
+    plan: { correlation: { correlationId: 'ced0c5fb5cf84e39f7ac7c0fd503ac12a84c47aafcdbb7f14d377d9a8be6b47a' } },
+    claims: { start_export: { state: 'acknowledged' } }, exportId: 20216, exportTerminal: true,
+    skuHandoff: {},
+  } as MockupifyJournal;
+  const verified = [old.plan.correlation.correlationId];
+  const ordinary = { ...old, plan: { correlation: { correlationId: 'different' } } } as MockupifyJournal;
+  const pending = { ...old, exportTerminal: false };
+  const uncertain = { ...old, claims: { start_export: { state: 'uncertain' } } } as MockupifyJournal;
+  assert.deepEqual(outstandingQueueExports([old, ordinary, pending, uncertain], verified), [ordinary, pending, uncertain]);
+  assert.deepEqual(outstandingQueueExports([old]), [old]);
 });
 
 test('checkpoint survives backup and restart, rebinds movement and expires affected evidence', async t => {
