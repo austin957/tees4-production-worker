@@ -8,6 +8,7 @@ param(
     [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$ReportDirectory,
     [ValidateNotNullOrEmpty()][string]$RollbackRoot,
     [string]$ReviewedUnrelatedProcesses,
+    [ValidateRange(1, 2147483647)][int]$InvokingShellId,
     [switch]$CreateBackups
 )
 
@@ -23,6 +24,7 @@ $activation = Join-Path $base 'phase-c-isolated-discovery\continuous-phase-c-act
 $profilePath = Join-Path $base 'artwork-scheduler\profile.clixml'
 $manifest = Join-Path $repo 'config/pr35-release/c47-dist-win-node24.json'
 $rollbackManifest = Join-Path $repo 'config/pr35-release/pr29-rollback-dist.json'
+$artworkManifest = Join-Path $repo 'config/pr35-release/pr30-installed-artwork-dist.json'
 $taskPins = Get-Content -LiteralPath (Join-Path $repo 'config/pr35-release/task-registration-sha256.json') -Raw | ConvertFrom-Json
 $taskNames = @('Tees4 Production Worker', 'Tees4 Production Artwork', 'Tees4 Production Artwork - Dry Run')
 $launchers = @('invoke-production-cycle.ps1', 'production-worker-cycle.mjs')
@@ -106,8 +108,36 @@ function Read-ReleaseTasks {
     }
 }
 
+function Test-ReleaseInvokingShell($Caller, $Preflight, [int]$ExpectedId) {
+    $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    if ($null -eq $Caller -or $null -eq $Preflight -or $Caller.ProcessId -ne $ExpectedId -or
+        $Preflight.ParentProcessId -ne $ExpectedId -or $Caller.CreatedUtc -ge $Preflight.CreatedUtc -or
+        !$Caller.OwnerSid -or $Caller.OwnerSid -cne $Preflight.OwnerSid -or $Caller.SessionId -le 0 -or
+        $Caller.SessionId -ne $Preflight.SessionId -or !$Caller.Elevated -or !$Preflight.Elevated -or
+        $Caller.IntegrityLevel -ne 12288 -or $Preflight.IntegrityLevel -ne 12288 -or
+        $Caller.ExecutablePath -ine $windowsPowerShell -or (Test-ProductionWorkerIdentity $Caller)) { return $false }
+    # Only a directly invoked interactive Windows PowerShell is exempt. Script,
+    # command and encoded-command hosts still require the ordinary review.
+    if ($Caller.CommandLine -notmatch '^(?:"(?<image>[^"]+)"|(?<image>[^\s"]+))(?:[ \t]+-(?:NoLogo|NoProfile))*[ \t]*$') { return $false }
+    $image = $Matches['image']
+    $image -in @('powershell', 'powershell.exe', $windowsPowerShell)
+}
+
 function Read-ReleaseProcesses {
     $reviewed = if ($ReviewedUnrelatedProcesses) { @(Get-Content -Raw -LiteralPath $ReviewedUnrelatedProcesses | ConvertFrom-Json) } else { @() }
+    $caller = $null
+    $preflight = $null
+    $callerSeen = $false
+    if ($InvokingShellId) {
+        try {
+            $preflight = Get-WorkerCallerIdentity -ProcessId $PID
+            $candidateCaller = Get-WorkerCallerIdentity -ProcessId $InvokingShellId
+            Assert-ReleaseGate (Test-ReleaseInvokingShell $candidateCaller $preflight $InvokingShellId) 'PREFLIGHT_CALLER_IDENTITY_UNVERIFIED'
+            $caller = $candidateCaller
+        } catch {
+            [ordered]@{pid=$InvokingShellId; disposition='invoking shell identity unverified'; ok=$false}
+        }
+    }
     foreach ($process in @(Get-Process -Name node, powershell, pwsh, powershell_ise -ErrorAction SilentlyContinue)) {
         if ($process.Id -eq $PID) { continue }
         try {
@@ -118,13 +148,25 @@ function Read-ReleaseProcesses {
             $production = (Test-ProductionWorkerIdentity $identity) -or
                 $identity.CommandLine.IndexOf($worker, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
                 $identity.CommandLine.IndexOf($artwork, [StringComparison]::OrdinalIgnoreCase) -ge 0
+            $invokingShell = $false
+            if ($caller -and $identity.ProcessId -eq $caller.ProcessId) {
+                $callerSeen = $true
+                $currentCaller = Get-WorkerCallerIdentity -ProcessId $identity.ProcessId
+                Assert-ReleaseGate ((Test-SameWorkerProcess $caller $identity) -and
+                    (Test-SameWorkerProcess $caller $currentCaller) -and
+                    (Test-ReleaseInvokingShell $currentCaller $preflight $InvokingShellId)) 'PREFLIGHT_CALLER_IDENTITY_CHANGED'
+                $invokingShell = $true
+            }
             $match = @($reviewed | Where-Object { $_.pid -eq $identity.ProcessId -and $_.identitySha256 -ceq $digest -and $_.reason })
             [ordered]@{pid=$identity.ProcessId; createdUtc=$created; executable=$identity.ExecutablePath; identitySha256=$digest
-                disposition=$(if ($production) {'production'} elseif ($match.Count -eq 1) {'reviewed unrelated'} else {'unreviewed'})
-                ok=!$production -and $match.Count -eq 1}
+                disposition=$(if ($production) {'production'} elseif ($invokingShell) {'verified invoking shell'} elseif ($match.Count -eq 1) {'reviewed unrelated'} else {'unreviewed'})
+                ok=!$production -and ($invokingShell -or $match.Count -eq 1)}
         } catch {
             [ordered]@{pid=$process.Id; executable=$process.ProcessName; disposition='identity unavailable'; ok=$false}
         }
+    }
+    if ($caller -and !$callerSeen) {
+        [ordered]@{pid=$caller.ProcessId; disposition='invoking shell disappeared during inspection'; ok=$false}
     }
 }
 
@@ -247,6 +289,10 @@ try {
         Assert-ReleaseGate ((Invoke-ReleaseGit $candidate @('rev-parse','HEAD')) -ceq $release -and
             @(Invoke-ReleaseGit $candidate @('status','--porcelain','--untracked-files=all')).Count -eq 0) 'EXACT_CANDIDATE_CHECKOUT_REQUIRED'
         Invoke-ReleaseNode @('manifest',(Join-Path $candidate 'dist'),$manifest,$release)
+    }
+    Invoke-ReleaseCheck 'installedArtworkBuild' {
+        Assert-ReleaseGate ((Invoke-ReleaseGit $artwork @('rev-parse','HEAD')) -ceq $artworkRevision) 'PR30_INSTALLED_ARTWORK_REVISION_CHANGED'
+        Invoke-ReleaseNode @('manifest',(Join-Path $artwork 'dist'),$artworkManifest,$artworkRevision)
     }
     Invoke-ReleaseCheck 'workbookLock' {
         $lock = Invoke-ReleaseNode @('workbook',$script:credentials)

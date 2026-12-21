@@ -41,4 +41,53 @@ try {
     Remove-Item -LiteralPath $output
 }
 'PR #35 readiness report rendered from disposable evidence.'
+
+$helper = Join-Path (Split-Path -Parent $script) 'production-worker-idle.ps1'
+. $helper
+$classifier = $syntax.Find({ param($ast)
+    $ast -is [Management.Automation.Language.FunctionDefinitionAst] -and $ast.Name -eq 'Test-ReleaseInvokingShell'
+}, $true)
+if (!$classifier) { throw 'The invoking shell classifier is missing.' }
+. ([scriptblock]::Create($classifier.Extent.Text))
+
+$image = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$caller = @{
+    ProcessId=200; CreatedUtc=[DateTime]::UtcNow.AddMinutes(-1); ExecutablePath=$image
+    CommandLine=('"'+$image+'" -NoLogo -NoProfile'); OwnerSid='S-1-5-21-1-2-3-456'
+    Elevated=$true; SessionId=2; IntegrityLevel=12288
+}
+$child = @{
+    ProcessId=201; ParentProcessId=200; CreatedUtc=[DateTime]::UtcNow; OwnerSid=$caller.OwnerSid
+    Elevated=$true; SessionId=2; IntegrityLevel=12288
+}
+if (!(Test-ReleaseInvokingShell $caller $child 200)) { throw 'An authenticated interactive parent was rejected.' }
+if (Test-ReleaseInvokingShell $caller $child 203) { throw 'A different supplied PID was accepted.' }
+foreach ($change in @(
+    @{CommandLine='powershell.exe -File invoke-production-artwork.ps1'},
+    @{CommandLine='powershell.exe -File unrelated.ps1'},
+    @{CommandLine='powershell.exe -EncodedCommand abc'},
+    @{CommandLine='powershell.exe -Command whoami'},
+    @{CreatedUtc=$child.CreatedUtc.AddSeconds(1)},
+    @{ExecutablePath='C:\fixture\powershell.exe'},
+    @{SessionId=3},
+    @{OwnerSid='S-1-5-21-1-2-3-457'},
+    @{Elevated=$false},
+    @{IntegrityLevel=8192}
+)) {
+    $invalid = $caller.Clone()
+    foreach ($key in $change.Keys) { $invalid[$key] = $change[$key] }
+    if (Test-ReleaseInvokingShell $invalid $child 200) { throw ('An unverified parent was accepted for ' + ($change.Keys -join ',')) }
+}
+$unrelatedChild = $child.Clone()
+$unrelatedChild.ParentProcessId = 203
+if (Test-ReleaseInvokingShell $caller $unrelatedChild 200) { throw 'A process without an OS parent relationship was accepted.' }
+
+# A real child reads its own inherited parent PID and both process tokens. The
+# assertions work for ordinary CI accounts, including hosts without elevation.
+$quotedHelper = $helper.Replace("'", "''")
+$command = "`$ProgressPreference = 'SilentlyContinue'; . '$quotedHelper'; `$self = Get-WorkerCallerIdentity -ProcessId `$PID; `$parent = Get-WorkerCallerIdentity -ProcessId `$self.ParentProcessId; if (`$parent.ProcessId -ne $PID -or `$parent.CreatedUtc -ge `$self.CreatedUtc -or `$parent.OwnerSid -cne `$self.OwnerSid -or `$parent.SessionId -ne `$self.SessionId -or `$parent.IntegrityLevel -ne `$self.IntegrityLevel) { exit 27 }; exit 0"
+$encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+& (Join-Path $PSHOME 'powershell.exe') -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encoded
+if ($LASTEXITCODE -ne 0) { throw 'The native parent or token relationship did not match the launched process.' }
+'PR #35 invoking shell checks matched a real Windows parent and rejected unsafe substitutes.'
 exit 0

@@ -162,3 +162,23 @@ test('the pinned manifest enumerates every compiled runtime and test file for th
   assert.equal(manifest.count, 192);
   assert.ok(manifest.files.some(item => item.file === 'src/production-cli.js'));
 });
+
+test('the installed PR 30 manifest pins all 188 files to the deployment revision', async t => {
+  const path = new URL('../config/pr35-release/pr30-installed-artwork-dist.json', import.meta.url);
+  const manifest = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/u, ''));
+  const revision = '1d37c66c18774bdb58e640281462abbaf40eec1b';
+  assert.equal(manifest.revision, revision);
+  assert.equal(manifest.count, 188);
+  assert.equal(new Set(manifest.files.map(file => file.file)).size, 188);
+  const recovery = manifest.files.find(file => file.file === 'src/artwork-workbook-recovery.js');
+  assert.ok(recovery);
+  const { directory } = fixture(t);
+  const dist = join(directory, 'dist');
+  mkdirSync(join(dist, 'src'), { recursive: true });
+  writeFileSync(join(dist, 'src', 'artwork-workbook-recovery.js'), 'different installed runtime');
+  const result = await verifyManifest(dist, manifest, revision);
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.mismatches, [recovery.file]);
+  assert.equal(result.missing.length, 187);
+  await assert.rejects(verifyManifest(dist, manifest, release), /BUILD_MANIFEST_IDENTITY/);
+});
