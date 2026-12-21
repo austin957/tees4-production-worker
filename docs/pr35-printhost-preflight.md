@@ -1,6 +1,6 @@
 # PR #35 PRINTHOST installation preflight
 
-The release target is `c47d33f105eac9274dfd2d6cf7a50be1201ba2e8`. The release-preparation commit adds tooling and fixture tests. Its JavaScript runtime build must still match every one of the 192 compiled files in the release target's Windows manifest. The installed Worker is expected to be PR #29 at `fd36bc787430ac356de261b524ac390668c1505a`, and Artwork is expected to be PR #30 at `1d37c66c18774bdb58e640281462abbaf40eec1b`. The Artwork check verifies the installed `dist` against all 188 paths and SHA-256 hashes from its successful installation receipt. The preflight stops if an installed revision, runtime file, task registration, or operating setting differs. It never switches a checkout.
+The proposed release target is `91d7f37bf15d51509f69449da9c342b83c07a0c0`. Its JavaScript runtime build must match all 193 compiled files in the Windows manifest. The installed Worker is expected to be PR #29 at `fd36bc787430ac356de261b524ac390668c1505a`, and Artwork is expected to be PR #30 at `1d37c66c18774bdb58e640281462abbaf40eec1b`. The Artwork check verifies the installed `dist` against all 188 paths and SHA-256 hashes from its successful installation receipt. The preflight stops if an installed revision, runtime file, task registration, or operating setting differs. It never switches a checkout.
 
 ## Evidence required before the elevated run
 
@@ -15,7 +15,7 @@ The provider evidence has the following shape. Fill it from a complete, authorit
 ```json
 {
   "schema": 1,
-  "revision": "c47d33f105eac9274dfd2d6cf7a50be1201ba2e8",
+  "revision": "91d7f37bf15d51509f69449da9c342b83c07a0c0",
   "shopId": "<the approved Shopify Shop GID>",
   "workbookId": "1UxdIY03ICu5t2G0fEo0nor6-giAEF4xdMuNEvYN_JMM",
   "observedAt": "<UTC ISO timestamp from the verified readback>",
@@ -35,7 +35,7 @@ After separate approval for the elevated preflight and five consistent backups, 
 ```powershell
 $root = 'C:\Users\austi\.codex\visualizations\2026\12\17\01a285fa-6e69-72a2-ab01-c44012c66ae3'
 $package = Join-Path $root 'spreadsheet-first-worker'
-$candidate = Join-Path $root 'spreadsheet-first-worker-release-c47'
+$candidate = Join-Path $root 'spreadsheet-first-worker-release-91d7f37'
 $rollback = Join-Path $root 'pr31-install\verified-pr29-rollback'
 $reports = Join-Path $package '.tees4'
 $approval = Read-Host 'Separate elevated preflight and backup authorization reference'

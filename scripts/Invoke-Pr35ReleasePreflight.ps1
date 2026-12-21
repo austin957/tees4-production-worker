@@ -13,7 +13,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$release = 'c47d33f105eac9274dfd2d6cf7a50be1201ba2e8'
+$release = '91d7f37bf15d51509f69449da9c342b83c07a0c0'
 $rollback = 'fd36bc787430ac356de261b524ac390668c1505a'
 $artworkRevision = '1d37c66c18774bdb58e640281462abbaf40eec1b'
 $repo = Split-Path -Parent $PSScriptRoot
@@ -22,7 +22,7 @@ $worker = Join-Path $base 'shopify-pilot-50d6363'
 $artwork = 'C:\Users\austi\tees4-production-pr19-staging'
 $activation = Join-Path $base 'phase-c-isolated-discovery\continuous-phase-c-activation.json'
 $profilePath = Join-Path $base 'artwork-scheduler\profile.clixml'
-$manifest = Join-Path $repo 'config/pr35-release/c47-dist-win-node24.json'
+$manifest = Join-Path $repo 'config/pr35-release/runtime-dist-win-node24.json'
 $rollbackManifest = Join-Path $repo 'config/pr35-release/pr29-rollback-dist.json'
 $artworkManifest = Join-Path $repo 'config/pr35-release/pr30-installed-artwork-dist.json'
 $releaseNodeProbe = Join-Path $PSScriptRoot 'pr35-release-preflight.mjs'

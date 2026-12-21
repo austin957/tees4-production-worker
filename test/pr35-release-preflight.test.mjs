@@ -134,11 +134,11 @@ test('workbook lock readback preserves exact owners and rejects uncertain identi
 });
 
 test('the pinned manifest enumerates every compiled runtime and test file for the authorized build', () => {
-  const path = new URL('../config/pr35-release/c47-dist-win-node24.json', import.meta.url);
+  const path = new URL('../config/pr35-release/runtime-dist-win-node24.json', import.meta.url);
   const manifest = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/u, ''));
   assert.equal(manifest.revision, release);
   assert.equal(manifest.count, manifest.files.length);
-  assert.equal(manifest.count, 192);
+  assert.equal(manifest.count, 193);
   assert.ok(manifest.files.some(item => item.file === 'src/production-cli.js'));
 });
 
