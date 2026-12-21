@@ -2,7 +2,7 @@ import type { ShopifyCatalogCache } from './shopify-catalog-cache.js';
 import { discoveryHeartbeatMs } from './production-queue.js';
 import type { RunBatchStage } from './batch-stages.js';
 import { emptyCoverage, scanCatalog } from './production-catalog.js';
-import type { CatalogCoverage, ProductObservation, ReadProduct } from './production-catalog.js';
+import type { CatalogCoverage, CatalogReader, ProductObservation, ReadProduct } from './production-catalog.js';
 import { candidateConfidence, indexProductionSources } from './production-matching.js';
 import type { ExportAssessment, ProductionCandidate } from './production-matching.js';
 import type { ProductionQueue, SourceObservation } from './production-queue.js';
@@ -15,7 +15,7 @@ import { mockupifyDigest } from './mockupify-writer-model.js';
 import type { SupervisedSourceRow } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
 import type { ProductBinding } from './product-bindings.js';
-import type { ProductRead, ShopifyReadonlyClient } from './shopify-readonly.js';
+import type { ProductRead } from './shopify-readonly.js';
 import { masterInput } from './sheets.js';
 
 interface SourceReference {
@@ -83,10 +83,43 @@ function confirmed(binding: ProductBinding) {
 type Evidence = {
   shopId: string;
   catalogCache?: ShopifyCatalogCache;
-  shopify: Pick<ShopifyReadonlyClient, 'verifyShop' | 'catalog' | 'product'>;
+  shopify: CatalogReader;
   readSource: () => Promise<SupervisedSourceRow[]>;
   readRegistry: () => ProductionRegistry;
 };
+
+function catalogInputs(shopId: string, registry: ProductionRegistry, prior: ProductionItem[]) {
+  return {
+    knownIds: new Set([
+      ...registry.bindings.filter(binding => binding.shopId === shopId && binding.status !== 'rejected').map(binding => binding.productId),
+      ...registry.exports.filter(record => record.journal.plan.review.shop.id === shopId).flatMap(exportGids),
+      ...registry.dispatches.map(dispatch => dispatch.productId),
+      ...prior.flatMap(item => item.observations.map(observation => observation.productId)),
+    ]),
+    approvedIds: new Set(registry.bindings.filter(binding => binding.shopId === shopId && confirmed(binding))
+      .map(binding => binding.productId)),
+  };
+}
+
+const catalogIdentity = (rows: Iterable<[string, string]>) => mockupifyDigest([...rows].sort(([a], [b]) => a.localeCompare(b)));
+
+export async function prepareArtworkCatalog(queue: Pick<ProductionQueue, 'snapshot'>,
+  evidence: Pick<Evidence, 'shopId' | 'shopify' | 'readRegistry'>, clock: () => number, stage: RunBatchStage) {
+  const registry = evidence.readRegistry();
+  const prior = queue.snapshot().items;
+  const { knownIds, approvedIds } = catalogInputs(evidence.shopId, registry, prior);
+  const coverage = emptyCoverage();
+  const products = await scanCatalog(evidence.shopify, evidence.shopId, [...knownIds], approvedIds, coverage, clock,
+    product => product, stage);
+  if (!coverage.complete) {
+    throw new WorkerError(coverage.issue ?? 'SHOPIFY_CATALOG_CHANGED', 'Artwork requires complete catalog coverage before acquiring the workbook lock.');
+  }
+  const index = catalogIdentity([...products.values()].flatMap(row =>
+    row.updatedAt === null ? [] : [[row.productId, row.updatedAt] as [string, string]]));
+  return { shopId: evidence.shopId, coverage, products, index, evidenceDigest: mockupifyDigest([registry, prior]) };
+}
+
+type PreparedArtworkCatalog = Awaited<ReturnType<typeof prepareArtworkCatalog>>;
 
 function makeItem(id: string, result: Finding, details: Partial<ProductionItem> = {}): ProductionItem {
   return {
@@ -141,8 +174,9 @@ async function classifyAssignments(options: {
   coverage: CatalogCoverage;
   clock: () => number;
   stage: RunBatchStage | undefined;
+  prepared?: PreparedArtworkCatalog;
 }) {
-  const { shopId, groups, captured, registry, prior, knownIds, evidence, approvedIds, coverage, clock, stage } = options;
+  const { shopId, groups, captured, registry, prior, knownIds, evidence, approvedIds, coverage, clock, stage, prepared } = options;
   const skuBindings = new Map<string, ProductBinding[]>();
   const productBindings = new Map<string, ProductBinding[]>();
   const active = registry.bindings.filter(binding => binding.status === 'approved' || binding.status === 'proposed');
@@ -191,11 +225,14 @@ async function classifyAssignments(options: {
   const match = indexProductionSources(captured.latest, assignments);
   // Match each product once, then retain full variant details only for bindings
   // that need per-variant verification. Other observations need only match evidence.
-  const products = await scanCatalog(evidence.shopify, shopId, [...knownIds], approvedIds, coverage, clock, product => ({
+  const project = (product: ProductRead) => ({
     matches: match(product, hintsByProduct.has(product.id) || productBindings.has(product.id)),
     product: approvedIds.has(product.id) ? product : { ...product, variants: [] } satisfies ProductRead,
     variantCount: product.variants.length,
-  }), stage, evidence.catalogCache);
+  });
+  const products = prepared ? new Map([...prepared.products].map(([id, row]) =>
+    [id, { ...row, snapshot: row.snapshot && project(row.snapshot) }])) :
+    await scanCatalog(evidence.shopify, shopId, [...knownIds], approvedIds, coverage, clock, project, stage, evidence.catalogCache);
   const complete = coverage.complete;
   for (const { productId, snapshot } of products.values()) {
     for (const [sku, signals] of snapshot?.matches ?? []) {
@@ -343,7 +380,8 @@ async function classifyAssignments(options: {
   return items;
 }
 
-export async function discoverProduction(queue: ProductionQueue, evidence: Evidence, clock = Date.now, stage?: RunBatchStage) {
+export async function discoverProduction(queue: ProductionQueue, evidence: Evidence, clock = Date.now, stage?: RunBatchStage,
+  prepared?: PreparedArtworkCatalog) {
   const run = queue.begin(evidence.shopId, clock());
   const heartbeat = setInterval(() => {
     try { queue.renew(run, clock()); }
@@ -355,16 +393,25 @@ export async function discoverProduction(queue: ProductionQueue, evidence: Evide
     const captured = queue.captureSource(run, groups, clock());
     const { items: prior } = queue.snapshot();
     const registry = evidence.readRegistry();
-    const knownIds = new Set([
-      ...registry.bindings.filter(binding => binding.shopId === evidence.shopId && binding.status !== 'rejected').map(binding => binding.productId),
-      ...registry.exports.filter(record => record.journal.plan.review.shop.id === evidence.shopId).flatMap(exportGids),
-      ...registry.dispatches.map(dispatch => dispatch.productId),
-      ...prior.flatMap(item => item.observations.map(observation => observation.productId)),
-    ]);
-    const approvedIds = new Set(registry.bindings.filter(binding => binding.shopId === evidence.shopId && confirmed(binding))
-      .map(binding => binding.productId));
+    const { knownIds, approvedIds } = catalogInputs(evidence.shopId, registry, prior);
+    if (prepared) {
+      if (prepared.shopId !== evidence.shopId || prepared.evidenceDigest !== mockupifyDigest([registry, prior])) {
+        throw new WorkerError('PRODUCTION_REGISTRY_CHANGED', 'Discard prepared Artwork catalog after changes to Worker or queue evidence.');
+      }
+      const refresh = async (signal?: AbortSignal) => {
+        const context = signal ? { signal } : undefined;
+        const shop = await evidence.shopify.verifyShop(context);
+        const ids = await evidence.shopify.catalog(undefined, context);
+        if (shop.id !== prepared.shopId || catalogIdentity(ids.map(row => [row.id, row.updatedAt])) !== prepared.index) {
+          throw new WorkerError('SHOPIFY_CATALOG_CHANGED', 'Discard prepared Artwork catalog after a shop or catalog change.');
+        }
+      };
+      if (stage) await stage('SHOPIFY_ARTWORK_CATALOG_RECHECK', refresh);
+      else await refresh();
+      Object.assign(coverage, prepared.coverage);
+    }
     const items = await classifyAssignments({ shopId: evidence.shopId, groups, captured, registry, prior, knownIds,
-      evidence, approvedIds, coverage, clock, stage });
+      evidence, approvedIds, coverage, clock, stage, ...(prepared ? { prepared } : {}) });
     const after = groupRows(await evidence.readSource());
     const digest = (value: typeof groups) => mockupifyDigest([...value].sort(([a], [b]) => (a ?? '').localeCompare(b ?? '')));
     if (digest(groups) !== digest(after)) {

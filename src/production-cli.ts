@@ -79,7 +79,7 @@ import { mockupifyDigest, unclaimedMockupifyJournal } from './mockupify-writer-m
 import type { MockupifyJournal } from './mockupify-writer-model.js';
 import { readApprovedMockupifyConfig } from './mockupify-preparation.js';
 import { mockupifyReadOnly } from './mockupify-readonly.js';
-import { discoverProduction, pendingProductionItems } from './production-discovery.js';
+import { discoverProduction, pendingProductionItems, prepareArtworkCatalog } from './production-discovery.js';
 import type { ProductionItem } from './production-discovery.js';
 import { exportAssessments } from './production-matching.js';
 import { readPreparationEvidence } from './production-preparation-input.js';
@@ -341,13 +341,13 @@ const priorElectricianOutput = {
 
 async function runArtworkOnly(values: Record<string, unknown>, env: NodeJS.ProcessEnv, clock: () => number,
   queuePath: string, workerPath: string, admission?: { variation: ArtworkVariation; guard: () => void; creationWindow?: true },
-  workbookOwner?: string) {
+  workbookOwner?: string, prepared?: Awaited<ReturnType<typeof prepareArtworkCatalog>>, scheduledDeadline?: number) {
   const stage = artworkStages(diagnostic);
   const config = readArtworkConfig(requiredText(values.config ?? env.TEES4_PRODUCTION_ARTWORK_CONFIG, 'Artwork configuration path'));
   const scope = config.automaticProduction;
   const upload = values.upload === true;
   const scheduled = values.scheduled === true;
-  const groupDeadline = scheduled && upload ? clock() + scheduledArtworkGroupBudgetMs : undefined;
+  const groupDeadline = scheduled && upload ? scheduledDeadline ?? clock() + scheduledArtworkGroupBudgetMs : undefined;
   if (!scope || (!admission && scope.filenameTemplate !== '{ArtworkSKU}.png')) {
     throw new WorkerError('ARTWORK_AUTOMATIC_CONFIGURATION', 'Use the authorized Tees-4 original and finished artwork folders and approved filenames.');
   }
@@ -409,7 +409,7 @@ async function runArtworkOnly(values: Record<string, unknown>, env: NodeJS.Proce
         shopId: shopifyConfig.shopId, shopify: new ShopifyReadonlyClient(shopifyConfig),
         readSource: () => stage('SHEETS_DISCOVERY_READ', () => readMasterInputSupervisedRows(...sourceHeaders, readSheets)),
         readRegistry,
-      }, clock, stage));
+      }, clock, stage, prepared));
       if (snapshot.scan?.status !== 'complete') {
         const report = { status: 'BLOCKED', issue: snapshot.scan?.lastError ?? 'ARTWORK_SHOPIFY_SCAN_INCOMPLETE' };
         await stage('JOURNAL_RUN_COMMIT', () => journal.recordRun(clock(), report));
@@ -1561,9 +1561,26 @@ export async function runProductionCommand(command: string, positionals: string[
           const journal = new ArtworkUploadJournal(journalPath, false, true);
           try {
             const destination = { id: scheduledArtworkFolders.finished, driveId: scheduledArtworkFolders.drive };
+            const deadline = clock() + scheduledArtworkGroupBudgetMs;
+            const prepare = async () => {
+              const queue = new ProductionQueue(path, true);
+              try {
+                const config = shopifyReadConfig(env);
+                const catalog = await artworkStages(diagnostic)('ARTWORK_CATALOG_PREPARATION', () => prepareArtworkCatalog(queue, {
+                  shopId: config.shopId, shopify: new ShopifyReadonlyClient(config),
+                  readRegistry: () => readProductionRegistry(workerPath, config.shopId),
+                }, clock, artworkStages(diagnostic)));
+                return { catalog } as const;
+              } finally { queue.close(); }
+            };
+            // Even a failed preparation must reach the ordinary exact-owner recovery gate.
+            const preparation = await prepare().catch((error: unknown) => ({ error }));
             const result = await withRecoverableArtworkLock(journal, destination,
               () => googleDriveArtwork([destination]),
-              owner => runArtworkOnly(values, env, clock, path, workerPath, undefined, owner));
+              owner => {
+                if ('error' in preparation) throw preparation.error;
+                return runArtworkOnly(values, env, clock, path, workerPath, undefined, owner, preparation.catalog, deadline);
+              });
             return result.acquired ? result.value : { outcome: 'MASTER_INPUT_BUSY', holder: result.holder, heldSince: result.heldSince };
           } finally {
             journal.close();
