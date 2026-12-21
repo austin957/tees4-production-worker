@@ -212,7 +212,7 @@
     },
     {
       "file": "src/pr35-legacy-artwork-settlement.mjs",
-      "sha256": "ecb1cce1d62c71ab9377a6cf0daf608d95f9361f47a9919ee35bcd63ea6ef4b7"
+      "sha256": "fd0c252e337aa9bdadd0081bc3adb7bccb7b20f9aaf53a1c2a3e0eef6ce709ee"
     },
     {
       "file": "src/process-diagnostics.js",
@@ -388,7 +388,7 @@
     },
     {
       "file": "src/production-sheet-checkpoint.js",
-      "sha256": "d1bdbbfd2b4bdfdf9bd7b7e40d863785ccdce1f26c2f4b9f24e3daf6f0c60893"
+      "sha256": "bd33b3be227b3b93c4edec357a516d107db65d1474255888f616716986177291"
     },
     {
       "file": "src/production-sheet-queue.js",
@@ -420,7 +420,7 @@
     },
     {
       "file": "src/shopify-candidate-catalog.js",
-      "sha256": "1568d37efd20229bad822d695c41dc54aa04fbebfc10aea87417d76ec85f4856"
+      "sha256": "6a6aa5a357f346aceea48b92f826a621e5e1499567498d8991964c07a468ab9b"
     },
     {
       "file": "src/shopify-catalog-cache.js",
@@ -704,7 +704,7 @@
     },
     {
       "file": "test/production-sheet-queue.test.js",
-      "sha256": "c48ea238e51e7991748c24d4181ac717d1f1046276c570ebc24ef526b267c67c"
+      "sha256": "b6719d9b69d4716f953cf586fbf2dc5b312ec8329395f591189a3ea51ba44d62"
     },
     {
       "file": "test/production-template-evidence.test.js",
