@@ -42,6 +42,57 @@ try {
 }
 'PR #35 readiness report rendered from disposable evidence.'
 
+& {
+    foreach ($name in @('Get-ReleaseHash','Read-ReleaseTasks')) {
+        $definition = $syntax.Find({ param($ast)
+            $ast -is [Management.Automation.Language.FunctionDefinitionAst] -and $ast.Name -eq $name
+        }, $true)
+        if (!$definition) { throw ('Missing production task-reader function ' + $name) }
+        . ([scriptblock]::Create($definition.Extent.Text))
+    }
+    $taskNames = @('Tees4 Production Worker','Tees4 Production Artwork','Tees4 Production Artwork - Dry Run')
+    $taskXml = '<Task><Principals><Principal id="Worker" /></Principals></Task>'
+    $taskPins = [pscustomobject]@{}
+    $tasks = @{}
+    $runs = @{}
+    foreach ($name in $taskNames) {
+        $null = Add-Member -InputObject $taskPins -NotePropertyName $name -NotePropertyValue (Get-ReleaseHash $taskXml)
+        $tasks[$name] = @{
+            State='Ready'; Settings=@{Enabled=$true;MultipleInstances='IgnoreNew'}
+            Principal=@{UserId='PRINTHOST\austi'}; Actions=@(@{Execute='powershell.exe';WorkingDirectory='C:\fixture'})
+            Triggers=@(@{Repetition=@{Interval='PT15M'}})
+        }
+        $runs[$name] = @{LastRunTime=[datetime]'2026-12-21T13:00:00';NextRunTime=[datetime]'2026-12-21T13:15:00';LastTaskResult=0}
+    }
+    $runs[$taskNames[2]].NextRunTime = $null
+    $tasks[$taskNames[2]].Triggers = @()
+    function Get-ScheduledTask($TaskName,$TaskPath) { $tasks[$TaskName] }
+    function Get-ScheduledTaskInfo($TaskName,$TaskPath) { $runs[$TaskName] }
+    function Export-ScheduledTask($TaskName,$TaskPath) { $taskXml }
+    $results = @(Read-ReleaseTasks)
+    if (@($results | Where-Object { !$_.ok }).Count -or $null -ne $results[2].nextRun) {
+        throw 'The registered manual-only Artwork task must accept a null next run.'
+    }
+    $runs[$taskNames[0]].NextRunTime = $null
+    $runs[$taskNames[1]].NextRunTime = 'unverified'
+    $results = @(Read-ReleaseTasks)
+    if ($results[0].ok -or $results[1].ok -or !$results[2].ok) {
+        throw 'Both live tasks must have valid next execution times.'
+    }
+    $runs[$taskNames[0]].NextRunTime = [datetime]'2026-12-21T13:15:00'
+    $runs[$taskNames[1]].NextRunTime = [datetime]'2026-12-21T13:17:21'
+    $tasks[$taskNames[0]].Principal.UserId = $null
+    $tasks[$taskNames[1]].Triggers[0].Repetition.Interval = 'PT5M'
+    $taskPins.PSObject.Properties[$taskNames[2]].Value = 'wrong-hash'
+    if (@(Read-ReleaseTasks | Where-Object { $_.ok }).Count) {
+        throw 'An invalid principal, cadence, or registration hash passed.'
+    }
+    $tasks[$taskNames[0]].Principal.UserId = 'PRINTHOST\austi'
+    $tasks[$taskNames[0]].Settings.Enabled = $false
+    if (@(Read-ReleaseTasks)[0].ok) { throw 'A disabled production task passed.' }
+}
+'PR #35 verifies the manual-only task with a null next run and fails closed for live task drift.'
+
 $helper = Join-Path (Split-Path -Parent $script) 'production-worker-idle.ps1'
 . $helper
 $classifier = $syntax.Find({ param($ast)
@@ -67,6 +118,7 @@ foreach ($change in @(
     @{CommandLine='powershell.exe -File unrelated.ps1'},
     @{CommandLine='powershell.exe -EncodedCommand abc'},
     @{CommandLine='powershell.exe -Command whoami'},
+    @{CommandLine='powershell.exe -NoProfile -ExecutionPolicy Bypass -File Run-AuthorizedPr35FinalBackups.ps1'},
     @{CreatedUtc=$child.CreatedUtc.AddSeconds(1)},
     @{ExecutablePath='C:\fixture\powershell.exe'},
     @{SessionId=3},
@@ -77,6 +129,11 @@ foreach ($change in @(
     $invalid = $caller.Clone()
     foreach ($key in $change.Keys) { $invalid[$key] = $change[$key] }
     if (Test-ReleaseInvokingShell $invalid $child 200) { throw ('An unverified parent was accepted for ' + ($change.Keys -join ',')) }
+}
+$interactiveWithoutOptions = $caller.Clone()
+$interactiveWithoutOptions.CommandLine = '"' + $image + '" '
+if (!(Test-ReleaseInvokingShell $interactiveWithoutOptions $child 200)) {
+    throw 'An elevated interactive PowerShell with a trailing space was rejected.'
 }
 $unrelatedChild = $child.Clone()
 $unrelatedChild.ParentProcessId = 203
@@ -90,6 +147,40 @@ $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command)
 & (Join-Path $PSHOME 'powershell.exe') -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encoded
 if ($LASTEXITCODE -ne 0) { throw 'The native parent or token relationship did not match the launched process.' }
 'PR #35 invoking shell checks matched a real Windows parent and rejected unsafe substitutes.'
+
+& {
+    foreach ($name in @('Assert-ReleaseGate','Get-ReleaseHash','Read-ReleaseProcesses')) {
+        $definition = $syntax.Find({param($ast)
+            $ast -is [Management.Automation.Language.FunctionDefinitionAst] -and $ast.Name -eq $name
+        }, $true)
+        if (!$definition) { throw ('Missing process review function ' + $name) }
+        . ([scriptblock]::Create($definition.Extent.Text))
+    }
+    $worker = 'C:\fixture\installed-worker'
+    $artwork = 'C:\fixture\installed-artwork'
+    $InvokingShellId = 0
+    $id = 7891
+    $identity = @{ProcessId=$id;CreatedUtc=[datetime]::UtcNow;ExecutablePath='C:\fixture\node.exe';CommandLine='node.exe other-service.mjs'}
+    function Get-Process($Name,$ErrorAction) { @{Id=$id;StartTime=$identity.CreatedUtc;ProcessName='node'} }
+    function Get-WorkerProcessIdentity($ProcessId) { $identity }
+    $ReviewedUnrelatedProcesses = Join-Path ([IO.Path]::GetTempPath()) ('pr35-reviewed-' + [guid]::NewGuid().ToString('N') + '.json')
+    function Write-FixtureProcessReceipt {
+        $hash = Get-ReleaseHash ([string]$id + '|' + $identity.CreatedUtc.ToString('o') + '|' + $identity.ExecutablePath + '|' + $identity.CommandLine)
+        @(@{pid=$id;identitySha256=$hash;reason='reviewed fixture'}) | ConvertTo-Json | Set-Content -LiteralPath $ReviewedUnrelatedProcesses
+    }
+    try {
+        Write-FixtureProcessReceipt
+        if (!(Read-ReleaseProcesses).ok) { throw 'The exact reviewed identity did not pass.' }
+        $identity.CreatedUtc = $identity.CreatedUtc.AddSeconds(1)
+        if ((Read-ReleaseProcesses).ok) { throw 'A reused PID matched an old receipt.' }
+        $identity.CommandLine = 'node.exe production-worker-cycle.mjs'
+        Write-FixtureProcessReceipt
+        if ((Read-ReleaseProcesses).ok) { throw 'A production process was allowed by a receipt.' }
+    } finally {
+        Remove-Item -LiteralPath $ReviewedUnrelatedProcesses -ErrorAction SilentlyContinue
+    }
+}
+'PR #35 reviewed process receipts reject PID reuse and production commands.'
 
 # Run the production backup gate with real Node and SQLite. Stub only the
 # external task, process, window, workbook and provider checks.

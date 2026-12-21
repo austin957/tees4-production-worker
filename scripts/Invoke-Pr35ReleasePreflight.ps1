@@ -119,15 +119,26 @@ function Read-ReleaseTasks {
         $expectation = $taskPins.PSObject.Properties[$name].Value
         $intervals = @($task.Triggers | ForEach-Object { $_.Repetition.Interval } | Where-Object { $_ })
         $live = $name -notlike '*Dry Run'
+        $principal = $task.Principal.UserId
+        $lastRun = if ($info.LastRunTime -is [datetime]) { $info.LastRunTime.ToString('o') } else { $null }
+        # A registered manual-only task has no NextRunTime. Live tasks still
+        # require the scheduler to return a real next run.
+        $nextRun = if ($info.NextRunTime -is [datetime]) { $info.NextRunTime.ToString('o') } else { $null }
+        $validNextRun = if ($live) {
+            $null -ne $nextRun -and $info.NextRunTime.Year -gt 2000
+        } else {
+            $null -eq $info.NextRunTime -or $null -ne $nextRun
+        }
         [ordered]@{
             name=$name; state=[string]$task.State; enabled=$task.Settings.Enabled
             registrationSha256=$hash; registrationMatches=$hash -ceq $expectation
-            principal=$task.Principal.UserId; executable=$task.Actions[0].Execute
+            principal=$principal; executable=$task.Actions[0].Execute
             workingDirectory=$task.Actions[0].WorkingDirectory; interval=@($intervals)
-            lastRun=$info.LastRunTime.ToString('o'); nextRun=$info.NextRunTime.ToString('o'); exitCode=$info.LastTaskResult
+            lastRun=$lastRun; nextRun=$nextRun; exitCode=$info.LastTaskResult
             ok=$hash -ceq $expectation -and $task.Settings.Enabled -eq $true -and $task.State -eq 'Ready' -and
+                ![string]::IsNullOrWhiteSpace($principal) -and $null -ne $lastRun -and $validNextRun -and
                 @($task.Actions).Count -eq 1 -and (!$live -or ($intervals.Count -eq 1 -and $intervals[0] -eq 'PT15M' -and
-                $task.Settings.MultipleInstances -eq 'IgnoreNew' -and $info.NextRunTime.Year -gt 2000))
+                $task.Settings.MultipleInstances -eq 'IgnoreNew'))
         }
     }
 }
