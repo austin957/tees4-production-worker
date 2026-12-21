@@ -6,7 +6,8 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import { legacyDispatch, legacyEvidence, verifiedLegacySettlement } from './pr35-legacy-artwork-settlement.mjs';
+import { legacyDispatch, legacyDispatchIds, legacyEvidence, verifiedLegacySettlement,
+  verifiedWorkerLegacyDispatches } from './pr35-legacy-artwork-settlement.mjs';
 
 export const release = 'c47d33f105eac9274dfd2d6cf7a50be1201ba2e8';
 export const rollback = 'fd36bc787430ac356de261b524ac390668c1505a';
@@ -96,7 +97,7 @@ const actualKind = name => ({ artworkWorker: 'worker', artworkQueue: 'workerQueu
 const tableRows = db => db.prepare("SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*' ORDER BY name").all()
   .map(({ name, sql }) => ({ name, sql, count: count(db, 'SELECT COUNT(*) AS total FROM "' + name.replaceAll('"', '""') + '"') }));
 
-function inspectDatabase(db, name, legacySettled = false) {
+function inspectDatabase(db, name, settledDispatches = []) {
   const kind = actualKind(name);
   const applicationId = pragma(db, 'application_id');
   const userVersion = pragma(db, 'user_version');
@@ -125,10 +126,11 @@ function inspectDatabase(db, name, legacySettled = false) {
       AND NOT EXISTS (SELECT 1 FROM mockupify_writer_journal m WHERE m.product_sku = p.product_sku
         AND json_extract(m.body, '$.trackedCompletion.completedAt') IS NOT NULL)`);
     blockers.unsettledShopify = Number(db.prepare(`SELECT COUNT(*) AS total FROM shopify_sku_dispatches d WHERE
-      (d.id = ? AND ? = 0) OR (d.id <> ? AND d.cancelled_before_send = 0
+      (d.id IN (SELECT value FROM json_each(?)) AND d.id NOT IN (SELECT value FROM json_each(?)))
+      OR (d.id NOT IN (SELECT value FROM json_each(?)) AND d.cancelled_before_send = 0
       AND NOT EXISTS (SELECT 1 FROM shopify_sku_events e WHERE e.plan_id = d.plan_id AND json_extract(e.body, '$.dispatchId') = d.id
       AND json_extract(e.body, '$.event') = 'readback' AND json_extract(e.body, '$.status') IN ('VERIFIED_COMPLETE','VERIFIED_REJECTED')))`)
-      .get(legacyDispatch.dispatchId, Number(legacySettled), legacyDispatch.dispatchId).total);
+      .get(JSON.stringify(legacyDispatchIds), JSON.stringify(settledDispatches), JSON.stringify(legacyDispatchIds)).total);
     blockers.unsettledShopifyRecovery = count(db, `SELECT COUNT(*) AS total FROM shopify_recovery_dispatches d WHERE NOT EXISTS
       (SELECT 1 FROM shopify_recovery_events e WHERE e.operation_id = d.operation_id AND json_extract(e.body, '$.event') = 'verified_complete')`);
   } else if (kind === 'workerQueue') {
@@ -190,8 +192,14 @@ export async function checkDatabases(paths, destination, settlementEvidence = le
     }
     const worker = opened.find(entry => entry.name === 'worker')?.db;
     const artworkWorker = opened.find(entry => entry.name === 'artworkWorker')?.db;
-    const legacySettled = verifiedLegacySettlement(worker, artworkWorker, legacyDispatch, settlementEvidence);
-    for (const { name, db } of opened) checks[name] = inspectDatabase(db, name, legacySettled);
+    const pairedDispatches = db => verifiedLegacySettlement(db, artworkWorker, legacyDispatch, settlementEvidence) ?
+      [legacyDispatch.dispatchId] : [];
+    const workerDispatches = db => [...pairedDispatches(db), ...verifiedWorkerLegacyDispatches(db)];
+    const settledDispatches = workerDispatches(worker);
+    for (const { name, db } of opened) {
+      checks[name] = inspectDatabase(db, name, name === 'worker' ? settledDispatches :
+        name === 'artworkWorker' && settledDispatches.includes(legacyDispatch.dispatchId) ? [legacyDispatch.dispatchId] : []);
+    }
     const ready = Object.values(checks).every(check => check.ok);
     if (destination && ready) {
       const parent = ordinaryPath(dirname(destination), true);
@@ -207,13 +215,13 @@ export async function checkDatabases(paths, destination, settlementEvidence = le
         finally { closeSync(handle); }
         const copied = readOnlyDatabase(file);
         try {
-          const copySettlement = name === 'worker' && legacySettled &&
-            verifiedLegacySettlement(copied, artworkWorker, legacyDispatch, settlementEvidence);
+          const copySettlement = name === 'worker' ? workerDispatches(copied) : [];
+          requireThat(name !== 'worker' || isDeepStrictEqual(copySettlement, settledDispatches), 'WORKER_BACKUP_SETTLEMENT_CHANGED');
           requireThat(isDeepStrictEqual(inspectDatabase(copied, name, copySettlement), checks[name]), name + ': BACKUP_READBACK_CHANGED');
         } finally { copied.close(); }
         receipts.push({ name, file: name + '.sqlite', bytes: statSync(file).size, sha256: await sha256(file) });
       }
-      restore = await rehearseRestore(destination, receipts, artworkWorker, legacySettled, settlementEvidence);
+      restore = await rehearseRestore(destination, receipts, workerDispatches, settledDispatches);
     }
     // data_version must be read outside the snapshot on the same connections.
     // Keep the companion pinned until all five restored copies have been checked.
@@ -231,7 +239,7 @@ export async function checkDatabases(paths, destination, settlementEvidence = le
   }
 }
 
-async function rehearseRestore(backupDirectory, receipts, artworkWorker, legacySettled, settlementEvidence) {
+async function rehearseRestore(backupDirectory, receipts, workerDispatches, settledDispatches) {
   const dir = ordinaryPath(backupDirectory, true);
   requireThat(!existsSync(join(dir, 'NOT-VERIFIED.txt')) && receipts.length === required.length &&
     new Set(receipts.map(receipt => receipt.name)).size === required.length, 'INCOMPLETE_RESTORE_SET');
@@ -246,9 +254,9 @@ async function rehearseRestore(backupDirectory, receipts, artworkWorker, legacyS
       requireThat(await sha256(restored) === receipt.sha256, receipt.name + ': RESTORE_HASH_MISMATCH');
       const database = readOnlyDatabase(restored);
       try {
-        const restoredSettlement = receipt.name === 'worker' && legacySettled &&
-          verifiedLegacySettlement(database, artworkWorker, legacyDispatch, settlementEvidence);
-        requireThat(receipt.name !== 'worker' || restoredSettlement === legacySettled, 'ARTWORK_WORKER_RESTORE_EVIDENCE_CHANGED');
+        const restoredSettlement = receipt.name === 'worker' ? workerDispatches(database) : [];
+        requireThat(receipt.name !== 'worker' || isDeepStrictEqual(restoredSettlement, settledDispatches),
+          'WORKER_RESTORE_SETTLEMENT_CHANGED');
         requireThat(inspectDatabase(database, receipt.name, restoredSettlement).ok, receipt.name + ': RESTORE_CHECK_FAILED');
       }
       finally { database.close(); }
@@ -271,13 +279,17 @@ export function checkProviderEvidence(value, shopId, now = Date.now()) {
 }
 
 export function workbookLock(response) {
-  const records = response?.matchedDeveloperMetadata ?? [];
-  requireThat(response && !Array.isArray(response) && typeof response === 'object' && Array.isArray(records) &&
-    records.length <= 1, 'WORKBOOK_LOCK_READ_UNVERIFIED');
-  const metadata = records[0]?.developerMetadata;
+  requireThat(response?.spreadsheetId === workbook && (response.developerMetadata === undefined ||
+    Array.isArray(response.developerMetadata)), 'WORKBOOK_LOCK_READ_UNVERIFIED');
+  const all = response.developerMetadata ?? [];
+  requireThat(all.every(item => typeof item?.metadataKey === 'string' && Number.isSafeInteger(item.metadataId)),
+    'WORKBOOK_LOCK_READ_UNVERIFIED');
+  const records = all.filter(item => item.metadataId === 2147483647 || item.metadataKey === 'tees4_master_input_lock_v1');
+  requireThat(records.length <= 1, 'WORKBOOK_LOCK_READ_UNVERIFIED');
+  const [metadata] = records;
   if (!records.length) return { workbookId: workbook, metadataId: 2147483647, state: 'clear', owner: null };
   requireThat(metadata?.metadataId === 2147483647 && metadata.metadataKey === 'tees4_master_input_lock_v1' &&
-    metadata.location?.spreadsheet === true &&
+    metadata.location?.spreadsheet === true && metadata.visibility === 'DOCUMENT' &&
     /^(worker|artwork|affiliate):[0-9]{13}:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(metadata.metadataValue),
     'WORKBOOK_LOCK_IDENTITY_UNVERIFIED');
   return { workbookId: workbook, state: 'owned', metadataId: metadata.metadataId, owner: metadata.metadataValue };
@@ -288,9 +300,9 @@ async function readWorkbookLock(credentials) {
   const google = new GoogleAuth({ keyFilename: ordinaryPath(credentials, false),
     scopes: ['https://www.googleapis.com/auth/spreadsheets.readonly'] });
   const client = await google.getClient();
-  const response = await client.request({ method: 'POST', timeout: 20_000, retry: false,
-    url: 'https://sheets.googleapis.com/v4/spreadsheets/' + workbook + '/developerMetadata:search',
-    data: { dataFilters: [{ developerMetadataLookup: { metadataId: 2147483647 } }] } });
+  const response = await client.request({ method: 'GET', timeout: 20_000, retry: false,
+    url: 'https://sheets.googleapis.com/v4/spreadsheets/' + workbook,
+    params: { fields: 'spreadsheetId,developerMetadata(metadataId,metadataKey,metadataValue,location,visibility)' } });
   requireThat(response.status === 200, 'WORKBOOK_LOCK_READ_UNVERIFIED');
   return workbookLock(response.data);
 }

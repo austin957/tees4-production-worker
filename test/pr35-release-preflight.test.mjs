@@ -10,8 +10,8 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { checkDatabases, checkProviderEvidence, inventory, release, sha256, verifyManifest,
   workbookLock } from '../scripts/pr35-release-preflight.mjs';
-import { legacyDispatch, legacyRequestDigest, settlementDigest,
-  verifiedLegacySettlement } from '../scripts/pr35-legacy-artwork-settlement.mjs';
+import { legacyDispatch, legacyDispatchIds, legacyRequestDigest, settlementDigest,
+  verifiedLegacySettlement, verifiedWorkerLegacyDispatches } from '../scripts/pr35-legacy-artwork-settlement.mjs';
 
 import { createDatabaseFixtures, schema } from './pr35-preflight-fixture.mjs';
 
@@ -116,12 +116,21 @@ test('provider evidence requires fresh exact scope and explicit complete counter
 });
 
 test('workbook lock readback preserves exact owners and rejects uncertain identities', () => {
-  assert.equal(workbookLock({}).state, 'clear');
+  assert.equal(workbookLock({ spreadsheetId: workbookId }).state, 'clear');
+  assert.throws(() => workbookLock({}), /WORKBOOK_LOCK_READ_UNVERIFIED/);
+  assert.throws(() => workbookLock({ spreadsheetId: 'different' }), /WORKBOOK_LOCK_READ_UNVERIFIED/);
+  assert.throws(() => workbookLock({ spreadsheetId: workbookId, developerMetadata: null }), /WORKBOOK_LOCK_READ_UNVERIFIED/);
   const metadata = { metadataId: 2147483647, metadataKey: 'tees4_master_input_lock_v1', location: { spreadsheet: true },
-    metadataValue: 'artwork:1797603442529:485a4afe-2d37-4bdc-ad8f-45262fbc3d61' };
-  assert.equal(workbookLock({ matchedDeveloperMetadata: [{ developerMetadata: metadata }] }).owner, metadata.metadataValue);
-  assert.throws(() => workbookLock({ matchedDeveloperMetadata: [{ developerMetadata: { ...metadata, metadataId: 1 } }] }),
-    /WORKBOOK_LOCK_IDENTITY_UNVERIFIED/);
+    visibility: 'DOCUMENT', metadataValue: 'artwork:1797603442529:485a4afe-2d37-4bdc-ad8f-45262fbc3d61' };
+  const read = (...developerMetadata) => workbookLock({ spreadsheetId: workbookId, developerMetadata });
+  const unrelated = { ...metadata, metadataId: 1, metadataKey: 'other' };
+  assert.equal(read(unrelated).state, 'clear');
+  assert.equal(read(unrelated, metadata).owner, metadata.metadataValue);
+  assert.throws(() => read(metadata, metadata), /WORKBOOK_LOCK_READ_UNVERIFIED/);
+  for (const change of [{ metadataId: 1 }, { metadataKey: 'other' }, { visibility: 'PROJECT' },
+    { location: { sheetId: 1 } }, { metadataValue: 'different-owner-format' }]) {
+    assert.throws(() => read({ ...metadata, ...change }), /WORKBOOK_LOCK_IDENTITY_UNVERIFIED/);
+  }
 });
 
 test('the pinned manifest enumerates every compiled runtime and test file for the authorized build', () => {
@@ -153,7 +162,7 @@ test('the installed PR 30 manifest pins all 188 files to the deployment revision
   await assert.rejects(verifyManifest(dist, manifest, release), /BUILD_MANIFEST_IDENTITY/);
 });
 
-function legacyFixture(t) {
+function legacyFixture(t, target = legacyDispatch) {
   let worker, artwork;
   const { directory, files } = fixture(t, () => {
     artwork?.close();
@@ -163,7 +172,6 @@ function legacyFixture(t) {
   worker = new DatabaseSync(files.worker);
   artwork = new DatabaseSync(files.artworkWorker);
   artwork.exec(schema.worker);
-  const target = legacyDispatch;
   const variantCount = target.count;
   const dispatch = { id: target.dispatchId, planId: target.planId, approvalSequence: 4, claimedAt: 20 };
   const plan = {
@@ -216,6 +224,33 @@ function legacyFixture(t) {
   const verified = () => verifiedLegacySettlement(worker, artwork, target, evidence);
   return { worker, artwork, verified, editEvent, readback, receipt, directory, files, evidence };
 }
+
+const workerReceiptCases = [
+  ['missing terminal receipt', db => db.exec('DELETE FROM shopify_sku_events WHERE sequence=5')],
+  ['duplicate terminal receipt', db => db.exec('INSERT INTO shopify_sku_events SELECT 6,plan_id,body FROM shopify_sku_events WHERE sequence=5')],
+  ['mismatched terminal receipt', (db, f) => f.editEvent(db, 5, { productGid: 'gid://shopify/Product/1' })],
+  ['uncertain Shopify result', (db, f) => f.editEvent(db, 3, { event: 'dispatch_error' })],
+];
+
+test('both pinned Worker dispatch identities require independently verified Worker receipts', async t => {
+  for (const [index, dispatchId] of legacyDispatchIds.slice(1).entries()) {
+    await t.test(dispatchId, async caseTest => {
+      const target = { ...legacyDispatch, dispatchId, count: index === 0 ? 18 : 9 };
+      await caseTest.test('verified Worker receipt works without a companion', testCase => {
+        const f = legacyFixture(testCase, target);
+        assert.deepEqual(verifiedWorkerLegacyDispatches(f.worker, [{ target, pin: f.evidence }]), [dispatchId]);
+        assert.deepEqual(verifiedWorkerLegacyDispatches(f.worker), []);
+      });
+      for (const [reason, change] of workerReceiptCases) {
+        await caseTest.test(reason, testCase => {
+          const f = legacyFixture(testCase, target);
+          change(f.worker, f);
+          assert.deepEqual(verifiedWorkerLegacyDispatches(f.worker, [{ target, pin: f.evidence }]), []);
+        });
+      }
+    });
+  }
+});
 
 test('legacy preflight recognizes exactly matching paired receipts and all 140 verified variants', t => {
   const f = legacyFixture(t);

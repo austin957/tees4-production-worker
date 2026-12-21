@@ -17,6 +17,38 @@ export const legacyEvidence = {
   shopifyDigest: 'b71aa2b763063ddb7f4f77b4f6b2fd3a62c5b33326150b4164d74d5e47cf45c2',
 };
 
+const workerReceipts = [
+  {
+    target: {
+      dispatchId: '48abbddd-6160-42e6-8adc-c2cb7869dd6b',
+      planId: '6953c1fad2d74dac777f9bfca59495db08279ab4044f12487d116cd5c12ff518',
+      correlationId: 'ced0c5fb5cf84e39f7ac7c0fd503ac12a84c47aafcdbb7f14d377d9a8be6b47a',
+      exportId: 20216, sku: '7216454957-320', productGid: 'gid://shopify/Product/10504471642403', count: 18,
+    },
+    pin: {
+      shopId: legacyEvidence.shopId,
+      requestDigest: '18cecd91597f32ed9822094ba3c4928e3d5355a4f677bdf1841231a0aa7042a1',
+      evidenceDigest: 'b9c244425e277052bad59e4ff35d06566e9e72e5fdda7ef3c59a092435b2b8a4',
+      shopifyDigest: 'a5552a5646be1b967e43d20077cdb20e2f8de2abc489e93f2a4ce63d153ea898',
+    },
+  },
+  {
+    target: {
+      dispatchId: 'f4c69e96-934e-4e4e-a5af-ef199123bb1e',
+      planId: '0be6b60eb3b91a617a1d5a5488db945fb01e32bb4e59bc7f3fc27a3188281bd3',
+      correlationId: 'ef9c9c4c0562372b853f1f34d3efcc1026899ca0e4c8cd48b9745a7b485b2fc4',
+      exportId: 20220, sku: '7941046079-320', productGid: 'gid://shopify/Product/10521617400099', count: 9,
+    },
+    pin: {
+      shopId: legacyEvidence.shopId,
+      requestDigest: 'dc34fddbcc9d12001e26c558d105b13f7842f5817f8d5a3956e5674bcae84fe8',
+      evidenceDigest: 'd0493088201071e1d44de4695745a76c2a6af82a3b399838a702f5b59c45a446',
+      shopifyDigest: '0a59092ab72838fe53036cecff9de8cc27ca3d272f6d7c934a33e9c0797ba7d8',
+    },
+  },
+];
+export const legacyDispatchIds = [legacyDispatch.dispatchId, ...workerReceipts.map(({ target }) => target.dispatchId)];
+
 const terminalEvent = 'legacy_dispatch_terminal_acknowledged';
 const hasHexDigest = value => typeof value === 'string' && /^[a-f0-9]{64}$/u.test(value);
 const mutation = `mutation Tees4ReplaceVariantSkus($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
@@ -103,19 +135,28 @@ function collect(database, target, pin) {
     binding: settlementDigest(binding), exportJournal: settlementDigest(journal), exportHistory: settlementDigest(history),
   };
   // The exact pinned Shopify snapshot digest came from the reviewed readback
-  // of 140 final SKU strings and IDs. The earlier journal readback was base SKUs.
+  // of every final SKU string and ID. The earlier journal readback was base SKUs.
   if (!isDeepStrictEqual(durableHashes, receipt.durableHashes) ||
       settlementDigest({ target, durableHashes, shopifyDigest: receipt.shopifyDigest }) !== receipt.evidenceDigest) return;
   return { evidenceDigest: receipt.evidenceDigest, shopifyDigest: receipt.shopifyDigest, durableHashes };
 }
 
-export function verifiedLegacySettlement(worker, artworkWorker, target = legacyDispatch, pin = legacyEvidence) {
-  if (!worker || !artworkWorker || worker === artworkWorker) return false;
+function readSettlement(database, target, pin) {
+  if (!database) return;
   try {
-    const main = collect(worker, target, pin);
-    return !!main && isDeepStrictEqual(main, collect(artworkWorker, target, pin));
+    return collect(database, target, pin);
   } catch (error) {
-    if (error instanceof TypeError || error instanceof SyntaxError || error?.code === 'ERR_SQLITE_ERROR') return false;
+    if (error instanceof TypeError || error instanceof SyntaxError || error?.code === 'ERR_SQLITE_ERROR') return;
     throw error;
   }
+}
+
+export function verifiedLegacySettlement(worker, artworkWorker, target = legacyDispatch, pin = legacyEvidence) {
+  if (!worker || !artworkWorker || worker === artworkWorker) return false;
+  const main = readSettlement(worker, target, pin);
+  return !!main && isDeepStrictEqual(main, readSettlement(artworkWorker, target, pin));
+}
+
+export function verifiedWorkerLegacyDispatches(worker, receipts = workerReceipts) {
+  return receipts.filter(({ target, pin }) => !!readSettlement(worker, target, pin)).map(({ target }) => target.dispatchId);
 }
