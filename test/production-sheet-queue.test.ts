@@ -1,0 +1,150 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { backup } from 'node:sqlite';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { mockupifyDigest } from '../src/mockupify-writer-model.js';
+import type { MockupifyJournal, SupervisedSourceRow } from '../src/mockupify-writer-model.js';
+import type { AdmissionPolicy } from '../src/production-admission-policy.js';
+import type { ProductionItem } from '../src/production-discovery.js';
+import type { ProductionRegistry } from '../src/production-registry.js';
+import { SheetQueueCheckpoint } from '../src/production-sheet-checkpoint.js';
+import { assertQueueRegistry, assertQueueSource, candidateSkuSet, outstandingQueueExports, selectSheetQueue,
+  sourceFingerprint, verifyCandidateSkuOwners } from '../src/production-sheet-queue.js';
+import { masterInput } from '../src/sheets.js';
+import { ShopifyReadonlyClient } from '../src/shopify-readonly.js';
+import type { ProductRead } from '../src/shopify-readonly.js';
+
+const row = (n: number, overrides: Partial<SupervisedSourceRow> = {}): SupervisedSourceRow => ({
+  sourceRow: n, artworkSku: String(n), productSku: `${n}-202`, garment: 'Fixture shirt', completion: null,
+  title: 'Fixture art', sheetArtworkName: 'Fixture art.png', description: 'Fixture text', vendor: 'Fixture artist',
+  tags: 'fixture', rawColors: 'Blue', ...overrides,
+});
+const registry: ProductionRegistry = { bindings: [], dispatches: [], exports: [] };
+const policy = { creationWindow: true, templates: [{ id: 10679, garment: 'Fixture shirt' }] } as AdmissionPolicy;
+const item = (source: SupervisedSourceRow) => ({
+  id: source.productSku!, productSku: source.productSku, artworkSku: source.artworkSku,
+  source: { kind: 'live', digest: mockupifyDigest([masterInput, [source]]), rowNumbers: [source.sourceRow], columnI: source.completion },
+  state: 'AWAITING_EXPORT', exportAssessment: 'NO_MATCH_IN_COMPLETE_SCAN', dispatches: [], observations: [], issues: [],
+}) as unknown as ProductionItem;
+
+function select(current: SupervisedSourceRow[], reconciled = current, mutate?: (items: ProductionItem[]) => void) {
+  const items = reconciled.map(item);
+  mutate?.(items);
+  const source = new Map(reconciled.map(row => [mockupifyDigest([masterInput, [row]]), [row]]));
+  return selectSheetQueue(current, items, () => source, registry, policy, new Map());
+}
+
+test('selects in spreadsheet order and preserves completed, mapping, and sibling holds', () => {
+  const rows = [row(12, { completion: 'Yes' }), row(13, { completion: 'Yes' }), row(14, { rawColors: null }),
+    row(15), row(16), row(17)];
+  const result = select(rows.reverse(), undefined, items => {
+    const sibling = items.find(item => item.productSku === '15-202')!;
+    sibling.potentialDuplicate = true;
+    sibling.issues = ['PREPARATION_COMPLETED_TITLE_MATCH'];
+  });
+  assert.deepEqual(result.ordered.map(entry => entry.productSku), ['16-202', '17-202']);
+  assert.equal(result.entries.get('12-202')?.state, 'complete');
+  assert.equal(result.entries.get('14-202')?.issue, 'PREPARATION_COLOR_EVIDENCE');
+  assert.equal(result.entries.get('15-202')?.issue, 'PREPARATION_COMPLETED_TITLE_MATCH');
+});
+
+test('rebinds a moved row but refuses duplicate, newly changed, and completed source', () => {
+  const old = row(20);
+  const moved = { ...old, sourceRow: 32 };
+  assert.equal(sourceFingerprint(old), sourceFingerprint(moved));
+  assert.equal(assertQueueSource(old, [moved]), moved);
+  const result = select([moved], [old]).ordered[0]!;
+  assert.equal(result.item?.source?.rowNumbers[0], 32);
+  assert.equal(result.item?.source?.digest, mockupifyDigest([masterInput, [moved]]));
+  assert.equal(select([old, moved], [old]).entries.get('20-202')?.issue, 'PREPARATION_DUPLICATE_SOURCE_SKU');
+  assert.equal(select([{ ...old, rawColors: 'White' }], [old]).entries.get('20-202')?.issue, 'PREPARATION_PERIODIC_SOURCE_CHANGED');
+  assert.throws(() => assertQueueSource(old, [{ ...old, completion: 'Yes' }]), { code: 'PREPARATION_SOURCE_CHANGED' });
+});
+
+test('an outstanding export occupies the slot through spreadsheet completion and unresolved writes stop admission', () => {
+  const open = { claims: { start_export: { state: 'acknowledged' } }, exportId: 101, skuHandoff: {} } as MockupifyJournal;
+  const uncertain = { claims: { start_export: { state: 'uncertain' } }, exportId: null } as MockupifyJournal;
+  const complete = { ...open, trackedCompletion: { completedAt: 123 } } as MockupifyJournal;
+  assert.deepEqual(outstandingQueueExports([open, uncertain, complete]), [open, uncertain]);
+  assert.throws(() => assertQueueRegistry({ ...registry, exports: [{ journal: uncertain, history: [] }] }),
+    { code: 'PIPELINE_RECONCILE_REQUIRED' });
+  assert.throws(() => assertQueueRegistry({ ...registry, dispatches: [{ id: 'd', productId: 'p', kind: 'initial', settled: false }] }),
+    { code: 'PIPELINE_RECONCILE_REQUIRED' });
+});
+
+test('checkpoint survives backup and restart, rebinds movement and expires affected evidence', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'tees4-sheet-checkpoint-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, 'checkpoint.sqlite');
+  const copy = join(root, 'copy.sqlite');
+  const old = row(20);
+  const entry = select([old]).ordered[0]!;
+  let journal = new SheetQueueCheckpoint(path);
+  const evidence = { finalSkus: ['20-202-Blue-M'], owners: 0, verifiedAt: 11, shopId: 'fixture' };
+  journal.record(entry, 12, evidence);
+  journal.close();
+  const db = new DatabaseSync(path, { readOnly: true });
+  try { await backup(db, copy); }
+  finally { db.close(); }
+  journal = new SheetQueueCheckpoint(copy);
+  try {
+    journal.record(select([{ ...old, sourceRow: 32 }], [old]).ordered[0]!, 13);
+    assert.equal(journal.read(entry.workbookId, entry.productSku)?.rowNumber, 32);
+    assert.deepEqual(journal.read(entry.workbookId, entry.productSku)?.evidence, evidence);
+    journal.record(select([{ ...old, rawColors: 'White' }], [old]).entries.get(entry.productSku)!, 14);
+    assert.equal(journal.read(entry.workbookId, entry.productSku)?.evidence, undefined);
+  } finally { journal.close(); }
+});
+
+const shop = { id: 'gid://shopify/Shop/9', domain: 'fixture.myshopify.com' };
+const target = '20-202-Blue-M';
+const owner = { id: 'gid://shopify/ProductVariant/10', sku: target, product: { id: 'gid://shopify/Product/11' } };
+const config = { shopId: shop.id, domain: shop.domain, clientId: 'fixture', clientSecret: 'fixture', version: '2026-10' };
+const identity = { shop: { id: shop.id, myshopifyDomain: shop.domain },
+  currentAppInstallation: { accessScopes: [{ handle: 'read_products' }] } };
+const page = (nodes: unknown[], cursor: string | null, warnings: unknown[] = []) => ({
+  data: { productVariants: { nodes, pageInfo: { hasNextPage: cursor !== null, endCursor: cursor } } },
+  extensions: { search: [{ warnings }] },
+});
+
+test('paginates Shopify SKU filters, filters inexact search results and rejects warnings and partial results', async () => {
+  const make = (pages: unknown[]) => new ShopifyReadonlyClient(config, async (url, init) => {
+    if (String(url).includes('/oauth/access_token')) return Response.json({ access_token: 'fixture', expires_in: 86400 });
+    const request = JSON.parse(String(init?.body));
+    if (request.query.includes('Tees4ReadIdentity')) return Response.json({ data: identity }, { headers: { 'X-Shopify-API-Version': '2026-10' } });
+    assert.equal(new Headers(init?.headers).get('Shopify-Search-Query-Debug'), '1');
+    assert.equal(request.variables.search, `sku:"${target}"`);
+    return Response.json(pages.shift(), { headers: { 'X-Shopify-API-Version': '2026-10' } });
+  });
+  const fuzzy = { ...owner, id: 'gid://shopify/ProductVariant/12', sku: target.toLowerCase() };
+  assert.deepEqual(await make([page([fuzzy], 'first'), page([owner], null)]).exactSkuOwners([target]),
+    [{ variantId: owner.id, productId: owner.product.id, sku: target }]);
+  assert.deepEqual(await make([page([], null)]).exactSkuOwners([target]), []);
+  await assert.rejects(make([page([], null, [{ message: 'ignored filter' }])]).exactSkuOwners([target]),
+    { code: 'SHOPIFY_SKU_SEARCH_WARNING' });
+  await assert.rejects(make([page([owner], 'first'), page([], null)]).exactSkuOwners([target]));
+  await assert.rejects(make([{ ...page([], null), errors: [{ message: 'partial' }] }]).exactSkuOwners([target]),
+    { code: 'SHOPIFY_GRAPHQL' });
+});
+
+test('verifies exact owners directly and stops on changes, missing search entries, or invalid variant projections', async () => {
+  const recorded = { productId: owner.product.id, variantId: owner.id, sku: target };
+  const product = { id: owner.product.id, variants: [{ id: owner.id, sku: target }] } as ProductRead;
+  const reader = {
+    verifyShop: async () => ({ ...shop, scopes: [], apiVersion: '2026-10' }),
+    exactSkuOwners: async () => [recorded],
+    product: async () => product,
+  };
+  assert.deepEqual(await verifyCandidateSkuOwners(reader, shop, [target]), [recorded]);
+  let calls = 0;
+  await assert.rejects(verifyCandidateSkuOwners({ ...reader, exactSkuOwners: async () => ++calls === 1 ? [recorded] : [] },
+    shop, [target]), { code: 'SHOPIFY_CANDIDATE_CHANGED' });
+  await assert.rejects(verifyCandidateSkuOwners({ ...reader,
+    product: async () => ({ ...product, variants: [{ id: owner.id, sku: 'changed', selectedOptions: [] }] }),
+  }, shop, [target]), { code: 'SHOPIFY_CANDIDATE_CHANGED' });
+  assert.deepEqual(candidateSkuSet('20-202', [{ Color: 'Blue', Size: 'M' }]).finalSkus, [target]);
+  assert.throws(() => candidateSkuSet('20-202', [{ Color: 'Blue', Size: 'M' }, { Color: 'Blue', Size: 'M' }]));
+});

@@ -1,0 +1,144 @@
+import { isDeepStrictEqual } from 'node:util';
+import { mockupifyDigest, mockupifyInitialSku } from './mockupify-writer-model.js';
+import type { MockupifyJournal, SupervisedSourceRow } from './mockupify-writer-model.js';
+import { WorkerError } from './model.js';
+import type { AdmissionPolicy } from './production-admission-policy.js';
+import { standingRowAdmission } from './production-admission-policy.js';
+import type { ProductionItem } from './production-discovery.js';
+import { orderStandingCandidates } from './production-mockupify-authorized-cycle.js';
+import { eligiblePipelineRow } from './production-pipeline.js';
+import type { PipelineEntry } from './production-pipeline.js';
+import type { ProductionRegistry } from './production-registry.js';
+import { masterInput } from './sheets.js';
+import { readStableShopifyProduct } from './shopify-readonly.js';
+import type { ShopifyReadonlyClient, ShopifyReadContext } from './shopify-readonly.js';
+
+export function sourceFingerprint({ sourceRow: _location, ...source }: SupervisedSourceRow) {
+  return mockupifyDigest([masterInput, source]);
+}
+
+export function assertQueueSource(expected: SupervisedSourceRow, current: SupervisedSourceRow[]) {
+  const matches = current.filter(row => row.productSku === expected.productSku);
+  const row = matches[0];
+  if (matches.length !== 1 || !row || row.completion !== null ||
+      current.filter(candidate => candidate.sourceRow === row.sourceRow).length !== 1 ||
+      sourceFingerprint(row) !== sourceFingerprint(expected)) {
+    throw new WorkerError('PREPARATION_SOURCE_CHANGED', 'The unique queued workbook assignment changed.');
+  }
+  return row;
+}
+
+export function outstandingQueueExports(journals: MockupifyJournal[]) {
+  return journals.filter(journal => journal.trackedCompletion?.completedAt === undefined &&
+    (journal.claims.start_export !== undefined || journal.exportId !== null || journal.skuHandoff));
+}
+
+export function assertQueueRegistry(registry: ProductionRegistry) {
+  if (registry.dispatches.some(dispatch => !dispatch.settled) || registry.exports.some(({ journal }) =>
+    Object.values(journal.claims).some(claim => claim.state === 'dispatching' || claim.state === 'uncertain'))) {
+    throw new WorkerError('PIPELINE_RECONCILE_REQUIRED', 'Resolve outstanding provider writes before admitting new work.');
+  }
+}
+
+export type QueuedSource = {
+  workbookId: string;
+  identity: string;
+  productSku: string;
+  row: SupervisedSourceRow;
+  fingerprint: string;
+  templateId: number | null;
+  state: 'candidate' | 'held' | 'complete' | 'journal';
+  issue: string | null;
+  correlationId: string | null;
+  item?: ProductionItem;
+  maintenanceDigest?: string;
+};
+
+export function selectSheetQueue(rows: SupervisedSourceRow[], items: ProductionItem[],
+  readObservations: (digests: string[]) => Map<string, SupervisedSourceRow[]>, registry: ProductionRegistry,
+  policy: AdmissionPolicy, attempts: ReadonlyMap<string, Pick<PipelineEntry, 'at'>>,
+  artworkReady?: (row: SupervisedSourceRow) => boolean) {
+  const bySku = new Map<string, SupervisedSourceRow[]>();
+  for (const row of rows) {
+    if (row.productSku) bySku.set(row.productSku, [...(bySku.get(row.productSku) ?? []), row]);
+  }
+  const observations = readObservations(items.flatMap(item => item.source?.kind === 'live' ? [item.source.digest] : []));
+  const entries = new Map<string, QueuedSource>();
+  for (const [sku, matches] of bySku) {
+    const row = matches[0]!;
+    const rule = standingRowAdmission(policy, row);
+    const templateId = rule.template?.id ?? null;
+    const journal = registry.exports.find(entry => entry.journal.plan.correlation.spreadsheetId === masterInput.spreadsheetId &&
+      entry.journal.plan.correlation.productSku === sku)?.journal;
+    const known = items.filter(item => item.productSku === sku);
+    const item = known[0];
+    const physicalConflict = rows.filter(candidate => candidate.sourceRow === row.sourceRow).length !== 1;
+    const oldSource = item?.source && observations.get(item.source.digest);
+    const entry: QueuedSource = {
+      workbookId: masterInput.spreadsheetId, identity: mockupifyDigest([masterInput.spreadsheetId, sku, row.artworkSku, row.garment, templateId]),
+      productSku: sku, row, fingerprint: sourceFingerprint(row), templateId, state: 'held', issue: null,
+      correlationId: journal?.plan.correlation.correlationId ?? null,
+    };
+    if (matches.length !== 1 || physicalConflict) entry.issue = 'PREPARATION_DUPLICATE_SOURCE_SKU';
+    else if (row.completion === 'Yes' || journal?.trackedCompletion?.completedAt !== undefined) entry.state = 'complete';
+    else if (journal) entry.state = 'journal';
+    else if (rule.issue) entry.issue = rule.issue;
+    else if (!row.rawColors?.trim()) entry.issue = 'PREPARATION_COLOR_EVIDENCE';
+    else if (known.length !== 1 || !item || !eligiblePipelineRow(item)) {
+      entry.issue = item?.lastError ?? item?.issues[0] ?? 'PREPARATION_PERIODIC_RECONCILIATION_REQUIRED';
+    } else if (oldSource?.length !== 1 || mockupifyDigest([masterInput, oldSource]) !== item.source?.digest ||
+        sourceFingerprint(oldSource[0]!) !== entry.fingerprint) {
+      entry.issue = 'PREPARATION_PERIODIC_SOURCE_CHANGED';
+    } else {
+      const digest = mockupifyDigest([masterInput, [row]]);
+      entry.state = 'candidate';
+      entry.maintenanceDigest = mockupifyDigest(item);
+      entry.item = { ...item, source: { ...item.source!, digest, reference: `master-input:${digest}`, rowNumbers: [row.sourceRow] } };
+    }
+    entries.set(sku, entry);
+  }
+  const ordered = orderStandingCandidates([...entries.values()].filter(entry => entry.state === 'candidate').map(entry => entry.row),
+    attempts, artworkReady).map(row => entries.get(row.productSku!)!);
+  return { entries, ordered };
+}
+
+export function candidateSkuSet(productSku: string, options: readonly Record<string, string>[], designId?: number) {
+  const finalSkus = options.map(pair => {
+    if (!pair.Color?.trim() || !pair.Size?.trim() || Object.keys(pair).length !== 2) {
+      throw new WorkerError('SHOPIFY_SKU_COVERAGE_INVALID', 'Require the exact reviewed Color and Size list.');
+    }
+    return `${productSku}-${pair.Color}-${pair.Size}`;
+  });
+  if (!options.length || new Set(finalSkus).size !== finalSkus.length) {
+    throw new WorkerError('SHOPIFY_SKU_COVERAGE_INVALID', 'The reviewed final SKUs must be distinct.');
+  }
+  const temporary = designId === undefined ? [] : options.map(pair => mockupifyInitialSku(designId, pair.Color!, pair.Size!));
+  return { finalSkus, searched: [...new Set([productSku, ...finalSkus, ...temporary])].sort() };
+}
+
+export async function verifyCandidateSkuOwners(
+  shopify: Pick<ShopifyReadonlyClient, 'verifyShop' | 'exactSkuOwners' | 'product'>,
+  shop: { id: string; domain: string }, searched: string[], context?: ShopifyReadContext,
+) {
+  const before = await shopify.verifyShop(context);
+  if (before.id !== shop.id || before.domain !== shop.domain) {
+    throw new WorkerError('SHOPIFY_SHOP_MISMATCH', 'The candidate search must use the approved shop.');
+  }
+  const owners = await shopify.exactSkuOwners(searched, context);
+  const exactSkus = new Set(searched);
+  for (const id of new Set(owners.map(owner => owner.productId))) {
+    const product = await readStableShopifyProduct(shopify, id, context);
+    if (!product || product.id !== id || owners.some(owner => owner.productId === id &&
+        !product.variants.some(variant => variant.id === owner.variantId && variant.sku === owner.sku)) ||
+        product.variants.some(variant => variant.sku !== null && exactSkus.has(variant.sku) &&
+          !owners.some(owner => owner.productId === id && owner.variantId === variant.id && owner.sku === variant.sku))) {
+      throw new WorkerError('SHOPIFY_CANDIDATE_CHANGED', 'A candidate SKU owner could not be corroborated.');
+    }
+  }
+  const after = await shopify.exactSkuOwners(searched, context);
+  const current = await shopify.verifyShop(context);
+  if (!isDeepStrictEqual(owners, after) || current.id !== shop.id || current.domain !== shop.domain) {
+    throw new WorkerError('SHOPIFY_CANDIDATE_CHANGED', 'The shop or candidate SKU owners changed during verification.');
+  }
+  return owners;
+}

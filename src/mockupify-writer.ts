@@ -349,6 +349,7 @@ export class SupervisedMockupifyWriter {
     env: NodeJS.ProcessEnv;
     shopify: ShopifyReader;
     catalogCache?: ShopifyCatalogCache;
+    beforeNewExport?: (journal: MockupifyJournal) => Promise<void>;
     readSource?: () => Promise<SupervisedSourceRow[]>;
     mode?: 'dry_run' | 'simulate' | 'production';
     simulationFetch?: typeof fetch;
@@ -950,6 +951,9 @@ export class SupervisedMockupifyWriter {
     const { stage, preview, starsObservation, checkWindow, checkElectricianPlan, checkDurability,
       bytes, remoteActive, electricianUpload, reviewedApproval } =
       await this.prepareOperation(journal, operation, approval, png, pilot);
+    if (operation === 'start_export' && this.options.beforeNewExport) {
+      await stage('CANDIDATE_EXACT_EXPORT_GATE', () => this.options.beforeNewExport!(journal));
+    }
     checkWindow();
     checkElectricianPlan();
     assertApproval(reviewedApproval, operation, preview.approvalDigest, this.clock());
