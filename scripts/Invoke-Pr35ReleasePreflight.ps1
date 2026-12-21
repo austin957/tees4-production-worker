@@ -319,7 +319,9 @@ try {
             Assert-ReleaseGate ($backup.ok -and @($backup.receipts).Count -eq 5) 'FIVE_CONSISTENT_BACKUPS_REQUIRED'
             $receiptsPath = Join-Path $script:temp 'receipts.json'
             ConvertTo-Json -InputObject @($backup.receipts) -Depth 5 | Set-Content -LiteralPath $receiptsPath -Encoding UTF8
-            $restore = Invoke-ReleaseNode @('restore',$script:backupDirectory,$receiptsPath)
+            $restoreArgs = @('restore',$script:backupDirectory,$receiptsPath)
+            if ($script:files['artworkWorker']) { $restoreArgs += $script:files['artworkWorker'] }
+            $restore = Invoke-ReleaseNode $restoreArgs
             Assert-ReleaseGate ($restore.ok -and $restore.restoredFiles -eq 5) 'DISPOSABLE_RESTORE_FAILED'
             Assert-UnchangedTasks $before @(Read-ReleaseTasks)
             Assert-ReleaseGate (@(Read-ReleaseProcesses | Where-Object { !$_.ok }).Count -eq 0) 'PRODUCTION_PROCESS_OR_UNREVIEWED_IDENTITY'

@@ -6,6 +6,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
+import { legacyDispatch, verifiedLegacySettlement } from './pr35-legacy-artwork-settlement.mjs';
 
 export const release = 'c47d33f105eac9274dfd2d6cf7a50be1201ba2e8';
 export const rollback = 'fd36bc787430ac356de261b524ac390668c1505a';
@@ -95,7 +96,7 @@ const actualKind = name => ({ artworkWorker: 'worker', artworkQueue: 'workerQueu
 const tableRows = db => db.prepare("SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*' ORDER BY name").all()
   .map(({ name, sql }) => ({ name, sql, count: count(db, 'SELECT COUNT(*) AS total FROM "' + name.replaceAll('"', '""') + '"') }));
 
-function inspectDatabase(db, name) {
+function inspectDatabase(db, name, legacySettled = false) {
   const kind = actualKind(name);
   const applicationId = pragma(db, 'application_id');
   const userVersion = pragma(db, 'user_version');
@@ -123,9 +124,11 @@ function inspectDatabase(db, name) {
       WHERE json_type(p.body, '$.completionClaim') IS NOT NULL AND json_extract(p.body, '$.stages.completed') IS NULL
       AND NOT EXISTS (SELECT 1 FROM mockupify_writer_journal m WHERE m.product_sku = p.product_sku
         AND json_extract(m.body, '$.trackedCompletion.completedAt') IS NOT NULL)`);
-    blockers.unsettledShopify = count(db, `SELECT COUNT(*) AS total FROM shopify_sku_dispatches d WHERE d.cancelled_before_send = 0
+    blockers.unsettledShopify = Number(db.prepare(`SELECT COUNT(*) AS total FROM shopify_sku_dispatches d WHERE
+      (d.id = ? AND ? = 0) OR (d.id <> ? AND d.cancelled_before_send = 0
       AND NOT EXISTS (SELECT 1 FROM shopify_sku_events e WHERE e.plan_id = d.plan_id AND json_extract(e.body, '$.dispatchId') = d.id
-      AND json_extract(e.body, '$.event') = 'readback' AND json_extract(e.body, '$.status') IN ('VERIFIED_COMPLETE','VERIFIED_REJECTED'))`);
+      AND json_extract(e.body, '$.event') = 'readback' AND json_extract(e.body, '$.status') IN ('VERIFIED_COMPLETE','VERIFIED_REJECTED')))`)
+      .get(legacyDispatch.dispatchId, Number(legacySettled), legacyDispatch.dispatchId).total);
     blockers.unsettledShopifyRecovery = count(db, `SELECT COUNT(*) AS total FROM shopify_recovery_dispatches d WHERE NOT EXISTS
       (SELECT 1 FROM shopify_recovery_events e WHERE e.operation_id = d.operation_id AND json_extract(e.body, '$.event') = 'verified_complete')`);
   } else if (kind === 'workerQueue') {
@@ -178,8 +181,11 @@ export async function checkDatabases(paths, destination) {
       const entry = { name, fullPath, db, identity, version: pragma(db, 'data_version') };
       opened.push(entry);
       db.exec('BEGIN');
-      checks[name] = inspectDatabase(db, name);
     }
+    const worker = opened.find(entry => entry.name === 'worker')?.db;
+    const artworkWorker = opened.find(entry => entry.name === 'artworkWorker')?.db;
+    const legacySettled = verifiedLegacySettlement(worker, artworkWorker);
+    for (const { name, db } of opened) checks[name] = inspectDatabase(db, name, legacySettled);
     const ready = Object.values(checks).every(check => check.ok);
     if (destination && ready) {
       const parent = ordinaryPath(dirname(destination), true);
@@ -195,7 +201,8 @@ export async function checkDatabases(paths, destination) {
         finally { closeSync(handle); }
         const copied = readOnlyDatabase(file);
         try {
-          requireThat(isDeepStrictEqual(inspectDatabase(copied, name), checks[name]), name + ': BACKUP_READBACK_CHANGED');
+          const copySettlement = name === 'worker' && legacySettled && verifiedLegacySettlement(copied, artworkWorker);
+          requireThat(isDeepStrictEqual(inspectDatabase(copied, name, copySettlement), checks[name]), name + ': BACKUP_READBACK_CHANGED');
         } finally { copied.close(); }
         receipts.push({ name, file: name + '.sqlite', bytes: statSync(file).size, sha256: await sha256(file) });
       }
@@ -215,7 +222,7 @@ export async function checkDatabases(paths, destination) {
   }
 }
 
-export async function rehearseRestore(backupDirectory, receipts) {
+export async function rehearseRestore(backupDirectory, receipts, artworkWorkerPath) {
   const dir = ordinaryPath(backupDirectory, true);
   requireThat(!existsSync(join(dir, 'NOT-VERIFIED.txt')) && receipts.length === required.length &&
     new Set(receipts.map(receipt => receipt.name)).size === required.length, 'INCOMPLETE_RESTORE_SET');
@@ -229,7 +236,18 @@ export async function rehearseRestore(backupDirectory, receipts) {
       copyFileSync(source, restored);
       requireThat(await sha256(restored) === receipt.sha256, receipt.name + ': RESTORE_HASH_MISMATCH');
       const database = readOnlyDatabase(restored);
-      try { requireThat(inspectDatabase(database, receipt.name).ok, receipt.name + ': RESTORE_CHECK_FAILED'); }
+      try {
+        let legacySettled = false;
+        if (receipt.name === 'worker' && artworkWorkerPath) {
+          const companion = readOnlyDatabase(ordinaryPath(artworkWorkerPath, false));
+          try {
+            companion.exec('BEGIN');
+            legacySettled = verifiedLegacySettlement(database, companion);
+            requireThat(inspectDatabase(companion, 'artworkWorker', legacySettled).ok, 'ARTWORK_WORKER_RESTORE_EVIDENCE_CHANGED');
+          } finally { companion.close(); }
+        }
+        requireThat(inspectDatabase(database, receipt.name, legacySettled).ok, receipt.name + ': RESTORE_CHECK_FAILED');
+      }
       finally { database.close(); }
     }
     return { ok: true, restoredFiles: receipts.length, integrity: 'ok', destination: 'disposable' };
@@ -284,7 +302,7 @@ if (import.meta.url === pathToFileURL(resolve(process.argv[1] ?? '.')).href) {
       result = { revision: release, count: files.length, files };
     } else if (mode === 'manifest') result = await verifyManifest(first, readJson(second), third);
     else if (mode === 'databases') result = await checkDatabases(readJson(first), second);
-    else if (mode === 'restore') result = await rehearseRestore(first, readJson(second));
+    else if (mode === 'restore') result = await rehearseRestore(first, readJson(second), third);
     else if (mode === 'workbook') result = await readWorkbookLock(first);
     else if (mode === 'provider') {
       const bytes = readFileSync(ordinaryPath(first, false));

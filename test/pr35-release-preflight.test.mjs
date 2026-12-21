@@ -6,6 +6,8 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { checkDatabases, checkProviderEvidence, inventory, rehearseRestore, release, sha256, verifyManifest,
   workbookLock } from '../scripts/pr35-release-preflight.mjs';
+import { legacyDispatch, legacyRequestDigest, settlementDigest,
+  verifiedLegacySettlement } from '../scripts/pr35-legacy-artwork-settlement.mjs';
 
 const workbookId = '1UxdIY03ICu5t2G0fEo0nor6-giAEF4xdMuNEvYN_JMM';
 const shopId = 'gid://shopify/Shop/1';
@@ -181,4 +183,137 @@ test('the installed PR 30 manifest pins all 188 files to the deployment revision
   assert.deepEqual(result.mismatches, [recovery.file]);
   assert.equal(result.missing.length, 187);
   await assert.rejects(verifyManifest(dist, manifest, release), /BUILD_MANIFEST_IDENTITY/);
+});
+
+function legacyFixture(t) {
+  const directory = mkdtempSync(join(realpathSync.native(tmpdir()), 'tees4-pr35-legacy-'));
+  const worker = new DatabaseSync(join(directory, 'legacy-worker.sqlite'));
+  const artwork = new DatabaseSync(join(directory, 'legacy-artwork.sqlite'));
+  t.after(() => {
+    artwork.close();
+    worker.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const target = legacyDispatch;
+  const variantCount = target.count;
+  const dispatch = { id: target.dispatchId, planId: target.planId, approvalSequence: 4, claimedAt: 20 };
+  const plan = {
+    id: target.planId, shopId, productId: target.productGid, productSku: target.sku, bindingId: 'binding',
+    provenance: { correlationId: target.correlationId, exportId: target.exportId },
+    variants: Array.from({ length: variantCount }, (_, i) => ({
+      variantId: 'gid://shopify/ProductVariant/' + (i + 1), color: 'Black', size: 'Size ' + i, targetSku: target.sku,
+    })),
+  };
+  plan.requestDigest = legacyRequestDigest(plan.productId, plan.variants);
+  const approvals = [{ sequence: 4, forLive: true, approvedAt: 10, expiresAt: 30 }];
+  const claimed = { event: 'claimed', dispatchId: dispatch.id, approvalSequence: 4, at: 20, live: {} };
+  const response = { event: 'shopify_response', dispatchId: dispatch.id, at: 21, response: {
+    httpStatus: 200, productId: plan.productId, userErrors: [], variants: plan.variants.map(v => ({ id: v.variantId, sku: v.targetSku })),
+  } };
+  const readback = { event: 'readback', at: 22, dispatchId: dispatch.id, status: 'AWAITING_HEXTOM', hextomPauseVerified: true,
+    variants: plan.variants.map(v => ({ variantId: v.variantId, observedSku: v.targetSku, status: 'AT_TARGET' })) };
+  const original = [{ event: 'approved', at: 10, approvalSequence: 4 }, claimed, response, readback];
+  const binding = { id: plan.bindingId };
+  const journal = { exportId: target.exportId };
+  const history = [{ event: 'mockupify_export_read' }];
+  const durableHashes = {
+    dispatch: settlementDigest(dispatch), skuJournal: settlementDigest({ plan, approvals, events: original }),
+    binding: settlementDigest(binding), exportJournal: settlementDigest(journal), exportHistory: settlementDigest(history),
+  };
+  const shopifyDigest = '1'.repeat(64);
+  const evidenceDigest = settlementDigest({ target, durableHashes, shopifyDigest });
+  const receipt = { event: 'legacy_dispatch_terminal_acknowledged', dispatchId: dispatch.id, productGid: plan.productId,
+    exportId: target.exportId, evidenceDigest, shopifyDigest, durableHashes, backupSha256: '2'.repeat(64), at: 23 };
+  for (const db of [worker, artwork]) {
+    db.exec(`CREATE TABLE shopify_sku_dispatches(id,plan_id,approval_sequence,shop_id,product_id,claimed_at,cancelled_before_send);
+      CREATE TABLE shopify_sku_plans(id,body); CREATE TABLE shopify_sku_approvals(sequence,plan_id,body);
+      CREATE TABLE shopify_sku_events(sequence,plan_id,body); CREATE TABLE product_bindings(id,body);
+      CREATE TABLE mockupify_writer_journal(correlation_id,body); CREATE TABLE mockupify_writer_events(sequence,correlation_id,body);`);
+    db.prepare('INSERT INTO shopify_sku_dispatches VALUES (?,?,?,?,?,?,0)').run(dispatch.id, dispatch.planId, 4, shopId, plan.productId, 20);
+    db.prepare('INSERT INTO shopify_sku_plans VALUES (?,?)').run(plan.id, JSON.stringify(plan));
+    db.prepare('INSERT INTO shopify_sku_approvals VALUES (4,?,?)').run(plan.id, JSON.stringify(approvals[0]));
+    [...original, receipt].forEach((event, i) => db.prepare('INSERT INTO shopify_sku_events VALUES (?,?,?)')
+      .run(i + 1, plan.id, JSON.stringify(event)));
+    db.prepare('INSERT INTO product_bindings VALUES (?,?)').run(plan.bindingId, JSON.stringify(binding));
+    db.prepare('INSERT INTO mockupify_writer_journal VALUES (?,?)').run(target.correlationId, JSON.stringify(journal));
+    db.prepare('INSERT INTO mockupify_writer_events VALUES (1,?,?)').run(target.correlationId, JSON.stringify(history[0]));
+  }
+  const editEvent = (db, sequence, changes) => {
+    const old = JSON.parse(db.prepare('SELECT body FROM shopify_sku_events WHERE sequence=?').get(sequence).body);
+    db.prepare('UPDATE shopify_sku_events SET body=? WHERE sequence=?').run(JSON.stringify({ ...old, ...changes }), sequence);
+  };
+  const verified = () => verifiedLegacySettlement(worker, artwork, target, { shopId, requestDigest: plan.requestDigest, shopifyDigest, evidenceDigest });
+  return { worker, artwork, verified, editEvent, readback, receipt };
+}
+
+test('legacy preflight recognizes exactly matching paired receipts and all 140 verified variants', t => {
+  const f = legacyFixture(t);
+  f.editEvent(f.artwork, 5, { at: 24, backupSha256: '3'.repeat(64) });
+  assert.equal(f.verified(), true);
+});
+
+test('legacy preflight keeps a missing Artwork terminal receipt unresolved', t => {
+  const f = legacyFixture(t);
+  f.artwork.exec('DELETE FROM shopify_sku_events WHERE sequence=5');
+  assert.equal(f.verified(), false);
+});
+
+test('legacy preflight requires exactly one independent Worker acknowledgment', t => {
+  const f = legacyFixture(t);
+  f.worker.exec('INSERT INTO shopify_sku_events SELECT 6,plan_id,body FROM shopify_sku_events WHERE sequence=5');
+  assert.equal(f.verified(), false);
+  f.worker.exec('DELETE FROM shopify_sku_events WHERE sequence IN (5,6)');
+  assert.equal(f.verified(), false);
+});
+
+test('legacy preflight rejects a wrong product or dispatch ID despite a receipt', t => {
+  const f = legacyFixture(t);
+  f.editEvent(f.artwork, 5, { productGid: 'gid://shopify/Product/2' });
+  assert.equal(f.verified(), false);
+  f.editEvent(f.artwork, 5, { productGid: legacyDispatch.productGid, dispatchId: 'different-dispatch' });
+  assert.equal(f.verified(), false);
+});
+
+test('legacy preflight rejects a changed original payload and request digest', t => {
+  const f = legacyFixture(t);
+  const original = f.artwork.prepare('SELECT body FROM shopify_sku_plans').get().body;
+  f.artwork.prepare("UPDATE shopify_sku_plans SET body=json_set(body,'$.variants[0].targetSku','wrong')").run();
+  assert.equal(f.verified(), false);
+  f.artwork.prepare("UPDATE shopify_sku_plans SET body=json_set(?,'$.requestDigest','wrong')").run(original);
+  assert.equal(f.verified(), false);
+});
+
+test('legacy preflight rejects a different evidence digest, Shopify snapshot, or durable journal hash', t => {
+  const f = legacyFixture(t);
+  f.editEvent(f.artwork, 5, { evidenceDigest: '3'.repeat(64) });
+  assert.equal(f.verified(), false);
+  f.editEvent(f.artwork, 5, { ...f.receipt, shopifyDigest: '4'.repeat(64) });
+  assert.equal(f.verified(), false);
+  f.editEvent(f.artwork, 5, { ...f.receipt, durableHashes: { ...f.receipt.durableHashes, exportHistory: '5'.repeat(64) } });
+  assert.equal(f.verified(), false);
+});
+
+test('legacy preflight rejects fewer than 140 readbacks, duplicates, and contradictory dispatch events', async t => {
+  const f = legacyFixture(t);
+  f.editEvent(f.artwork, 4, { variants: f.readback.variants.slice(1) });
+  assert.equal(f.verified(), false);
+  f.editEvent(f.artwork, 4, { variants: [f.readback.variants[1], ...f.readback.variants.slice(1)] });
+  assert.equal(f.verified(), false);
+  f.editEvent(f.artwork, 4, { variants: f.readback.variants });
+  f.artwork.prepare('INSERT INTO shopify_sku_events VALUES (6,?,?)').run(legacyDispatch.planId,
+    JSON.stringify({ event: 'dispatch_error', dispatchId: legacyDispatch.dispatchId }));
+  assert.equal(f.verified(), false);
+
+  const { directory, files } = fixture(t);
+  const worker = new DatabaseSync(files.worker);
+  try {
+    worker.prepare('INSERT INTO shopify_sku_dispatches VALUES (?,?,0)').run(legacyDispatch.dispatchId, legacyDispatch.planId);
+    worker.prepare('INSERT INTO shopify_sku_events VALUES (?,?)').run(legacyDispatch.planId,
+      JSON.stringify({ event: 'readback', status: 'VERIFIED_COMPLETE', dispatchId: legacyDispatch.dispatchId }));
+  } finally { worker.close(); }
+  const destination = join(directory, 'blocked');
+  const result = await checkDatabases(files, destination);
+  assert.equal(result.ok, false);
+  assert.equal(result.checks.worker.blockers.unsettledShopify, 1);
+  assert.equal(existsSync(destination), false);
 });
