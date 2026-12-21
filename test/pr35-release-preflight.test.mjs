@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { checkDatabases, checkProviderEvidence, inventory, rehearseRestore, release, sha256, verifyManifest,
+import { fileURLToPath } from 'node:url';
+import { checkDatabases, checkProviderEvidence, inventory, release, sha256, verifyManifest,
   workbookLock } from '../scripts/pr35-release-preflight.mjs';
 import { legacyDispatch, legacyRequestDigest, settlementDigest,
   verifiedLegacySettlement } from '../scripts/pr35-legacy-artwork-settlement.mjs';
@@ -47,9 +51,12 @@ const schema = {
   `,
 };
 
-function fixture(t) {
+function fixture(t, close = () => {}) {
   const directory = mkdtempSync(join(realpathSync.native(tmpdir()), 'tees4-pr35-fixture-'));
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  t.after(() => {
+    close();
+    rmSync(directory, { recursive: true, force: true });
+  });
   const files = {};
   for (const [role, definition] of Object.entries(schema)) {
     files[role] = join(directory, role + '.sqlite');
@@ -87,17 +94,19 @@ test('five online backups include committed WAL and pass disposable restore with
     const readOnly = await checkDatabases(files);
     assert.equal(readOnly.ok, true);
     assert.equal(existsSync(destination), false);
-    const result = await checkDatabases(files, destination);
+    const input = join(directory, 'inputs.json');
+    writeFileSync(input, JSON.stringify(files));
+    const script = fileURLToPath(new URL('../scripts/pr35-release-preflight.mjs', import.meta.url));
+    const result = JSON.parse(execFileSync(process.execPath,
+      ['--disable-warning=ExperimentalWarning', script, 'databases', input, destination], { encoding: 'utf8' }));
     assert.equal(result.ok, true);
     assert.equal(result.receipts.length, 5);
     const copy = new DatabaseSync(join(destination, 'sheetCheckpoint.sqlite'), { readOnly: true });
     try { assert.equal(copy.prepare('SELECT body FROM checkpoint').get().body, 'committed WAL evidence'); }
     finally { copy.close(); }
-    assert.deepEqual(await rehearseRestore(destination, result.receipts),
+    assert.deepEqual(result.restore,
       { ok: true, restoredFiles: 5, integrity: 'ok', destination: 'disposable' });
     for (const receipt of result.receipts) assert.equal(receipt.sha256, await sha256(join(destination, receipt.file)));
-    writeFileSync(join(destination, 'sheetCheckpoint.sqlite'), 'tampered');
-    await assert.rejects(rehearseRestore(destination, result.receipts), /BACKUP_HASH_MISMATCH/);
   } finally { writer.close(); }
 });
 
@@ -186,14 +195,15 @@ test('the installed PR 30 manifest pins all 188 files to the deployment revision
 });
 
 function legacyFixture(t) {
-  const directory = mkdtempSync(join(realpathSync.native(tmpdir()), 'tees4-pr35-legacy-'));
-  const worker = new DatabaseSync(join(directory, 'legacy-worker.sqlite'));
-  const artwork = new DatabaseSync(join(directory, 'legacy-artwork.sqlite'));
-  t.after(() => {
-    artwork.close();
-    worker.close();
-    rmSync(directory, { recursive: true, force: true });
+  let worker, artwork;
+  const { directory, files } = fixture(t, () => {
+    artwork?.close();
+    worker?.close();
   });
+  files.artworkWorker = join(directory, 'legacy-artwork.sqlite');
+  worker = new DatabaseSync(files.worker);
+  artwork = new DatabaseSync(files.artworkWorker);
+  artwork.exec(schema.worker);
   const target = legacyDispatch;
   const variantCount = target.count;
   const dispatch = { id: target.dispatchId, planId: target.planId, approvalSequence: 4, claimedAt: 20 };
@@ -225,25 +235,27 @@ function legacyFixture(t) {
   const receipt = { event: 'legacy_dispatch_terminal_acknowledged', dispatchId: dispatch.id, productGid: plan.productId,
     exportId: target.exportId, evidenceDigest, shopifyDigest, durableHashes, backupSha256: '2'.repeat(64), at: 23 };
   for (const db of [worker, artwork]) {
-    db.exec(`CREATE TABLE shopify_sku_dispatches(id,plan_id,approval_sequence,shop_id,product_id,claimed_at,cancelled_before_send);
+    db.exec(`DROP TABLE shopify_sku_dispatches; DROP TABLE shopify_sku_events; DROP TABLE mockupify_writer_journal;
+      CREATE TABLE shopify_sku_dispatches(id,plan_id,approval_sequence,shop_id,product_id,claimed_at,cancelled_before_send);
       CREATE TABLE shopify_sku_plans(id,body); CREATE TABLE shopify_sku_approvals(sequence,plan_id,body);
       CREATE TABLE shopify_sku_events(sequence,plan_id,body); CREATE TABLE product_bindings(id,body);
-      CREATE TABLE mockupify_writer_journal(correlation_id,body); CREATE TABLE mockupify_writer_events(sequence,correlation_id,body);`);
+      CREATE TABLE mockupify_writer_journal(correlation_id,product_sku,body); CREATE TABLE mockupify_writer_events(sequence,correlation_id,body);`);
     db.prepare('INSERT INTO shopify_sku_dispatches VALUES (?,?,?,?,?,?,0)').run(dispatch.id, dispatch.planId, 4, shopId, plan.productId, 20);
     db.prepare('INSERT INTO shopify_sku_plans VALUES (?,?)').run(plan.id, JSON.stringify(plan));
     db.prepare('INSERT INTO shopify_sku_approvals VALUES (4,?,?)').run(plan.id, JSON.stringify(approvals[0]));
     [...original, receipt].forEach((event, i) => db.prepare('INSERT INTO shopify_sku_events VALUES (?,?,?)')
       .run(i + 1, plan.id, JSON.stringify(event)));
     db.prepare('INSERT INTO product_bindings VALUES (?,?)').run(plan.bindingId, JSON.stringify(binding));
-    db.prepare('INSERT INTO mockupify_writer_journal VALUES (?,?)').run(target.correlationId, JSON.stringify(journal));
+    db.prepare('INSERT INTO mockupify_writer_journal VALUES (?,?,?)').run(target.correlationId, target.sku, JSON.stringify(journal));
     db.prepare('INSERT INTO mockupify_writer_events VALUES (1,?,?)').run(target.correlationId, JSON.stringify(history[0]));
   }
   const editEvent = (db, sequence, changes) => {
     const old = JSON.parse(db.prepare('SELECT body FROM shopify_sku_events WHERE sequence=?').get(sequence).body);
     db.prepare('UPDATE shopify_sku_events SET body=? WHERE sequence=?').run(JSON.stringify({ ...old, ...changes }), sequence);
   };
-  const verified = () => verifiedLegacySettlement(worker, artwork, target, { shopId, requestDigest: plan.requestDigest, shopifyDigest, evidenceDigest });
-  return { worker, artwork, verified, editEvent, readback, receipt };
+  const evidence = { shopId, requestDigest: plan.requestDigest, shopifyDigest, evidenceDigest };
+  const verified = () => verifiedLegacySettlement(worker, artwork, target, evidence);
+  return { worker, artwork, verified, editEvent, readback, receipt, directory, files, evidence };
 }
 
 test('legacy preflight recognizes exactly matching paired receipts and all 140 verified variants', t => {
@@ -316,4 +328,74 @@ test('legacy preflight rejects fewer than 140 readbacks, duplicates, and contrad
   assert.equal(result.ok, false);
   assert.equal(result.checks.worker.blockers.unsettledShopify, 1);
   assert.equal(existsSync(destination), false);
+});
+
+test('five-database backup and restore verifies the paired legacy Shopify receipts throughout', async t => {
+  const f = legacyFixture(t);
+  f.artwork.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0');
+  f.editEvent(f.artwork, 5, { backupSha256: '3'.repeat(64) });
+  const destination = join(f.directory, 'backup');
+  const result = await checkDatabases(f.files, destination, f.evidence);
+  assert.equal(result.ok, true);
+  assert.equal(result.checks.worker.blockers.unsettledShopify, 0);
+  assert.equal(result.checks.artworkWorker.blockers.unsettledShopify, 0);
+  assert.deepEqual(result.restore, { ok: true, restoredFiles: 5, integrity: 'ok', destination: 'disposable' });
+  assert.deepEqual(result.receipts.map(receipt => receipt.name), ['worker', 'workerQueue', 'artworkJournal', 'sheetCheckpoint', 'shopifyIdentity']);
+  for (const receipt of result.receipts) assert.equal(receipt.sha256, await sha256(join(destination, receipt.file)));
+  assert.equal(existsSync(join(destination, 'NOT-VERIFIED.txt')), false);
+});
+
+const rejectedBackupEvidence = [
+  ['missing companion database', f => { f.files.artworkWorker = join(f.directory, 'missing.sqlite'); }],
+  ['missing terminal receipt', f => f.artwork.exec('DELETE FROM shopify_sku_events WHERE sequence=5')],
+  ['mismatched receipt', f => f.editEvent(f.artwork, 5, { productGid: 'gid://shopify/Product/1' })],
+  ['duplicate receipt', f => f.artwork.exec('INSERT INTO shopify_sku_events SELECT 6,plan_id,body FROM shopify_sku_events WHERE sequence=5')],
+  ['incomplete SKU verification', f => f.editEvent(f.artwork, 4, { variants: f.readback.variants.slice(1) })],
+  ['uncertain Shopify operation', f => f.artwork.prepare('INSERT INTO shopify_sku_dispatches VALUES (?,?,?,?,?,?,0)')
+    .run('uncertain', 'another-plan', 4, shopId, legacyDispatch.productGid, 20)],
+];
+
+for (const [reason, change] of rejectedBackupEvidence) {
+  test('paired backup blocks ' + reason, async t => {
+    const f = legacyFixture(t);
+    change(f);
+    const destination = join(f.directory, 'backup');
+    const result = await checkDatabases(f.files, destination, f.evidence);
+    assert.equal(result.ok, false);
+    assert.deepEqual(result.receipts, []);
+    assert.equal(result.restore, undefined);
+    assert.equal(existsSync(destination), false);
+  });
+}
+
+function interceptDisposableCopy(t, effect) {
+  const copy = fs.copyFileSync;
+  const replacement = t.mock.method(fs, 'copyFileSync', (source, destination) => {
+    copy(source, destination);
+    if (source.endsWith('shopifyIdentity.sqlite')) effect(destination);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    replacement.mock.restore();
+    syncBuiltinESMExports();
+  });
+}
+
+test('a companion commit during disposable restore invalidates all five backups', async t => {
+  const f = legacyFixture(t);
+  f.artwork.exec('PRAGMA journal_mode=WAL');
+  interceptDisposableCopy(t, () => f.editEvent(f.artwork, 5, { backupSha256: '4'.repeat(64) }));
+  const destination = join(f.directory, 'backup');
+  await assert.rejects(checkDatabases(f.files, destination, f.evidence), /artworkWorker: SOURCE_CHANGED_DURING_PREFLIGHT/);
+  assert.match(readFileSync(join(destination, 'NOT-VERIFIED.txt'), 'utf8'), /Do not use/);
+  assert.equal(existsSync(join(destination, 'backup-receipts.json')), false);
+});
+
+test('a disposable restore hash failure marks the backup set NOT-VERIFIED', async t => {
+  const f = legacyFixture(t);
+  interceptDisposableCopy(t, file => writeFileSync(file, 'damaged disposable copy'));
+  const destination = join(f.directory, 'backup');
+  await assert.rejects(checkDatabases(f.files, destination, f.evidence), /RESTORE_HASH_MISMATCH/);
+  assert.match(readFileSync(join(destination, 'NOT-VERIFIED.txt'), 'utf8'), /Do not use/);
+  assert.equal(existsSync(join(destination, 'backup-receipts.json')), false);
 });

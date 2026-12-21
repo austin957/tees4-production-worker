@@ -6,7 +6,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { backup, DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import { legacyDispatch, verifiedLegacySettlement } from './pr35-legacy-artwork-settlement.mjs';
+import { legacyDispatch, legacyEvidence, verifiedLegacySettlement } from './pr35-legacy-artwork-settlement.mjs';
 
 export const release = 'c47d33f105eac9274dfd2d6cf7a50be1201ba2e8';
 export const rollback = 'fd36bc787430ac356de261b524ac390668c1505a';
@@ -159,11 +159,18 @@ function readOnlyDatabase(path) {
   return new DatabaseSync(url, { readOnly: true, timeout: 5000 });
 }
 
-export async function checkDatabases(paths, destination) {
+function databaseIdentity(path) {
+  const info = statSync(ordinaryPath(path, false), { bigint: true });
+  requireThat(info.ino, 'SQLITE_FILE_IDENTITY_UNAVAILABLE');
+  return String(info.dev) + ':' + String(info.ino);
+}
+
+export async function checkDatabases(paths, destination, settlementEvidence = legacyEvidence) {
   const checks = {};
   const opened = [];
   const receipts = [];
   let backupDirectoryCreated = false;
+  let restore;
   try {
     const identities = new Set();
     for (const name of [...required, ...auxiliary.filter(name => paths[name] !== undefined)]) {
@@ -173,9 +180,8 @@ export async function checkDatabases(paths, destination) {
         continue;
       }
       const fullPath = ordinaryPath(path, false);
-      const info = statSync(fullPath, { bigint: true });
-      const identity = String(info.dev) + ':' + String(info.ino);
-      requireThat(info.ino && !identities.has(identity), 'SQLITE_ALIAS: ' + name);
+      const identity = databaseIdentity(fullPath);
+      requireThat(!identities.has(identity), 'SQLITE_ALIAS: ' + name);
       identities.add(identity);
       const db = readOnlyDatabase(fullPath);
       const entry = { name, fullPath, db, identity, version: pragma(db, 'data_version') };
@@ -184,7 +190,7 @@ export async function checkDatabases(paths, destination) {
     }
     const worker = opened.find(entry => entry.name === 'worker')?.db;
     const artworkWorker = opened.find(entry => entry.name === 'artworkWorker')?.db;
-    const legacySettled = verifiedLegacySettlement(worker, artworkWorker);
+    const legacySettled = verifiedLegacySettlement(worker, artworkWorker, legacyDispatch, settlementEvidence);
     for (const { name, db } of opened) checks[name] = inspectDatabase(db, name, legacySettled);
     const ready = Object.values(checks).every(check => check.ok);
     if (destination && ready) {
@@ -201,19 +207,22 @@ export async function checkDatabases(paths, destination) {
         finally { closeSync(handle); }
         const copied = readOnlyDatabase(file);
         try {
-          const copySettlement = name === 'worker' && legacySettled && verifiedLegacySettlement(copied, artworkWorker);
+          const copySettlement = name === 'worker' && legacySettled &&
+            verifiedLegacySettlement(copied, artworkWorker, legacyDispatch, settlementEvidence);
           requireThat(isDeepStrictEqual(inspectDatabase(copied, name, copySettlement), checks[name]), name + ': BACKUP_READBACK_CHANGED');
         } finally { copied.close(); }
         receipts.push({ name, file: name + '.sqlite', bytes: statSync(file).size, sha256: await sha256(file) });
       }
+      restore = await rehearseRestore(destination, receipts, artworkWorker, legacySettled, settlementEvidence);
     }
+    // data_version must be read outside the snapshot on the same connections.
+    // Keep the companion pinned until all five restored copies have been checked.
     for (const entry of opened) entry.db.exec('COMMIT');
     for (const entry of opened) {
-      const info = statSync(entry.fullPath, { bigint: true });
-      requireThat(pragma(entry.db, 'data_version') === entry.version && String(info.dev) + ':' + String(info.ino) === entry.identity,
+      requireThat(pragma(entry.db, 'data_version') === entry.version && databaseIdentity(entry.fullPath) === entry.identity,
         entry.name + ': SOURCE_CHANGED_DURING_PREFLIGHT');
     }
-    return { ok: ready, checks, receipts };
+    return { ok: ready, checks, receipts, restore };
   } catch (error) {
     if (backupDirectoryCreated) writeFileSync(join(destination, 'NOT-VERIFIED.txt'), 'The preflight failed. Do not use this backup set.\n', { flag: 'wx' });
     throw error;
@@ -222,7 +231,7 @@ export async function checkDatabases(paths, destination) {
   }
 }
 
-export async function rehearseRestore(backupDirectory, receipts, artworkWorkerPath) {
+async function rehearseRestore(backupDirectory, receipts, artworkWorker, legacySettled, settlementEvidence) {
   const dir = ordinaryPath(backupDirectory, true);
   requireThat(!existsSync(join(dir, 'NOT-VERIFIED.txt')) && receipts.length === required.length &&
     new Set(receipts.map(receipt => receipt.name)).size === required.length, 'INCOMPLETE_RESTORE_SET');
@@ -237,16 +246,10 @@ export async function rehearseRestore(backupDirectory, receipts, artworkWorkerPa
       requireThat(await sha256(restored) === receipt.sha256, receipt.name + ': RESTORE_HASH_MISMATCH');
       const database = readOnlyDatabase(restored);
       try {
-        let legacySettled = false;
-        if (receipt.name === 'worker' && artworkWorkerPath) {
-          const companion = readOnlyDatabase(ordinaryPath(artworkWorkerPath, false));
-          try {
-            companion.exec('BEGIN');
-            legacySettled = verifiedLegacySettlement(database, companion);
-            requireThat(inspectDatabase(companion, 'artworkWorker', legacySettled).ok, 'ARTWORK_WORKER_RESTORE_EVIDENCE_CHANGED');
-          } finally { companion.close(); }
-        }
-        requireThat(inspectDatabase(database, receipt.name, legacySettled).ok, receipt.name + ': RESTORE_CHECK_FAILED');
+        const restoredSettlement = receipt.name === 'worker' && legacySettled &&
+          verifiedLegacySettlement(database, artworkWorker, legacyDispatch, settlementEvidence);
+        requireThat(receipt.name !== 'worker' || restoredSettlement === legacySettled, 'ARTWORK_WORKER_RESTORE_EVIDENCE_CHANGED');
+        requireThat(inspectDatabase(database, receipt.name, restoredSettlement).ok, receipt.name + ': RESTORE_CHECK_FAILED');
       }
       finally { database.close(); }
     }
@@ -302,7 +305,6 @@ if (import.meta.url === pathToFileURL(resolve(process.argv[1] ?? '.')).href) {
       result = { revision: release, count: files.length, files };
     } else if (mode === 'manifest') result = await verifyManifest(first, readJson(second), third);
     else if (mode === 'databases') result = await checkDatabases(readJson(first), second);
-    else if (mode === 'restore') result = await rehearseRestore(first, readJson(second), third);
     else if (mode === 'workbook') result = await readWorkbookLock(first);
     else if (mode === 'provider') {
       const bytes = readFileSync(ordinaryPath(first, false));
