@@ -304,7 +304,15 @@ if (import.meta.url === pathToFileURL(resolve(process.argv[1] ?? '.')).href) {
       const files = await inventory(second);
       result = { revision: release, count: files.length, files };
     } else if (mode === 'manifest') result = await verifyManifest(first, readJson(second), third);
-    else if (mode === 'databases') result = await checkDatabases(readJson(first), second);
+    else if (mode === 'databases') {
+      requireThat(second === undefined, 'USE_BACKUP_AND_RESTORE_COMMAND');
+      result = await checkDatabases(readJson(first));
+    } else if (mode === 'backup-and-restore') {
+      const paths = readJson(first);
+      requireThat(isAbsolute(second ?? ''), 'NEW_BACKUP_DIRECTORY_REQUIRED');
+      requireThat(paths.artworkWorker === third, 'ARTWORK_WORKER_RESTORE_PATH_CHANGED');
+      result = { operation: mode, ...await checkDatabases(paths, second) };
+    }
     else if (mode === 'workbook') result = await readWorkbookLock(first);
     else if (mode === 'provider') {
       const bytes = readFileSync(ordinaryPath(first, false));

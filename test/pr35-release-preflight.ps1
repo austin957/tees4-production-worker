@@ -90,4 +90,111 @@ $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command)
 & (Join-Path $PSHOME 'powershell.exe') -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $encoded
 if ($LASTEXITCODE -ne 0) { throw 'The native parent or token relationship did not match the launched process.' }
 'PR #35 invoking shell checks matched a real Windows parent and rejected unsafe substitutes.'
+
+# Run the production backup gate with real Node and SQLite. Stub only the
+# external task, process, window, workbook and provider checks.
+foreach ($name in @('Assert-ReleaseGate','Invoke-ReleaseCheck','Invoke-ReleaseNode','Invoke-ReleaseBackupAndRestore')) {
+    $definition = $syntax.Find({ param($ast)
+        $ast -is [Management.Automation.Language.FunctionDefinitionAst] -and $ast.Name -eq $name
+    }, $true)
+    if (!$definition) { throw ('Missing production function ' + $name) }
+    . ([scriptblock]::Create($definition.Extent.Text))
+}
+$backupGate = $syntax.Find({ param($ast)
+    $ast -is [Management.Automation.Language.CommandAst] -and $ast.GetCommandName() -eq 'Invoke-ReleaseCheck' -and
+        $ast.CommandElements[1].Value -ceq 'backupsAndRestore'
+}, $true)
+if (!$backupGate) { throw 'The production backup gate is missing.' }
+$nativeProbe = (Get-Item Function:Invoke-ReleaseNode).ScriptBlock
+function Invoke-ReleaseNode([string[]]$ArgumentsList) {
+    if ($ArgumentsList[0] -ceq 'workbook') { return @{state='clear'} }
+    if ($ArgumentsList[0] -ceq 'provider') { return @{ok=$true} }
+    & $nativeProbe $ArgumentsList
+}
+function Read-ReleaseTasks { @{name='fixture'; nextRun=(Get-Date).AddMinutes(10)} }
+function Assert-UnchangedTasks($Before, $After) {}
+function Read-ReleaseProcesses { @{ok=$true} }
+function Test-Tees4UnattendedWindow { $true }
+
+$sqliteFixture = Join-Path $PSScriptRoot 'pr35-preflight-fixture.mjs'
+$script:node = (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
+$script:releaseNodeProbe = Join-Path (Split-Path -Parent $script) 'pr35-release-preflight.mjs'
+$temp = Join-Path ([IO.Path]::GetTempPath()) ('tees4-pr35 Windows fixture ' + [guid]::NewGuid().ToString('N'))
+$originalOptions = $env:NODE_OPTIONS
+[void](New-Item -ItemType Directory -Path $temp)
+try {
+    $fixture = Join-Path $temp 'create-fixtures.mjs'
+    @'
+import { copyFileSync, writeFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+import { join } from 'node:path';
+const [modulePath, directory] = process.argv.slice(2);
+const { createDatabaseFixtures } = await import(pathToFileURL(modulePath));
+const files = createDatabaseFixtures(directory);
+files.artworkWorker = join(directory, 'Artwork Worker.sqlite');
+copyFileSync(files.worker, files.artworkWorker);
+writeFileSync(join(directory, 'inputs.json'), JSON.stringify(files));
+'@ | Set-Content -LiteralPath $fixture -Encoding UTF8
+    & $script:node --disable-warning=ExperimentalWarning $fixture $sqliteFixture $temp
+    if ($LASTEXITCODE -ne 0) { throw 'Fixture database creation failed.' }
+    $script:databaseInputs = Join-Path $temp 'inputs.json'
+    $script:files = @{}
+    (Get-Content -LiteralPath $script:databaseInputs -Raw | ConvertFrom-Json).PSObject.Properties |
+        ForEach-Object { $script:files[$_.Name] = $_.Value }
+    $script:cfg = @{durabilityBackupDirectory=$temp}
+    $script:credentials = 'fixture'
+    $script:shopId = 'fixture'
+    $release = 'fixture'
+    $report = @{checks=@{tasks=@{result=@{items=@()}}}}
+
+    $gate = $backupGate.CommandElements[2].ScriptBlock.GetScriptBlock()
+    Invoke-ReleaseCheck 'backupsAndRestore' $gate
+    $check = $report.checks.backupsAndRestore
+    if (!$check.ok) { throw ('Production backup gate failed on valid fixtures: ' + $check.error) }
+    $receiptPath = Join-Path $check.result.destination 'backup-receipts.json'
+    $receipt = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
+    if (!$receipt.restore.ok -or $receipt.restore.restoredFiles -ne 5 -or @($receipt.receipts).Count -ne 5) {
+        throw 'Production backup gate did not publish five verified restore receipts.'
+    }
+    foreach ($entry in $receipt.receipts) {
+        $hash = (Get-FileHash -LiteralPath (Join-Path $check.result.destination $entry.file) -Algorithm SHA256).Hash
+        if ($hash -ine $entry.sha256) { throw 'Published backup receipt hash differs.' }
+    }
+
+    $companion = $script:files.artworkWorker
+    $script:files.artworkWorker = $script:files.worker
+    Invoke-ReleaseCheck 'backupsAndRestore' $gate
+    $check = $report.checks.backupsAndRestore
+    if ($check.ok -or $check.error -notmatch 'ARTWORK_WORKER_RESTORE_PATH_CHANGED' -or
+        (Test-Path -LiteralPath $script:backupDirectory)) {
+        throw 'Production backup gate accepted a different Artwork Worker companion.'
+    }
+    $script:files.artworkWorker = $companion
+
+    $fault = Join-Path $temp 'damage-restore.mjs'
+    @'
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+const copy = fs.copyFileSync;
+fs.copyFileSync = (source, destination) => {
+  copy(source, destination);
+  if (source.endsWith('shopifyIdentity.sqlite')) fs.writeFileSync(destination, 'damaged disposable restore');
+};
+syncBuiltinESMExports();
+'@ | Set-Content -LiteralPath $fault -Encoding UTF8
+    $env:NODE_OPTIONS = '--import=' + ([uri]::new($fault)).AbsoluteUri
+    Invoke-ReleaseCheck 'backupsAndRestore' $gate
+    $check = $report.checks.backupsAndRestore
+    if ($check.ok -or $check.error -notmatch 'RESTORE_HASH_MISMATCH' -or
+        !(Test-Path -LiteralPath (Join-Path $script:backupDirectory 'NOT-VERIFIED.txt') -PathType Leaf) -or
+        (Test-Path -LiteralPath (Join-Path $script:backupDirectory 'backup-receipts.json'))) {
+        throw ('Failed production restore published usable receipts or lacked an invalidation marker: ' + $check.error)
+    }
+    'PR #35 PowerShell backup gate restored five databases and rejected a different companion and a damaged restore.'
+} finally {
+    $env:NODE_OPTIONS = $originalOptions
+    $resolved = (Get-Item -LiteralPath $temp).FullName
+    if ($resolved -ne $temp) { throw 'Unexpected fixture cleanup path.' }
+    Remove-Item -LiteralPath $resolved -Recurse -Force
+}
 exit 0

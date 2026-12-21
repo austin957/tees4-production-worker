@@ -25,6 +25,7 @@ $profilePath = Join-Path $base 'artwork-scheduler\profile.clixml'
 $manifest = Join-Path $repo 'config/pr35-release/c47-dist-win-node24.json'
 $rollbackManifest = Join-Path $repo 'config/pr35-release/pr29-rollback-dist.json'
 $artworkManifest = Join-Path $repo 'config/pr35-release/pr30-installed-artwork-dist.json'
+$releaseNodeProbe = Join-Path $PSScriptRoot 'pr35-release-preflight.mjs'
 $taskPins = Get-Content -LiteralPath (Join-Path $repo 'config/pr35-release/task-registration-sha256.json') -Raw | ConvertFrom-Json
 $taskNames = @('Tees4 Production Worker', 'Tees4 Production Artwork', 'Tees4 Production Artwork - Dry Run')
 $launchers = @('invoke-production-cycle.ps1', 'production-worker-cycle.mjs')
@@ -79,11 +80,34 @@ function Invoke-ReleaseGit([string]$Tree, [string[]]$GitArguments) {
 }
 
 function Invoke-ReleaseNode([string[]]$ArgumentsList) {
-    $raw = & $script:node --disable-warning=ExperimentalWarning (Join-Path $PSScriptRoot 'pr35-release-preflight.mjs') @ArgumentsList
+    $raw = & $script:node --disable-warning=ExperimentalWarning $script:releaseNodeProbe @ArgumentsList
     $exitCode = $LASTEXITCODE
     $value = ($raw | Out-String) | ConvertFrom-Json
     if ($exitCode -ne 0) { throw ('RELEASE_PROBE_FAILED: ' + $value.error) }
     $value
+}
+
+function Invoke-ReleaseBackupAndRestore([string]$DatabaseInputs, [string]$Destination, [string]$ArtworkWorker, [scriptblock]$AfterRestore) {
+    Assert-ReleaseGate (!(Test-Path -LiteralPath $Destination)) 'NEW_BACKUP_DIRECTORY_REQUIRED'
+    $nodeArguments = @('backup-and-restore', $DatabaseInputs, $Destination)
+    if ($ArtworkWorker) { $nodeArguments += $ArtworkWorker }
+    try {
+        # Run both stages in one Node process so SQLite data_version is comparable.
+        $result = Invoke-ReleaseNode $nodeArguments
+        Assert-ReleaseGate ($result.ok -and @($result.receipts).Count -eq 5) 'FIVE_CONSISTENT_BACKUPS_REQUIRED'
+        Assert-ReleaseGate ($result.operation -ceq 'backup-and-restore' -and
+            $result.restore.ok -and $result.restore.restoredFiles -eq 5) 'DISPOSABLE_RESTORE_FAILED'
+        $null = & $AfterRestore
+        Assert-ReleaseGate (!(Test-Path -LiteralPath (Join-Path $Destination 'NOT-VERIFIED.txt'))) 'BACKUP_SET_NOT_VERIFIED'
+        $receipt = [ordered]@{schema=1; revision=$release; verifiedUtc=[DateTime]::UtcNow.ToString('o'); receipts=@($result.receipts); restore=$result.restore}
+        $receipt | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $Destination 'backup-receipts.json') -Encoding UTF8
+        [ordered]@{ok=$true; destination=$Destination; verified=$receipt}
+    } catch {
+        if (Test-Path -LiteralPath $Destination -PathType Container) {
+            'Preflight did not verify this backup set. Do not use.' | Set-Content -LiteralPath (Join-Path $Destination 'NOT-VERIFIED.txt') -Encoding UTF8
+        }
+        throw
+    }
 }
 
 function Read-ReleaseTasks {
@@ -315,20 +339,13 @@ try {
             $bytes = ($script:files.Values | ForEach-Object { (Get-Item -LiteralPath $_).Length }) | Measure-Object -Sum
             Assert-ReleaseGate (([IO.DriveInfo]::new([IO.Path]::GetPathRoot($parent))).AvailableFreeSpace -ge (2 * $bytes.Sum)) 'BACKUP_DISK_SPACE_INSUFFICIENT'
             $script:backupDirectory = Join-Path $parent ('pr35-preflight-' + [guid]::NewGuid().ToString('N'))
-            $backup = Invoke-ReleaseNode @('databases',$script:databaseInputs,$script:backupDirectory)
-            Assert-ReleaseGate ($backup.ok -and @($backup.receipts).Count -eq 5) 'FIVE_CONSISTENT_BACKUPS_REQUIRED'
-            $restore = $backup.restore
-            Assert-ReleaseGate ($restore.ok -and $restore.restoredFiles -eq 5) 'DISPOSABLE_RESTORE_FAILED'
-            Assert-UnchangedTasks $before @(Read-ReleaseTasks)
-            Assert-ReleaseGate (@(Read-ReleaseProcesses | Where-Object { !$_.ok }).Count -eq 0) 'PRODUCTION_PROCESS_OR_UNREVIEWED_IDENTITY'
-            Assert-ReleaseGate ((Invoke-ReleaseNode @('workbook',$script:credentials)).state -ceq 'clear' -and (Test-Tees4UnattendedWindow)) 'BACKUP_FENCE_OR_WINDOW_CHANGED'
-            $null = Invoke-ReleaseNode @('provider',$ProviderEvidence,$script:shopId,$ProviderEvidenceSha256)
-            $receipt = [ordered]@{schema=1; revision=$release; verifiedUtc=[DateTime]::UtcNow.ToString('o'); receipts=@($backup.receipts); restore=$restore}
-            $receipt | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $script:backupDirectory 'backup-receipts.json') -Encoding UTF8
-            [ordered]@{ok=$true; destination=$script:backupDirectory; verified=$receipt}
-        }
-        if (!$report.checks.backupsAndRestore.ok -and $script:backupDirectory -and (Test-Path -LiteralPath $script:backupDirectory -PathType Container)) {
-            'Preflight did not verify this backup set. Do not use.' | Set-Content -LiteralPath (Join-Path $script:backupDirectory 'NOT-VERIFIED.txt') -Encoding UTF8
+            Invoke-ReleaseBackupAndRestore -DatabaseInputs $script:databaseInputs -Destination $script:backupDirectory `
+                -ArtworkWorker $script:files['artworkWorker'] -AfterRestore {
+                    Assert-UnchangedTasks $before @(Read-ReleaseTasks)
+                    Assert-ReleaseGate (@(Read-ReleaseProcesses | Where-Object { !$_.ok }).Count -eq 0) 'PRODUCTION_PROCESS_OR_UNREVIEWED_IDENTITY'
+                    Assert-ReleaseGate ((Invoke-ReleaseNode @('workbook',$script:credentials)).state -ceq 'clear' -and (Test-Tees4UnattendedWindow)) 'BACKUP_FENCE_OR_WINDOW_CHANGED'
+                    $null = Invoke-ReleaseNode @('provider',$ProviderEvidence,$script:shopId,$ProviderEvidenceSha256)
+                }
         }
     }
 } catch {

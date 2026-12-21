@@ -13,58 +13,17 @@ import { checkDatabases, checkProviderEvidence, inventory, release, sha256, veri
 import { legacyDispatch, legacyRequestDigest, settlementDigest,
   verifiedLegacySettlement } from '../scripts/pr35-legacy-artwork-settlement.mjs';
 
+import { createDatabaseFixtures, schema } from './pr35-preflight-fixture.mjs';
+
 const workbookId = '1UxdIY03ICu5t2G0fEo0nor6-giAEF4xdMuNEvYN_JMM';
 const shopId = 'gid://shopify/Shop/1';
-const schema = {
-  worker: `
-    CREATE TABLE jobs(claim_token TEXT, lease_until INTEGER);
-    CREATE TABLE mockupify_writer_journal(product_sku TEXT, body TEXT);
-    CREATE TABLE production_pipeline_control(id INTEGER, token TEXT, paused INTEGER);
-    INSERT INTO production_pipeline_control VALUES (1,NULL,0);
-    CREATE TABLE production_pipeline_rows(product_sku TEXT, body TEXT);
-    CREATE TABLE shopify_sku_dispatches(id TEXT, plan_id TEXT, cancelled_before_send INTEGER);
-    CREATE TABLE shopify_sku_events(plan_id TEXT, body TEXT);
-    CREATE TABLE shopify_recovery_dispatches(operation_id TEXT);
-    CREATE TABLE shopify_recovery_events(operation_id TEXT, body TEXT);
-  `,
-  workerQueue: `
-    PRAGMA application_id = 1413829428; PRAGMA user_version = 3;
-    CREATE TABLE production_scan(run INTEGER, status TEXT);
-    CREATE TABLE production_discovery_owner(run INTEGER);
-    CREATE TABLE production_queue(id INTEGER);
-  `,
-  artworkJournal: `
-    CREATE TABLE artwork_upload_claims(destination_key TEXT, operation_id TEXT, reserved_id TEXT, verified_id TEXT, attempts INTEGER);
-    CREATE TABLE artwork_runs(id INTEGER);
-    CREATE TABLE artwork_workbook_owners(owner TEXT);
-    CREATE TABLE artwork_workbook_uploads(owner TEXT, destination_key TEXT, operation_id TEXT, reserved_id TEXT);
-    INSERT INTO artwork_workbook_owners VALUES ('historical owner');
-    INSERT INTO artwork_upload_claims VALUES ('old artwork','attempt','existing ID','existing ID',1);
-    INSERT INTO artwork_workbook_uploads VALUES ('historical owner','old artwork','attempt','existing ID');
-  `,
-  sheetCheckpoint: 'PRAGMA application_id = 0x54345143; PRAGMA user_version = 1; CREATE TABLE checkpoint(body TEXT);',
-  shopifyIdentity: `
-    PRAGMA application_id = 0x54344349; PRAGMA user_version = 1;
-    CREATE TABLE identity_snapshot(product_count INTEGER);
-    CREATE TABLE identity_products(id INTEGER);
-    CREATE TABLE identity_keys(key TEXT);
-  `,
-};
-
 function fixture(t, close = () => {}) {
   const directory = mkdtempSync(join(realpathSync.native(tmpdir()), 'tees4-pr35-fixture-'));
   t.after(() => {
     close();
     rmSync(directory, { recursive: true, force: true });
   });
-  const files = {};
-  for (const [role, definition] of Object.entries(schema)) {
-    files[role] = join(directory, role + '.sqlite');
-    const db = new DatabaseSync(files[role]);
-    try { db.exec(definition); }
-    finally { db.close(); }
-  }
-  return { directory, files };
+  return { directory, files: createDatabaseFixtures(directory) };
 }
 
 test('exact manifest rejects unexpected files, duplicate/unsafe paths and digest mismatches', async t => {
@@ -98,7 +57,7 @@ test('five online backups include committed WAL and pass disposable restore with
     writeFileSync(input, JSON.stringify(files));
     const script = fileURLToPath(new URL('../scripts/pr35-release-preflight.mjs', import.meta.url));
     const result = JSON.parse(execFileSync(process.execPath,
-      ['--disable-warning=ExperimentalWarning', script, 'databases', input, destination], { encoding: 'utf8' }));
+      ['--disable-warning=ExperimentalWarning', script, 'backup-and-restore', input, destination], { encoding: 'utf8' }));
     assert.equal(result.ok, true);
     assert.equal(result.receipts.length, 5);
     const copy = new DatabaseSync(join(destination, 'sheetCheckpoint.sqlite'), { readOnly: true });
