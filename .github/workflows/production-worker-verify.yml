@@ -24,6 +24,7 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+      - run: node --disable-warning=ExperimentalWarning --test test/pr35-release-preflight.test.mjs
   windows-task-identity:
     runs-on: windows-latest
     timeout-minutes: 5
@@ -57,3 +58,16 @@ jobs:
       - name: Verify native Windows launcher exit reporting
         shell: powershell
         run: ./test/production-native-process.ps1
+      - name: Verify PR 35 preflight and disposable restore
+        shell: powershell
+        run: |
+          node --disable-warning=ExperimentalWarning --test test/pr35-release-preflight.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./test/pr35-release-preflight.ps1
+      - name: Verify every staged PR 35 compiled file
+        if: github.event.pull_request.number == 35
+        shell: powershell
+        run: |
+          $evidence = node --disable-warning=ExperimentalWarning scripts/pr35-release-preflight.mjs manifest "$env:GITHUB_WORKSPACE/dist" "$env:GITHUB_WORKSPACE/config/pr35-release/c47-dist-win-node24.json" c47d33f105eac9274dfd2d6cf7a50be1201ba2e8 | ConvertFrom-Json
+          $evidence | ConvertTo-Json -Depth 5
+          if ($LASTEXITCODE -ne 0 -or $evidence.ok -ne $true) { throw 'The compiled PR 35 file inventory differs from its release manifest.' }
