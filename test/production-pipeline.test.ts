@@ -369,7 +369,7 @@ test('direct finalization survives an uncertain partial write, excludes adjust b
     },
   };
   let duplicate = true;
-  const run = (now = clock) => finalizeShopifySkus(store, identity.correlationId, { ...evidence, guard() {},
+  const run = (now = clock, completionOnly = false) => finalizeShopifySkus(store, identity.correlationId, { ...evidence, guard() {}, completionOnly,
     readPolicy: () => policy, assertSkuOwners: async (id, targets) => {
       assert.equal(id, product.id);
       assert.equal(targets.size, 28);
@@ -382,6 +382,8 @@ test('direct finalization survives an uncertain partial write, excludes adjust b
   await assert.rejects(run(), /Shopify response lost/);
   assert.equal(tagRemovals, 1);
   assert.equal((await verifyDirectSkuCompletion(store, identity.correlationId, evidence)).finalSkuVerified, false);
+  await assert.rejects(run(clock, true), { code: 'FINAL_SKU_RECONCILIATION_REQUIRED' });
+  assert.deepEqual(writes, [28]);
   assert.deepEqual(await run(), { status: 'FINAL_SKUS_VERIFIED', verifiedCount: 28 });
   assert.deepEqual(writes, [28, 17]);
   assert.equal(tagRemovals, 1);

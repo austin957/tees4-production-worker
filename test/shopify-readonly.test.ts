@@ -827,3 +827,52 @@ test('bounds the body deadline on each request and fails after the read retry bu
   assert.equal(stalled.length, 4);
   assert.ok(stalled.every(signal => signal.aborted));
 });
+
+test('batches distinct continuation cursors without losing any variant or reusing a stale product snapshot', async () => {
+  const ids = Array.from({ length: 4 }, (_, index) => `gid://shopify/Product/${400 + index}`);
+  const requests: string[] = [];
+  const fetcher: typeof fetch = async (url, init) => {
+    if (String(url).endsWith('/access_token')) return response(grant);
+    const { query, variables } = JSON.parse(String(init?.body));
+    if (query.includes('Tees4ReadIdentity')) return response({ data: identity });
+    assert.doesNotMatch(query, /mutation/);
+    if (query.includes('Tees4ReadProductDetailsBatch')) {
+      requests.push('index details');
+      assert.deepEqual(variables.ids, ids);
+      return response({ data: { nodes: ids.map((id, index) => ({
+        ...product([variant(1 + index * 10)], `cursor-${index}`), id,
+      })) } });
+    }
+    assert.match(query, /Tees4ReadCatalogContinuations/);
+    assert.equal(variables.first, 250);
+    requests.push('batched continuation');
+    const data: Record<string, unknown> = {};
+    ids.forEach((id, index) => {
+      assert.equal(variables[`id${index}`], id);
+      assert.equal(variables[`include${index}`], true);
+      assert.equal(variables[`after${index}`], `cursor-${index}`);
+      data[`page${index}`] = { ...product([variant(2 + index * 10, `LAST-${index}`)]), id,
+        ...(index === 2 ? { updatedAt: '2026-11-24T13:00:00Z' } : {}) };
+    });
+    return response({ data });
+  };
+  const client = new ShopifyReadonlyClient(config, fetcher);
+  const snapshots = [];
+  for await (const snapshot of client.catalogDetails(ids, {})) snapshots.push(snapshot);
+  assert.deepEqual(requests, ['index details', 'batched continuation']);
+  assert.deepEqual(snapshots.map(item => item.id), ids);
+  assert.deepEqual(snapshots[2], { id: ids[2], snapshot: null, issue: 'SHOPIFY_PRODUCT_CHANGED' });
+  assert.deepEqual(snapshots.filter(item => item.snapshot).map(item => item.snapshot!.variants.at(-1)!.sku),
+    ['LAST-0', 'LAST-1', 'LAST-3']);
+});
+
+test('a continuation for the wrong product prevents authoritative catalog coverage', async () => {
+  const ids = [id, 'gid://shopify/Product/3'];
+  const first = response({ data: { nodes: ids.map(key => ({ ...product([variant(1)], 'next'), id: key })) } });
+  const crossed = response({ data: {
+    page0: { ...product([variant(2)]), id: ids[1] },
+    page1: { ...product([variant(3)]), id: ids[0] },
+  } });
+  const { client } = mocked([response(grant), response({ data: identity }), first, crossed]);
+  await assert.rejects(client.catalogDetails(ids, {}).next(), { code: 'SHOPIFY_PRODUCT_MISMATCH' });
+});

@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 import test from 'node:test';
-import { advanceAuthorizedPhaseC, continuousBacklog, parseAuthorizedCyclePolicy, productionCycleMetrics, selectStandingJournal } from '../src/production-mockupify-authorized-cycle.js';
-import { mockupifyDigest, phaseCRegistrationScope, standingRegistrationScope, unclaimedMockupifyJournal } from '../src/mockupify-writer-model.js';
-import type { MockupifyClaim, MockupifyJournal, StarsProviderObservation, SupervisedMockupifyPlan } from '../src/mockupify-writer-model.js';
+import { advanceAuthorizedPhaseC, advanceBoundedPhaseCCreation, continuousBacklog, parseAuthorizedCyclePolicy, productionCycleMetrics, selectStandingJournal } from '../src/production-mockupify-authorized-cycle.js';
+import { mockupifyDigest, mockupifyRequestDigest, phaseCRegistrationScope, standingRegistrationScope, unclaimedMockupifyJournal } from '../src/mockupify-writer-model.js';
+import type { MockupifyClaim, MockupifyJournal, MockupifyOperation, StarsProviderObservation, SupervisedMockupifyPlan } from '../src/mockupify-writer-model.js';
 import { WorkerError } from '../src/model.js';
+import { nextProductionMockupifyOperation } from '../src/production-mockupify-operation-sequencer.js';
+import type { PhaseCCreationStep, ProductionCycleRow } from '../src/production-mockupify-authorized-cycle.js';
 import { assertStarsObservation, parseStarsObservation } from '../src/stars-supervised.js';
 import { initialTime, review, shop } from './mockupify-writer-fixture.js';
 
@@ -28,6 +30,81 @@ function fixture() {
   };
   return { raw, policy, journal, observation, sku };
 }
+
+function completionFixture() {
+  const { journal, policy, sku } = fixture();
+  const plan = { ...journal.plan, source: { ...journal.plan.source, productSku: sku },
+    correlation: { ...journal.plan.correlation, mockupifyColorIds: [101] },
+    productionRow: { ...journal.plan.productionRow!, continuousCreation: true as const } };
+  policy.targets[0]!.planDigest = mockupifyDigest(plan);
+  const request: MockupifyClaim['request'] = { operation: 'start_export', path: '/api/exports/', json: { batch: 1, colors: [101] } };
+  const claim: MockupifyClaim = { request, requestDigest: mockupifyRequestDigest(request), designId: 2,
+    claimedAt: initialTime - 1000, state: 'acknowledged',
+    approval: { operation: 'start_export', digest: 'fixture', by: 'Fixture', evidence: 'Fixture', expiresAt: initialTime + 1000 } };
+  const history = [
+    { event: 'claim', ...claim, state: 'dispatching', budgetSequence: 3 },
+    { event: 'acknowledged', operation: 'start_export', at: initialTime, batchId: 1, designId: 2, exportId: 3 },
+  ];
+  const pending: MockupifyJournal = { ...journal, plan, batchId: 1, designId: 2, exportId: 3, exportStatus: 'pending',
+    claims: { start_export: claim } };
+  let current = pending;
+  const calls: string[] = [];
+  const forbidden = () => assert.fail('Completion-only tried to prepare or dispatch a Mockupify mutation');
+  const options: Parameters<typeof advanceAuthorizedPhaseC>[1] = {
+    policy, execute: true, clock: () => initialTime, guard() {}, verifyPilot: forbidden,
+    readObservation: forbidden, verifyArtwork: forbidden,
+    completionOnly: { sku, correlationId: plan.correlation.correlationId, exportId: 3,
+      read: () => ({ journal: current, history }) },
+    writer: () => ({ dispatch: forbidden, reconcile: async () => { calls.push('reconcile'); return current; } }),
+    verifyCompletion: async () => ({ baseVerified: false, hextomVerified: false, finalSkuVerified: true, digest: 'final' }),
+    directSku: async () => { calls.push('sku'); },
+    complete: async () => { calls.push('sheets'); },
+  };
+  return { options, pending, calls, history, setJournal: (value: MockupifyJournal) => { current = value; } };
+}
+
+test('completion-only rejects pre-export, uncertain, mismatched and missing receipt evidence without a claim', async () => {
+  const { options, pending, history, calls, setJournal } = completionFixture();
+  const preExport = { ...pending, exportId: null, claims: {} };
+  const uncertain = { ...pending, claims: { start_export: { ...pending.claims.start_export!, state: 'uncertain' as const } } };
+  for (const invalid of [preExport, uncertain, { ...pending, exportId: 4 }]) {
+    setJournal(invalid);
+    await assert.rejects(advanceAuthorizedPhaseC(invalid, options), { code: 'PHASE_C_COMPLETION_EXPORT_REQUIRED' });
+  }
+  setJournal(pending);
+  history.pop();
+  await assert.rejects(advanceAuthorizedPhaseC(pending, options), { code: 'PHASE_C_COMPLETION_EXPORT_REQUIRED' });
+  assert.deepEqual(calls, []);
+});
+
+test('completion-only reconciles an acknowledged export and never redispatches it', async () => {
+  const { options, pending, calls, setJournal } = completionFixture();
+  const handoff = { ...pending, exportTerminal: true, exportStatus: 'validated_for_binding_review' as const,
+    skuHandoff: { assignment: { productId: 'gid://shopify/Product/1234' } } as NonNullable<MockupifyJournal['skuHandoff']> };
+  assert.equal((await advanceAuthorizedPhaseC(pending, options)).state, 'pending');
+  let verified = false;
+  options.writer = () => ({
+    dispatch: () => assert.fail('Completion-only called dispatch'),
+    reconcile: async () => { calls.push('reconcile'); setJournal(handoff); return handoff; },
+  });
+  options.verifyCompletion = async () => ({ baseVerified: false, hextomVerified: false, finalSkuVerified: verified, digest: 'final' });
+  options.directSku = async () => { calls.push('sku'); verified = true; };
+  assert.equal((await advanceAuthorizedPhaseC(pending, options)).state, 'complete');
+  assert.deepEqual(calls, ['reconcile', 'reconcile', 'sku', 'sheets']);
+});
+
+test('completion-only rechecks an already completed export and stops on changed source without writes', async () => {
+  const { options, pending, calls, setJournal } = completionFixture();
+  const completed = { ...pending,
+    skuHandoff: { assignment: { productId: 'gid://shopify/Product/1234' } } as NonNullable<MockupifyJournal['skuHandoff']>,
+    trackedCompletion: { key: 'fixture', verificationDigest: 'final', firstVerifiedAt: initialTime,
+      backlogVerifiedAt: initialTime, completedAt: initialTime } };
+  setJournal(completed);
+  assert.equal((await advanceAuthorizedPhaseC(completed, options)).state, 'complete');
+  options.verifyCompletion = async () => { throw new WorkerError('PIPELINE_SOURCE_CHANGED', 'Fixture source changed'); };
+  await assert.rejects(advanceAuthorizedPhaseC(completed, options), { code: 'PIPELINE_SOURCE_CHANGED' });
+  assert.deepEqual(calls, []);
+});
 
 test('continuous creation rotates pre-export holds and fences unresolved exports ahead of new work', () => {
   const { journal } = fixture();
@@ -296,4 +373,182 @@ test('direct Shopify finalization verifies again before completing in the same c
   assert.deepEqual(calls, ['read', 'write', 'read', 'sheets']);
   assert.equal(result.state, 'complete');
   assert.equal(result.verificationDigest, 'final-evidence');
+});
+
+test('scheduled direct completion uses the reconciled handoff in the same cycle and recovers only once', async () => {
+  const { policy, journal } = fixture();
+  const plan = { ...journal.plan, productionRow: { ...journal.plan.productionRow!, continuousCreation: true as const } };
+  policy.targets[0]!.planDigest = mockupifyDigest(plan);
+  const productGid = 'gid://shopify/Product/1234';
+  const pending = { ...journal, plan, batchId: 1, designId: 2, exportId: 3, exportStatus: 'pending' as const,
+    claims: { start_export: { state: 'uncertain' } as MockupifyClaim } };
+  const handoff = { ...pending, skuHandoff: { assignment: { productId: productGid } } as NonNullable<typeof journal.skuHandoff> };
+  const unexpected = () => assert.fail('Unexpected export dispatch or legacy write');
+  const calls: string[] = [];
+  let shopifyReady = false;
+  let finalSkus = false;
+  let reconciled = false;
+  let now = Date.parse('2026-12-16T15:00:00-06:00');
+  const options: Parameters<typeof advanceAuthorizedPhaseC>[1] = {
+    execute: true, policy, clock: () => now, guard: () => {}, verifyPilot: unexpected,
+    readObservation: unexpected, verifyArtwork: unexpected,
+    writer: () => ({ dispatch: unexpected, reconcile: async () => {
+      calls.push('reconcile');
+      reconciled = shopifyReady;
+      return shopifyReady ? handoff : pending;
+    } }),
+    verifyCompletion: async () => {
+      assert.equal(reconciled, true);
+      calls.push('read');
+      return { baseVerified: false, hextomVerified: false, finalSkuVerified: finalSkus, digest: 'final-evidence' };
+    },
+    directSku: async () => { calls.push('sku'); finalSkus = true; },
+    complete: async () => { assert.ok(finalSkus); calls.push('sheets'); },
+  };
+  assert.equal((await advanceAuthorizedPhaseC(pending, options)).state, 'pending');
+  assert.deepEqual(calls.splice(0), ['reconcile']);
+  shopifyReady = true;
+  now = Date.parse('2026-12-16T16:13:01-06:00');
+  const parked = await advanceAuthorizedPhaseC(pending, options);
+  assert.equal(parked.state, 'waiting_dependency');
+  assert.equal(parked.productGid, productGid);
+  assert.deepEqual(calls.splice(0), ['reconcile']);
+  now = Date.parse('2026-12-16T22:00:00-06:00');
+  const completed = await advanceAuthorizedPhaseC(handoff, options);
+  assert.equal(completed.state, 'complete');
+  assert.deepEqual(calls.splice(0), ['read', 'sku', 'read', 'sheets']);
+  finalSkus = false;
+  const sameCycle = await advanceAuthorizedPhaseC(pending, options);
+  assert.equal(sameCycle.state, 'complete');
+  assert.equal(sameCycle.productGid, productGid);
+  assert.deepEqual(calls, ['reconcile', 'read', 'sku', 'read', 'sheets']);
+});
+
+
+function boundedFixture() {
+  const { journal, sku } = fixture();
+  const operations: (MockupifyOperation | null)[] = [];
+  const steps: PhaseCCreationStep[] = [];
+  const remoteId = { create_batch: 'batchId', upload_design: 'designId', start_export: 'exportId' } as const;
+  const start = Date.parse('2026-12-18T06:00:00-06:00');
+  let time = start;
+  let saved = journal as MockupifyJournal;
+  const run = (action: (operation: MockupifyOperation | null, guard?: () => void) => ProductionCycleRow) =>
+    advanceBoundedPhaseCCreation(saved, {
+      readJournal: () => structuredClone(saved), clock: () => time, deadline: start + 600_000, exportMarginMinutes: 60,
+      record: step => steps.push(step),
+      advance: async (current, guard) => {
+        assert.deepEqual(current, saved);
+        const { operation } = nextProductionMockupifyOperation(current);
+        operations.push(operation);
+        time += 1000;
+        return action(operation, guard);
+      },
+    });
+  const ack = (operation: MockupifyOperation | null): ProductionCycleRow => {
+    assert.ok(operation);
+    saved = { ...saved, revision: saved.revision + 1, [remoteId[operation]]: 100 + operations.length,
+      claims: { ...saved.claims, [operation]: { state: 'acknowledged' } as MockupifyClaim } };
+    return { sku, state: 'advanced', issue: null, operation };
+  };
+  return { sku, operations, steps, run, ack, time: (value: number) => { time = value; },
+    journal: () => saved, save: (value: MockupifyJournal) => { saved = value; } };
+}
+
+test('bounded scheduled progression requires a persisted acknowledgment at each step and stops at a single export', async () => {
+  const f = boundedFixture();
+  const result = await f.run((operation, guard) => {
+    guard!();
+    return f.ack(operation);
+  });
+  assert.equal(result.operation, 'start_export');
+  assert.deepEqual(f.operations, ['create_batch', 'upload_design', 'start_export']);
+  assert.equal(f.journal().exportId, 103);
+  assert.deepEqual(f.steps.map(step => [step.operation, step.elapsedMs, step.acknowledged]),
+    [['create_batch', 1000, true], ['upload_design', 1000, true], ['start_export', 1000, true]]);
+});
+
+test('bounded progression leaves a lost design acknowledgment and later reconciliation on separate invocations', async () => {
+  const f = boundedFixture();
+  const result = await f.run(operation => {
+    if (operation === 'create_batch') return f.ack(operation);
+    const journal = f.journal();
+    f.save({ ...journal, revision: journal.revision + 1,
+      claims: { ...journal.claims, upload_design: { state: 'uncertain' } as MockupifyClaim } });
+    return { sku: f.sku, state: 'held', issue: 'PIPELINE_RECONCILE_REQUIRED' };
+  });
+  assert.equal(result.issue, 'PIPELINE_RECONCILE_REQUIRED');
+  assert.deepEqual(f.operations, ['create_batch', 'upload_design']);
+  assert.equal(f.steps[1]?.acknowledged, false);
+  const reconciled = await f.run((operation, guard) => {
+    assert.equal(operation, 'upload_design');
+    assert.equal(guard, undefined);
+    f.ack(operation);
+    return { sku: f.sku, state: 'held', issue: 'PIPELINE_RECONCILE_REQUIRED' };
+  });
+  assert.equal(reconciled.issue, 'PIPELINE_RECONCILE_REQUIRED');
+  assert.equal(f.journal().claims.start_export, undefined);
+  assert.deepEqual(f.operations, ['create_batch', 'upload_design', 'upload_design']);
+});
+
+test('bounded progression stops on fresh source changes and provider-wide reconciliation', async () => {
+  for (const code of ['PRODUCTION_SOURCE_CHANGED', 'MOCKUPIFY_RECONCILIATION_REQUIRED']) {
+    const f = boundedFixture();
+    await assert.rejects(f.run(operation => {
+      if (operation === 'create_batch') return f.ack(operation);
+      throw new WorkerError(code, 'Fixture failed an existing fresh provider or source guard.');
+    }), { code });
+    assert.deepEqual(f.operations, ['create_batch', 'upload_design']);
+    assert.equal(f.journal().claims.start_export, undefined);
+  }
+});
+
+test('bounded progression will not treat a response without a journal update as progress', async () => {
+  const f = boundedFixture();
+  await assert.rejects(f.run(operation => ({ sku: f.sku, state: 'advanced', issue: null, operation })),
+    { code: 'PHASE_C_PROGRESS_CHANGED' });
+  assert.deepEqual(f.operations, ['create_batch']);
+});
+
+test('bounded progression yields before a new step at deadline or export margin and guards the dispatch boundary', async () => {
+  const f = boundedFixture();
+  const result = await f.run(operation => {
+    f.time(Date.parse('2026-12-18T06:10:00-06:00'));
+    return f.ack(operation);
+  });
+  assert.equal(result.issue, 'PHASE_C_PROGRESSION_BUDGET');
+  assert.deepEqual(f.operations, ['create_batch']);
+  const afterRead = boundedFixture();
+  await assert.rejects(afterRead.run((operation, guard) => {
+    afterRead.time(Date.parse('2026-12-18T06:10:00-06:00'));
+    guard!();
+    return afterRead.ack(operation);
+  }), { code: 'PHASE_C_PROGRESSION_BUDGET' });
+  assert.deepEqual(afterRead.journal().claims, {});
+  const late = boundedFixture();
+  late.time(Date.parse('2026-12-18T15:15:00-06:00'));
+  // A new invocation near cutoff still has time budget but cannot spend the export safety margin.
+  const initial = late.journal();
+  await assert.rejects(advanceBoundedPhaseCCreation(initial, {
+    readJournal: () => initial, advance: async () => assert.fail('operation must not begin'),
+    clock: () => Date.parse('2026-12-18T15:15:00-06:00'), deadline: Date.parse('2026-12-18T15:25:00-06:00'),
+    exportMarginMinutes: 60, record: () => assert.fail('no stage ran'),
+  }), { code: 'EXPORT_SAFETY_MARGIN' });
+});
+
+test('bounded progression preserves a pending export and rejects an unacknowledged prior batch identity', async () => {
+  const pending = boundedFixture();
+  pending.save({ ...pending.journal(), batchId: 11, designId: 12, exportId: 13, exportStatus: 'pending',
+    claims: { start_export: { state: 'acknowledged' } as MockupifyClaim } });
+  const status = await pending.run((operation, guard) => {
+    assert.equal(operation, null);
+    assert.equal(guard, undefined);
+    return { sku: pending.sku, state: 'pending', issue: 'EXPORT_AND_SHOPIFY_READBACK_PENDING' };
+  });
+  assert.equal(status.state, 'pending');
+  assert.equal(pending.operations.length, 1);
+  const missing = boundedFixture();
+  missing.save({ ...missing.journal(), batchId: 11 });
+  const held = await missing.run(() => assert.fail('No design upload without the prior durable acknowledgment'));
+  assert.equal(held.issue, 'PIPELINE_RECONCILE_REQUIRED');
 });

@@ -139,6 +139,21 @@ test('an exact standing candidate is passed to the non-executing worker with its
     env.TEES4_PRODUCTION_ARTWORK_CONFIG, '--color-mappings', env.TEES4_PHASE_C_COLOR_MAPPINGS]);
 });
 
+test('the scheduled launcher passes completion-only only for one exact live candidate and export ID', () => {
+  const env = { TEES4_PHASE_C_POLICY_FILE: resolve('standing-policy.json'), TEES4_PHASE_C_GENERAL_ADMISSION: 'true',
+    TEES4_PHASE_C_CANDIDATE: '123-320', TEES4_PHASE_C_COLOR_MAPPINGS: resolve('colors.json'),
+    TEES4_PRODUCTION_ARTWORK_CONFIG: resolve('artwork-config.json'), TEES4_MOCKUPIFY_EXPORT_MARGIN_MINUTES: '60',
+    TEES4_PIPELINE_UNATTENDED_ENABLED: 'true', TEES4_PHASE_C_COMPLETION_ONLY_EXPORT: '3' };
+  const args = ['--phase-c', '--execute', '--dry-run'];
+  const preview = cycle(args, env);
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.match(preview.stdout, /"--candidate","123-320","--completion-only-export","3"/);
+  for (const invalid of [{ TEES4_PHASE_C_CANDIDATE: '' }, { TEES4_PHASE_C_COMPLETION_ONLY_EXPORT: '0' }]) {
+    assert.match(cycle(args, { ...env, ...invalid }).stderr, /CYCLE_PHASE_C_COMPLETION_EXPORT_INVALID/);
+  }
+  assert.match(cycle(['--dry-run'], env).stderr, /CYCLE_PHASE_C_COMPLETION_EXPORT_INVALID/);
+});
+
 test('the scheduled entry point spawns no worker during protected hours', () => {
   for (const time of ['2026-03-08T21:15:00Z', '2026-11-02T03:59:59Z']) {
     const clock = 'data:text/javascript,' + encodeURIComponent('Date.now = () => ' + Date.parse(time));

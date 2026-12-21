@@ -54,6 +54,8 @@ if (!Number.isSafeInteger(limit) || limit < 1 || limit > 25) {
 }
 const requestedLive = process.argv.includes('--execute');
 const phaseC = process.argv.includes('--phase-c');
+const completionExport = process.env.TEES4_PHASE_C_COMPLETION_ONLY_EXPORT;
+if (completionExport !== undefined && !phaseC) throw new Error('CYCLE_PHASE_C_COMPLETION_EXPORT_INVALID');
 const allowedArgs = new Set(['--execute', '--dry-run', '--phase-c']);
 if (process.argv.slice(2).some(arg => !allowedArgs.has(arg))) throw new Error('CYCLE_USAGE');
 const dryRun = process.argv.includes('--dry-run');
@@ -84,8 +86,11 @@ function phaseCArguments() {
   const admit = process.env.TEES4_PHASE_C_GENERAL_ADMISSION === 'true';
   const candidate = process.env.TEES4_PHASE_C_CANDIDATE;
   if (candidate && (!admit || !/^[A-Za-z0-9_-]+$/u.test(candidate))) throw new Error('CYCLE_PHASE_C_CANDIDATE_INVALID');
+  if (completionExport !== undefined && (!candidate || !requestedLive || !/^[1-9]\d*$/u.test(completionExport))) {
+    throw new Error('CYCLE_PHASE_C_COMPLETION_EXPORT_INVALID');
+  }
   const args = [workerScript, 'production-mockupify-authorized-cycle', '--policy', policy, ...(admit ? ['--admit'] : []),
-    ...(candidate ? ['--candidate', candidate] : [])];
+    ...(candidate ? ['--candidate', candidate] : []), ...(completionExport ? ['--completion-only-export', completionExport] : [])];
   const colors = process.env.TEES4_PHASE_C_COLOR_MAPPINGS;
   if (!requestedLive) return admit && artworkConfig && colors ? [...args, '--config', artworkConfig, '--color-mappings', colors] : args;
   const manifests = JSON.parse(process.env.TEES4_PHASE_C_MANIFESTS ?? '[]');
