@@ -93,6 +93,32 @@ test('the scheduled completion-only route defers before opening the journal when
   assert.equal(sheets.metadata.size, 0);
 });
 
+test('the scheduled spreadsheet-first route reads the source without taking an Artwork-owned workbook fence', async t => {
+  const sheets = workbook();
+  const now = () => Date.parse('2026-12-19T10:00:00-06:00');
+  let reads = 0;
+  t.mock.method(GoogleAuth.prototype, 'getClient', async () => ({
+    request: async ({ url, data, method }: { url: string; data: unknown; method?: string }) => {
+      if (method === 'GET') {
+        reads++;
+        assert.match(sheets.metadata.get(coordinationId)?.metadataValue ?? '', /^artwork:/u);
+        return { data: { values: [['Artwork Name', 'Product Title', 'Product Description', 'Vendor', 'Product', 'Colors', 'Tags',
+          'Product SKU', 'Tees-4 Completed', '', 'Artwork SKU']] } };
+      }
+      return { data: await sheets.call(url, data) };
+    },
+  }));
+  await runInUnattendedWindow(now, () => withMasterInputCoordination('artwork', async () => {
+    const owner = sheets.metadata.get(coordinationId)?.metadataValue;
+    const result = await runProductionCommand('production-mockupify-authorized-cycle', [], { execute: true, admit: true },
+      { TEES4_SCHEDULED_PRODUCT_CYCLE: 'true', TEES4_SPREADSHEET_FIRST_QUEUE: 'true',
+        TEES4_DATABASE: resolve('fixture-worker.sqlite'), TEES4_PRODUCTION_QUEUE_DATABASE: resolve('fixture-queue.sqlite') }, now);
+    assert.partialDeepStrictEqual(result, { results: [{ state: 'deferred', issue: 'MASTER_INPUT_BUSY', holder: 'artwork' }] });
+    assert.equal(sheets.metadata.get(coordinationId)?.metadataValue, owner);
+  }, sheets.call));
+  assert.equal(reads, 1);
+});
+
 test('long Worker discovery excludes the actual Apps Script implementation and Artwork, then the importer can retry', async () => {
   const sheets = workbook();
   const started = Promise.withResolvers<void>();

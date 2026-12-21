@@ -157,9 +157,17 @@ const finalSkuOwnersQuery = `query Tees4FinalSkuOwners($search: String!, $after:
   }
 }`;
 
+const changedVariantOwnersQuery = `query Tees4ChangedVariantOwners($search: String!, $after: String) {
+  productVariants(first: 100, query: $search, sortKey: UPDATED_AT, after: $after) {
+    nodes { id updatedAt product { id } }
+    pageInfo { hasNextPage endCursor }
+  }
+}`;
+
 const queries = {
   finalSkuOwners: finalSkuOwnersQuery,
   candidateSkuOwners: finalSkuOwnersQuery,
+  changedVariantOwners: changedVariantOwnersQuery,
   identity: shopQuery, writeIdentity: writeIdentityQuery, products: productsQuery, adjustCandidates: adjustCandidatesQuery,
   catalog: catalogQuery, catalogDetails: catalogDetailsQuery, catalogContinuations: catalogContinuationQuery, product: productReadQuery(false), exportProduct: productReadQuery(true), provenance: provenanceQuery,
   checkPublicationRead: checkPublicationReadQuery,
@@ -387,7 +395,7 @@ class ShopifyReadTransport {
             this.pacer.observe(queryKey, data, this.clock());
             const errors = data.errors === undefined ? [] : array(data.errors).map(error => record(error));
             if (!errors.length) {
-              if (queryKey.startsWith('candidateSkuOwners:')) {
+              if (queryKey.startsWith('candidateSkuOwners:') || queryKey.startsWith('changedVariantOwners:')) {
                 const search = array(record(data.extensions).search);
                 if (search.length !== 1 || search.some(value => {
                   const warnings = record(value).warnings;
@@ -444,7 +452,7 @@ class ShopifyReadTransport {
       operation === 'catalogContinuations' ? continuationSlots.filter(slot => variables[`include${slot}`] === true).length : '';
     const result = this.queryTail.then(() => this.request(`https://${this.config.domain}/admin/api/${this.config.version}/graphql.json`, {
       'Content-Type': 'application/json', 'X-Shopify-Access-Token': token,
-      ...(operation === 'candidateSkuOwners' ? { 'Shopify-Search-Query-Debug': '1' } : {}),
+      ...(operation === 'candidateSkuOwners' || operation === 'changedVariantOwners' ? { 'Shopify-Search-Query-Debug': '1' } : {}),
     }, JSON.stringify({ query: queries[operation], variables }), `${operation}:${variables.first ?? ''}:${batchSize}`, context));
     this.queryTail = result.then(() => undefined, () => undefined);
     return context?.signal ? untilAborted(context.signal, () => result) : result;
@@ -636,6 +644,17 @@ export class ShopifyReadonlyClient {
   }
 
   async exactSkuOwners(skus: readonly string[], context?: ShopifyReadContext) {
+    return this.scopedSkuOwners(skus, false, context);
+  }
+
+  async variantSkuPrefixOwners(prefixes: readonly string[], context?: ShopifyReadContext) {
+    if (prefixes.some(value => !/^[A-Za-z0-9_-]+$/u.test(value))) {
+      throw new WorkerError('SHOPIFY_SKU_COVERAGE_INVALID', 'Use a reviewed literal SKU prefix.');
+    }
+    return this.scopedSkuOwners(prefixes, true, context);
+  }
+
+  private async scopedSkuOwners(skus: readonly string[], prefixes: boolean, context?: ShopifyReadContext) {
     if (!skus.length || new Set(skus).size !== skus.length ||
         skus.some(sku => !sku.trim() || sku !== sku.trim() || !sku.isWellFormed() || /\p{Cc}/u.test(sku))) {
       throw new WorkerError('SHOPIFY_SKU_COVERAGE_INVALID', 'Supply a complete set of distinct exact SKUs.');
@@ -643,7 +662,8 @@ export class ShopifyReadonlyClient {
     const owners: { sku: string; productId: string; variantId: string }[] = [];
     for (let offset = 0; offset < skus.length; offset += 20) {
       const group = new Set(skus.slice(offset, offset + 20));
-      const search = [...group].map(sku => `sku:${JSON.stringify(sku)}`).join(' OR ');
+      const search = [...group].flatMap(sku => prefixes ?
+        [`sku:${JSON.stringify(sku)}`, `sku:${sku}-*`] : [`sku:${JSON.stringify(sku)}`]).join(' OR ');
       const cursors = new Set<string>();
       const variants = new Set<string>();
       let after: string | null = null;
@@ -659,7 +679,9 @@ export class ShopifyReadonlyClient {
           const productId = shopifyGid(record(variant.product).id, 'Product');
           if (variants.has(variantId)) invalidResponse();
           variants.add(variantId);
-          if (sku !== null && group.has(sku)) owners.push({ sku, productId, variantId });
+          if (sku !== null && (group.has(sku) || prefixes && [...group].some(prefix => sku.startsWith(prefix + '-')))) {
+            owners.push({ sku, productId, variantId });
+          }
         }
         const next = record(connection.pageInfo);
         if (next.hasNextPage === false) break;
@@ -673,6 +695,36 @@ export class ShopifyReadonlyClient {
     }
     if (new Set(owners.map(owner => owner.variantId)).size !== owners.length) invalidResponse();
     return owners.sort((a, b) => a.variantId.localeCompare(b.variantId));
+  }
+
+  async changedVariantOwners(since: number, context?: ShopifyReadContext) {
+    const search = `updated_at:>='${new Date(since).toISOString()}'`;
+    const changes: { variantId: string; productId: string; updatedAt: string }[] = [];
+    const cursors = new Set<string>();
+    const variants = new Set<string>();
+    let after: string | null = null;
+    for (let page = 0; page < 25; page++) {
+      const data = await this.verifiedQuery('changedVariantOwners', { search, after }, context);
+      const connection = record(data.productVariants);
+      const nodes = array(connection.nodes);
+      if (nodes.length > 100 || (!nodes.length && after !== null)) invalidResponse();
+      for (const value of nodes) {
+        const node = record(value);
+        const variantId = shopifyGid(node.id, 'ProductVariant');
+        const productId = shopifyGid(record(node.product).id, 'Product');
+        const updatedAt = string(node.updatedAt);
+        if (variants.has(variantId) || !Number.isFinite(Date.parse(updatedAt)) || Date.parse(updatedAt) < since) invalidResponse();
+        variants.add(variantId);
+        changes.push({ variantId, productId, updatedAt });
+      }
+      const next = record(connection.pageInfo);
+      if (next.hasNextPage === false) return changes.sort((a, b) => a.variantId.localeCompare(b.variantId));
+      if (next.hasNextPage !== true || !nodes.length || typeof next.endCursor !== 'string' ||
+          !next.endCursor || cursors.has(next.endCursor)) break;
+      after = next.endCursor;
+      cursors.add(after);
+    }
+    throw new WorkerError('SHOPIFY_PAGINATION', 'Changed Shopify variant-owner coverage is incomplete.');
   }
 
   async adjustCandidates(): Promise<TaggedProduct[]> {

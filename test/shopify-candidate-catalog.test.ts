@@ -1,0 +1,126 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import type { TestContext } from 'node:test';
+import { withoutBatchStages } from '../src/batch-stages.js';
+import type { SupervisedSourceRow } from '../src/mockupify-writer-model.js';
+import { emptyCoverage } from '../src/production-catalog.js';
+import { indexProductionSources } from '../src/production-matching.js';
+import { CandidateIdentityCatalog, candidateCatalogMaxAgeMs, candidateIdentityKeys, projectCandidateIdentity,
+  scanCandidateIdentity } from '../src/shopify-candidate-catalog.js';
+import type { ProductRead } from '../src/shopify-readonly.js';
+
+const start = Date.parse('2026-12-22T12:00:00Z');
+const updatedAt = new Date(start - 10_000).toISOString();
+const shop = { id: 'gid://shopify/Shop/9', domain: 'fixture.myshopify.com', scopes: ['read_products'], apiVersion: '2026-10' };
+const source: SupervisedSourceRow = {
+  sourceRow: 20, title: 'Fixture Trees', garment: 'Fixture shirt', vendor: 'Fixture vendor', rawColors: 'Blue',
+  artworkSku: '100', productSku: '100-202', sheetArtworkName: 'Fixture.png', description: 'Fixture',
+  tags: 'winter', completion: null,
+};
+const sourceSku = source.productSku!;
+const artworkSku = source.artworkSku!;
+const design = '777';
+const keys = candidateIdentityKeys([source], [sourceSku, design]);
+const match = indexProductionSources(new Map([[sourceSku, { rows: [source] }]]), new Set([sourceSku]));
+const relevant = (product: ProductRead) => match(product, false).has(sourceSku) || product.variants.some(({ sku }) =>
+  sku !== null && [sourceSku, artworkSku, design].some(id => sku === id || sku.startsWith(id + '-')));
+function product(number: number, overrides: Partial<ProductRead> = {}): ProductRead {
+  return { id: 'gid://shopify/Product/' + number, handle: 'other-' + number, title: 'Other artwork', productType: 'Other garment',
+    vendor: 'Other vendor', options: [], tags: [], status: 'ACTIVE', updatedAt, publishedAt: null, createdAt: updatedAt,
+    variants: [{ id: 'gid://shopify/ProductVariant/' + number, sku: 'other-' + number, selectedOptions: [] }], ...overrides };
+}
+
+function fixture(t: TestContext, initial: ProductRead[]) {
+  const root = mkdtempSync(join(tmpdir(), 'tees4-candidate-catalog-'));
+  const path = join(root, 'identity.sqlite');
+  let catalog = new CandidateIdentityCatalog(path);
+  const coverage = { ...emptyCoverage(), complete: true, verificationProducts: initial.length };
+  catalog.replace(shop.id, start, start + 1, initial.map(projectCandidateIdentity), coverage);
+  const state = { products: structuredClone(initial), now: start + 1000, variants: [] as { variantId: string; productId: string; updatedAt: string }[],
+    catalogReads: 0, variantReads: 0, detailReads: [] as string[] };
+  const reader = {
+    verifyShop: async () => shop,
+    catalog: async (report?: (pages: number, count: number) => void) => {
+      state.catalogReads++;
+      report?.(1, state.products.length);
+      return state.products.map(({ id, updatedAt }) => ({ id, updatedAt }));
+    },
+    changedVariantOwners: async (since: number) => {
+      assert.equal(since, start - 2000);
+      state.variantReads++;
+      return structuredClone(state.variants);
+    },
+    variantSkuPrefixOwners: async () => [] as { variantId: string; productId: string; sku: string }[],
+    product: async (id: string) => {
+      state.detailReads.push(id);
+      return structuredClone(state.products.find(product => product.id === id)!);
+    },
+  };
+  const run = () => scanCandidateIdentity(catalog, reader, shop.id, keys, () => state.now, withoutBatchStages, relevant);
+  t.after(() => { catalog.close(); rmSync(root, { recursive: true, force: true }); });
+  return { reader, state, run, path, reopen() { catalog.close(); catalog = new CandidateIdentityCatalog(path); } };
+}
+
+test('projection retains conflicts for blank, unexpected, temporary and mismatched-suffix SKUs', async t => {
+  const withSku = (n: number, sku: string | null) => product(n).variants.map(variant => ({ ...variant, sku }));
+  const input = [
+    product(1, { title: ' fixture  trees ', variants: withSku(1, null) }),
+    product(2, { handle: 'fixture-trees', variants: withSku(2, 'unexpected') }),
+    product(3, { tags: [artworkSku], variants: withSku(3, null) }),
+    product(4, { variants: withSku(4, '777-Weird-Provider-Suffix') }),
+    product(5, { variants: withSku(5, '100-202-Wrong-Suffix') }),
+    product(6, { productType: 'FIXTURE SHIRT', vendor: 'Fixture vendor', options: [
+      { id: 'fixture', name: 'Colour', position: 1, values: [' Blue '] },
+    ] }),
+    product(7, { productType: 'Fixture shirt', tags: ['WINTER'], options: [
+      { id: 'fixture', name: 'Color', position: 1, values: ['Blue'] },
+    ] }),
+    product(8),
+  ];
+  const f = fixture(t, input);
+  f.reopen();
+  const result = await f.run();
+  assert.ok(result?.coverage.complete);
+  assert.deepEqual([...result.products].filter(([, row]) => row.snapshot).map(([id]) => id).sort(), input.filter(relevant).map(row => row.id));
+  assert.equal(f.state.catalogReads, 2);
+  assert.equal(f.state.variantReads, 2);
+  assert.ok(!f.state.detailReads.includes(input[7]!.id));
+  assert.equal(f.state.detailReads.length, 14);
+});
+
+test('authoritatively reads changed or new products and same-version variant changes even with zero projected hits', async t => {
+  const original = [product(11), product(12), product(14)];
+  const f = fixture(t, original);
+  f.state.products[0]!.variants[0]!.sku = '100-202-new-suffix';
+  f.state.products[1]!.title = source.title!;
+  f.state.products[1]!.updatedAt = new Date(start + 15).toISOString();
+  const changedSku = '100-202-update-without-product-version';
+  f.state.products[2]!.variants[0]!.sku = changedSku;
+  f.state.products.push(product(13, { title: source.title!, variants: [{ ...product(13).variants[0]!, sku: null }] }));
+  f.state.variants.push({ variantId: original[0]!.variants[0]!.id!, productId: original[0]!.id, updatedAt: new Date(start + 20).toISOString() });
+  f.reader.variantSkuPrefixOwners = async () => [{ variantId: original[2]!.variants[0]!.id!, productId: original[2]!.id, sku: changedSku }];
+  const result = await f.run();
+  assert.ok(result?.coverage.complete);
+  assert.deepEqual([...result.products.values()].filter(row => row.snapshot).map(row => row.productId).sort(),
+    f.state.products.map(row => row.id).sort());
+});
+
+test('expired, disappeared, unstable, and partially paginated evidence cannot approve absence', async t => {
+  const f = fixture(t, [product(1, { title: source.title! })]);
+  f.state.now = start + candidateCatalogMaxAgeMs;
+  assert.equal(await f.run(), undefined);
+  f.state.now = start + 1000;
+  f.state.products = [];
+  assert.equal(await f.run(), undefined);
+  f.state.products = [product(1, { title: source.title! })];
+  let reads = 0;
+  f.reader.changedVariantOwners = async () => ++reads === 1 ? [] : [{
+    variantId: product(1).variants[0]!.id!, productId: product(1).id, updatedAt,
+  }];
+  await assert.rejects(f.run(), { code: 'SHOPIFY_CANDIDATE_CHANGED' });
+  f.reader.changedVariantOwners = async () => { throw Object.assign(new Error('partial page'), { code: 'SHOPIFY_PAGINATION' }); };
+  await assert.rejects(f.run(), { code: 'SHOPIFY_PAGINATION' });
+});

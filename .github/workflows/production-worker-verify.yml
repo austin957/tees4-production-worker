@@ -43,7 +43,7 @@ jobs:
       - run: npm ci
       - run: npm run build
       - name: Verify process interruption, repeat-safe recovery, and catalog readback
-        run: node --disable-warning=ExperimentalWarning --test --test-concurrency=1 dist/test/production-lock-recovery.test.js dist/test/production-discovery.test.js dist/test/production-pipeline.test.js dist/test/production-worker-cycle.test.js dist/test/production-mockupify-authorized-cycle.test.js dist/test/production-preparation.test.js dist/test/shopify-catalog-cache.test.js dist/test/production-sheet-queue.test.js
+        run: node --disable-warning=ExperimentalWarning --test --test-concurrency=1 dist/test/production-lock-recovery.test.js dist/test/production-discovery.test.js dist/test/production-pipeline.test.js dist/test/production-worker-cycle.test.js dist/test/production-mockupify-authorized-cycle.test.js dist/test/production-preparation.test.js dist/test/shopify-catalog-cache.test.js dist/test/production-sheet-queue.test.js dist/test/shopify-candidate-catalog.test.js
       - name: Verify the pipeline schema migration and durability readback
         run: node --disable-warning=ExperimentalWarning --test --test-name-pattern="pipeline migration" dist/test/mockupify-durability.test.js
       - name: Verify production catalog discovery on a bounded heap

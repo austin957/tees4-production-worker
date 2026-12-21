@@ -1,4 +1,6 @@
 import type { ShopifyCatalogCache } from './shopify-catalog-cache.js';
+import { projectCandidateIdentity } from './shopify-candidate-catalog.js';
+import type { CandidateIdentityCatalog } from './shopify-candidate-catalog.js';
 import { discoveryHeartbeatMs } from './production-queue.js';
 import type { RunBatchStage } from './batch-stages.js';
 import { emptyCoverage, scanCatalog } from './production-catalog.js';
@@ -83,6 +85,7 @@ function confirmed(binding: ProductBinding) {
 type Evidence = {
   shopId: string;
   catalogCache?: ShopifyCatalogCache;
+  identityCatalog?: CandidateIdentityCatalog;
   shopify: Pick<ShopifyReadonlyClient, 'verifyShop' | 'catalog' | 'product'>;
   readSource: () => Promise<SupervisedSourceRow[]>;
   readRegistry: () => ProductionRegistry;
@@ -96,6 +99,14 @@ function makeItem(id: string, result: Finding, details: Partial<ProductionItem> 
     ...result, requiredNextAction: actions[result.state],
     operatorApprovalRequired: result.state !== 'COMPLETED' && result.state !== 'HEXTOM_PENDING', ...details,
   };
+}
+
+export function sheetSourceCandidate(row: SupervisedSourceRow): ProductionItem {
+  const digest = mockupifyDigest([masterInput, [row]]);
+  return makeItem(`assignment:${mockupifyDigest([masterInput.spreadsheetId, row.productSku])}`, finding('AWAITING_EXPORT'), {
+    productSku: row.productSku, artworkSku: row.artworkSku, source: sourceRef({ digest, rows: [row] }, true),
+    exportAssessment: 'INSUFFICIENT_EVIDENCE',
+  });
 }
 
 function listObservations<T>(ids: string[], products: Map<string, ReadProduct<T>>): ProductObservation[] {
@@ -195,7 +206,8 @@ async function classifyAssignments(options: {
     matches: match(product, hintsByProduct.has(product.id) || productBindings.has(product.id)),
     product: approvedIds.has(product.id) ? product : { ...product, variants: [] } satisfies ProductRead,
     variantCount: product.variants.length,
-  }), stage, evidence.catalogCache);
+    identity: evidence.identityCatalog ? projectCandidateIdentity(product) : undefined,
+  }), stage, evidence.identityCatalog ? undefined : evidence.catalogCache);
   const complete = coverage.complete;
   for (const { productId, snapshot } of products.values()) {
     for (const [sku, signals] of snapshot?.matches ?? []) {
@@ -340,11 +352,12 @@ async function classifyAssignments(options: {
     items.push(makeItem(`shopify:${mockupifyDigest([shopId, product.productId])}`, result,
       { observations, dispatches, lastError: product.lastError, productEvidenceDigest: product.digest }));
   }
-  return items;
+  return { items, projections: [...products.values()].flatMap(product => product.snapshot?.identity ? [product.snapshot.identity] : []) };
 }
 
 export async function discoverProduction(queue: ProductionQueue, evidence: Evidence, clock = Date.now, stage?: RunBatchStage) {
-  const run = queue.begin(evidence.shopId, clock());
+  const startedAt = clock();
+  const run = queue.begin(evidence.shopId, startedAt);
   const heartbeat = setInterval(() => {
     try { queue.renew(run, clock()); }
     catch { /* Retry on the next tick. Publication still requires the durable owner token. */ }
@@ -363,7 +376,7 @@ export async function discoverProduction(queue: ProductionQueue, evidence: Evide
     ]);
     const approvedIds = new Set(registry.bindings.filter(binding => binding.shopId === evidence.shopId && confirmed(binding))
       .map(binding => binding.productId));
-    const items = await classifyAssignments({ shopId: evidence.shopId, groups, captured, registry, prior, knownIds,
+    const { items, projections } = await classifyAssignments({ shopId: evidence.shopId, groups, captured, registry, prior, knownIds,
       evidence, approvedIds, coverage, clock, stage });
     const after = groupRows(await evidence.readSource());
     const digest = (value: typeof groups) => mockupifyDigest([...value].sort(([a], [b]) => (a ?? '').localeCompare(b ?? '')));
@@ -388,6 +401,7 @@ export async function discoverProduction(queue: ProductionQueue, evidence: Evide
     if (mockupifyDigest(registry) !== mockupifyDigest(evidence.readRegistry())) {
       throw new WorkerError('PRODUCTION_REGISTRY_CHANGED', 'Worker evidence changed during discovery. Run discovery again.');
     }
+    if (coverage.complete) evidence.identityCatalog?.replace(evidence.shopId, startedAt, clock(), projections, coverage);
     queue.publish(run, items, clock(), coverage);
     return queue.snapshot();
   } catch (error) {

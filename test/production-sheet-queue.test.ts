@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -84,7 +85,7 @@ test('checkpoint survives backup and restart, rebinds movement and expires affec
   const entry = select([old]).ordered[0]!;
   let journal = new SheetQueueCheckpoint(path);
   const evidence = { finalSkus: ['20-202-Blue-M'], owners: 0, verifiedAt: 11, shopId: 'fixture' };
-  journal.record(entry, 12, evidence);
+  journal.record(entry, 12, evidence, undefined, true);
   journal.close();
   const db = new DatabaseSync(path, { readOnly: true });
   try { await backup(db, copy); }
@@ -93,10 +94,40 @@ test('checkpoint survives backup and restart, rebinds movement and expires affec
   try {
     journal.record(select([{ ...old, sourceRow: 32 }], [old]).ordered[0]!, 13);
     assert.equal(journal.read(entry.workbookId, entry.productSku)?.rowNumber, 32);
+    assert.equal(journal.lastAttempt(entry, 13), 12);
     assert.deepEqual(journal.read(entry.workbookId, entry.productSku)?.evidence, evidence);
     journal.record(select([{ ...old, rawColors: 'White' }], [old]).entries.get(entry.productSku)!, 14);
     assert.equal(journal.read(entry.workbookId, entry.productSku)?.evidence, undefined);
+    assert.equal(journal.lastAttempt(entry, 14), undefined);
   } finally { journal.close(); }
+});
+
+test('a new workbook row can enter preflight without inventing a negative catalog receipt', () => {
+  const fresh = row(22);
+  const result = selectSheetQueue([fresh], [], () => new Map(), registry, policy, new Map(), undefined, true);
+  assert.equal(result.ordered[0]?.item?.exportAssessment, 'INSUFFICIENT_EVIDENCE');
+  assert.equal(result.ordered[0]?.maintenanceDigest, undefined);
+});
+
+test('a separate process exits after checkpointing and restart preserves the exact advisory identity', t => {
+  const root = mkdtempSync(join(tmpdir(), 'tees4-sheet-checkpoint-exit-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, 'checkpoint.sqlite');
+  const entry = select([row(20)]).ordered[0]!;
+  const module = new URL('../src/production-sheet-checkpoint.js', import.meta.url);
+  const child = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', '--input-type=module', '-e',
+    `const { SheetQueueCheckpoint } = await import(process.argv[1]);
+     const checkpoint = new SheetQueueCheckpoint(process.argv[2]);
+     checkpoint.record(JSON.parse(process.argv[3]), 100, undefined, undefined, true);
+     process.exit(27);`, module.href, path, JSON.stringify(entry)], { encoding: 'utf8' });
+  assert.equal(child.status, 27, child.stderr);
+  const restarted = new SheetQueueCheckpoint(path);
+  try {
+    assert.equal(restarted.lastAttempt(entry, 101), 100);
+    assert.equal(restarted.read(entry.workbookId, entry.productSku)?.evidence, undefined);
+    assert.throws(() => assertQueueSource(entry.row, [{ ...entry.row, rawColors: 'changed after exit' }]),
+      { code: 'PREPARATION_SOURCE_CHANGED' });
+  } finally { restarted.close(); }
 });
 
 const shop = { id: 'gid://shopify/Shop/9', domain: 'fixture.myshopify.com' };
@@ -147,4 +178,37 @@ test('verifies exact owners directly and stops on changes, missing search entrie
   }, shop, [target]), { code: 'SHOPIFY_CANDIDATE_CHANGED' });
   assert.deepEqual(candidateSkuSet('20-202', [{ Color: 'Blue', Size: 'M' }]).finalSkus, [target]);
   assert.throws(() => candidateSkuSet('20-202', [{ Color: 'Blue', Size: 'M' }, { Color: 'Blue', Size: 'M' }]));
+});
+
+test('variant delta uses complete verified Shopify pagination, including variant changes without a new product timestamp', async () => {
+  const since = Date.parse('2026-12-22T12:00:00Z');
+  const version = new Date(since + 1000).toISOString();
+  const requestCursors: unknown[] = [];
+  const read = new ShopifyReadonlyClient(config, async (url, init) => {
+    if (String(url).includes('/oauth/access_token')) return Response.json({ access_token: 'fixture', expires_in: 86400 });
+    const headers = { 'X-Shopify-API-Version': '2026-10' };
+    const request = JSON.parse(String(init?.body));
+    if (request.query.includes('Tees4ReadIdentity')) return Response.json({ data: identity }, { headers });
+    assert.equal(new Headers(init?.headers).get('Shopify-Search-Query-Debug'), '1');
+    assert.match(request.variables.search, /^updated_at:>=/u);
+    requestCursors.push(request.variables.after);
+    return Response.json(request.variables.after === null ? page([{ ...owner, updatedAt: version }], 'second') :
+      page([{ ...owner, id: 'gid://shopify/ProductVariant/11', updatedAt: version }], null), { headers });
+  });
+  assert.deepEqual(await read.changedVariantOwners(since), [owner.id, 'gid://shopify/ProductVariant/11']
+    .map(variantId => ({ variantId, productId: owner.product.id, updatedAt: version })));
+  assert.deepEqual(requestCursors, [null, 'second']);
+});
+
+test('variant prefix lookup checks the literal boundary and retains unknown suffixes', async () => {
+  const read = new ShopifyReadonlyClient(config, async (url, init) => {
+    if (String(url).includes('/oauth/access_token')) return Response.json({ access_token: 'fixture', expires_in: 86400 });
+    const headers = { 'X-Shopify-API-Version': '2026-10' };
+    const request = JSON.parse(String(init?.body));
+    if (request.query.includes('Tees4ReadIdentity')) return Response.json({ data: identity }, { headers });
+    assert.equal(request.variables.search, 'sku:"20-202" OR sku:20-202-*');
+    return Response.json(page([owner, { ...owner, sku: '20-2020-Wrong', id: 'gid://shopify/ProductVariant/11' }], null), { headers });
+  });
+  assert.deepEqual(await read.variantSkuPrefixOwners(['20-202']), [{ productId: owner.product.id, variantId: owner.id, sku: target }]);
+  await assert.rejects(read.variantSkuPrefixOwners(['20-*']), { code: 'SHOPIFY_SKU_COVERAGE_INVALID' });
 });

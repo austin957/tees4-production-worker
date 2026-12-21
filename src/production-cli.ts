@@ -2,6 +2,7 @@ import { assertQueueRegistry, assertQueueSource, candidateSkuSet, outstandingQue
   verifyCandidateSkuOwners } from './production-sheet-queue.js';
 import type { QueuedSource } from './production-sheet-queue.js';
 import { SheetQueueCheckpoint } from './production-sheet-checkpoint.js';
+import { CandidateIdentityCatalog } from './shopify-candidate-catalog.js';
 import { scheduledArtworkGroupBudgetMs } from './artwork-cycle-status.js';
 import { isDeepStrictEqual } from 'node:util';
 import { assertTemplateEvidenceGrant, projectedTemplateTags, readTemplateEvidence, verifyTemplateCatalog,
@@ -21,7 +22,7 @@ import { diagnoseRegisteredMockupifySource } from './mockupify-source-diagnostic
 import { advanceAuthorizedPhaseC, advanceBoundedPhaseCCreation, assertCompletionOnlyExport, continuousBacklog, isSkippableAdmissionIssue, orderStandingCandidates, productionCycleMetrics,
   parseAuthorizedCyclePolicy, selectStandingJournal } from './production-mockupify-authorized-cycle.js';
 import type { PhaseCCreationStep, ProductionCycleRow } from './production-mockupify-authorized-cycle.js';
-import type { PipelineEvidence } from './production-pipeline.js';
+import type { PipelineEntry, PipelineEvidence } from './production-pipeline.js';
 import { christmasKittensPilot, verifyDirectSkuCompletion, verifyPipelineCompletion } from './production-pipeline-verification.js';
 import { assertFestiveRecovery, assertFestiveRecoveryHold, festiveRecoveryDatabase, festiveRecoveryReceipt, festiveRecoverySku,
   festiveRegistrationEvidence, parseFestiveRecovery } from './production-festive-recovery.js';
@@ -103,7 +104,8 @@ const phaseCOptions = { ...stagedPhaseCOptions, config: { type: 'string' }, 'hea
 export const productionCommands = {
   'production-incoming-artwork-preview': {},
   'production-recover-discovery': { run: { type: 'string' }, legacy: { type: 'boolean' } },
-  'production-discover': { 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, summary: { type: 'boolean' } },
+  'production-discover': { 'header-row': { type: 'string' }, 'garment-header': { type: 'string' }, summary: { type: 'boolean' },
+    'identity-projection': { type: 'boolean' } },
   'production-status': { summary: { type: 'boolean' } },
   'production-coverage': {},
   'production-candidates': {
@@ -744,6 +746,7 @@ async function admitStandingRow(options: {
   recovery?: FestiveRecovery;
   probeOriginal?: ReturnType<typeof standingOriginalProbe>;
   queued?: { entry: QueuedSource; checkpoint: SheetQueueCheckpoint };
+  identityCatalog?: CandidateIdentityCatalog;
 }) {
   const { values, env, clock, queuePath, workerPath, journalPath, store, shopify, approved, readSource, source, policy, guard } = options;
   const sku = source.productSku!;
@@ -788,7 +791,8 @@ async function admitStandingRow(options: {
       color.sizes.map(size => ({ Color: color.name, Size: size }))));
     const owners = await stage('SHOPIFY_CANDIDATE_SKU_OWNERS', signal => verifyCandidateSkuOwners(shopify,
       { id: policy.shopId, domain: policy.shopDomain }, searched, { signal }));
-    checkpoint.record(entry, clock(), { finalSkus, owners: owners.length, verifiedAt: clock(), shopId: policy.shopId });
+    const verifiedAt = clock();
+    checkpoint.record(entry, verifiedAt, { finalSkus, owners: owners.length, verifiedAt, shopId: policy.shopId }, undefined, true);
     if (owners.length) admissionHold('SHOPIFY_CANDIDATE_SKU_CONFLICT', 'A corroborated Shopify product owns an exact candidate SKU.');
   }
   const pin = await stage('STANDING_ARTWORK_PRODUCTION', async () => {
@@ -823,12 +827,15 @@ async function admitStandingRow(options: {
         const snapshot = queue.snapshot();
         const entry = options.queued!.entry;
         const item = entry.item!;
-        if (!snapshot.items.some(current => current.id === item.id && mockupifyDigest(current) === entry.maintenanceDigest)) {
+        const matches = snapshot.items.filter(current => current.productSku === entry.productSku);
+        if (entry.maintenanceDigest === undefined && matches.length === 0) return { ...snapshot, items: [...snapshot.items, item] };
+        if (matches.length !== 1 || matches[0]!.id !== item.id || mockupifyDigest(matches[0]) !== entry.maintenanceDigest) {
           admissionHold('PREPARATION_QUEUE_CHANGED', 'The periodic reconciliation evidence changed during admission.');
         }
         return { ...snapshot, items: snapshot.items.map(current => current.id === item.id ? item : current) };
-      } } : {}),
+      }, liveSheetCandidate: options.queued.entry.maintenanceDigest === undefined } : {}),
       catalogCache: store.shopifyCatalogCache,
+      ...(options.identityCatalog ? { identityCatalog: { catalog: options.identityCatalog, shopify } } : {}),
       readStaged: async (_sku, row) => {
         const colors = await verifyCatalog(row);
         candidate = await standingArtwork(row, pin, artwork);
@@ -842,7 +849,9 @@ async function admitStandingRow(options: {
     if (policy.continuous) assertStarsObservation(unclaimedMockupifyJournal(plan), 'create_batch', observation, clock());
     if (options.recovery) assertFestiveRecovery(options.recovery, plan);
     const writer = new SupervisedMockupifyWriter({ store, env, clock, readSource, shopify,
-      mode: 'production', phaseCSupervised: true, batchStage: stage, catalogCache: store.shopifyCatalogCache, authorizeStandingPlan: plan => {
+      mode: 'production', phaseCSupervised: true, batchStage: stage, catalogCache: store.shopifyCatalogCache,
+      ...(options.identityCatalog ? { identityCatalog: { catalog: options.identityCatalog, shopify } } : {}),
+      authorizeStandingPlan: plan => {
         guard();
         assertStandingAdmissionPlan(policy, plan);
       } });
@@ -1017,6 +1026,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
   });
   let completionOnly = completionExportId !== undefined && selectedSku ? completionScope(selectedSku, completionExportId) : undefined;
   let checkpoint: SheetQueueCheckpoint | undefined;
+  let identityCatalog: CandidateIdentityCatalog | undefined;
   let lock: string | undefined;
   try {
     if (execute) lock = store.productionPipeline.acquire();
@@ -1087,7 +1097,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
     };
     const useDirectSkus = !!standing?.creationWindow && !recovery;
     const verify = (sku: string) => (useDirectSkus ? verifyDirectSkuCompletion : verifyPipelineCompletion)(
-      store, id(sku), { ...evidence, readSource });
+      store, id(sku), { ...evidence, readSource, allowMovedCompletionSource: spreadsheetFirst && !!completionOnly });
     const skuPolicy = env.TEES4_AUTOMATIC_SKU_POLICY_FILE;
     const skuHold = useDirectSkus ? undefined : env.TEES4_AUTOMATIC_SKU_HEXTOM_FILE;
     if (execute && (!standing?.continuous || standing.creationWindow) && (skuPolicy || skuHold) &&
@@ -1156,6 +1166,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
         completionOnly = completionScope(journal.plan.correlation.productSku, journal.exportId);
       } else {
         assertQueueRegistry(registry);
+        identityCatalog = new CandidateIdentityCatalog(queuePath + '.shopify-identity.sqlite');
       }
     }
     if (completionOnly && standing) {
@@ -1221,9 +1232,12 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
         const queue = new ProductionQueue(queuePath, !execute);
         try {
           const registry = () => readProductionRegistry(workerPath, standing.shopId, true);
-          const snapshot = execute && !recovery && !spreadsheetFirst ? await discoverProduction(queue, {
+          const last = queue.snapshot();
+          const maintenanceDue = identityCatalog && (!identityCatalog.snapshot(standing.shopId, clock(), []) || discoveryIssue(last, clock()));
+          const snapshot = execute && !recovery && (!spreadsheetFirst || maintenanceDue) ? await discoverProduction(queue, {
             shopId: standing.shopId, shopify, readSource, readRegistry: registry, catalogCache: store.shopifyCatalogCache,
-          }, clock, batchStages(reportWorkerStage)) : queue.snapshot();
+            ...(identityCatalog ? { identityCatalog } : {}),
+          }, clock, batchStages(reportWorkerStage)) : last;
           const issue = discoveryIssue(snapshot, clock());
           if (issue || snapshot.scan?.shopId !== standing.shopId) {
             admissionHold(issue ?? 'PREPARATION_SHOP_MISMATCH', 'Refresh a complete Shopify and Master Input discovery scan.');
@@ -1239,7 +1253,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
           if (spreadsheetFirst) {
             const started = clock();
             const selected = selectSheetQueue(sources, snapshot.items, digests => queue.readSourceObservations(digests),
-              records, standing, attempts, artworkReady);
+              records, standing, attempts, artworkReady, true);
             checkpoint = new SheetQueueCheckpoint(queuePath + '.sheet-checkpoint.sqlite');
             const before = new Map(preparedRows.map(row => [row.productSku, row]));
             for (const entry of selected.entries.values()) {
@@ -1255,7 +1269,12 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
                 results.push({ sku: entry.productSku, sourceRows: [entry.row.sourceRow], state: 'held', issue: entry.issue });
               }
             }
-            sheetRows = selected.ordered.map(entry => entry.row);
+            const recoveredAttempts = new Map<string, Pick<PipelineEntry, 'at'>>(attempts);
+            for (const entry of selected.ordered) {
+              const lastAttempt = checkpoint.lastAttempt(entry, clock());
+              if (lastAttempt !== undefined && !recoveredAttempts.has(entry.productSku)) recoveredAttempts.set(entry.productSku, { at: lastAttempt });
+            }
+            sheetRows = orderStandingCandidates(selected.ordered.map(entry => entry.row), recoveredAttempts, artworkReady);
             diagnostic({ event: 'phase_c_sheet_queue', rows: sources.length, candidates: sheetRows.length, elapsedMs: clock() - started });
           }
           const rows = sheetRows ?? orderStandingCandidates(snapshot.items.flatMap(item => {
@@ -1354,6 +1373,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
           source: pendingSource, policy: standing, guard, verifyPilot, ...(skuEvidence ? { skuEvidence } : {}),
           ...(recovery ? { recovery } : {}), ...(standing.creationWindow ? { probeOriginal } : {}),
           ...(sheetCandidates.has(sku) && checkpoint ? { queued: { entry: sheetCandidates.get(sku)!, checkpoint } } : {}),
+          ...(identityCatalog ? { identityCatalog } : {}),
         }) : store.getMockupifyJournal(id(sku));
         if (execute && sku === festiveRecoverySku && !recovery && festiveRecoveryReceipt(store.inspectMockupifyJournal(id(sku)))) {
           admissionHold('FESTIVE_RECOVERY_AUTHORIZATION', 'Advance the replacement pilot only through its original one-time approval.');
@@ -1384,6 +1404,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
           new SupervisedMockupifyWriter({ store, env, clock, readSource, shopify, phaseCSupervised: true,
             mode: 'production', guardDispatch: operationGuard, authorizeProductionRow: operationGuard, batchStage: batchStages(reportWorkerStage),
             ...(completionOnly ? { completionOnly } : {}),
+            ...(spreadsheetFirst && completionOnly ? { allowMovedCompletionSource: true } : {}),
             ...(spreadsheetFirst && standing ? { beforeNewExport: async (current: MockupifyJournal) => {
               const readRegistry = () => readProductionRegistry(workerPath, standing.shopId, true);
               const registry = readRegistry();
@@ -1402,6 +1423,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
               operationGuard();
             } } : {}),
             ...(execute ? { catalogCache: store.shopifyCatalogCache } : {}),
+            ...(identityCatalog ? { identityCatalog: { catalog: identityCatalog, shopify } } : {}),
             ...(authorizeStandingPlan ? { authorizeStandingPlan } : {}),
             ...(exportMarginMinutes === undefined ? {} : { exportMarginMinutes }),
             ...(observation ? { starsPreflight: { observation, verifyArtwork } } : {}),
@@ -1412,7 +1434,8 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
             readVerifiedSupplierColors(requiredText(values['color-mappings'], 'Verified supplier colors')));
           const finalizer = new SupervisedMockupifyWriter({ store, env, clock, readSource, shopify, phaseCSupervised: true,
             mode: 'production', guardDispatch: guard, authorizeStandingPlan: authorizeStandingPlan!, batchStage: batchStages(reportWorkerStage),
-            catalogCache: store.shopifyCatalogCache });
+            catalogCache: store.shopifyCatalogCache,
+            ...(identityCatalog ? { identityCatalog: { catalog: identityCatalog, shopify } } : {}) });
           journal = await finalizer.finalizePhaseCOperationReview(id(sku), review, verifyArtwork);
           observedJournal = journal;
           productiveSteps.push({ sku, operation: 'admission', elapsedMs: clock() - admissionStarted, acknowledged: true });
@@ -1458,11 +1481,12 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
                   }
                 },
                 sheet: authenticatedTrackedCompletionSheet(), artworkJournal: journalPath,
+                ...(spreadsheetFirst && completionOnly ? { readCurrentSource: readSource } : {}),
                 headerRow: configuredSourceHeaders(values)[0], clock,
               }),
             } : {}),
             ...(useDirectSkus && skuEvidence ? { directSku: () => finalizeShopifySkus(store, id(sku), {
-              ...skuEvidence, readSource, ...(completionOnly ? { completionOnly: true } : {}),
+              ...skuEvidence, readSource, ...(completionOnly ? { completionOnly: true, allowMovedCompletionSource: spreadsheetFirst } : {}),
               assertSkuOwners: (productId, targets) => shopify.assertFinalSkuOwners(productId, targets),
             }, () => shopifySkuWriter(env, fetch, clock), clock) } : {}),
             ...(skuEvidence ? { automaticSku: {
@@ -1510,7 +1534,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
         const state = error instanceof WorkerError ? 'held' : 'failed';
         results.push({ sku, state, issue });
         const queued = sheetCandidates.get(sku);
-        if (queued && checkpoint) checkpoint.record(queued, clock(), undefined, issue);
+        if (queued && checkpoint) checkpoint.record(queued, clock(), undefined, issue, true);
       } finally {
         const result = results.at(-1);
         const current = getJournalIfPresent(sku);
@@ -1565,8 +1589,10 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
       outcome: metrics.productsVerifiedCompleteInShopify ? 'SHOPIFY_COMPLETION_VERIFIED' :
         metrics.productsVerifiedInShopify ? 'SHOPIFY_PRODUCT_VERIFIED' : 'ZERO_SHOPIFY_COMPLETIONS', results };
   } finally {
-    try { checkpoint?.close(); }
-    finally {
+    try {
+      try { checkpoint?.close(); }
+      finally { identityCatalog?.close(); }
+    } finally {
       try { if (lock) store.productionPipeline.release(lock); }
       finally { store.close(); }
     }
@@ -1974,14 +2000,18 @@ export async function runProductionCommand(command: string, positionals: string[
   const config = shopifyReadConfig(env);
   const readSource = readConfiguredSource(values);
   const queue = new ProductionQueue(path);
+  let identityCatalog: CandidateIdentityCatalog | undefined;
   try {
+    if (values['identity-projection'] === true) identityCatalog = new CandidateIdentityCatalog(path + '.shopify-identity.sqlite');
     const snapshot = await discoverProduction(queue, {
       shopId: config.shopId, shopify: new ShopifyReadonlyClient(config),
       readSource,
-      readRegistry: () => readProductionRegistry(workerPath, config.shopId),
+      readRegistry: () => readProductionRegistry(workerPath, config.shopId, !!identityCatalog),
+      ...(identityCatalog ? { identityCatalog } : {}),
     }, clock, batchStages(reportWorkerStage));
     return productionStatus(snapshot, values.summary === true);
   } finally {
-    queue.close();
+    try { identityCatalog?.close(); }
+    finally { queue.close(); }
   }
 }

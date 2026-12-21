@@ -13,10 +13,12 @@ import { adjustTag, readStableShopifyProduct, shopifyGid } from './shopify-reado
 import type { ProductRead } from './shopify-readonly.js';
 import type { Store } from './store.js';
 import { festiveRecoverySku } from './production-festive-recovery.js';
+import { resolveRegisteredSheetSource } from './production-completion-source.js';
 
 type Evidence = Pick<SkuReplacementEvidence, 'shopId' | 'readPublicationProduct'> & {
   readSource: () => Promise<SupervisedSourceRow[]>;
   readExport: (id: number) => Promise<ReturnType<typeof parseExportDetail>>;
+  allowMovedCompletionSource?: boolean;
 };
 
 export const christmasKittensPilot = {
@@ -54,13 +56,14 @@ function verifiedBaseReadbackAt(store: Store, journal: MockupifyJournal, history
   return (automatic || supervisedBaseReadback(store, journal))?.at;
 }
 
-function assignedSource(rows: SupervisedSourceRow[], journal: MockupifyJournal) {
+function assignedSource(rows: SupervisedSourceRow[], journal: MockupifyJournal, allowMoved = false) {
   const assignment = journal.skuHandoff!.assignment;
   const matching = rows.filter(row => row.productSku === assignment.productSku);
   const row = matching[0];
   if (!row && journal.trackedCompletion?.completedAt !== undefined) {
     return { ...journal.plan.source, completion: 'Yes' };
   }
+  if (allowMoved && journal.plan.productionRow?.continuousCreation) return resolveRegisteredSheetSource(journal.plan, rows);
   if (!row || matching.length !== 1 || rows.filter(item => item.sourceRow === assignment.rowNumber).length !== 1 ||
       row.sourceRow !== assignment.rowNumber || row.artworkSku !== assignment.artworkSku ||
       (row.completion !== null && row.completion !== 'Yes') ||
@@ -126,9 +129,9 @@ async function readCompletionEvidence(store: Store, id: string, evidence: Eviden
   if (!proof.matchesExport(await evidence.readExport(handoff.exportId))) {
     throw new WorkerError('PIPELINE_EXPORT_UNVERIFIED', 'The provider export must still match the journal and Shopify Product GID.');
   }
-  const source = assignedSource(await evidence.readSource(), journal);
+  const source = assignedSource(await evidence.readSource(), journal, evidence.allowMovedCompletionSource);
   const product = await readProduct(evidence, assignment.productId);
-  if (!isDeepStrictEqual(source, assignedSource(await evidence.readSource(), journal)) ||
+  if (!isDeepStrictEqual(source, assignedSource(await evidence.readSource(), journal, evidence.allowMovedCompletionSource)) ||
       journal.revision !== store.getMockupifyJournal(id).revision) {
     throw new WorkerError('PIPELINE_VERIFICATION_CHANGED', 'The source or export journal changed during verification.');
   }
@@ -213,7 +216,8 @@ export async function verifyDirectSkuCompletion(store: Store, id: string, eviden
   const { journal, source, product, assignment, targets, digest, finished } = await readDirectSkuEvidence(store, id, evidence);
   const finalSkuVerified = finished && journal.directFinalization?.verifiedAt !== undefined &&
     journal.directFinalization.digest === digest;
-  return { source, product, assignment, verifiedVariants: finalSkuVerified ? targets.length : 0,
+  return { source, product, assignment: evidence.allowMovedCompletionSource ? { ...assignment, rowNumber: source.sourceRow } : assignment,
+    verifiedVariants: finalSkuVerified ? targets.length : 0,
     digest, skuStage: finalSkuVerified ? 'final' as const : 'pending_final' as const, finalSkuVerified,
     baseVerified: false, hextomVerified: false, shopifyVerified: true };
 }

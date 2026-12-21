@@ -103,7 +103,7 @@ export async function verifyPendingIntegration(record: PendingIntegration, sheet
   const rows = await sheet.readBacklog();
   const index = indexOfBacklog(rows, record);
   const row = index === undefined ? undefined : rows[index];
-  if (!row || row[5] !== record.productGid || row[7] !== 'Yes' || row[15] !== record.correlationId ||
+  if (!row || row[4] !== String(record.sourceRow) || row[5] !== record.productGid || row[7] !== 'Yes' || row[15] !== record.correlationId ||
       !row[8] || !row[9] || !row[10] || row[2] !== record.title || row[3] !== record.designer ||
       (record.artworkDriveId !== undefined && row[16] !== record.artworkDriveId) ||
       (record.artworkSha256 !== undefined && row[17] !== record.artworkSha256)) {
@@ -115,7 +115,8 @@ function columnName(index: number): string {
   return (index < 26 ? '' : columnName(Math.floor(index / 26) - 1)) + String.fromCharCode(65 + index % 26);
 }
 
-export async function markTrackedMasterInput(record: PendingIntegration, sheet: TrackedCompletionSheet, guard: () => void, headerRow = 1) {
+export async function markTrackedMasterInput(record: PendingIntegration, sheet: TrackedCompletionSheet, guard: () => void,
+  headerRow = 1, verifyBinding?: () => Promise<void>) {
   const tab = `'${masterInput.tab}'`;
   const headersRange = `${tab}!${headerRow}:${headerRow}`;
   const normalize = (value: unknown) => typeof value === 'string' ? value.trim().toLowerCase() : '';
@@ -154,6 +155,7 @@ export async function markTrackedMasterInput(record: PendingIntegration, sheet: 
     if (mockupifyDigest((await sheet.get(headersRange))[0]?.map(normalize)) !== mockupifyDigest(headers)) {
       backlogHold('MASTER_INPUT_COMPLETION_HEADERS', 'The completion headers changed during writeback.');
     }
+    await verifyBinding?.();
     const latest = await inspect();
     if (columns.some(index => latest[index] !== values[index])) {
       backlogHold('MASTER_INPUT_COMPLETION_CONFLICT', 'Completion values changed before writeback.');

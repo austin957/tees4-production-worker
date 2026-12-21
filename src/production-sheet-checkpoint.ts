@@ -33,18 +33,35 @@ export class SheetQueueCheckpoint {
 
   read(workbook: string, sku: string): Checkpoint | undefined {
     const row = this.db.prepare('SELECT body FROM checkpoint WHERE workbook = ? AND sku = ?').get(workbook, sku);
-    return row && JSON.parse(row.body as string) as Checkpoint;
+    if (!row) return;
+    const value = JSON.parse(row.body as string) as Checkpoint;
+    if (!value || value.workbookId !== workbook || value.productSku !== sku ||
+        !/^[0-9a-f]{64}$/u.test(value.identity) || !/^[0-9a-f]{64}$/u.test(value.fingerprint) ||
+        !Number.isSafeInteger(value.rowNumber) || value.rowNumber < 1 || !Number.isSafeInteger(value.at) ||
+        (value.lastAttemptAt !== undefined && (!Number.isSafeInteger(value.lastAttemptAt) || value.lastAttemptAt > value.at))) {
+      throw new WorkerError('PRODUCTION_SHEET_CHECKPOINT_INVALID', 'The candidate checkpoint disagrees with its stable assignment.');
+    }
+    return value;
+  }
+
+  lastAttempt(entry: QueuedSource, now: number) {
+    const prior = this.read(entry.workbookId, entry.productSku);
+    if (prior?.identity === entry.identity && prior.fingerprint === entry.fingerprint && prior.at <= now) {
+      return prior.lastAttemptAt;
+    }
   }
 
   record(entry: QueuedSource, at: number, evidence?: { finalSkus: string[]; owners: number; verifiedAt: number; shopId: string },
-    issue = entry.issue) {
+    issue = entry.issue, attempted = false) {
     const { identity, workbookId, productSku, row, fingerprint, templateId, state, correlationId } = entry;
     const previous = this.read(workbookId, productSku);
     const sameSource = previous?.identity === identity && previous.fingerprint === fingerprint;
     const observed = evidence ?? (sameSource ? previous?.evidence : undefined);
+    const lastAttemptAt = attempted ? at : sameSource ? previous?.lastAttemptAt : undefined;
     const checkpoint: Checkpoint = { identity, workbookId, productSku, artworkSku: row.artworkSku, rowNumber: row.sourceRow,
       garment: row.garment, fingerprint, templateId, state: issue ? 'held' : state, correlationId, issue, at,
       retry: state !== 'complete' && state !== 'journal' ? 'fresh_evidence_required' : 'journal_or_complete',
+      ...(lastAttemptAt !== undefined && lastAttemptAt <= at ? { lastAttemptAt } : {}),
       ...(observed ? { evidence: observed } : {}) };
     this.db.prepare(`INSERT INTO checkpoint (workbook, sku, body) VALUES (?, ?, ?)
       ON CONFLICT (workbook, sku) DO UPDATE SET body = excluded.body`).run(workbookId, productSku, JSON.stringify(checkpoint));
@@ -58,6 +75,7 @@ type Checkpoint = Pick<QueuedSource, 'identity' | 'workbookId' | 'productSku' | 
   rowNumber: number;
   garment: string | null;
   at: number;
+  lastAttemptAt?: number;
   retry: 'fresh_evidence_required' | 'journal_or_complete';
   evidence?: { finalSkus: string[]; owners: number; verifiedAt: number; shopId: string };
 };

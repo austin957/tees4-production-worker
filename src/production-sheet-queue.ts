@@ -5,6 +5,7 @@ import { WorkerError } from './model.js';
 import type { AdmissionPolicy } from './production-admission-policy.js';
 import { standingRowAdmission } from './production-admission-policy.js';
 import type { ProductionItem } from './production-discovery.js';
+import { sheetSourceCandidate } from './production-discovery.js';
 import { orderStandingCandidates } from './production-mockupify-authorized-cycle.js';
 import { eligiblePipelineRow } from './production-pipeline.js';
 import type { PipelineEntry } from './production-pipeline.js';
@@ -27,6 +28,7 @@ export function assertQueueSource(expected: SupervisedSourceRow, current: Superv
   }
   return row;
 }
+
 
 export function outstandingQueueExports(journals: MockupifyJournal[]) {
   return journals.filter(journal => journal.trackedCompletion?.completedAt === undefined &&
@@ -57,7 +59,7 @@ export type QueuedSource = {
 export function selectSheetQueue(rows: SupervisedSourceRow[], items: ProductionItem[],
   readObservations: (digests: string[]) => Map<string, SupervisedSourceRow[]>, registry: ProductionRegistry,
   policy: AdmissionPolicy, attempts: ReadonlyMap<string, Pick<PipelineEntry, 'at'>>,
-  artworkReady?: (row: SupervisedSourceRow) => boolean) {
+  artworkReady?: (row: SupervisedSourceRow) => boolean, allowUnreconciledSource = false) {
   const bySku = new Map<string, SupervisedSourceRow[]>();
   for (const row of rows) {
     if (row.productSku) bySku.set(row.productSku, [...(bySku.get(row.productSku) ?? []), row]);
@@ -84,6 +86,10 @@ export function selectSheetQueue(rows: SupervisedSourceRow[], items: ProductionI
     else if (journal) entry.state = 'journal';
     else if (rule.issue) entry.issue = rule.issue;
     else if (!row.rawColors?.trim()) entry.issue = 'PREPARATION_COLOR_EVIDENCE';
+    else if (allowUnreconciledSource && known.length === 0) {
+      entry.state = 'candidate';
+      entry.item = sheetSourceCandidate(row);
+    }
     else if (known.length !== 1 || !item || !eligiblePipelineRow(item)) {
       entry.issue = item?.lastError ?? item?.issues[0] ?? 'PREPARATION_PERIODIC_RECONCILIATION_REQUIRED';
     } else if (oldSource?.length !== 1 || mockupifyDigest([masterInput, oldSource]) !== item.source?.digest ||

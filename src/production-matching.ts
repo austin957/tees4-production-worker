@@ -20,8 +20,10 @@ export interface ProductionCandidate {
   matchingVariants: ProductRead['variants'];
 }
 
-const normalize = (text: string | null) => (text ?? '').trim().replace(/\s+/gu, ' ').toLowerCase();
-const slug = (text: string | null) => normalize(text).replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/gu, '');
+export const normalizeProductIdentity = (text: string | null) => (text ?? '').trim().replace(/\s+/gu, ' ').toLowerCase();
+export const productIdentitySlug = (text: string | null) => normalizeProductIdentity(text).replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/gu, '');
+const normalize = normalizeProductIdentity;
+const slug = productIdentitySlug;
 
 export function candidateConfidence(reasons: string[]): CandidateConfidence {
   if (reasons.includes('OWNER_APPROVED_BINDING')) return 'OWNER_APPROVED';

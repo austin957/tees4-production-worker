@@ -1,39 +1,53 @@
 # Spreadsheet-first Worker queue
 
-The draft stages spreadsheet-first selection behind `TEES4_SPREADSHEET_FIRST_QUEUE=true`. It applies only to the ordinary scheduled Worker on the standing continuous creation policy. Leave the switch and bounded progression off during review.
+This draft applies only to ordinary scheduled Worker invocations on the standing continuous creation policy when `TEES4_SPREADSHEET_FIRST_QUEUE=true`. Bounded progression has its own switch and remains independently controlled. The default uses the existing Worker path.
 
-## Queue and authority
+## Queue, source and recovery
 
-- Master Input provides the current Product SKU, Artwork SKU, garment, colors and completion state. The standing grant supplies independently approved template and price. Preparation checks template metadata, live color availability, supplier mappings, and the reviewed retail price.
-- The selector preserves the existing reviewed artwork-ready and last-attempt priorities with physical sheet order as the tie-breaker. Exact Product SKU determines queue identity, with artwork, garment and template included in its durable key. Source evidence excludes the physical row number for comparison across movement. Registration and workbook writes still bind the exact current physical row, with the existing row-specific source digest.
-- The independent periodic `production-discover` command refreshes the existing catalog and source reconciliation snapshot. The draft accepts only its complete, unexpired evidence. Unseen or changed source records wait for this maintenance scan. Historical Shopify identity evidence remains a hold. Preparation rejects a changed periodic assignment before trusting the rebound row.
-- The first Master Input read happens before workbook acquisition. The Worker reruns selection with a fresh sheet read while holding the existing workbook fence and Worker SQLite lease. It uses verified Artwork handoffs and leaves missing receipts for ordinary Artwork processing. It preserves the existing workbook write tracking and exact-owner recovery.
-- Exact Shopify search covers the base SKU and each reviewed final variant SKU. The export gate additionally covers the current design's expected temporary SKUs. The adapter reads every search page, compares SKU strings exactly, rejects search warnings, checks returned owners directly, and repeats the search and shop identity verification. A verified conflicting SKU is a row-local admission hold. Unfinished pagination, uncertain writes, and conflicting or incomplete provider evidence stop advancement.
-- Existing acknowledged exports take priority. The scheduled mode routes one exact journal-bound export through the inherited PR #31 completion-only dispatcher. It requires exact claim and acknowledgment receipts. The cap covers Shopify finalization through verified Pending Integrations and Master Input writes. Additional or uncertain operations stop new creation. PR #28 progression remains separately controlled and does not run for completion-only operations.
+- Master Input supplies the current Product SKU, Artwork SKU, garment, colors and completion state. The standing grant supplies the reviewed garment template and price. Preparation verifies template metadata, live colors and sizes, supplier mapping, artwork receipt and retail price.
+- Existing artwork-ready and last-attempt priorities precede physical sheet order. The queue sidecar recovers prior attempt timing if the main ledger has no attempt. The current source fingerprint must confirm the sidecar entry. Duplicate Product SKUs, completion, changed source, existing claims and unreconciled provider writes cannot be treated as new work.
+- The first sheet read occurs before workbook acquisition. Selection and the source binding are checked again under the existing workbook fence and Worker SQLite lease. A new row can advance from live source and fresh identity verification. It does not inherit a negative result from a historical discovery scan.
+- Before registration, stable identity permits rebinding a moved row after checking its full source fields. Once registered, a move before export holds dispatch. For an exact acknowledged export, the Worker can resolve a unique moved row without rewriting the original handoff, journal correlation or approved plan. The original source fingerprint is reconstructed using the original row number. The current row number is used for completion only after fresh readbacks. A duplicate SKU, a second move or an edited source stops completion.
+- One acknowledged export has priority through direct SKU finalization and verified Pending Integrations and Master Input writes. The existing PR #31 completion-only dispatcher rejects every Mockupify mutation on this path. A lost Shopify response can settle from exact readback. The existing workbook fence remains held when a Sheets mutation response is uncertain. Its established recovery safeguards still apply.
 
-## Checkpoint and rollback
+## Shopify identity coverage
 
-The sidecar at `<production queue path>.sheet-checkpoint.sqlite` has its own SQLite application ID and schema. It stores workbook identity, candidate identity, row location, source fingerprint, state, template, journal association when known, the last successful exact SKU verification, and hold and retry information. Current checks supersede saved observations. The sidecar never authorizes provider mutations.
+The maintenance command `npm run worker -- production-discover --summary --identity-projection` builds a complete catalog projection in a separate SQLite database. It uses fresh product detail reads for the projection. The scheduled path initializes or refreshes the projection and queue together when absent, expired, or missing a complete discovery snapshot. The projection expires 24 hours from the start of its full scan. Keep maintenance outside the protected operating window. An incomplete or failed scan cannot publish a fresh projection.
 
-Back up the production journals and sidecar through SQLite's consistent online backup API or while quiescent. Check each backup with `PRAGMA quick_check`. Existing queue and Worker schemas retain their previous versions. Keep the sidecar on rollback. With the flag off, the existing route resumes and current journals continue to govern settlement. Any binary rollback after provider activity must preserve the current journals and reconcile outstanding claims before resuming dispatch. Restoring an older database over a journal with a newer provider claim would discard its dispatch evidence.
+The projection indexes product GID and version, normalized title and handle, exact artwork tags, garment and color combined with vendor or shared tags, and exact SKU and hyphen-delimited SKU prefixes. These cover the legacy candidate matcher even for blank SKUs, provider temporary SKUs and unexpected suffixes. The existing metadata matcher still makes the decision on authoritative product reads.
 
-## Benchmark
+Preparation, local registration, operation review and export gates use a fresh product version index, a paginated Shopify variant-update search from the projection's start with timestamp overlap, and fresh literal SKU-prefix searches. The Worker reads related and changed products directly and independently verifies their variant identities. It repeats the index and variant/prefix searches before accepting coverage. Changed, missing or contradictory responses hold. Missing or expired projection, disappeared relevant records, and more than 60 relevant or changed products use the existing fresh full-catalog path. The Worker also searches the exact reviewed base and expected final SKU set before new admission and adds the acknowledged design's temporary SKU set before export.
 
-Run `npm run build` followed by `node --disable-warning=ExperimentalWarning scripts/benchmark-sheet-queue.mjs`. Three Windows replica comparisons used 403 Master Input rows, 4,267 products and 415,973 variants. The harness ran actual full discovery on a cold catalog and the new selector plus exact-owner verification using a previously completed reconciliation. Provider transports were simulated.
+The isolated tests verify that candidate results match the broad matcher on the exercised identity cases. Shopify's documented search filters and response warnings are validated in fixtures. Real indexing delay, installed-shop scope and latency still require evidence under a separately approved canary. [Shopify variant filters](https://shopify.dev/docs/api/admin-graphql/latest/queries/productVariants) · [Shopify search diagnostics](https://shopify.dev/docs/api/usage/search-syntax)
 
-| Median or count per run | Cold full discovery | Spreadsheet selection plus exact verification |
+## Checkpoint, backup and rollback
+
+The spreadsheet checkpoint at `<queue>.sheet-checkpoint.sqlite` stores workbook and stable product identity, source fingerprint, row location, template, journal association, attempt time, holds, and previously verified SKU evidence. The selector only reuses a matching attempt timestamp. No saved Shopify result authorizes a mutation. The identity projection lives at `<queue>.shopify-identity.sqlite` and publishes complete snapshots in a single transaction. Both sidecars have independent SQLite application IDs. Existing Worker and queue schemas retain their previous versions.
+
+Before any activation, take consistent SQLite backups of the Worker, queue, Artwork journal and both sidecars. Use the SQLite online backup API or copy a quiescent database with its required files. Check backups with `PRAGMA quick_check`. Roll back by disabling the queue switch and returning to the verified current installation. Preserve all newer journal claims and receipts. Never restore an old database over a newer provider claim. Both sidecars can be retained on rollback. Tests exercise process exit after checkpoint commit, reopen, backup, row movement, source invalidation, and acknowledged-export restart.
+
+## Workflow rehearsal and benchmark
+
+Build with `npm run build`. Run `./scripts/benchmark-sheet-workflow.ps1 -Runs 3` on Windows. It compares a warm-cache legacy path and a completed spreadsheet projection with 403 Master Input rows, 4,267 existing Shopify products, 415,973 catalog variants and one product with five exact final SKUs. Both fixture paths use bounded creation and actual registered-writer, journal, SKU finalization and tracked spreadsheet writeback code. Competing-lock behavior is tested separately through the scheduled command. The fixture uses disposable transports and opens the Worker database again after export acknowledgment.
+
+The output reports selection and maintenance separately, time from selection to export acknowledgment, time through both completion readbacks, catalog index pages, detail batches, variant searches and variants inspected. The workbook measurements cover the bounded dispatch and completion callbacks using the real coordination helper and a synthetic workbook. Native Windows mutex timing covers each isolated benchmark child, including its maintenance, startup and shutdown. The replica does not include the ordinary scheduling delay, external provider latency, importer traffic, or real provider clock behavior. It does not establish Shopify completions per eligible hour.
+
+| Three-run median or per-run count | Legacy warm-cache route | Spreadsheet-first route |
 | --- | ---: | ---: |
-| Elapsed | 7,517.6 ms | 105.3 ms |
-| Selection alone | — | 25.6 ms |
-| Simulated Shopify calls | 514 | 6 |
-| Index requests | 86 | 0 |
-| SKU search requests | 0 | 4 |
-| Catalog variants inspected | 415,973 | 0 |
+| Maintenance elapsed | 1,874 ms | 3,738 ms |
+| Selection elapsed | 1,099 ms | 30 ms |
+| Selection to acknowledged export | 8,404 ms | 578 ms |
+| Selection to fully verified completion | 8,483 ms | 663 ms |
+| Creation workbook fence interval | 2,979 ms | 170 ms |
+| Completion workbook fence interval | 68 ms | 74 ms |
+| Native mutex ownership, whole fixture process | 11,073 ms | 5,403 ms |
+| Catalog index pages | 688 | 602 |
+| Catalog detail batches | 427 | 0 |
+| Variant-change, prefix and exact-SKU requests | 0 | 32 |
+| Catalog variants returned in detail reads | 415,973 | 0 |
 
-The cold comparison measures the selection path. It excludes registration, provider writes, export acknowledgment, final-SKU work, workbook lock hold, and Windows mutex hold. It also excludes the warmed production catalog-cache path, so it cannot predict clock-hour throughput. The draft still uses the existing broader Shopify metadata and SKU coverage at preparation, registration, and export. Shopify search pagination does not independently prove that a fresh blank-SKU or mismatched-SKU record is absent. The dedicated checks therefore supplement these existing safeguards.
+The fault rehearsal covers moved and duplicated source rows, source changes before export, provider drift, lost final-SKU acknowledgment, Sheets acknowledgment loss, and exact recovery of the journal. An uncertain Sheets response retains the workbook fence even when readback is complete. Treat that as a protected recovery case rather than a safe release.
 
-## Canary review gates
+## Activation requirements
 
-Resolve the remaining design and evidence before asking for a live activation. Demonstrate parity for catalog-title, handle, artwork-tag and unexpected-SKU evidence with a complete offline maintenance projection and authoritative reads of relevant changes. Rehearse the integrated scheduled path from admission through both spreadsheet readbacks, including loss of acknowledgments, provider drift, competing locks and rollback. Measure end-to-end lock and mutex ownership separately using disposable coordination and scheduled launchers. Obtain independent review and green Linux and Windows CI for the exact release commit.
-
-Any later production canary requires a separate approval for an exact commit and a named ordinary invocation outside the 4:15–10:00 PM Central protected window, with more than 60 minutes to the cutoff before export. Verify task identity, idle and lock state, lease, journal integrity and consistent backup, pending provider evidence, and rollback build before activation. Observe one new product and one outstanding export at most. Retain the claim and allow only exact completion after export acknowledgment. Stop on uncertainty, source drift, or any unexpected claim. Restore the feature flags and launcher at the first safe idle boundary. Count only fully verified Shopify products with both spreadsheet readbacks.
+Keep the PR in draft through independent review and exact-commit Linux and Windows CI. A later canary requires separate authorization of the exact commit and a named ordinary invocation outside 4:15–10:00 PM Central with more than 60 minutes to the export cutoff. Verify task identity, idle state, shared lock, leases, consistent backups, current journal and provider evidence, required permissions, and the verified rollback build. Observe one product and one outstanding export at most. If any provider result becomes uncertain, stop new creation and preserve its claim. Count a completion only after all final variant SKUs and both spreadsheet readbacks verify. Production installation, schedules, other draft PRs and provider records are outside this development change.

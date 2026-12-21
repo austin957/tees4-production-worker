@@ -5,6 +5,8 @@ import type { PendingIntegration, TrackedCompletionSheet } from './pending-integ
 import type { verifyPipelineCompletion } from './production-pipeline-verification.js';
 import { assertCurrentMockupHandoff } from './production-mockupify-upload-policy.js';
 import type { Store } from './store.js';
+import type { SupervisedSourceRow } from './mockupify-writer-model.js';
+import { resolveRegisteredSheetSource } from './production-completion-source.js';
 
 type Verification = Pick<Awaited<ReturnType<typeof verifyPipelineCompletion>>, 'hextomVerified' | 'digest' | 'assignment'> &
   { skuStage: string; finalSkuVerified?: boolean };
@@ -15,6 +17,7 @@ type CompletionStore = Pick<Store, 'getMockupifyJournal' | 'updateMockupifyJourn
 export async function completeTrackedProduction(store: CompletionStore, id: string, options: {
   verify: () => Promise<Verification>; guard: () => void; sheet: TrackedCompletionSheet;
   artworkJournal?: string | undefined; headerRow?: number | undefined; clock?: () => number;
+  readCurrentSource?: () => Promise<SupervisedSourceRow[]>;
 }) {
   const { verify, guard, sheet, clock = Date.now } = options;
   guard();
@@ -65,12 +68,17 @@ export async function completeTrackedProduction(store: CompletionStore, id: stri
     });
   }
   const latest = await verify();
-  if (!verifiedFinalSkus(latest) || latest.digest !== first.digest) {
+  if (!verifiedFinalSkus(latest) || latest.digest !== first.digest || latest.assignment.rowNumber !== assignment.rowNumber) {
     throw new WorkerError('MASTER_INPUT_COMPLETION_CHANGED', 'Source or Shopify readback changed after saving the tracking record.');
   }
   if (asset) assertCurrentMockupHandoff(plan, options.artworkJournal);
   await verifyPendingIntegration(record, sheet);
-  await markTrackedMasterInput(record, sheet, guard, options.headerRow);
+  const verifyBinding = options.readCurrentSource ? async () => {
+    if (resolveRegisteredSheetSource(plan, await options.readCurrentSource!()).sourceRow !== record.sourceRow) {
+      throw new WorkerError('MASTER_INPUT_COMPLETION_ROW_CHANGED', 'The verified source moved during completion. Refresh before writing.');
+    }
+  } : undefined;
+  await markTrackedMasterInput(record, sheet, guard, options.headerRow, verifyBinding);
   const trackedCompletion = { ...journal.trackedCompletion!, completedAt: clock() };
   store.updateMockupifyJournal({ ...journal, trackedCompletion }, {
     event: 'tracked_master_input_completion', ...trackedCompletion, sourceRow: record.sourceRow,
