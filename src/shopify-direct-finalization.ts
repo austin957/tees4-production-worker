@@ -9,6 +9,7 @@ import type { Store } from './store.js';
 
 type Evidence = Parameters<typeof readDirectSkuEvidence>[2] &
   Pick<Parameters<typeof verifyAutomaticSkuAuthority>[1], 'readPolicy'> & {
+    completionOnly?: boolean;
     guard(): void;
     assertSkuOwners(productId: string, expected: ReadonlyMap<string, string>): Promise<void>;
   };
@@ -31,6 +32,9 @@ export async function finalizeShopifySkus(store: Store, id: string, evidence: Ev
     }
   };
   let state = await readDirectSkuEvidence(store, id, evidence);
+  if (evidence.completionOnly && state.journal.directFinalization && !state.finished) {
+    throw new WorkerError('FINAL_SKU_RECONCILIATION_REQUIRED', 'An earlier finalization claim requires authoritative completion readback before any further writes.');
+  }
   const { assignment, digest } = state;
   const { productId } = assignment;
   const writer = createWriter();

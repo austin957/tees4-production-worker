@@ -1,5 +1,6 @@
 import { GoogleAuth } from 'google-auth-library';
 import { WorkerError } from './model.js';
+import { trackCoordinatedWorkbookWrite } from './master-input-coordination.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
 import { masterInput } from './sheets.js';
 
@@ -173,7 +174,10 @@ export function authenticatedTrackedCompletionSheet(
   const root = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(masterInput.spreadsheetId)}`;
   const request = async <T>(path: string, method: 'GET' | 'POST', data?: Record<string, unknown>) => {
     const client = await auth.getClient();
-    return (await client.request<T>({ url: root + path, method, timeout: 30_000, retry: false, ...(data ? { data } : {}) })).data;
+    const send = async () => (await client.request<T>({
+      url: root + path, method, timeout: 30_000, retry: false, ...(data ? { data } : {}),
+    })).data;
+    return method === 'POST' ? trackCoordinatedWorkbookWrite(send) : send();
   };
   const get = async (range: string, render: 'FORMULA' | 'FORMATTED_VALUE' = 'FORMULA') =>
     (await request<{ values?: unknown[][] }>('/values/' + encodeURIComponent(range) + '?valueRenderOption=' + render, 'GET')).values ?? [];

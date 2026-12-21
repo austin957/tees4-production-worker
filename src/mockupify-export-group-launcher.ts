@@ -7,8 +7,9 @@ import { sha256 } from './mockupify-writer-model.js';
 import type { SupervisedMockupifyPlan } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
 import { assertCurrentMockupHandoff, assertProductionMockupPreview } from './production-mockupify-upload-policy.js';
-import { assertProductionWindow, unattendedCheckpointReserveMs } from './production-schedule.js';
+import { assertProductionWindow, runInUnattendedWindow, unattendedCheckpointReserveMs } from './production-schedule.js';
 import { Store } from './store.js';
+import { withMasterInputCoordination } from './master-input-coordination.js';
 
 type Options = Parameters<typeof openLiveMockupifyGroup>[0];
 
@@ -31,6 +32,12 @@ function hold(code: string): never { throw new WorkerError(code, code); }
 
 function readJson(path: string): unknown {
   return JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/u, ''));
+}
+
+export async function runFencedGroup<T>(run: () => Promise<T>, call?: Parameters<typeof withMasterInputCoordination>[2]) {
+  const result = await withMasterInputCoordination('worker', run, call);
+  return result.acquired ? result.value :
+    { status: 'MASTER_INPUT_BUSY', holder: result.holder, heldSince: result.heldSince };
 }
 
 export function parseGroupLaunchManifest(bytes: Buffer, expectedHash: string): LaunchManifest {
@@ -74,39 +81,41 @@ export async function runGroupLauncher(args: readonly string[], env: NodeJS.Proc
   if (!path || !isAbsolute(path) || !expectedHash || args.length !== 3) return hold('EXPORT_GROUP_LAUNCH_MANIFEST_INVALID');
   const manifest = parseGroupLaunchManifest(readFileSync(path), expectedHash);
   assertProductionWindow(Date.now(), unattendedCheckpointReserveMs);
-  const store = new Store(manifest.database, { existing: true });
-  try {
-    // Never install or migrate tables in the launcher. Admission must already be current.
-    store.openMockupifyExportGroups('production');
-    const lock = store.productionPipeline.acquire();
+  return runInUnattendedWindow(Date.now, () => runFencedGroup(async () => {
+    const store = new Store(manifest.database, { existing: true });
     try {
-      const png = readFileSync(manifest.artworkPng);
-      const groupId = exportGroupIdentity(manifest.plans);
-      const api = openLiveMockupifyGroup({ store, env, pipelineLock: lock, assertHostAuthority,
-        shopId: manifest.plans[0]!.review.shop.id, pilot: manifest.pilot,
-        readProviderObservation: async () => readJson(manifest.observation),
-        readAdmissionPolicy: () => readJson(manifest.admissionPolicy), colorMappingsPath: manifest.colorMappings,
-        async verifyArtwork(plan) {
-          assertCurrentMockupHandoff(plan, manifest.artworkJournal);
-          assertProductionMockupPreview(plan, png);
-        },
-      });
-      const result = manifest.operation === 'register' ? await api.register(manifest.plans) :
-        manifest.operation === 'advance' ? await api.advance(groupId, png) :
-        manifest.operation === 'observe' ? await api.observe(groupId) :
-        await api.finish(groupId, manifest.finishSku!);
-      if ('journal' in result) {
-        return { status: 'EXPORT_GROUP_CHECKPOINT', groupId, productSku: manifest.finishSku,
-          shopifyGid: result.journal.shopifyProductGid, completed: result.journal.trackedCompletion?.completedAt !== undefined };
+      // Never install or migrate tables in the launcher. Admission must already be current.
+      store.openMockupifyExportGroups('production');
+      const lock = store.productionPipeline.acquire();
+      try {
+        const png = readFileSync(manifest.artworkPng);
+        const groupId = exportGroupIdentity(manifest.plans);
+        const api = openLiveMockupifyGroup({ store, env, pipelineLock: lock, assertHostAuthority,
+          shopId: manifest.plans[0]!.review.shop.id, pilot: manifest.pilot,
+          readProviderObservation: async () => readJson(manifest.observation),
+          readAdmissionPolicy: () => readJson(manifest.admissionPolicy), colorMappingsPath: manifest.colorMappings,
+          async verifyArtwork(plan) {
+            assertCurrentMockupHandoff(plan, manifest.artworkJournal);
+            assertProductionMockupPreview(plan, png);
+          },
+        });
+        const result = manifest.operation === 'register' ? await api.register(manifest.plans) :
+          manifest.operation === 'advance' ? await api.advance(groupId, png) :
+          manifest.operation === 'observe' ? await api.observe(groupId) :
+          await api.finish(groupId, manifest.finishSku!);
+        if ('journal' in result) {
+          return { status: 'EXPORT_GROUP_CHECKPOINT', groupId, productSku: manifest.finishSku,
+            shopifyGid: result.journal.shopifyProductGid, completed: result.journal.trackedCompletion?.completedAt !== undefined };
+        }
+        return { status: 'EXPORT_GROUP_CHECKPOINT', groupId, batchId: result.batchId, designId: result.designId,
+          exportId: result.exportId, terminal: result.terminal };
+      } finally {
+        store.productionPipeline.release(lock);
       }
-      return { status: 'EXPORT_GROUP_CHECKPOINT', groupId, batchId: result.batchId, designId: result.designId,
-        exportId: result.exportId, terminal: result.terminal };
     } finally {
-      store.productionPipeline.release(lock);
+      store.close();
     }
-  } finally {
-    store.close();
-  }
+  }));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

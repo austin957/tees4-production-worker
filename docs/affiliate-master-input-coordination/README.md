@@ -1,0 +1,31 @@
+# Coordinated Master Input access
+
+The Affiliate Portal importer appended Master Input rows 399–404 during the December 17 Worker discovery cycle. The Worker exited before starting an export. Its PRODUCTION_SOURCE_CHANGED check is unchanged. Shared coordination covers affiliate imports, the executing Phase C Worker, and scheduled Artwork uploads. Read-only previews retain their existing behavior.
+
+## Workbook protocol
+
+Each client acquires spreadsheet-scoped, DOCUMENT-visible developer metadata with key 'tees4_master_input_lock_v1' at ID 2147483647. The value identifies the execution role, UTC start time in epoch milliseconds, and a random UUID. Use the same workbook and identifiers on both sides. Google Sheets rejects a create for an existing metadata ID, even when two callers submit concurrently. [Metadata guide](https://developers.google.com/workspace/sheets/api/guides/metadata)
+
+A competing owner causes deferral before the importer reads or advances the staging cursor or the Worker starts discovery. An ambiguous create response is checked by metadata search. Only the exact owner can proceed. If search cannot verify the outcome, stop that run. The release filter matches ID, key, and the exact owner value. This prevents a delayed release from deleting a later holder. [Metadata filters](https://developers.google.com/workspace/sheets/api/reference/rest/v4/DataFilter)
+
+The lock stays held across the source reads and business writes in each covered operation. A Sheets write with an uncertain result, an outstanding write at exit, or a process interruption can leave the lock behind. No client steals a lock based on its age. Manual editors and legacy writers do not participate in this lock. Keep the source-change safeguard and schedule other workbook writers separately until they join the same protocol.
+
+No production data or journal migration is required. The existing Apps Script lock, Windows mutex, source fingerprint, export claims, and SKU and spreadsheet verification remain in force. The Windows production blackout, two-minute reserve, and 60-minute export margin are unchanged. The affiliate trigger defers before lock acquisition and checks 4:15–10:00 PM Central again before any workbook data write.
+
+## Companion source
+
+'MasterInputCoordination.gs' and 'importer-wiring.patch' are a handoff for the Affiliate Portal Apps Script workspace. The patch only wires the two reviewed production scripts into the shared protocol. Verify the clean snapshot Git blob for AffiliateProduction.gs is 216f53c54b76db2bc0bc5fd7846aecc02af75114 and for ArtworkProduction.gs is e10331f420678d3e009af421cabaedd1511f05bd. In a directory with those two exact files, use 'git -c core.autocrlf=false apply --check -p2 <path to importer-wiring.patch>', then apply the same patch and add MasterInputCoordination.gs. The smoke tests exercise the actual Apps Script coordination source with a simulated shared Sheets service.
+
+## Recover an abandoned lock
+
+1. Hold automatic affiliate imports and both PRINTHOST tasks. Confirm that neither Windows task has a live process or mutex/SQLite owner and no Apps Script execution is still active. Confirm the run and owner role from the metadata and corresponding logs. Never act solely on lock age.
+2. For an uncertain affiliate batch, inspect the persisted pending submission, existing registry, ledger, staging statuses, and Master Input. For a Worker completion, inspect its journal and specific Master Input and Pending Integrations records. Wait for pending Google API calls to settle and preserve durable export claims. If the previous execution or write cannot be reconciled, keep the lock and hold in place.
+3. Obtain owner approval for the exact lock value. Look up the reserved ID and confirm the same key and owner. Use a single Sheets batchUpdate with a deleteDeveloperMetadata request whose dataFilter.developerMetadataLookup contains metadataId 2147483647, metadataKey 'tees4_master_input_lock_v1', and the full observed metadataValue. Verify the reply and reread the metadata. If anything changed, stop. Do not delete an unrelated metadata record.
+4. Restore only through the separately approved activation procedure. Resume from the existing importer cursor and Worker journal, then verify readbacks without replaying an accepted submission or export.
+
+## Rehearsal and activation
+
+1. Keep both Windows tasks and automatic importing paused. In a separately approved disposable workbook, use the actual Apps Script and scheduled Google workload identities against the same workbook. Verify both identities can see the reserved DOCUMENT metadata, the ID is unoccupied, only one concurrent attempt can win, both clients defer correctly, and the old-owner delete cannot affect the next owner. Test a delayed owner, an interrupted run and exact recovery, and a resumed operation. Use synthetic rows and keep Mockupify, Shopify, and production Sheets destinations out of the rehearsal.
+2. Review exact Worker revision, all three Apps Script file hashes, compatible rollback artifacts, and evidence from the disposable workbook. Obtain an exact maintenance window and approval to install both sides while the holds remain in place. Preserve the workbook, cursor, current SQLite journals, guarded time window, six approved templates, pricing, Hextom, and disabled V46 reconciliation.
+3. Verify the installed hashes, same production workbook ID, trigger/principal identities, SQLite integrity and durability, available lock, and protected period. With separate authorization to activate, observe natural importer and Worker overlap. Confirm that one defers before reading or writing, then resumes on an ordinary tick. Verify that the importer adds each approved row once and that the Worker independently verifies Shopify, both spreadsheet records, and export claims. Do not trigger a production export for the rehearsal.
+4. On a mismatch, unexpected write, or failed reconciliation, keep or restore the holds. Preserve all current business records. Roll back both coordination participants under a reviewed procedure only after their lock and writes are reconciled. Do not restore an older workbook or SQLite copy over later committed effects.

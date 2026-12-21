@@ -187,6 +187,7 @@ test('production CLI stages a pilot and records export evidence against its ackn
   const { directory, database, json, artwork } = localFiles(t);
   t.mock.property(mockupifyPilot, 'pngSha256', input.png.preparedSha256);
   const { api, source, correlation, metadata, preparation } = pilotFixture();
+  t.mock.method(Date, 'now', () => api.now);
   api.expectedDesign = metadata.design;
   const id = correlation.correlationId;
   const wrongPng = join(directory, 'different.png');

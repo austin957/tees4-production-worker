@@ -20,6 +20,7 @@ import { mockupifyCorrelation, readApprovedMockupifyConfig } from '../src/mockup
 import type { ReadArtworkSourceHistory } from '../src/production-artwork-cli.js';
 import { mockupifyReadOnly } from '../src/mockupify-readonly.js';
 import { WorkerError } from '../src/model.js';
+import { isSkippableAdmissionIssue } from '../src/production-mockupify-authorized-cycle.js';
 import { emptyCoverage } from '../src/production-catalog.js';
 import { runProductionCommand } from '../src/production-cli.js';
 import { readLatestArtworkReport, readQueueArtworkReview, runArtworkCommand, runLocalArtworkApproval, runLocalArtworkReview, runLocalLossyArtwork } from '../src/production-artwork-cli.js';
@@ -418,6 +419,70 @@ test('blocks unresolved Mockupify records locally and active export evidence thr
     design_id: correlation.designReference, created: new Date(initialTime).toISOString() };
   api.exports.push(api.makeExport(batch, design, [11]));
   await assert.rejects(prepare(), { code: 'PREPARATION_MOCKUPIFY_RECONCILIATION_REQUIRED' });
+  assert.equal(api.posts.length, 0);
+});
+
+test('only exact completed garment matches are row-local and the matched row remains held', async t => {
+  const { api, state, discover, prepare, workerPath } = fixture(t);
+  await discover();
+  const store = new Store(workerPath);
+  let simulated;
+  try { simulated = await api.writer(store).prepare(input, review, png); }
+  finally { store.close(); }
+  const otherSku = '8765432109-202';
+  const identity = mockupifyCorrelation(masterInput.spreadsheetId, otherSku);
+  const batch = { id: 919, name: identity.batchName, designs_count: 1 };
+  const design = { id: 43, title: api.rows[0]!.title!, batch: batch.id, batch_name: batch.name,
+    design_id: identity.designReference, created: new Date(initialTime).toISOString() };
+  api.batches.push(batch);
+  api.designs.push(design);
+  api.exports.push(api.makeExport(batch, design, [11]));
+  api.finish([11]);
+  const sibling = { ...simulated, batchId: batch.id, designId: design.id, exportId: api.exports[0]!.id,
+    shopifyProductGid: productGid, plan: { ...simulated.plan, mode: 'production' as const,
+      source: { ...simulated.plan.source, sourceRow: 401, garment: 'Adult Shirt' },
+      correlation: { ...simulated.plan.correlation, ...identity, productSku: otherSku, mockupifyTemplateId: 10679 },
+    }, trackedCompletion: { key: 'fixture', verificationDigest: 'fixture', firstVerifiedAt: initialTime, backlogVerifiedAt: initialTime, completedAt: initialTime },
+    directFinalization: { claimedAt: initialTime, verifiedAt: initialTime, digest: 'fixture', publishedAt: null },
+  };
+  state.registry.exports = [{ journal: sibling, history: [] }];
+  const generic = { code: 'PREPARATION_MOCKUPIFY_RECONCILIATION_REQUIRED' };
+  const local = { code: 'PREPARATION_COMPLETED_TITLE_MATCH' };
+  const verifyCompletedTitleMatch: NonNullable<Parameters<typeof prepareProduction>[1]['verifyCompletedTitleMatch']> = async (journal) => {
+    assert.deepEqual(journal, sibling);
+    return true;
+  };
+  await assert.rejects(prepare({ verifyCompletedTitleMatch: async () => false }), generic);
+  await assert.rejects(prepare(), generic);
+  await assert.rejects(prepare({ verifyCompletedTitleMatch }), local);
+  assert.equal(isSkippableAdmissionIssue(local.code), true);
+  assert.equal(isSkippableAdmissionIssue(generic.code), false);
+
+  const { directFinalization: _direct, ...legacy } = sibling;
+  state.registry.exports = [{ journal: legacy, history: [] }];
+  await assert.rejects(prepare({ verifyCompletedTitleMatch: async journal => {
+    assert.deepEqual(journal, legacy);
+    return true;
+  } }), local);
+  const { trackedCompletion: _completion, ...unfinished } = legacy;
+  state.registry.exports = [{ journal: unfinished, history: [] }];
+  await assert.rejects(prepare({ verifyCompletedTitleMatch: async () => assert.fail('Incomplete journal cannot be row-local') }), generic);
+  state.registry.exports = [{ journal: sibling, history: [] }];
+
+  api.exports[0]!.status = 'exporting';
+  await assert.rejects(prepare({ verifyCompletedTitleMatch: async () => assert.fail('Active export requires a provider-wide stop') }), generic);
+  api.exports[0]!.status = 'finished';
+  api.designs.push({ ...design, id: 56, batch: 987, batch_name: 'unrelated', design_id: 'unknown-title-match' });
+  await assert.rejects(prepare({ verifyCompletedTitleMatch: async () => assert.fail('An unknown match prevents row-local classification') }), generic);
+  api.designs.pop();
+  const exact = mockupifyCorrelation(masterInput.spreadsheetId, sku);
+  api.designs.push({ ...design, id: 57, batch: 988, batch_name: exact.batchName, design_id: exact.designReference });
+  await assert.rejects(prepare({ verifyCompletedTitleMatch: async () => assert.fail('An exact correlation requires reconciliation') }), generic);
+  api.designs.pop();
+  state.registry.exports = [{ journal: { ...sibling,
+    plan: { ...sibling.plan, correlation: { ...sibling.plan.correlation, mockupifyTemplateId: simulated.plan.correlation.mockupifyTemplateId } },
+  }, history: [] }];
+  await assert.rejects(prepare({ verifyCompletedTitleMatch: async () => assert.fail('Same template requires reconciliation') }), generic);
   assert.equal(api.posts.length, 0);
 });
 

@@ -10,7 +10,7 @@ import sharp from 'sharp';
 import { readMasterInputSupervisedRows } from '../src/google-sheets.js';
 import { matchesInitialDescription } from '../src/mockupify-description.js';
 import { pilotMockupifyDryRun } from '../src/mockupify-writer-cli.js';
-import { previewMockupifyOperation } from '../src/mockupify-writer.js';
+import { previewMockupifyOperation, SupervisedMockupifyWriter } from '../src/mockupify-writer.js';
 import { mockupifyOperations } from '../src/mockupify-writer-model.js';
 import type { MockupifyClaim } from '../src/mockupify-writer-model.js';
 import { WorkerError } from '../src/model.js';
@@ -18,6 +18,20 @@ import { Store } from '../src/store.js';
 import { FakeMockupify, initialTime, input, png, prepare, productGid, readyToExport, review, shop } from './mockupify-writer-fixture.js';
 
 const { initialDescriptionEvidence: _initialHtmlEvidence, ...reviewWithoutHtmlEvidence } = review;
+
+test('the completion-only writer rejects every provider mutation before recording a claim', async t => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const id = await readyToExport(store, new FakeMockupify());
+  const before = store.inspectMockupifyJournal(id);
+  const writer = new SupervisedMockupifyWriter({ store, env: {}, shopify: {} as never, completionOnly: { correlationId: id, exportId: 301 },
+    mode: 'simulate', simulationFetch: async () => assert.fail('Completion-only reached a provider request') });
+  for (const operation of mockupifyOperations) {
+    await assert.rejects(writer.dispatch(id, operation), { code: 'PHASE_C_COMPLETION_DISPATCH_FORBIDDEN' });
+  }
+  await assert.rejects(writer.reconcile(id), { code: 'PHASE_C_COMPLETION_EXPORT_REQUIRED' });
+  assert.deepEqual(store.inspectMockupifyJournal(id), before);
+});
 
 test('batch creation and design upload checkpoint at cutoff and resume without duplicate writes', async t => {
   const store = new Store(':memory:');
