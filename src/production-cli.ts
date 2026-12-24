@@ -1,6 +1,6 @@
 import { completedArchive } from './completed-export-archive.js';
 import { quarantine6240 } from './quarantine-6240.mjs';
-import { assertQueueRegistry, assertQueueSource, candidateSkuSet, outstandingQueueExports, selectSheetQueue,
+import { standingQueueRoute, assertQueueSource, candidateSkuSet, selectSheetQueue,
   verifyCandidateSkuOwners } from './production-sheet-queue.js';
 import type { QueuedSource } from './production-sheet-queue.js';
 import { SheetQueueCheckpoint } from './production-sheet-checkpoint.js';
@@ -1014,9 +1014,18 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
   const store = new Store(workerPath, { existing: true, readOnly: !execute });
   const id = (sku: string) => mockupifyCorrelation(masterInput.spreadsheetId, sku).correlationId;
   const spreadsheetFirst = !!preparedRows && !!standing?.creationWindow && standing.continuous && execute && !selectedSku && !recovery;
+  const artworkWorkerPath = env.TEES4_LEGACY_ARTWORK_WORKER_DATABASE;
+  const readStandingRegistry = (shopId: string) => readProductionRegistry(workerPath, shopId, true,
+    artworkWorkerPath ? { artworkWorkerPath } : {});
   const completionScope = (sku: string, exportId: number) => ({
     sku, correlationId: id(sku), exportId,
     read() {
+      if (standing) {
+        const { outstanding } = standingQueueRoute(readStandingRegistry(standing.shopId), standing.shopId, standing.digest, sku);
+        if (outstanding && outstanding.plan.correlation.correlationId !== this.correlationId) {
+          admissionHold('PHASE_C_COMPLETION_EXPORT_REQUIRED', 'A different journal owns the completion slot.');
+        }
+      }
       const entries = store.mockupifyJournalsForExport(this.exportId);
       if (entries.length !== 1 || entries[0]?.plan.correlation.correlationId !== this.correlationId) {
         admissionHold('PHASE_C_COMPLETION_EXPORT_REQUIRED', 'The export must belong to exactly one journal for the specified SKU.');
@@ -1154,13 +1163,10 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
     let originalProbe: ReturnType<typeof standingOriginalProbe> | undefined;
     const probeOriginal = (row: SupervisedSourceRow) => (originalProbe ??=
       standingOriginalProbe(standingArtworkOptions(values, env, journalPath, clock, dirname(workerPath))))(row);
-    const artworkWorkerPath = env.TEES4_LEGACY_ARTWORK_WORKER_DATABASE;
-    const readSheetRegistry = (shopId: string) => readProductionRegistry(workerPath, shopId, true,
-      artworkWorkerPath ? { artworkWorkerPath } : {});
     let registryReported6240 = false;
     let targets = 'targets' in policy ? policy.targets : [];
     if (spreadsheetFirst && standing) {
-      const registry = readSheetRegistry(standing.shopId);
+      const registry = readStandingRegistry(standing.shopId);
       for (const { journal } of registry.exports) {
         if (registry.historicalSheetHolds?.includes(journal.plan.correlation.correlationId) &&
             journal.trackedCompletion?.completedAt === undefined) {
@@ -1169,9 +1175,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
       }
       registryReported6240 = !!registry.quarantine;
       if (registryReported6240) results.push({ sku: quarantine6240.sku, state: 'held', issue: quarantine6240.status });
-      const outstanding = outstandingQueueExports(registry.exports.map(record => record.journal), registry.historicalSheetHolds);
-      if (outstanding.length > 1) admissionHold('PHASE_C_OUTSTANDING_EXPORT_LIMIT', 'Reconcile the existing export backlog before allowing another claim.');
-      const journal = outstanding[0];
+      const { outstanding: journal } = standingQueueRoute(registry, standing.shopId, standing.digest);
       if (journal) {
         if (!useDirectSkus || !completionWriteEnabled || journal.exportId === null ||
             journal.plan.productionRow?.standingPolicyDigest !== standing.digest) {
@@ -1179,7 +1183,6 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
         }
         completionOnly = completionScope(journal.plan.correlation.productSku, journal.exportId);
       } else {
-        assertQueueRegistry(registry, standing.shopId, standing.digest);
         identityCatalog = new CandidateIdentityCatalog(queuePath + '.shopify-identity.sqlite');
       }
     }
@@ -1188,9 +1191,11 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
       const { journal } = completionOnly.read();
       targets = [{ productSku: completionOnly.sku, planDigest: mockupifyDigest(journal.plan), observation: standing.observation }];
     } else if (standing) {
-      const records = readProductionRegistry(workerPath, policy.shopId, true);
+      const records = readStandingRegistry(policy.shopId);
       const journals = records.exports.map(entry => entry.journal);
-      const owned = journals.filter(journal => journal.plan.productionRow?.standingPolicyDigest === standing.digest);
+      const actionable = execute && standing.continuous
+        ? standingQueueRoute(records, standing.shopId, standing.digest, selectedSku).actionable : journals;
+      const owned = actionable.filter(journal => journal.plan.productionRow?.standingPolicyDigest === standing.digest);
       const active = owned.filter(journal => !journal.skuHandoff && journal.plan.correlation.correlationId !== quarantine6240.correlation);
       previousAttempts = store.productionPipeline.status().rows;
       const attempts = new Map(previousAttempts.map(entry => [entry.row.productSku, entry]));
@@ -1245,7 +1250,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
         }
         const queue = new ProductionQueue(queuePath, !execute);
         try {
-          const registry = () => spreadsheetFirst ? readSheetRegistry(standing.shopId) :
+          const registry = () => spreadsheetFirst ? readStandingRegistry(standing.shopId) :
             readProductionRegistry(workerPath, standing.shopId, true);
           const last = queue.snapshot();
           const maintenanceDue = identityCatalog && (!identityCatalog.snapshot(standing.shopId, clock(), []) ||
@@ -1354,6 +1359,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
     let advanceCreation = true;
     for (const target of [...targets, ...finishTargets]) {
       const sku = target.productSku;
+      if (execute && standing?.continuous) standingQueueRoute(readStandingRegistry(standing.shopId), standing.shopId, standing.digest, sku);
       const pendingSource = pendingSources.get(sku);
       if (!advanceCreation && pendingSource) {
         const prior = previousAttempts.find(entry => entry.row.productSku === sku);
@@ -1423,10 +1429,9 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
             ...(completionOnly ? { completionOnly } : {}),
             ...(spreadsheetFirst && completionOnly ? { allowMovedCompletionSource: true } : {}),
             ...(spreadsheetFirst && standing ? { beforeNewExport: async (current: MockupifyJournal) => {
-              const readRegistry = () => readSheetRegistry(standing.shopId);
+              const readRegistry = () => readStandingRegistry(standing.shopId);
               const registry = readRegistry();
-              assertQueueRegistry(registry, standing.shopId, standing.digest);
-              if (outstandingQueueExports(registry.exports.map(entry => entry.journal), registry.historicalSheetHolds).length) {
+              if (standingQueueRoute(registry, standing.shopId, standing.digest, sku).outstanding) {
                 admissionHold('PHASE_C_OUTSTANDING_EXPORT_LIMIT', 'An existing export must finish before another export claim.');
               }
               if (current.designId === null) admissionHold('PHASE_C_CANDIDATE_UNAVAILABLE', 'Require the acknowledged design before export.');

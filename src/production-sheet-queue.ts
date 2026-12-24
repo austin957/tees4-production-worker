@@ -41,9 +41,30 @@ export function outstandingQueueExports(journals: MockupifyJournal[], historical
 export function assertQueueRegistry(registry: ProductionRegistry, shop?: string, policy?: string) {
   if (registry.dispatches.some(dispatch => !dispatch.settled) || registry.exports.some(({ journal }) =>
     !excluded6240(registry.quarantine, shop, policy, journal) &&
-    Object.values(journal.claims).some(claim => claim.state === 'dispatching' || claim.state === 'uncertain'))) {
+    Object.values(journal.claims).some(claim => claim.state !== 'acknowledged' && claim.state !== 'recovered'))) {
     throw new WorkerError('PIPELINE_RECONCILE_REQUIRED', 'Resolve outstanding provider writes before admitting new work.');
   }
+}
+
+// Use the full inventory for conflicts before deriving any actionable subset.
+export function standingQueueRoute(registry: ProductionRegistry, shop: string, policy: string, selectedSku?: string) {
+  assertQueueRegistry(registry, shop, policy);
+  if (selectedSku === quarantine6240.sku) {
+    throw new WorkerError('QUARANTINED_UNSETTLED', 'This historical assignment is permanently reserved.');
+  }
+  const actionable = registry.exports.map(entry => entry.journal)
+    .filter(j => !excluded6240(registry.quarantine, shop, policy, j));
+  const pending = outstandingQueueExports(actionable, registry.historicalSheetHolds);
+  const outstanding = pending[0];
+  if (pending.length > 1 || actionable.some(j => j !== outstanding && (
+    ((j.claims.start_export || j.exportId !== null) && !j.exportTerminal) || (j.directFinalization && !j.directFinalization.verifiedAt)))) {
+    throw new WorkerError('PHASE_C_OUTSTANDING_EXPORT_LIMIT', 'Reconcile all conflicting exports and unfinished writes.');
+  }
+  if (outstanding && (outstanding.plan.productionRow?.standingPolicyDigest !== policy ||
+      outstanding.plan.review.shop.id !== shop || (selectedSku && outstanding.plan.correlation.productSku !== selectedSku))) {
+    throw new WorkerError('PHASE_C_CANDIDATE_UNAVAILABLE', 'Another assignment owns the outstanding export.');
+  }
+  return { actionable, outstanding };
 }
 
 export type QueuedSource = {

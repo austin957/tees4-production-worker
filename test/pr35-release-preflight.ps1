@@ -207,26 +207,15 @@ function Assert-UnchangedTasks($Before, $After) {}
 function Read-ReleaseProcesses { @{ok=$true} }
 function Test-Tees4UnattendedWindow { $true }
 
-$sqliteFixture = Join-Path $PSScriptRoot 'pr35-preflight-fixture.mjs'
+$sqliteFixture = Join-Path $PSScriptRoot 'pr35-quarantine-restore.mjs'
 $script:node = (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
 $script:releaseNodeProbe = Join-Path (Split-Path -Parent $script) 'pr35-release-preflight.mjs'
 $temp = Join-Path ([IO.Path]::GetTempPath()) ('tees4-pr35 Windows fixture ' + [guid]::NewGuid().ToString('N'))
 $originalOptions = $env:NODE_OPTIONS
 [void](New-Item -ItemType Directory -Path $temp)
 try {
-    $fixture = Join-Path $temp 'create-fixtures.mjs'
-    @'
-import { copyFileSync, writeFileSync } from 'node:fs';
-import { pathToFileURL } from 'node:url';
-import { join } from 'node:path';
-const [modulePath, directory] = process.argv.slice(2);
-const { createDatabaseFixtures } = await import(pathToFileURL(modulePath));
-const files = createDatabaseFixtures(directory);
-files.artworkWorker = join(directory, 'Artwork Worker.sqlite');
-copyFileSync(files.worker, files.artworkWorker);
-writeFileSync(join(directory, 'inputs.json'), JSON.stringify(files));
-'@ | Set-Content -LiteralPath $fixture -Encoding UTF8
-    & $script:node --disable-warning=ExperimentalWarning $fixture $sqliteFixture $temp
+    $script:releaseNodeProbe = Join-Path $temp 'scripts/pr35-release-preflight.mjs'
+    & $script:node --disable-warning=ExperimentalWarning $sqliteFixture $temp
     if ($LASTEXITCODE -ne 0) { throw 'Fixture database creation failed.' }
     $script:databaseInputs = Join-Path $temp 'inputs.json'
     $script:files = @{}
@@ -252,6 +241,8 @@ writeFileSync(join(directory, 'inputs.json'), JSON.stringify(files));
         if ($hash -ine $entry.sha256) { throw 'Published backup receipt hash differs.' }
     }
 
+    & $script:node --disable-warning=ExperimentalWarning $sqliteFixture $temp $check.result.destination
+    if ($LASTEXITCODE -ne 0) { throw 'Historical claim or event bytes changed.' }
     $companion = $script:files.artworkWorker
     $script:files.artworkWorker = $script:files.worker
     Invoke-ReleaseCheck 'backupsAndRestore' $gate

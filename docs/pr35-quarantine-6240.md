@@ -12,6 +12,12 @@ The original Master Input row 509 for 3596288524-320 is associated with batch 62
 - Use the reviewed scripts/read-pr35-provider-evidence.mjs collector only after release pins are updated. It verifies page counts and uniqueness, absence of both 20275 and batch 6240, stable Shopify variant IDs and SKUs, existing legacy evidence, workbook identity and unchanged databases. It writes an exclusive local evidence file. The old ignored collector cannot authorize this exception. The reviewed provider file hash, five-minute age and all host gates remain required.
 - Test isolation uses a Node test child with synthetic hashes, shop and standing policy substituted in memory only. The production module has no override input. The test exercises direct retry denial, changed identifiers, history drift, a second uncertainty, interrupted responses, final SKU ownership and both sheet readbacks. The separate preflight tests cover counter and evidence changes.
 
+## Routing and Windows restore regression checks
+
+Every continuous standing cycle checks unresolved claims and Shopify dispatches before selecting a completion, existing assignment or fresh candidate. The same check runs when reading a completion scope and before advancing a target. Only the verified journal is excluded from actionable work. The full registry still reserves the historical SKU, row and product. Explicit selection of 3596288524-320 stops with QUARANTINED_UNSETTLED. The one outstanding export must belong to the selected assignment and policy.
+
+The Windows fixture uses the Worker journal and event DDL from workerSchema and a separate empty companion. The test copies the validator into its temporary directory, substituting only synthetic data digests. The production probe has no alternate pins. Missing, malformed, mismatched and modified evidence must fail before any disposable restore. The fixture checks exact journal and ordered event bytes in the saved database. The existing production restore verifier independently checks restored file hashes and SQLite evidence.
+
 ## Installed Worker disposition
 
 The December 24 inventory below records the exact prior installed hashes. Preserve the original installation, grants, task evidence and recovery files in place. These hashes describe provenance only. They confer no installation or rollback authority.

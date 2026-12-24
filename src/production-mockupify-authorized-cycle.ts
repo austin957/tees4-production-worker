@@ -1,3 +1,4 @@
+import { quarantine6240 } from './quarantine-6240.mjs';
 import { isAbsolute } from 'node:path';
 import { integer, object, onlyKeys, requiredText } from './config.js';
 import { mockupifyDigest, mockupifyRequestDigest } from './mockupify-writer-model.js';
@@ -171,6 +172,9 @@ export function continuousBacklog(journals: MockupifyJournal[],
 }
 
 export function selectStandingJournal(journals: MockupifyJournal[], productSku: string) {
+  if (productSku === quarantine6240.sku) {
+    throw new WorkerError('QUARANTINED_UNSETTLED', 'Historical assignment cannot be selected.');
+  }
   const selected = journals.find(journal => journal.plan.correlation.productSku === productSku);
   const pendingExport = journals.some(journal => journal !== selected && journal.claims.start_export &&
     !journal.skuHandoff && !journal.creationQualityReview && !journal.shopifyCreationVerification);

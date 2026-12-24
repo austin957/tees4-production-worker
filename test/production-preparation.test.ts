@@ -43,7 +43,7 @@ import type { ProductRead } from '../src/shopify-readonly.js';
 import { ShopifyCatalogCache } from '../src/shopify-catalog-cache.js';
 import { CandidateIdentityCatalog } from '../src/shopify-candidate-catalog.js';
 import { SheetQueueCheckpoint } from '../src/production-sheet-checkpoint.js';
-import { assertQueueRegistry, candidateSkuSet, selectSheetQueue, outstandingQueueExports, verifyCandidateSkuOwners } from '../src/production-sheet-queue.js';
+import { standingQueueRoute, assertQueueRegistry, candidateSkuSet, selectSheetQueue, outstandingQueueExports, verifyCandidateSkuOwners } from '../src/production-sheet-queue.js';
 import { trackCoordinatedWorkbookWrite, withMasterInputCoordination } from '../src/master-input-coordination.js';
 import { completeTrackedProduction } from '../src/pipeline-sheet-completion.js';
 import { pendingIntegrationHeaders } from '../src/pending-integrations.js';
@@ -1476,9 +1476,59 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
     assert.equal(registry.quarantine?.status, 'QUARANTINED_UNSETTLED');
     assert.throws(() => assertQueueRegistry(registry, shop.id, 'wrong'));
     assertQueueRegistry(registry, shop.id, policy.digest);
-    const another = structuredClone(registry.exports[0]!);
-    another.journal.plan.correlation.correlationId = 'another';
-    assert.throws(() => assertQueueRegistry({ ...registry, exports: [...registry.exports, another] }, shop.id, policy.digest));
+    const { selectStandingJournal } = await import('../src/production-mockupify-authorized-cycle.js');
+    const held = registry.exports[0]!.journal;
+    const reserved = held.plan.correlation.productSku;
+    const route = (records: ProductionRegistry, sku?: string) => standingQueueRoute(records, shop.id, policy.digest, sku);
+    assert.equal(route(registry).actionable.length, 0);
+    assert.equal(selectStandingJournal(route(registry, source.productSku).actionable, source.productSku), undefined);
+    assert.throws(() => route(registry, reserved), { code: 'QUARANTINED_UNSETTLED' });
+    assert.throws(() => selectStandingJournal([held], reserved), { code: 'QUARANTINED_UNSETTLED' });
+    const duplicate = { ...source, productSku: reserved, completion: null };
+    assert.equal(selectSheetQueue([duplicate, { ...duplicate, sourceRow: 999 }], [], () => new Map(),
+      registry, policy, new Map()).ordered.length, 0);
+    const pending = structuredClone(held);
+    delete pending.trackedCompletion;
+    pending.plan.correlation.correlationId = 'pending';
+    pending.plan.correlation.productSku = source.productSku;
+    pending.plan.productionRow!.standingPolicyDigest = policy.digest;
+    pending.designId = 88001;
+    pending.batchId = 88002;
+    pending.exportId = 88003;
+    pending.shopifyProductGid = null;
+    pending.observedProductGids = [];
+    Reflect.deleteProperty(pending, 'externalShopifyReadback');
+    pending.exportStatus = 'pending';
+    pending.claims.start_export!.state = 'acknowledged';
+    const completing = { ...registry, exports: [...registry.exports, { journal: pending, history: [] }] };
+    assert.equal(route(completing).outstanding, pending);
+    assert.equal(selectStandingJournal(route(completing, source.productSku).actionable, source.productSku), pending);
+    assert.throws(() => route(completing, 'other'), { code: 'PHASE_C_CANDIDATE_UNAVAILABLE' });
+    assert.throws(() => route({ ...completing, dispatches: [{ id: 'other', kind: 'initial', productId: 'p', settled: false }] }));
+    for (const operation of ['create_batch', 'upload_design', 'start_export'] as const) {
+      for (const state of ['uncertain', 'dispatching'] as const) {
+        for (const identity of ['same SKU', 'same batch', 'same design', 'different', 'same correlation']) {
+          const other = structuredClone(held);
+          if (identity !== 'same SKU') other.plan.correlation.productSku = 'other';
+          if (identity !== 'same correlation') other.plan.correlation.correlationId = 'other';
+          if (identity !== 'same batch') other.batchId = 99001;
+          if (identity !== 'same design') other.designId = 99002;
+          if (identity !== 'same correlation') delete other.trackedCompletion;
+          other.claims = { [operation]: { ...held.claims.start_export!, state, request: { operation } } };
+          for (const records of [registry, completing]) {
+            const conflict = { ...records, exports: [...records.exports, { journal: other, history: [] }] };
+            assert.throws(() => route(conflict), { code: 'PIPELINE_RECONCILE_REQUIRED' });
+            assert.throws(() => route(conflict, source.productSku), { code: 'PIPELINE_RECONCILE_REQUIRED' });
+          }
+        }
+      }
+    }
+    const extra = structuredClone(pending);
+    extra.exportId = 99003;
+    extra.plan.correlation.correlationId = 'other-active';
+    assert.throws(() => route({ ...completing, exports: [...completing.exports, { journal: extra, history: [] }] }),
+      { code: 'PHASE_C_OUTSTANDING_EXPORT_LIMIT' });
+    assert.deepEqual(api.posts, []);
   }
   const masterRowBeforeFence = structuredClone(source);
   const workflowStart = performance.now();
