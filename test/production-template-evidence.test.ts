@@ -120,7 +120,7 @@ test('dashboard-only standing approval pins the five templates without needing a
       { code: 'PHASE_C_TEMPLATE_EVIDENCE_INVALID' });
     assert.throws(() => assertTemplateEvidenceGrant(evidence, policy, { ...rule, price: '31.99' }), { code: 'PHASE_C_TEMPLATE_EVIDENCE_INVALID' });
     assert.throws(() => assertTemplateEvidenceGrant(evidence, { ...policy, owner: 'Someone else' }, rule), { code: 'PHASE_C_TEMPLATE_EVIDENCE_INVALID' });
-    assert.throws(() => read(input, input.review.expiresAt));
+    assert.throws(() => read(input, input.review.expiresAt), { code: 'PHASE_C_TEMPLATE_REVIEW_EXPIRED' });
     assert.throws(() => read({ ...input, dashboard: { ...input.dashboard, stagedPublications: 1 } }));
     assert.throws(() => read({ ...input, dashboard: { ...input.dashboard, verifiedBy: '' } }));
     assert.throws(() => read({ ...input, templateId: 10681 }));

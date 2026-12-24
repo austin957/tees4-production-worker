@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { crc32, deflateSync } from 'node:zlib';
 import { prepareMockupifyHandoffPng, stageMockupifyHandoff } from '../src/production-mockupify-stage.js';
-import { prepareMockupifyPreview } from '../src/production-mockupify-preview.js';
+import { AdmissionPreview, prepareMockupifyPreview } from '../src/production-mockupify-preview.js';
 import { standingMockupPreviewDecision, standingMockupPreviewPolicy } from '../src/production-mockupify-standing-policy.js';
 import type { ArtworkUploadHandoff } from '../src/production-artwork-handoff.js';
 
@@ -163,4 +163,19 @@ test('owner standing authorization is narrowly scoped to valid verified mockup p
   ]) {
     assert.equal(standingMockupPreviewDecision({ ...input, ...change }).reviewRequired, true);
   }
+});
+
+test('one admission reuses only identical preview bytes and still respects protected hours', async () => {
+  const cache = new AdmissionPreview();
+  const clock = () => Date.parse('2026-12-24T09:00:00-06:00');
+  const original = png(160, 160, true);
+  const first = await cache.prepare(original, clock);
+  assert.ok(first.candidate);
+  first.candidate.fill(0);
+  const again = await cache.prepare(Buffer.from(original), clock);
+  assert.ok(again.candidate);
+  assert.equal(sha(again.candidate), first.candidateSha256);
+  await assert.rejects(cache.prepare(original, () => Date.parse('2026-12-24T16:15:00-06:00')), { code: 'PRODUCTION_WINDOW' });
+  const different = await cache.prepare(png(170, 170, true), clock);
+  assert.notEqual(different.candidateSha256, first.candidateSha256);
 });

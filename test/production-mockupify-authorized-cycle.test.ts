@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 import test from 'node:test';
-import { advanceAuthorizedPhaseC, advanceBoundedPhaseCCreation, continuousBacklog, parseAuthorizedCyclePolicy, productionCycleMetrics, selectStandingJournal } from '../src/production-mockupify-authorized-cycle.js';
+import { assertScheduledPreparationWindow, isSkippableAdmissionIssue, orderStandingCandidates, advanceAuthorizedPhaseC, advanceBoundedPhaseCCreation, continuousBacklog, parseAuthorizedCyclePolicy, productionCycleMetrics, selectStandingJournal } from '../src/production-mockupify-authorized-cycle.js';
 import { mockupifyDigest, mockupifyRequestDigest, phaseCRegistrationScope, standingRegistrationScope, unclaimedMockupifyJournal } from '../src/mockupify-writer-model.js';
 import type { MockupifyClaim, MockupifyJournal, MockupifyOperation, StarsProviderObservation, SupervisedMockupifyPlan } from '../src/mockupify-writer-model.js';
 import { WorkerError } from '../src/model.js';
@@ -551,4 +551,48 @@ test('bounded progression preserves a pending export and rejects an unacknowledg
   missing.save({ ...missing.journal(), batchId: 11 });
   const held = await missing.run(() => assert.fail('No design upload without the prior durable acknowledgment'));
   assert.equal(held.issue, 'PIPELINE_RECONCILE_REQUIRED');
+});
+
+test('scheduled row 543 replay reserves future single-step ticks and resumes only export at 22:00 Central', () => {
+  const { journal, sku } = fixture();
+  const ack = { state: 'acknowledged' } as MockupifyClaim;
+  const batch = { ...journal, batchId: 6251, claims: { create_batch: ack } };
+  const design = { ...batch, designId: 70526, claims: { ...batch.claims, upload_design: ack } };
+  const ct = (time: string) => Date.parse('2026-12-24T' + time + '-06:00');
+  const check = (entry: MockupifyJournal | undefined, time: string, bounded = false) =>
+    assertScheduledPreparationWindow(entry, ct(time), 60, bounded);
+  check(undefined, '14:29:59');
+  for (const [entry, time] of [[undefined, '14:49:11.436'], [journal, '15:00:51.308'],
+    [batch, '15:16:00.252'], [design, '15:15:00'], [design, '15:30:04.006']] as const) {
+    assert.throws(() => check(entry, time), { code: 'EXPORT_SAFETY_MARGIN', retryAt: ct('22:00:00') });
+  }
+  check(batch, '14:59:59');
+  assert.throws(() => check(batch, '15:00:00'), { code: 'EXPORT_SAFETY_MARGIN' });
+  check(design, '15:14:59');
+  check(undefined, '14:49:11', true);
+  assert.throws(() => check(undefined, '15:15:00', true), { code: 'EXPORT_SAFETY_MARGIN' });
+  assert.throws(() => check(design, '16:15:00'), { code: 'MOCKUPIFY_WINDOW' });
+  assert.throws(() => assertScheduledPreparationWindow(batch, ct('10:00:00'), undefined, false), { code: 'EXPORT_MARGIN_REQUIRED' });
+  for (const current of [batch, design]) {
+    check(current, '22:00:00');
+    const attempts = new Map([[sku, { at: 1, issue: 'EXPORT_SAFETY_MARGIN' }]]);
+    assert.equal(continuousBacklog([current], attempts, { now: ct('22:00:00'), marginMinutes: 60 }).priority, current);
+  }
+  assert.equal(nextProductionMockupifyOperation(design).operation, 'start_export');
+  assert.equal(design.batchId, 6251);
+  assert.equal(design.designId, 70526);
+  const uncertain = { ...design, claims: { ...design.claims, start_export: { state: 'uncertain' } as MockupifyClaim } };
+  check(uncertain, '15:30:00');
+  assert.equal(nextProductionMockupifyOperation(uncertain).stage, 'RECONCILE_REMOTE_OPERATION');
+});
+
+test('bounded row-local holds can advance, global failures still stop and ranking probes each row once', () => {
+  for (const issue of ['PHASE_C_DESCRIPTION_REQUIRED', 'ARTWORK_APPROVED_REVISION_MISMATCH',
+    'ARTWORK_UPLOAD_SIZE_LIMIT', 'PHASE_C_TEMPLATE_REVIEW_EXPIRED']) assert.ok(isSkippableAdmissionIssue(issue));
+  for (const issue of ['MOCKUPIFY_HTTP_ERROR', 'QUARANTINED_UNSETTLED', 'PIPELINE_RECONCILE_REQUIRED',
+    'EXPORT_SAFETY_MARGIN', 'PHASE_C_TEMPLATE_EVIDENCE_INVALID']) assert.equal(isSkippableAdmissionIssue(issue), false);
+  const rows = Array.from({ length: 100 }, (_, n) => ({ sourceRow: n + 2, productSku: 'fixture-' + n })) as SupervisedMockupifyPlan['source'][];
+  let probes = 0;
+  assert.equal(orderStandingCandidates(rows, new Map(), row => { probes++; return row.sourceRow === 101; })[0], rows.at(-1));
+  assert.equal(probes, rows.length);
 });

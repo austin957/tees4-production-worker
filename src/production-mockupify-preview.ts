@@ -70,3 +70,21 @@ export async function prepareMockupifyPreview(source: Buffer, clock?: () => numb
     pixelsIdentical: false, attempts,
   };
 }
+
+// One admission only. Source, ledger, receipt, Drive and policy checks stay
+// outside this cache and run again. Only the deterministic encoding is reused.
+export class AdmissionPreview {
+  #last?: { hash: string; preview: Awaited<ReturnType<typeof prepareMockupifyPreview>> };
+
+  async prepare(source: Buffer, clock: () => number) {
+    assertProductionWindow(clock(), 30_000);
+    const hash = sha256(source);
+    if (this.#last?.hash !== hash) {
+      const preview = await prepareMockupifyPreview(source, clock);
+      if (!preview.candidate) return preview;
+      this.#last = { hash, preview };
+    }
+    const { candidate, ...metadata } = this.#last.preview;
+    return { ...structuredClone(metadata), candidate: candidate && Buffer.from(candidate) };
+  }
+}

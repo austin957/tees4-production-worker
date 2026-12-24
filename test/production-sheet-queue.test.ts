@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { backup } from 'node:sqlite';
@@ -226,4 +226,33 @@ test('variant prefix lookup checks the literal boundary and retains unknown suff
   });
   assert.deepEqual(await read.variantSkuPrefixOwners(['20-202']), [{ productId: owner.product.id, variantId: owner.id, sku: target }]);
   await assert.rejects(read.variantSkuPrefixOwners(['20-*']), { code: 'SHOPIFY_SKU_COVERAGE_INVALID' });
+});
+
+test('indexed selection retains conflicts from SKU-less physical rows and duplicate queue items', () => {
+  const a = row(543);
+  assert.equal(select([a, row(543, { productSku: null })]).entries.get(a.productSku!)?.issue, 'PREPARATION_DUPLICATE_SOURCE_SKU');
+  assert.equal(select([a], [a, a]).ordered.length, 0);
+});
+
+test('local cycle report separates outcomes from target issues, excludes interval end and suppresses raw log lines', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'cycle-summary-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const base = join(dir, 'cycle-' + 'a'.repeat(32));
+  const at = Date.parse('2026-12-24T15:15:00-06:00');
+  writeFileSync(base + '.stdout.json', JSON.stringify({ throughput: { observedAt: at }, outcome: 'ZERO_SHOPIFY_COMPLETIONS' }));
+  writeFileSync(base + '.stderr.log', [
+    'ignored private detail',
+    JSON.stringify({ at, event: 'phase_c_target', state: 'started' }),
+    JSON.stringify({ at, event: 'phase_c_target', state: 'held', issue: 'EXPORT_SAFETY_MARGIN', sku: 'private' }),
+    JSON.stringify({ at: at + 1, event: 'phase_c_target', state: 'advanced' }),
+    ...[2, 8].map(elapsedMs => JSON.stringify({ at, stage: 'TEST', state: 'completed', elapsedMs })),
+  ].join('\n'));
+  const result = spawnSync(process.execPath, ['scripts/production-cycle-summary.mjs', dir,
+    new Date(at).toISOString(), new Date(at + 1).toISOString()], { encoding: 'utf8' });
+  assert.equal(result.status, 0);
+  assert.doesNotMatch(result.stdout, /private/);
+  const report = JSON.parse(result.stdout);
+  assert.deepEqual(report.outcomes, { ZERO_SHOPIFY_COMPLETIONS: 1 });
+  assert.deepEqual(report.targetResults, { EXPORT_SAFETY_MARGIN: 1 });
+  assert.deepEqual(report.stages.TEST, { count: 2, medianMs: 5 });
 });

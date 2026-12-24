@@ -11,7 +11,7 @@ import { readArtworkUploadHandoffs } from './production-artwork-handoff.js';
 import { checkArtworkLink, readStableArtwork } from './production-artwork.js';
 import { parseArtworkSourceNotes } from './production-artwork-source.js';
 import { locateArtworkOriginal } from './production-artwork-intake.js';
-import { prepareMockupifyPreview } from './production-mockupify-preview.js';
+import { type AdmissionPreview, prepareMockupifyPreview } from './production-mockupify-preview.js';
 import { standingMockupPreviewDecision, standingMockupPreviewPolicy } from './production-mockupify-standing-policy.js';
 import { assertProductionMockupPreview } from './production-mockupify-upload-policy.js';
 import type { VerifiedStagedPhaseCArtwork } from './production-phase-c-artwork-evidence.js';
@@ -55,6 +55,7 @@ export function originalFromPlan(plan: SupervisedMockupifyPlan): OriginalArtwork
 }
 
 type StandingArtworkOptions = {
+  admissionPreview?: AdmissionPreview;
   config: ArtworkConfig; journalPath: string; drive: ReturnType<typeof googleDriveArtwork>;
   readRows: () => Promise<MasterInputArtworkRow[]>; clock: () => number; stagingDirectory?: string; reportMissingOriginal?: boolean;
 };
@@ -156,7 +157,8 @@ export async function standingArtwork(row: SupervisedSourceRow, original: Origin
   if (sha256(bytes) !== receipt.outputSha256) {
     admissionHold('MOCKUPIFY_HANDOFF_CHECKSUM', 'The production PNG differs from the verified receipt.');
   }
-  const preview = await prepareMockupifyPreview(bytes, options.clock);
+  const preview = options.admissionPreview ? await options.admissionPreview.prepare(bytes, options.clock) :
+    await prepareMockupifyPreview(bytes, options.clock);
   const decision = standingMockupPreviewDecision({ status: preview.status, candidateSha256: preview.candidateSha256,
     candidateSize: preview.candidateSize, paletteColors: preview.colors, width: preview.dimensions?.width ?? null,
     transparencyVerified: true, sourceVerified: true });

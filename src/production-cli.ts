@@ -21,7 +21,7 @@ import { eligiblePipelineRow } from './production-pipeline.js';
 import { object, onlyKeys } from './config.js';
 import type { ArtworkVariation } from './production-artwork-config.js';
 import { diagnoseRegisteredMockupifySource } from './mockupify-source-diagnostic.js';
-import { advanceAuthorizedPhaseC, advanceBoundedPhaseCCreation, assertCompletionOnlyExport, continuousBacklog, isSkippableAdmissionIssue, orderStandingCandidates, productionCycleMetrics,
+import { advanceAuthorizedPhaseC, advanceBoundedPhaseCCreation, assertCompletionOnlyExport, assertScheduledPreparationWindow, continuousBacklog, isSkippableAdmissionIssue, orderStandingCandidates, productionCycleMetrics,
   parseAuthorizedCyclePolicy, selectStandingJournal } from './production-mockupify-authorized-cycle.js';
 import type { PhaseCCreationStep, ProductionCycleRow } from './production-mockupify-authorized-cycle.js';
 import type { PipelineEntry, PipelineEvidence } from './production-pipeline.js';
@@ -85,7 +85,8 @@ import { planProductionQueue } from './production-queue-plan.js';
 import { mockupifyDigest, unclaimedMockupifyJournal } from './mockupify-writer-model.js';
 import type { MockupifyJournal } from './mockupify-writer-model.js';
 import { readApprovedMockupifyConfig } from './mockupify-preparation.js';
-import { mockupifyReadOnly } from './mockupify-readonly.js';
+import { AdmissionPreview } from './production-mockupify-preview.js';
+import { MockupifyReadFailure, mockupifyReadOnly } from './mockupify-readonly.js';
 import { discoverProduction, pendingProductionItems, standingVerificationDue } from './production-discovery.js';
 import type { ProductionItem } from './production-discovery.js';
 import { exportAssessments } from './production-matching.js';
@@ -775,7 +776,8 @@ async function admitStandingRow(options: {
   const stage = batchStages(event => reportWorkerStage({ ...event, event: 'phase_c_admission_stage', sku }),
     name => name === 'STANDING_ARTWORK_PRODUCTION' ? 0 :
       name === 'REGISTRATION_PHASE_C' ? 24 * 60_000 : name === 'SHOPIFY_PRODUCT_DETAILS' ? 15 * 60_000 : 180_000);
-  const artwork = { ...standingArtworkOptions(values, env, journalPath, clock, dirname(workerPath)), reportMissingOriginal: policy.continuous };
+  const artwork = { ...standingArtworkOptions(values, env, journalPath, clock, dirname(workerPath)),
+    admissionPreview: new AdmissionPreview(), reportMissingOriginal: policy.continuous };
   const variation = artwork.config.garmentVariations.get(source.garment ?? '');
   if (!variation) admissionHold('ARTWORK_GARMENT_MAPPING_REQUIRED', 'Configure the verified production artwork variation.');
   const verifyCatalog = standingCatalogReader(env, values['color-mappings'], policy, rule, store, clock);
@@ -1186,6 +1188,10 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
         identityCatalog = new CandidateIdentityCatalog(queuePath + '.shopify-identity.sqlite');
       }
     }
+    const boundedProgression = execute && !completionOnly && standing?.creationWindow && !selectedSku &&
+      env.TEES4_SCHEDULED_PRODUCT_CYCLE === 'true' && env.TEES4_PHASE_C_BOUNDED_PROGRESSION === 'true' &&
+      exportMarginMinutes !== undefined && exportMarginMinutes >= 60;
+    const scheduledCreation = execute && standing?.creationWindow && env.TEES4_SCHEDULED_PRODUCT_CYCLE === 'true';
     if (completionOnly && standing) {
       guard();
       const { journal } = completionOnly.read();
@@ -1244,7 +1250,22 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
       if (!standing.continuous && !targets.length && owned.length >= standing.maxProducts) {
         results.push({ sku: null, state: 'held', issue: 'PHASE_C_POLICY_ADMISSION_LIMIT' });
       }
-      if (route?.allowAdmission !== false && !targets.length && !finishTargets.length &&
+      // Avoid two full Shopify indexes solely to find a row we cannot start.
+      // Existing claims, held journals, targeted recovery and completion stay on their normal paths.
+      let admissionDeferred = false;
+      if (scheduledCreation && !selectedSku && !recovery && !targets.length && !finishTargets.length &&
+          route?.allowAdmission && !backlog?.deferred) {
+        try {
+          assertScheduledPreparationWindow(undefined, clock(), exportMarginMinutes, !!boundedProgression);
+        } catch (error) {
+          if (!(error instanceof ProductionWriteDeferred)) throw error;
+          admissionDeferred = true;
+          results.push({ sku: null, state: 'deferred', issue: error.code, retryAt: error.retryAt });
+          diagnostic({ event: 'phase_c_admission_deferred', issue: error.code, retryAt: error.retryAt });
+        }
+      }
+      if (!admissionDeferred &&
+          route?.allowAdmission !== false && !targets.length && !finishTargets.length &&
           (standing.continuous || owned.length < standing.maxProducts)) {
         if (execute) {
           await verifyPilot();
@@ -1354,9 +1375,6 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
     if (selectedSku && ![...targets, ...finishTargets].some(target => target.productSku === selectedSku)) {
       admissionHold('PHASE_C_CANDIDATE_UNAVAILABLE', 'The requested SKU is out of scope, has conflicting provider evidence, or another target already owns the cycle.');
     }
-    const boundedProgression = execute && !completionOnly && standing?.creationWindow && !selectedSku &&
-      env.TEES4_SCHEDULED_PRODUCT_CYCLE === 'true' && env.TEES4_PHASE_C_BOUNDED_PROGRESSION === 'true' &&
-      exportMarginMinutes !== undefined && exportMarginMinutes >= 60;
     const productiveSteps: ({ sku: string; operation: 'admission'; elapsedMs: number; acknowledged: true } |
       ({ sku: string } & PhaseCCreationStep))[] = [];
     let advanceCreation = true;
@@ -1380,6 +1398,20 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
       let observedJournal: MockupifyJournal | undefined;
       diagnostic({ event: 'phase_c_target', state: 'started', sku });
       try {
+        const checkSchedule = (current?: MockupifyJournal) => {
+          if (scheduledCreation && !completionOnly) {
+            assertScheduledPreparationWindow(current, clock(), exportMarginMinutes, !!boundedProgression);
+          }
+        };
+        checkSchedule(initial);
+        // Reject expired local evidence before a shop read or any artwork work.
+        // The normal live catalog, grant and dispatch checks still run independently.
+        if (execute && standing?.creationWindow && pendingSource) {
+          const rule = admissionTemplate(standing, pendingSource)!;
+          if (rule.metadataEvidence) {
+            assertTemplateEvidenceGrant(readTemplateEvidence(rule.metadataEvidence, clock(), true), standing, rule);
+          }
+        }
         if (standing && pendingSource && !execute) {
           const preview = await previewStandingRow({ values, env, clock, queuePath, workerPath, journalPath, store, approved, source: pendingSource, policy: standing });
           results.push({ sku, state: 'preview', issue: preview.issue, preview });
@@ -1485,6 +1517,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
           const operationGuard = () => {
             guard();
             checkProgression?.();
+            checkSchedule(journal);
           };
           return advanceAuthorizedPhaseC(journal, {
             execute, policy: cyclePolicy, guard: operationGuard, writer: writer(operationGuard), clock,
@@ -1558,11 +1591,17 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
           results.push(await advance(journal));
         }
       } catch (error) {
+        if (error instanceof MockupifyReadFailure) {
+          const saved = getJournalIfPresent(sku);
+          diagnostic({ event: 'phase_c_provider_read_failed', sku, ...error.diagnostic(),
+            phase: !saved ? 'pre_journal' : saved.claims.start_export ? 'export_claim_present' : 'registered',
+            batchId: saved?.batchId ?? null, designId: saved?.designId ?? null });
+        }
         const issue = asWorkerError(error).code;
-        const state = error instanceof WorkerError ? 'held' : 'failed';
-        results.push({ sku, state, issue });
+        const state = error instanceof ProductionWriteDeferred ? 'deferred' : error instanceof WorkerError ? 'held' : 'failed';
+        results.push({ sku, state, issue, ...(error instanceof ProductionWriteDeferred ? { retryAt: error.retryAt } : {}) });
         const queued = sheetCandidates.get(sku);
-        if (queued && checkpoint) checkpoint.record(queued, clock(), undefined, issue, true);
+        if (queued && checkpoint && !(error instanceof ProductionWriteDeferred)) checkpoint.record(queued, clock(), undefined, issue, true);
       } finally {
         const result = results.at(-1);
         const current = getJournalIfPresent(sku);
@@ -1602,7 +1641,8 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
           }
         }
       }
-      if (standing?.continuous && !isSkippableAdmissionIssue(results.at(-1)?.issue ?? null)) advanceCreation = false;
+      if (standing?.continuous && (!pendingSource || after.has(sku) ||
+          !isSkippableAdmissionIssue(results.at(-1)?.issue ?? null))) advanceCreation = false;
     }
     const summary: Record<string, number> = {};
     for (const row of results) summary[row.state] = (summary[row.state] ?? 0) + 1;

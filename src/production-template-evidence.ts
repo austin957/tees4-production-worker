@@ -41,6 +41,10 @@ export function readTemplateEvidence(path: string, now: number, standingWindow =
   const observedAt = integer(dashboard.observedAt, 'Template dashboard observation time', grantApprovedAt, now);
   const review = object(row.review, 'Template owner review');
   onlyKeys(review, ['by', 'evidence', 'reviewedAt', 'expiresAt'], 'Template owner review');
+  if (standingWindow && dashboardOnly && typeof review.expiresAt === 'number' &&
+      Number.isSafeInteger(review.expiresAt) && review.expiresAt <= now) {
+    throw new WorkerError('PHASE_C_TEMPLATE_REVIEW_EXPIRED', 'Require a current owner review for this template.');
+  }
   const reviewedAt = integer(review.reviewedAt, 'Template review time', observedAt, now);
   const shopDomain = requiredText(row.shopDomain, 'Shopify domain');
   const catalogDigest = requiredText(row.catalogDigest, 'Reviewed template catalog digest');

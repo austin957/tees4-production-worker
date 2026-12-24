@@ -4,7 +4,7 @@ import { runMockupifyCommand } from '../src/mockupify-cli.js';
 import { templateCatalogDigest } from '../src/production-template-evidence.js';
 import { reviewedTemplateMetadata } from '../src/production-admission-policy.js';
 import { mockupifyDigest } from '../src/mockupify-writer-model.js';
-import { mockupifyReadOnly } from '../src/mockupify-readonly.js';
+import { MockupifyReadFailure, mockupifyReadOnly } from '../src/mockupify-readonly.js';
 
 const env = { TEES4_MOCKUPIFY_API_KEY: 'fixture-key' };
 const created = '2026-01-01T00:00:00Z';
@@ -314,4 +314,30 @@ test('export parsing distinguishes an empty array from malformed or unsupported 
   for (let index = 0; index < 3; index++) {
     await assert.rejects(client.getExport(1), { code: 'MOCKUPIFY_INVALID_RESPONSE' });
   }
+});
+
+test('a missing historical reference reports the exact GET route and digest without body, token or retries', async () => {
+  const hashes: string[] = [];
+  for (const status of [404, 503, 403]) {
+    let calls = 0;
+    const client = mockupifyReadOnly(env, async (_, options) => {
+      calls++;
+      assert.equal(options?.method, 'GET');
+      return new Response('sensitive provider response', { status });
+    });
+    await assert.rejects(client.getExport(20216), error => {
+      assert.ok(error instanceof MockupifyReadFailure);
+      const report = error.diagnostic();
+      assert.equal(report.endpoint, '/api/exports/20216/');
+      assert.equal(report.status, status);
+      assert.equal(report.method, 'GET');
+      assert.match(report.requestDigest, /^[a-f0-9]{64}$/);
+      hashes.push(report.requestDigest);
+      assert.doesNotMatch(JSON.stringify(error), /sensitive|fixture-key|Bearer/);
+      assert.equal(error.retryable, status === 503);
+      return true;
+    });
+    assert.equal(calls, 1);
+  }
+  assert.equal(new Set(hashes).size, 1);
 });

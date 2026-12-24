@@ -64,7 +64,9 @@ const rowAdmissionHolds = new Set([
   'ARTWORK_DESTINATION_CONFLICT', 'ARTWORK_FILENAME_VARIATION_COLLISION', 'ARTWORK_LEGACY_OUTPUT_REVIEW_REQUIRED',
   'ARTWORK_EXISTING_PRODUCT_OR_DISPATCH', 'MOCKUP_ASSET_REVIEW_REQUIRED',
   'PREPARATION_COLOR_EVIDENCE', 'SUPPLIER_COLOR_CODE_MAPPING_REQUIRED', 'SUPPLIER_COLOR_UNAVAILABLE',
-  'PREPARATION_COMPLETED_TITLE_MATCH',
+  'PHASE_C_TEMPLATE_REVIEW_EXPIRED',
+  'PREPARATION_COMPLETED_TITLE_MATCH', 'PHASE_C_DESCRIPTION_REQUIRED',
+  'ARTWORK_APPROVED_REVISION_MISMATCH', 'ARTWORK_UPLOAD_SIZE_LIMIT',
   'SHOPIFY_CANDIDATE_SKU_CONFLICT',
 ]);
 
@@ -142,9 +144,23 @@ export function productionCycleMetrics(evaluated: Set<string>, results: Producti
 
 export function orderStandingCandidates(rows: SupervisedSourceRow[], attempts: ReadonlyMap<string, Pick<PipelineEntry, 'at'>>,
   artworkReady: (row: SupervisedSourceRow) => boolean = () => false) {
-  return [...rows].sort((a, b) => Number(artworkReady(b)) - Number(artworkReady(a)) ||
+  const ready = new Set(rows.filter(row => artworkReady(row)));
+  return [...rows].sort((a, b) => Number(ready.has(b)) - Number(ready.has(a)) ||
     (attempts.get(a.productSku!)?.at ?? 0) - (attempts.get(b.productSku!)?.at ?? 0) ||
     a.sourceRow - b.sourceRow);
+}
+
+// Scheduled single-step cycles consume a separate PT15M invocation per remaining
+// operation. Forecast conservatively. This never authorizes an actual dispatch.
+export function assertScheduledPreparationWindow(journal: MockupifyJournal | undefined,
+  now: number, margin: number | undefined, bounded: boolean) {
+  const next = journal && nextProductionMockupifyOperation(journal);
+  if (journal && (journal.skuHandoff || journal.claims.start_export || journal.exportId !== null ||
+      next?.stage === 'RECONCILE_REMOTE_OPERATION' || (next?.stage === 'HOLD' && journal.registrationState !== 'pending_review'))) return;
+  const ticks = bounded ? 0 : !journal || journal.registrationState === 'pending_review' ? 3 :
+    next?.operation === 'create_batch' ? 2 : next?.operation === 'upload_design' ? 1 : 0;
+  assertExportWindow(now, margin);
+  if (margin !== undefined) assertExportWindow(now, Math.max(60, margin) + ticks * 15);
 }
 
 export function continuousBacklog(journals: MockupifyJournal[],
@@ -157,7 +173,7 @@ export function continuousBacklog(journals: MockupifyJournal[],
   if (!pendingExport && exportWindow) {
     const windowDeferred = unfinished.find(journal =>
       attempts.get(journal.plan.correlation.productSku)?.issue === 'EXPORT_SAFETY_MARGIN' &&
-      nextProductionMockupifyOperation(journal).stage === 'EXPORT_WINDOW_PREFLIGHT');
+      ['CREATE_ISOLATED_BATCH', 'UPLOAD_APPROVED_MOCKUP', 'EXPORT_WINDOW_PREFLIGHT'].includes(nextProductionMockupifyOperation(journal).stage));
     if (windowDeferred) {
       try {
         assertExportWindow(exportWindow.now, exportWindow.marginMinutes);

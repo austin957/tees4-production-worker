@@ -98,7 +98,15 @@ export function selectSheetQueue(rows: SupervisedSourceRow[], items: ProductionI
   policy: AdmissionPolicy, attempts: ReadonlyMap<string, Pick<PipelineEntry, 'at'>>,
   artworkReady?: (row: SupervisedSourceRow) => boolean, allowUnreconciledSource = false) {
   const bySku = new Map<string, SupervisedSourceRow[]>();
+  const physicalRows = new Set<number>();
+  const duplicates = new Set<number>();
+  const itemsBySku = Map.groupBy(items, item => item.productSku);
+  const byJournal = Map.groupBy(registry.exports.filter(entry =>
+    entry.journal.plan.correlation.spreadsheetId === masterInput.spreadsheetId),
+    entry => entry.journal.plan.correlation.productSku);
   for (const row of rows) {
+    if (physicalRows.has(row.sourceRow)) duplicates.add(row.sourceRow);
+    physicalRows.add(row.sourceRow);
     if (row.productSku) bySku.set(row.productSku, [...(bySku.get(row.productSku) ?? []), row]);
   }
   const observations = readObservations(items.flatMap(item => item.source?.kind === 'live' ? [item.source.digest] : []));
@@ -107,11 +115,10 @@ export function selectSheetQueue(rows: SupervisedSourceRow[], items: ProductionI
     const row = matches[0]!;
     const rule = standingRowAdmission(policy, row);
     const templateId = rule.template?.id ?? null;
-    const journal = registry.exports.find(entry => entry.journal.plan.correlation.spreadsheetId === masterInput.spreadsheetId &&
-      entry.journal.plan.correlation.productSku === sku)?.journal;
-    const known = items.filter(item => item.productSku === sku);
+    const journal = byJournal.get(sku)?.[0]?.journal;
+    const known = itemsBySku.get(sku) ?? [];
     const item = known[0];
-    const physicalConflict = rows.filter(candidate => candidate.sourceRow === row.sourceRow).length !== 1;
+    const physicalConflict = duplicates.has(row.sourceRow);
     const oldSource = item?.source && observations.get(item.source.digest);
     const entry: QueuedSource = {
       workbookId: masterInput.spreadsheetId, identity: mockupifyDigest([masterInput.spreadsheetId, sku, row.artworkSku, row.garment, templateId]),
