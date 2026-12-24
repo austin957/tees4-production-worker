@@ -1,5 +1,5 @@
 {
-  "revision": "c20a7ebc51cb6ea2f60faa84844ed2198d4a56b6",
+  "revision": "d696acaa87c40d432d6c08009512d6ba0fccea43",
   "count": 199,
   "files": [
     {
@@ -180,7 +180,7 @@
     },
     {
       "file": "src/mockupify-readonly.js",
-      "sha256": "368b5a16b0e6961f28274845bc8988dc6ded71f7a2782268162705632a0259ab"
+      "sha256": "77ad251ddec00c7aa09bf97c7811376d9dfe01321c21350aac8b3dd6f618289a"
     },
     {
       "file": "src/mockupify-sku-replacement.js",
@@ -200,7 +200,7 @@
     },
     {
       "file": "src/mockupify-writer.js",
-      "sha256": "9bf525c62fd25b3ffa0b42eced8886b7b15f825eca16fa53e9188e5acd972e27"
+      "sha256": "b8416617709bd47a6664b8d454ba93668c12d90ed15b0b981d18f89ceac88b0e"
     },
     {
       "file": "src/mockupify.js",
@@ -220,7 +220,7 @@
     },
     {
       "file": "src/pipeline-sheet-completion.js",
-      "sha256": "5c86a22e9e6327d0af412a25c7b55df8ca3ca68002d8df91e4363153344e6007"
+      "sha256": "2fc30da360cc682e481b6f5d04e0e48ba1915d77ef7abbea4abdf7d7da49c4b2"
     },
     {
       "file": "src/pr35-legacy-artwork-settlement.mjs",
@@ -228,7 +228,7 @@
     },
     {
       "file": "src/process-diagnostics.js",
-      "sha256": "373cb029f5225d12ae8da023e0d7d50304d2b13f9310cf80bdaa421d5eccdcec"
+      "sha256": "bad9c040a510006fd2429560b0087e086eaa9737ed786338d7065a44176b4c14"
     },
     {
       "file": "src/process-identity.js",
@@ -296,7 +296,7 @@
     },
     {
       "file": "src/production-cli.js",
-      "sha256": "0f6b85378f7c5fee4120ec9c8e367b47e5b907e453e49ae169d591750f3ecef1"
+      "sha256": "2d26696a4e9967bb019cf0859bb67fd1c9f0ca86a655c68f365af20af7d793f4"
     },
     {
       "file": "src/production-completion-source.js",
@@ -316,7 +316,7 @@
     },
     {
       "file": "src/production-mockupify-authorized-cycle.js",
-      "sha256": "60e262be5e83c2889d6440258587fae6fadfb0dc5521f65cd2d26733b3bacacc"
+      "sha256": "e7b164384bd0aa91ac31c35f53ecb50004b10b114321ab64f003c77e4aadf1e6"
     },
     {
       "file": "src/production-mockupify-catalog-enrichment.js",
@@ -360,7 +360,7 @@
     },
     {
       "file": "src/production-pipeline-verification.js",
-      "sha256": "dc7b7c9f907ea3c6fdc30c3822976530f8f2acc6adb14c3b540b707490bb1e75"
+      "sha256": "a32adc17f064286b01ff0fe1634c7301f7d38459f8174172dfd1c97bf3615efb"
     },
     {
       "file": "src/production-pipeline.js",
@@ -452,7 +452,7 @@
     },
     {
       "file": "src/shopify-direct-finalization.js",
-      "sha256": "87e541ce79c806ca73f14743944df2ba17419b1b336c125a877e19dc3b225728"
+      "sha256": "3fde8f11ff2cba7139eb29a6983bad82026b231bc7a251dfc3fa25f5c955197d"
     },
     {
       "file": "src/shopify-hextom.js",
@@ -608,7 +608,7 @@
     },
     {
       "file": "test/mockupify-readonly.test.js",
-      "sha256": "a8baeb4860bd0855b44c7014d22d270ee92ba6182b5caed2aa6e9cf497e82342"
+      "sha256": "68a3bef554cdd29e7f00bae217d9fe6a20b454876596fbdd80047711e0738931"
     },
     {
       "file": "test/mockupify-sku-replacement.test.js",
@@ -676,7 +676,7 @@
     },
     {
       "file": "test/production-mockupify-authorized-cycle.test.js",
-      "sha256": "babff2a40c31024af115379259219a867582cf54b57d7ff489043593eb8ae3f5"
+      "sha256": "2088d82ee4e0e0906c9db77e25c356f99e16f0af323a19d4877b282a783fb61e"
     },
     {
       "file": "test/production-mockupify-batch-registration.test.js",
@@ -696,7 +696,7 @@
     },
     {
       "file": "test/production-mockupify-stage.test.js",
-      "sha256": "70baea11e489298e8a2a8457996fd3306419e18a987425e2c37c1ad3b524a1b8"
+      "sha256": "00cccc05bfbb6bc893b521ea0601faf2b7d3eec08335778637b4cbc247de4d79"
     },
     {
       "file": "test/production-mockupify-upload-policy.test.js",
@@ -708,7 +708,7 @@
     },
     {
       "file": "test/production-pipeline.test.js",
-      "sha256": "a383c5e3db3f89e542b42bcd90150177c88e7593e708e7d8e0ddc0e36e7ee845"
+      "sha256": "4bd4a35ff120ce40a7691d89c786e6a01aea5da858607a0a2900d84df9dfad2e"
     },
     {
       "file": "test/production-preparation.test.js",
