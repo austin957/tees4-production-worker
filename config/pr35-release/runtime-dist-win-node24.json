@@ -1,6 +1,6 @@
 {
-  "revision": "778b7fd1ed0329008f6a3865e649e8bec6e5eb03",
-  "count": 193,
+  "revision": "23984cab31769db2f061ce5abbb0e290471ac716",
+  "count": 196,
   "files": [
     {
       "file": "src/adapters.js",
@@ -61,6 +61,10 @@
     {
       "file": "src/cli.js",
       "sha256": "2ec3534c3969ac3b5866c4f90fc9be794be8b9c8fb765d1656196e1b46f1f35a"
+    },
+    {
+      "file": "src/completed-export-archive.js",
+      "sha256": "540214b02723a85082f7228d7e69fc1b0f0220c8d36e6ea5f3a087640fc4e8c9"
     },
     {
       "file": "src/config.js",
@@ -188,7 +192,7 @@
     },
     {
       "file": "src/mockupify-writer.js",
-      "sha256": "086c8c5ebe8b1e630c087f6f49d1ff3930ea80d55510e33d96db9e7bfab1fbbe"
+      "sha256": "241c93af5e70ba644df816a208bedfdef08404d120da5f8f12fe8a7edde380b0"
     },
     {
       "file": "src/mockupify.js",
@@ -284,7 +288,7 @@
     },
     {
       "file": "src/production-cli.js",
-      "sha256": "aaf590a2125071864baebcc397207a6bc89ce1c853c77d70f96c16c7f806fa44"
+      "sha256": "6aeee361418d42b637684db50dd2ad0365befb1e4bb0142b786908f218de50e4"
     },
     {
       "file": "src/production-completion-source.js",
@@ -292,7 +296,7 @@
     },
     {
       "file": "src/production-discovery.js",
-      "sha256": "77b9ebe4ca23d206a58e6678c74299c270dff76b203af34d7a41f8aa5e2ff381"
+      "sha256": "e84cf88fd0dfe21acf72b05f28a5f0f338cc40e4cdf39bf74dcb1512585b8e37"
     },
     {
       "file": "src/production-festive-recovery.js",
@@ -304,7 +308,7 @@
     },
     {
       "file": "src/production-mockupify-authorized-cycle.js",
-      "sha256": "04b6b753868cdbef0553750f1a7f0b27f786324d0974d31cc6cfe0b68edbf9bc"
+      "sha256": "9352ff2979371cb75ae5e5924b7635846b812d8af31b255383df31d30608bddd"
     },
     {
       "file": "src/production-mockupify-catalog-enrichment.js",
@@ -360,7 +364,7 @@
     },
     {
       "file": "src/production-preparation.js",
-      "sha256": "6473a709a26de014727a20ad5a33a54afbc0be34ab17bf734525ae9e952c37ab"
+      "sha256": "2415a394ff8c427d1cb3ce2527aabb9a6a784d6bb66c057dd89ab353291f44ef"
     },
     {
       "file": "src/production-product-automation.js",
@@ -376,7 +380,7 @@
     },
     {
       "file": "src/production-registry.js",
-      "sha256": "47c187dc76c32d1418d2eb97ce2eb0a09242d36a122c6c0f01846a639390deb7"
+      "sha256": "07dfa8c7ef604e88cdb11607a0740c9b3735cfe7676b61a5ba649cd41d2046d7"
     },
     {
       "file": "src/production-retail-price-approval.js",
@@ -392,7 +396,7 @@
     },
     {
       "file": "src/production-sheet-queue.js",
-      "sha256": "533e669daff614d66de53ccca2bdd7891bb44ed5dd090c0b9828ec50d1f76332"
+      "sha256": "d2b5faa367aa7a9c6891f8b76a53079c214b1126bffccd3383653a865a80a1d9"
     },
     {
       "file": "src/production-state.js",
@@ -409,6 +413,10 @@
     {
       "file": "src/production-template-readiness.js",
       "sha256": "0a021013b4701d70579c9d7b84aab5650d07590ffe9b45073ec17be569b2c2d7"
+    },
+    {
+      "file": "src/quarantine-6240.mjs",
+      "sha256": "64276aebbc70c21ddc1860280ea8ed58c394915e896a5ce9e071a4c203568401"
     },
     {
       "file": "src/sheets.js",
@@ -516,7 +524,7 @@
     },
     {
       "file": "src/store.js",
-      "sha256": "6cf0bb63d0e0f28dfd09a93c00d5f540315075cb58a746337f7728159d7a013a"
+      "sha256": "4e308c2b222b469c3357899d4e61248681f4b9a0c47933e5c8de2a9c1e4dbc80"
     },
     {
       "file": "src/worker.js",
@@ -692,7 +700,7 @@
     },
     {
       "file": "test/production-preparation.test.js",
-      "sha256": "5673b2db7480639ffbb2ac495d9806f108c9e38045d5122b68f0020364adf592"
+      "sha256": "6fe00811894b61d00be18e8ae8cd8584f23ab69167b599e2b3a6014a69f0fc06"
     },
     {
       "file": "test/production-product-automation.test.js",
@@ -717,6 +725,10 @@
     {
       "file": "test/production-worker-cycle.test.js",
       "sha256": "d5048c62bdba9c7fc6836d0ae1275c8777d0851d9512aa2e396e657f695100c4"
+    },
+    {
+      "file": "test/quarantine.test.js",
+      "sha256": "2850e327a732e3a562f8476554a8eec264f21268e17a3f22466b7ff3ff16b35e"
     },
     {
       "file": "test/shopify-candidate-catalog.test.js",
