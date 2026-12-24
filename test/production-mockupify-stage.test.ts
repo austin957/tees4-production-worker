@@ -179,3 +179,26 @@ test('one admission reuses only identical preview bytes and still respects prote
   const different = await cache.prepare(png(170, 170, true), clock);
   assert.notEqual(different.candidateSha256, first.candidateSha256);
 });
+
+test('offline blackout evidence inspects an existing pinned PNG and never stages a replacement', async () => {
+  const { inspectPrepared } = await import(new URL('../../scripts/production-artwork-preflight.mjs', import.meta.url).href);
+  const bytes = (await prepareMockupifyPreview(png(120, 120, true))).candidate!;
+  const hash = sha(bytes);
+  const pin = { fileId: 'source', revisionId: 'v1', version: '1', sha256: 'a'.repeat(64) };
+  const receipt = { sourcePin: pin, artworkSku: 'fixture', variation: 'Adult', sourceSha256: pin.sha256,
+    driveFileId: 'production', outputSha256: 'b'.repeat(64) };
+  const plan = { artwork: { originalRef: 'drive:source@revision:v1', originalSha256: pin.sha256, preparedSha256: hash },
+    correlation: { artworkSku: 'fixture', preparedArtworkSha256: hash },
+    productionRow: { variation: 'Adult', mockupAsset: {
+      policy: standingMockupPreviewPolicy.policy, status: 'MOCKUP_ASSET_METHOD_APPROVED', originalVersion: '1',
+      mockupSha256: hash, variation: 'Adult', productionSha256: receipt.outputSha256, driveFileId: 'production',
+      width: 120, height: 120, bytes: bytes.length,
+    } } };
+  assert.equal(inspectPrepared(plan, receipt, () => bytes), true);
+  assert.throws(() => inspectPrepared(plan, receipt, () => Buffer.alloc(bytes.length)));
+  for (const bad of [undefined, { ...receipt, driveFileId: 'other' }, { ...receipt, variation: 'Youth' },
+    { ...receipt, sourcePin: { ...pin, sha256: 'changed' } },
+    { ...receipt, sourcePin: { ...pin, revisionId: 'changed' } }]) {
+    assert.equal(inspectPrepared(plan, bad, () => assert.fail('stale evidence opened an asset')), false);
+  }
+});

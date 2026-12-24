@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 import test from 'node:test';
-import { assertScheduledPreparationWindow, isSkippableAdmissionIssue, orderStandingCandidates, advanceAuthorizedPhaseC, advanceBoundedPhaseCCreation, continuousBacklog, parseAuthorizedCyclePolicy, productionCycleMetrics, selectStandingJournal } from '../src/production-mockupify-authorized-cycle.js';
+import { pendingPollScope, runScheduledPasses, assertScheduledPreparationWindow, isSkippableAdmissionIssue, orderStandingCandidates, advanceAuthorizedPhaseC, advanceBoundedPhaseCCreation, continuousBacklog, parseAuthorizedCyclePolicy, productionCycleMetrics, selectStandingJournal } from '../src/production-mockupify-authorized-cycle.js';
 import { mockupifyDigest, mockupifyRequestDigest, phaseCRegistrationScope, standingRegistrationScope, unclaimedMockupifyJournal } from '../src/mockupify-writer-model.js';
 import type { MockupifyClaim, MockupifyJournal, MockupifyOperation, StarsProviderObservation, SupervisedMockupifyPlan } from '../src/mockupify-writer-model.js';
 import { WorkerError } from '../src/model.js';
@@ -595,4 +595,84 @@ test('bounded row-local holds can advance, global failures still stop and rankin
   let probes = 0;
   assert.equal(orderStandingCandidates(rows, new Map(), row => { probes++; return row.sourceRow === 101; })[0], rows.at(-1));
   assert.equal(probes, rows.length);
+});
+
+test('bounded polling yields both locks, reconciles only the acknowledged ID and finishes SKU and sheets in the ready pass', async () => {
+  const { pending, history, options, calls, setJournal } = completionFixture();
+  const sku = pending.plan.correlation.productSku;
+  const handoff = { ...pending, exportTerminal: true, exportStatus: 'validated_for_binding_review' as const,
+    skuHandoff: { assignment: { productId: 'gid://shopify/Product/1234' } } as NonNullable<MockupifyJournal['skuHandoff']> };
+  let now = initialTime;
+  let owned = false;
+  const waits: number[] = [];
+  let verified = false;
+  options.verifyCompletion = async () => ({ baseVerified: false, hextomVerified: false, finalSkuVerified: verified, digest: 'final' });
+  options.directSku = async () => { calls.push('sku'); verified = true; };
+  options.writer = () => ({
+    dispatch: () => assert.fail('never redispatch'),
+    reconcile: async () => {
+      calls.push('read');
+      if (waits.length < 3) return pending;
+      setJournal(handoff);
+      return handoff;
+    },
+  });
+  const result = await runScheduledPasses(async (scope, arm) => {
+    assert.equal(owned, false);
+    owned = true;
+    try {
+      if (scope) {
+        assert.equal(scope.journalDigest, mockupifyDigest(pending));
+        assert.equal(scope.exportId, 3);
+      }
+      const row: ProductionCycleRow = scope ? await advanceAuthorizedPhaseC(pending, options) :
+        { sku, state: 'advanced', issue: null, operation: 'start_export' };
+      const next = pendingPollScope({ ...row, exportId: 3 }, pending, history, 'policy');
+      if (next) arm(next);
+      return row.state;
+    } finally { owned = false; }
+  }, () => now, async ms => { assert.equal(owned, false); waits.push(ms); now += ms; }, () => {});
+  assert.equal(result, 'complete');
+  assert.deepEqual(waits, [15_000, 30_000, 60_000]);
+  assert.deepEqual(calls, ['read', 'read', 'read', 'sku', 'sheets']);
+});
+
+test('polling stops on ambiguous evidence, quarantine, rate limits, contention, clock jumps and deadline', async () => {
+  const { pending, history } = completionFixture();
+  const row = { sku: pending.plan.correlation.productSku, exportId: 3, state: 'pending', issue: 'EXPORT_AND_SHOPIFY_READBACK_PENDING' };
+  const poll = (journal: MockupifyJournal) => pendingPollScope(row, journal, history, 'policy');
+  const scope = poll(pending)!;
+  assert.ok(scope);
+  assert.throws(() => poll({ ...pending, claims: { start_export: { ...pending.claims.start_export!, state: 'uncertain' } } }));
+  assert.throws(() => pendingPollScope(row, pending, [], 'policy'));
+  for (const journal of [{ ...pending, batchId: 6240 }, { ...pending, exportTerminal: true },
+    { ...pending, observedProductGids: ['gid://shopify/Product/88'] }, { ...pending, exportId: 4 }]) {
+    assert.equal(poll(journal), undefined);
+  }
+  for (const scenario of ['busy', 'rate', 'late', 'rollback', 'deadline', 'changed', 'cutoff']) {
+    let now = scenario === 'cutoff' ? Date.parse('2026-12-24T16:12:50-06:00') : initialTime;
+    const delays: number[] = [];
+    let passes = 0;
+    const run = () => runScheduledPasses(async (current, arm) => {
+      passes++;
+      if (current && scenario === 'rate') throw new WorkerError('MOCKUPIFY_RATE_LIMITED', 'fixture');
+      if (current && scenario === 'busy') return 'busy';
+      arm(current && scenario === 'changed' ? { ...scope, exportId: 7 } : scope);
+      return 'pending';
+    }, () => now, async ms => {
+      delays.push(ms);
+      now += scenario === 'late' ? 800_000 : scenario === 'rollback' ? -1 : ms;
+    }, () => {});
+    if (scenario === 'rate' || scenario === 'changed') {
+      await assert.rejects(run(), { code: scenario === 'rate' ? 'MOCKUPIFY_RATE_LIMITED' : 'PHASE_C_COMPLETION_EXPORT_CHANGED' });
+      assert.equal(passes, 2);
+    } else {
+      await run();
+      if (scenario === 'deadline') {
+        assert.ok(delays.length <= 10 && delays.length > 3);
+        assert.ok(now - initialTime < 720_000);
+        assert.ok(Math.max(...delays) <= 90_000);
+      } else assert.equal(passes, scenario === 'busy' ? 2 : 1);
+    }
+  }
 });

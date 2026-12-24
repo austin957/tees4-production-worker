@@ -239,6 +239,25 @@ export function parseDesignEvidence(value: unknown) {
   };
 }
 
+// Completion traffic shares the durable writer budget. Exit the pass on 429
+// instead of sleeping or retrying while holding workbook and pipeline ownership.
+export function completionReads(env: NodeJS.ProcessEnv, store: {
+  reserveMockupifyRead(now: number): void;
+  deferMockupifyRequests(until: number): void;
+}, clock: () => number, transport: typeof fetch = fetch) {
+  return mockupifyReadOnly(env, async (input, init) => {
+    store.reserveMockupifyRead(clock());
+    const response = await transport(input, init);
+    if (response.status === 429) {
+      const now = clock();
+      store.deferMockupifyRequests(Math.min(Number.MAX_SAFE_INTEGER, now + mockupifyRetryDelay(response.headers.get('retry-after'), 0, now)));
+      await response.body?.cancel().catch(() => {});
+      throw new WorkerError('MOCKUPIFY_RATE_LIMITED', 'Defer completion until the persisted Retry-After expires.', true);
+    }
+    return response;
+  });
+}
+
 export function mockupifyReadOnly(
   env: NodeJS.ProcessEnv = process.env,
   fetcher: typeof fetch = fetch,

@@ -393,3 +393,13 @@ test('direct finalization survives an uncertain partial write, excludes adjust b
   product.tags = ['adjust'];
   await assert.rejects(run(), { code: 'FINAL_SKU_READBACK_CHANGED' });
 });
+
+test('tag position hint preserves the full handoff digest and all variant barriers', () => {
+  const f = historicalPilotFixture(true);
+  f.product.tags = [];
+  f.product.variants.forEach(v => { v.sku = '7578068523-213'; });
+  const read = (tags: string[]) => directSkuTargets(f.journal, f.product, f.start + 3000, tags);
+  assert.deepEqual(read(['adjust']), read(['other', 'adjust']));
+  f.product.variants[3]!.price = '0.01';
+  assert.throws(() => read(['adjust']), { code: 'FINAL_SKU_PRODUCT_CHANGED' });
+});

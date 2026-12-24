@@ -1,3 +1,4 @@
+import { productionStage } from './process-diagnostics.js';
 import { starsRow15 } from './stars-supervised.js';
 import { WorkerError } from './model.js';
 import { markTrackedMasterInput, savePendingIntegration, verifyPendingIntegration, pendingIntegrationKey } from './pending-integrations.js';
@@ -57,7 +58,7 @@ export async function completeTrackedProduction(store: CompletionStore, id: stri
   };
   const key = pendingIntegrationKey(record);
   if (prior && prior.key !== key) throw new WorkerError('PENDING_INTEGRATIONS_CONFLICT', 'The tracked relationship differs from the verified assignment.');
-  const receipt = await savePendingIntegration(record, sheet, guard);
+  const receipt = await productionStage('PENDING_SAVE_READBACK', () => savePendingIntegration(record, sheet, guard));
   guard();
   if (!prior) {
     const trackedCompletion = { key: receipt.key, verificationDigest: first.digest,
@@ -72,13 +73,13 @@ export async function completeTrackedProduction(store: CompletionStore, id: stri
     throw new WorkerError('MASTER_INPUT_COMPLETION_CHANGED', 'Source or Shopify readback changed after saving the tracking record.');
   }
   if (asset) assertCurrentMockupHandoff(plan, options.artworkJournal);
-  await verifyPendingIntegration(record, sheet);
+  await productionStage('PENDING_REVERIFY', () => verifyPendingIntegration(record, sheet));
   const verifyBinding = options.readCurrentSource ? async () => {
     if (resolveRegisteredSheetSource(plan, await options.readCurrentSource!()).sourceRow !== record.sourceRow) {
       throw new WorkerError('MASTER_INPUT_COMPLETION_ROW_CHANGED', 'The verified source moved during completion. Refresh before writing.');
     }
   } : undefined;
-  await markTrackedMasterInput(record, sheet, guard, options.headerRow, verifyBinding);
+  await productionStage('MASTER_INPUT_WRITE_READBACK', () => markTrackedMasterInput(record, sheet, guard, options.headerRow, verifyBinding));
   const trackedCompletion = { ...journal.trackedCompletion!, completedAt: clock() };
   store.updateMockupifyJournal({ ...journal, trackedCompletion }, {
     event: 'tracked_master_input_completion', ...trackedCompletion, sourceRow: record.sourceRow,

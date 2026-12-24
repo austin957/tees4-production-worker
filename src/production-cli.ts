@@ -22,8 +22,8 @@ import { object, onlyKeys } from './config.js';
 import type { ArtworkVariation } from './production-artwork-config.js';
 import { diagnoseRegisteredMockupifySource } from './mockupify-source-diagnostic.js';
 import { advanceAuthorizedPhaseC, advanceBoundedPhaseCCreation, assertCompletionOnlyExport, assertScheduledPreparationWindow, continuousBacklog, isSkippableAdmissionIssue, orderStandingCandidates, productionCycleMetrics,
-  parseAuthorizedCyclePolicy, selectStandingJournal } from './production-mockupify-authorized-cycle.js';
-import type { PhaseCCreationStep, ProductionCycleRow } from './production-mockupify-authorized-cycle.js';
+  parseAuthorizedCyclePolicy, pendingPollScope, runScheduledPasses, selectStandingJournal } from './production-mockupify-authorized-cycle.js';
+import type { PhaseCCreationStep, PollScope, ProductionCycleRow } from './production-mockupify-authorized-cycle.js';
 import type { PipelineEntry, PipelineEvidence } from './production-pipeline.js';
 import { christmasKittensPilot, verifyDirectSkuCompletion, verifyPipelineCompletion } from './production-pipeline-verification.js';
 import { assertFestiveRecovery, assertFestiveRecoveryHold, festiveRecoveryDatabase, festiveRecoveryReceipt, festiveRecoverySku,
@@ -62,7 +62,7 @@ import { stageMockupifyHandoff } from './production-mockupify-stage.js';
 import { readArtworkUploadHandoffs } from './production-artwork-handoff.js';
 import { planProductCreationAutomation } from './production-product-automation.js';
 import { artworkStages } from './artwork-progress.js';
-import { diagnostic, reportWorkerStage } from './process-diagnostics.js';
+import { diagnostic, productionStage, reportWorkerStage } from './process-diagnostics.js';
 import { ArtworkUploadJournal } from './artwork-upload-journal.js';
 import { artworkReviewService } from './artwork-review-service.js';
 import { startArtworkReviewServer } from './artwork-review-server.js';
@@ -86,7 +86,7 @@ import { mockupifyDigest, unclaimedMockupifyJournal } from './mockupify-writer-m
 import type { MockupifyJournal } from './mockupify-writer-model.js';
 import { readApprovedMockupifyConfig } from './mockupify-preparation.js';
 import { AdmissionPreview } from './production-mockupify-preview.js';
-import { MockupifyReadFailure, mockupifyReadOnly } from './mockupify-readonly.js';
+import { completionReads, MockupifyReadFailure, mockupifyReadOnly } from './mockupify-readonly.js';
 import { discoverProduction, pendingProductionItems, standingVerificationDue } from './production-discovery.js';
 import type { ProductionItem } from './production-discovery.js';
 import { exportAssessments } from './production-matching.js';
@@ -950,7 +950,8 @@ async function previewStandingRow(options: {
 }
 
 async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath: string, workerPath: string,
-  env: NodeJS.ProcessEnv, clock: () => number, preparedRows?: SupervisedSourceRow[]) {
+  env: NodeJS.ProcessEnv, clock: () => number, preparedRows?: SupervisedSourceRow[],
+  polling?: { expected: PollScope | undefined; arm: (scope: PollScope) => void }) {
   const invocationStarted = clock();
   const execute = values.execute === true;
   const recoveryPath = values['festive-recovery'] === undefined ? undefined : requiredText(values['festive-recovery'], 'Festive recovery approval path');
@@ -1043,6 +1044,14 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
   let lock: string | undefined;
   try {
     if (execute) lock = store.productionPipeline.acquire();
+    if (polling?.expected) {
+      const prior = polling.expected;
+      if (!completionOnly || policyDigest !== prior.policyDigest || completionOnly.correlationId !== prior.correlationId ||
+          completionOnly.exportId !== prior.exportId || completionOnly.sku !== prior.sku ||
+          mockupifyDigest(completionOnly.read().journal) !== prior.journalDigest) {
+        admissionHold('PHASE_C_COMPLETION_EXPORT_CHANGED', 'The acknowledged journal or policy changed between polls.');
+      }
+    }
     if (execute && standing?.continuous) store.assertContinuousPublicationClear(standing.shopId);
     const inspectIfPresent = (sku: string) => {
       try { return store.inspectMockupifyJournal(id(sku)); }
@@ -1104,7 +1113,8 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
       if (status.renewed) diagnostic({ event: 'phase_c_durability_renewed', expiresAt: status.expiresAt });
     }
     const evidence = {
-      shopId: policy.shopId, shopify, readExport: (exportId: number) => mockupifyReadOnly(env).getExport(exportId),
+      shopId: policy.shopId, shopify, readExport: (exportId: number) =>
+        (completionOnly ? completionReads(env, store, clock) : mockupifyReadOnly(env)).getExport(exportId),
       readMasterInput: () => readMasterInputProductionRows(configuredSourceHeaders(values)[0], authenticatedSheetsReader()),
       readPublicationProduct: (gid: string) => shopify.productForExport(gid),
     };
@@ -1442,6 +1452,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
         observedJournal = journal;
         assertSupervisedPhaseC(journal.plan);
         if (standing) assertStandingAdmissionPlan(standing, journal.plan);
+        const dispatchPreview = new AdmissionPreview();
         const verifyArtwork = async (plan: SupervisedMockupifyPlan) => {
           if (standing) {
             const rule = admissionTemplate(standing, plan.source)!;
@@ -1455,7 +1466,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
               admissionHold('PHASE_C_TEMPLATE_METADATA_CHANGED', 'The refreshed template projection differs from the finalized journal.');
             }
             return (await standingArtwork(plan.source, originalFromPlan(plan), {
-              ...standingArtworkOptions(values, env, journalPath, clock, dirname(workerPath)), reportMissingOriginal: standing.continuous,
+              ...standingArtworkOptions(values, env, journalPath, clock, dirname(workerPath)), admissionPreview: dispatchPreview, reportMissingOriginal: standing.continuous,
             }, plan)).png;
           }
           if (!readStaged) throw new WorkerError('MOCKUPIFY_DISPATCH_MANIFEST_REQUIRED', 'Supply the verified Phase C staging evidence.');
@@ -1644,6 +1655,20 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
       if (standing?.continuous && (!pendingSource || after.has(sku) ||
           !isSkippableAdmissionIssue(results.at(-1)?.issue ?? null))) advanceCreation = false;
     }
+    // Up to five rows can be screened. Only one may have advanced its journal.
+    if (polling && useDirectSkus && completionWriteEnabled && after.size === 1 && !finishTargets.length) {
+      const sku = [...after.keys()][0]!;
+      const row = results.find(r => r.sku === sku);
+      const current = after.get(sku);
+      if (row && current?.exportId && current.exportStatus === 'pending' &&
+          (row.state === 'advanced' || row.state === 'pending')) {
+        const record = completionScope(sku, current.exportId).read();
+        if (mockupifyDigest(record.journal) === mockupifyDigest(current)) {
+          const scope = pendingPollScope(row, current, record.history, policyDigest);
+          if (scope) polling.arm(scope);
+        }
+      }
+    }
     const summary: Record<string, number> = {};
     for (const row of results) summary[row.state] = (summary[row.state] ?? 0) + 1;
     const metrics = productionCycleMetrics(evaluated, results, before, after);
@@ -1652,6 +1677,21 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
       return completedAt === undefined || before.get(sku)?.trackedCompletion?.completedAt !== undefined || !journal.shopifyProductGid
         ? [] : [{ sku, completedAt, productGid: journal.shopifyProductGid }];
     });
+    for (const completion of verifiedCompletions) {
+      const journal = after.get(completion.sku)!;
+      const registered = journal.plan.productionRow && journal.claims.create_batch?.claimedAt;
+      // Timing is observational only. Never let missing telemetry change a receipt.
+      try {
+        const events = store.inspectMockupifyJournal(journal.plan.correlation.correlationId).history;
+        const admission = events.find(e => typeof e === 'object' && e !== null && 'event' in e &&
+          e.event === 'production_local_registration_approved');
+        if (admission && typeof admission === 'object' && 'at' in admission && typeof admission.at === 'number' &&
+            registered && admission.at <= registered && registered <= completion.completedAt) {
+          diagnostic({ event: 'phase_c_timing', stage: 'ADMISSION_TO_BOTH_RECEIPTS', state: 'completed',
+            exportId: journal.exportId, elapsedMs: completion.completedAt - admission.at });
+        }
+      } catch { diagnostic({ event: 'phase_c_timing_unavailable' }); }
+    }
     return { mode: completionOnly ? 'completion_only' : execute ? standing?.continuous ? 'continuous_creation' : 'owner_policy' : 'read_only', summary, metrics,
       throughput: { observedAt: clock(), productiveSteps, verifiedCompletions, lockDeferrals: 0 },
       outcome: metrics.productsVerifiedCompleteInShopify ? 'SHOPIFY_COMPLETION_VERIFIED' :
@@ -1816,22 +1856,28 @@ export async function runProductionCommand(command: string, positionals: string[
   const workerPath = resolve(requiredText(env.TEES4_DATABASE ?? '.tees4/worker.sqlite', 'TEES4_DATABASE'));
   const path = separateQueuePath(configuredPath, workerPath);
   if (command === 'production-mockupify-authorized-cycle') {
-    const cycle = async () => {
+    const cycle = async (scope?: PollScope, arm?: (next: PollScope) => void) => {
       const spreadsheetFirst = values.execute === true && values.admit === true && values.candidate === undefined &&
         values['festive-recovery'] === undefined && values['completion-only-export'] === undefined &&
         env.TEES4_SCHEDULED_PRODUCT_CYCLE === 'true' && env.TEES4_SPREADSHEET_FIRST_QUEUE === 'true';
-      const preparedRows = spreadsheetFirst ? await readConfiguredSource(values)() : undefined;
-      const run = () => authorizedPhaseCCycle(values, path, workerPath, env, clock, preparedRows);
+      const preparedRows = spreadsheetFirst && !scope ? await productionStage('QUEUE_SOURCE_READ', readConfiguredSource(values)) : undefined;
+      const inputs = scope ? { ...values, candidate: scope.sku, 'completion-only-export': String(scope.exportId) } : values;
+      const run = () => authorizedPhaseCCycle(inputs, path, workerPath, env, clock, preparedRows,
+        spreadsheetFirst && arm && env.TEES4_PHASE_C_BOUNDED_PROGRESSION === 'true' ? { expected: scope, arm } : undefined);
       if (values.execute !== true) return run();
       const started = performance.now();
       let workStarted: number | undefined;
       let workEnded: number | undefined;
       const result = await withMasterInputCoordination('worker', async () => {
         workStarted = performance.now();
-        try { return await run(); }
+        try { return await productionStage('FENCED_PASS', run); }
         finally { workEnded = performance.now(); }
       });
-      if (spreadsheetFirst) diagnostic({ event: 'phase_c_workbook_coordination', acquired: result.acquired,
+      if (result.acquired && 'metrics' in result.value) {
+        diagnostic({ event: 'phase_c_pass', exportId: scope?.exportId ?? null,
+          mode: result.value.mode, summary: result.value.summary, outcome: result.value.outcome });
+      }
+      if (env.TEES4_SCHEDULED_PRODUCT_CYCLE === 'true') diagnostic({ event: 'phase_c_workbook_coordination', acquired: result.acquired,
         acquisitionMs: (workStarted ?? performance.now()) - started,
         ...(workStarted !== undefined && workEnded !== undefined ?
           { fencedWorkMs: workEnded - workStarted, releaseMs: performance.now() - workEnded } : {}) });
@@ -1843,7 +1889,8 @@ export async function runProductionCommand(command: string, positionals: string[
       const retryAt = unattendedDeferredUntil(clock());
       if (retryAt !== undefined) return { mode: 'unattended', summary: { deferred: 1 },
         results: [{ sku: null, state: 'deferred', issue: 'PRODUCTION_WINDOW', retryAt }] };
-      return runInUnattendedWindow(clock, cycle);
+      return runInUnattendedWindow(clock, () => runScheduledPasses(cycle, clock,
+        ms => new Promise(resolve => setTimeout(resolve, ms)), diagnostic));
     }
     return cycle();
   }

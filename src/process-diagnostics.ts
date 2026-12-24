@@ -17,6 +17,18 @@ export function diagnostic(record: object) {
   }
 }
 
+export async function productionStage<T>(stage: string, work: () => Promise<T>) {
+  const start = performance.now();
+  let state = 'failed';
+  try {
+    const value = await work();
+    state = 'completed';
+    return value;
+  } finally {
+    diagnostic({ event: 'phase_c_timing', stage, state, elapsedMs: performance.now() - start });
+  }
+}
+
 function memory() {
   const { rss, heapUsed, heapTotal, external } = process.memoryUsage();
   return { rss, heapUsed, heapTotal, external, peakRss: process.resourceUsage().maxRSS * 1024,

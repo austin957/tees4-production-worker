@@ -1,10 +1,11 @@
+import { WorkerError } from '../src/model.js';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { runMockupifyCommand } from '../src/mockupify-cli.js';
 import { templateCatalogDigest } from '../src/production-template-evidence.js';
 import { reviewedTemplateMetadata } from '../src/production-admission-policy.js';
 import { mockupifyDigest } from '../src/mockupify-writer-model.js';
-import { MockupifyReadFailure, mockupifyReadOnly } from '../src/mockupify-readonly.js';
+import { completionReads, MockupifyReadFailure, mockupifyReadOnly } from '../src/mockupify-readonly.js';
 
 const env = { TEES4_MOCKUPIFY_API_KEY: 'fixture-key' };
 const created = '2026-01-01T00:00:00Z';
@@ -340,4 +341,22 @@ test('a missing historical reference reports the exact GET route and digest with
     assert.equal(calls, 1);
   }
   assert.equal(new Set(hashes).size, 1);
+});
+
+test('completion polls meter each GET and persist Retry-After without a second HTTP attempt', async () => {
+  let calls = 0;
+  let until = 0;
+  const now = Date.parse('2026-12-24T15:00:00Z');
+  const client = completionReads(env, {
+    reserveMockupifyRead(at) { if (at < until) throw new WorkerError('MOCKUPIFY_RATE_LIMITED', 'budget blocked'); },
+    deferMockupifyRequests(at) { until = at; },
+  }, () => now, async (_, init) => {
+    calls++;
+    assert.equal(init?.method, 'GET');
+    return new Response('sensitive', { status: 429, headers: { 'Retry-After': '45' } });
+  });
+  await assert.rejects(client.getExport(3), { code: 'MOCKUPIFY_RATE_LIMITED' });
+  assert.equal(until, now + 45_000);
+  await assert.rejects(client.getExport(3), { code: 'MOCKUPIFY_RATE_LIMITED' });
+  assert.equal(calls, 1);
 });

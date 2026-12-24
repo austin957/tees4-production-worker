@@ -21,7 +21,7 @@ import { postExportSkuHandoff, verifiedExport } from './mockupify-sku-replacemen
 import { encodeMockupifyDesignMultipart, isMockupifyDesignText } from './mockupify-design-upload.js';
 import { mockupifyPilot } from './mockupify-pilot.js';
 import {
-  mockupifyOrigin, mockupifyReadOnly, mockupifyRetryDelay,
+  completionReads, mockupifyOrigin, mockupifyReadOnly, mockupifyRetryDelay,
   parseBatch, parseDesignEvidence, parseExportDetail,
 } from './mockupify-readonly.js';
 import { assertMockupifyPng, mockupifyCorrelation, parseMockupifyPreparationInput, prepareMockupifyExport, readApprovedMockupifyConfig } from './mockupify-preparation.js';
@@ -383,13 +383,17 @@ export class SupervisedMockupifyWriter {
     this.origin = simulated ? simulationOrigin : mockupifyOrigin;
     // The GET client validates the credential before the writer can be used.
     this.credential = env.TEES4_MOCKUPIFY_API_KEY ?? '';
-    this.reads = mockupifyReadOnly(env, async (input, init) => {
-      if (!options.store.readOnly) options.store.reserveMockupifyRead(this.clock());
+    const transport: typeof fetch = (input, init) => {
       const url = new URL(String(input));
-      const response = await this.transport(new URL(url.pathname + url.search, this.origin), init);
-      if (response.status === 429 && !options.store.readOnly) this.recordRateLimit(response);
-      return response;
-    }, options.sleep);
+      return this.transport(new URL(url.pathname + url.search, this.origin), init);
+    };
+    this.reads = options.completionOnly && !options.store.readOnly ?
+      completionReads(env, options.store, this.clock, transport) : mockupifyReadOnly(env, async (input, init) => {
+        if (!options.store.readOnly) options.store.reserveMockupifyRead(this.clock());
+        const response = await transport(input, init);
+        if (response.status === 429 && !options.store.readOnly) this.recordRateLimit(response);
+        return response;
+      }, options.sleep);
   }
 
   private recordRateLimit(response: Response) {
