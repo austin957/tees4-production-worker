@@ -64,7 +64,19 @@ export function standingQueueRoute(registry: ProductionRegistry, shop: string, p
       outstanding.plan.review.shop.id !== shop || (selectedSku && outstanding.plan.correlation.productSku !== selectedSku))) {
     throw new WorkerError('PHASE_C_CANDIDATE_UNAVAILABLE', 'Another assignment owns the outstanding export.');
   }
-  return { actionable, outstanding };
+  // Only the slot owner may run until its handoff is finished. Keep all records
+  // in the original registry for duplicate and row reservations.
+  const schedulable = outstanding ? [outstanding] : actionable.filter(j =>
+    !registry.historicalSheetHolds?.includes(j.plan.correlation.correlationId));
+  return { actionable: schedulable, outstanding, allowAdmission: !outstanding };
+}
+
+// Deferred candidates are report-only. A preceding successful export now owns
+// the slot, so validating the next deferred SKU as a new target would fail.
+export function shouldAdvanceTarget(pendingSource: boolean, advanceCreation: boolean, validate: () => void) {
+  if (pendingSource && !advanceCreation) return false;
+  validate();
+  return true;
 }
 
 export type QueuedSource = {

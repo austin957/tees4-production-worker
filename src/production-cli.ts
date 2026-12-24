@@ -1,6 +1,6 @@
 import { completedArchive } from './completed-export-archive.js';
 import { quarantine6240 } from './quarantine-6240.mjs';
-import { standingQueueRoute, assertQueueSource, candidateSkuSet, selectSheetQueue,
+import { shouldAdvanceTarget, standingQueueRoute, assertQueueSource, candidateSkuSet, selectSheetQueue,
   verifyCandidateSkuOwners } from './production-sheet-queue.js';
 import type { QueuedSource } from './production-sheet-queue.js';
 import { SheetQueueCheckpoint } from './production-sheet-checkpoint.js';
@@ -1193,8 +1193,9 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
     } else if (standing) {
       const records = readStandingRegistry(policy.shopId);
       const journals = records.exports.map(entry => entry.journal);
-      const actionable = execute && standing.continuous
-        ? standingQueueRoute(records, standing.shopId, standing.digest, selectedSku).actionable : journals;
+      const route = execute && standing.continuous
+        ? standingQueueRoute(records, standing.shopId, standing.digest, selectedSku) : undefined;
+      const actionable = route?.actionable ?? journals;
       const owned = actionable.filter(journal => journal.plan.productionRow?.standingPolicyDigest === standing.digest);
       const active = owned.filter(journal => !journal.skuHandoff && journal.plan.correlation.correlationId !== quarantine6240.correlation);
       previousAttempts = store.productionPipeline.status().rows;
@@ -1243,7 +1244,8 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
       if (!standing.continuous && !targets.length && owned.length >= standing.maxProducts) {
         results.push({ sku: null, state: 'held', issue: 'PHASE_C_POLICY_ADMISSION_LIMIT' });
       }
-      if (!targets.length && !(selectedSku && finishTargets.length) && (standing.continuous || owned.length < standing.maxProducts)) {
+      if (route?.allowAdmission !== false && !targets.length && !finishTargets.length &&
+          (standing.continuous || owned.length < standing.maxProducts)) {
         if (execute) {
           await verifyPilot();
           guard();
@@ -1359,9 +1361,12 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
     let advanceCreation = true;
     for (const target of [...targets, ...finishTargets]) {
       const sku = target.productSku;
-      if (execute && standing?.continuous) standingQueueRoute(readStandingRegistry(standing.shopId), standing.shopId, standing.digest, sku);
       const pendingSource = pendingSources.get(sku);
-      if (!advanceCreation && pendingSource) {
+      if (!shouldAdvanceTarget(!!pendingSource, advanceCreation, () => {
+        if (execute && standing?.continuous) {
+          standingQueueRoute(readStandingRegistry(standing.shopId), standing.shopId, standing.digest, sku);
+        }
+      })) {
         const prior = previousAttempts.find(entry => entry.row.productSku === sku);
         results.push({ sku, state: prior?.issue ? 'held' : 'waiting_dependency',
           issue: prior?.issue ?? 'PHASE_C_CYCLE_CANDIDATE_LIMIT' });
