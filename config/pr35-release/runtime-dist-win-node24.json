@@ -1,5 +1,5 @@
 {
-  "revision": "91d7f37bf15d51509f69449da9c342b83c07a0c0",
+  "revision": "2df8bcbda4468f35f6a7cf967eb7268fd22d740c",
   "count": 193,
   "files": [
     {
@@ -280,11 +280,11 @@
     },
     {
       "file": "src/production-catalog.js",
-      "sha256": "4f3ba33f5866e6c88daa6ddc4af0da0b0e35dfb4be3abd2e090eb8e72dea397e"
+      "sha256": "7ee56d0da6c35779061bf677df50961cb9ebfc38df483d29c4e0878b6de9b801"
     },
     {
       "file": "src/production-cli.js",
-      "sha256": "1d03bf0f56c4b4fad6f14107ff35ce7369055fe85788b2122f1b69364ae6ec62"
+      "sha256": "f31b31c706bfc972e53f4b8879f136cc2b972e40567311dd40991e4845b2cff8"
     },
     {
       "file": "src/production-completion-source.js",
@@ -292,7 +292,7 @@
     },
     {
       "file": "src/production-discovery.js",
-      "sha256": "aed4dcf164c5f4f085c3e4b1aa8ddc0da08eb8ee491b4a196f85fe000d15957b"
+      "sha256": "a5704f73370ab99e081d002529fbb83bf110de76930407485c299a3daa77c1c1"
     },
     {
       "file": "src/production-festive-recovery.js",
@@ -300,7 +300,7 @@
     },
     {
       "file": "src/production-matching.js",
-      "sha256": "146247371c411d7895b87e37723ddcc560a9294258b38d572604e1a26e367fb3"
+      "sha256": "96614e6296c71614c1425e4a9e70e872540b3ad5762b067a8ab33f39e491807b"
     },
     {
       "file": "src/production-mockupify-authorized-cycle.js",
@@ -516,7 +516,7 @@
     },
     {
       "file": "src/store.js",
-      "sha256": "e6914c89862413737374c0de40a8eca9b6df94b3ce5226ceb7c6f056b6b6df2c"
+      "sha256": "6cf0bb63d0e0f28dfd09a93c00d5f540315075cb58a746337f7728159d7a013a"
     },
     {
       "file": "src/worker.js",
@@ -692,7 +692,7 @@
     },
     {
       "file": "test/production-preparation.test.js",
-      "sha256": "4b47217d4e91b539ca98e5e95894e3c0ebbc04ca4ed5b248099e55ea3fef420a"
+      "sha256": "1f04ae52884a95f40e9831ada40054a4729020fa9f50bfbde0e32970e5515e70"
     },
     {
       "file": "test/production-product-automation.test.js",

@@ -1,6 +1,25 @@
 # PR #35 PRINTHOST installation preflight
 
-The proposed release target is `91d7f37bf15d51509f69449da9c342b83c07a0c0`. Its JavaScript runtime build must match all 193 compiled files in the Windows manifest. The installed Worker is expected to be PR #29 at `fd36bc787430ac356de261b524ac390668c1505a`, and Artwork is expected to be PR #30 at `1d37c66c18774bdb58e640281462abbaf40eec1b`. The Artwork check verifies the installed `dist` against all 188 paths and SHA-256 hashes from its successful installation receipt. The preflight stops if an installed revision, runtime file, task registration, or operating setting differs. It never switches a checkout.
+The proposed release target is `2df8bcbda4468f35f6a7cf967eb7268fd22d740c`. Its JavaScript runtime build must match all 193 compiled files in the Windows manifest. The installed Worker is expected to be PR #29 at `fd36bc787430ac356de261b524ac390668c1505a`, and Artwork is expected to be PR #30 at `1d37c66c18774bdb58e640281462abbaf40eec1b`. The Artwork check verifies the installed `dist` against all 188 paths and SHA-256 hashes from its successful installation receipt. The preflight stops if an installed revision, runtime file, task registration, or operating setting differs. It never switches a checkout.
+
+## Windows candidate reconciliation, December 24
+
+The [first hosted run](https://github.com/austin957/tees4-production-worker/actions/runs/51610052984) confirmed six changed outputs at 722fd01. Two independent Windows builds each of 722fd01 and the reviewed runtime 2df8bcb used fresh Git archives with core.autocrlf=true, Node 24.16.0, TypeScript 5.9.3 and the existing lockfile dependencies. The 182dfd0 control matched all 193 original hashes. A separate LF build reproduced four additional discrepancies from the mixed working tree. For those four files only, comparing line endings explained every differing byte. Use a fresh Windows checkout for staging. Validation always compares exact bytes.
+
+The table shows SHA-256 prefixes. The candidate manifest retains all 193 full hashes. The release package pins the runtime commit separately because the manifest and its consumers are committed after compilation.
+
+| Compiled path | Original | 722fd01 | 2df8bcb | Cause |
+| --- | --- | --- | --- | --- |
+| `src/pr35-legacy-artwork-settlement.mjs` | fd0c252e337a | fd0c252e337a | fd0c252e337a | Line endings only |
+| `src/production-catalog.js` | 4f3ba33f5866 | 7ee56d0da6c3 | 7ee56d0da6c3 | Shop identity capture |
+| `src/production-cli.js` | 1d03bf0f56c4 | 75bbeff3b897 | f31b31c706bf | Standing workflow and maintenance scheduling |
+| `src/production-discovery.js` | aed4dcf164c5 | be6af04e8d2f | a5704f73370a | Automatic binding and drift checks |
+| `src/production-matching.js` | 146247371c41 | 96614e6296c7 | 96614e6296c7 | Standing approval classification |
+| `src/production-sheet-checkpoint.js` | bd33b3be227b | bd33b3be227b | bd33b3be227b | Line endings only |
+| `src/shopify-candidate-catalog.js` | 6a6aa5a357f3 | 6a6aa5a357f3 | 6a6aa5a357f3 | Line endings only |
+| `src/store.js` | e6914c898624 | 6cf0bb63d0e0 | 6cf0bb63d0e0 | Atomic binding persistence |
+| `test/production-preparation.test.js` | 4b47217d4e91 | 580e2e2ab579 | 1f04ae52884a | Rehearsal and failure cases |
+| `test/production-sheet-queue.test.js` | b6719d9b69d4 | b6719d9b69d4 | b6719d9b69d4 | Line endings only |
 
 ## Evidence required before the elevated run
 
@@ -15,7 +34,7 @@ The provider evidence has the following shape. Fill it from a complete, authorit
 ```json
 {
   "schema": 1,
-  "revision": "91d7f37bf15d51509f69449da9c342b83c07a0c0",
+  "revision": "2df8bcbda4468f35f6a7cf967eb7268fd22d740c",
   "shopId": "<the approved Shopify Shop GID>",
   "workbookId": "1UxdIY03ICu5t2G0fEo0nor6-giAEF4xdMuNEvYN_JMM",
   "observedAt": "<UTC ISO timestamp from the verified readback>",

@@ -9,7 +9,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { legacyDispatch, legacyDispatchIds, legacyEvidence, verifiedLegacySettlement,
   verifiedHistoricalSheetHolds, verifiedWorkerLegacyDispatches } from './pr35-legacy-artwork-settlement.mjs';
 
-export const release = '91d7f37bf15d51509f69449da9c342b83c07a0c0';
+export const release = '2df8bcbda4468f35f6a7cf967eb7268fd22d740c';
 export const rollback = 'fd36bc787430ac356de261b524ac390668c1505a';
 const workbook = '1UxdIY03ICu5t2G0fEo0nor6-giAEF4xdMuNEvYN_JMM';
 const required = ['worker', 'workerQueue', 'artworkJournal', 'sheetCheckpoint', 'shopifyIdentity'];
