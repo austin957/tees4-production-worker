@@ -1,6 +1,10 @@
 # PR #35 PRINTHOST installation preflight
 
-**NO-GO.** Two clean Windows Node 24 builds of 94535d50829418458bc9496f060e8a5b00d86657 matched all 199 files. [Shared artwork export](shared-artwork-export.md) is simulation only. Preserve the installed Worker, rollback and Artwork pins. No group schema or live activation is authorized.
+**NO-GO.** [Single-product performance changes](single-product-performance.md) target c20a7ebc51cb6ea2f60faa84844ed2198d4a56b6. Two clean Windows Node 24 builds matched 199/199 outputs. Seven implementation and five test files changed. No installed runtime, task or rollback changes. Require current owner evidence and a fresh release gate.
+
+## Previous runtime
+
+Two clean Windows Node 24 builds of 94535d50829418458bc9496f060e8a5b00d86657 matched all 199 files. [Shared artwork export](shared-artwork-export.md) is simulation only. Preserve the installed Worker, rollback and Artwork pins. No group schema or live activation is authorized.
 
 ## Previous candidate
 

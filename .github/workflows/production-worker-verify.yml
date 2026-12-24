@@ -44,7 +44,7 @@ jobs:
       - run: npm ci
       - run: npm run build
       - name: Verify process interruption, repeat-safe recovery, and catalog readback
-        run: node --disable-warning=ExperimentalWarning --test --test-concurrency=1 dist/test/production-lock-recovery.test.js dist/test/production-discovery.test.js dist/test/production-pipeline.test.js dist/test/production-worker-cycle.test.js dist/test/production-mockupify-authorized-cycle.test.js dist/test/production-preparation.test.js dist/test/shopify-catalog-cache.test.js dist/test/production-sheet-queue.test.js dist/test/shopify-candidate-catalog.test.js
+        run: node --disable-warning=ExperimentalWarning --test --test-concurrency=1 dist/test/production-lock-recovery.test.js dist/test/production-discovery.test.js dist/test/production-pipeline.test.js dist/test/production-worker-cycle.test.js dist/test/production-mockupify-authorized-cycle.test.js dist/test/production-preparation.test.js dist/test/shopify-catalog-cache.test.js dist/test/production-sheet-queue.test.js dist/test/shopify-candidate-catalog.test.js dist/test/mockupify-readonly.test.js dist/test/production-mockupify-stage.test.js dist/test/production-template-evidence.test.js
       - name: Verify the pipeline schema migration and durability readback
         run: node --disable-warning=ExperimentalWarning --test --test-name-pattern="pipeline migration" dist/test/mockupify-durability.test.js
       - name: Verify production catalog discovery on a bounded heap
@@ -68,6 +68,6 @@ jobs:
         if: github.event.pull_request.number == 35
         shell: powershell
         run: |
-          $evidence = node --disable-warning=ExperimentalWarning scripts/pr35-release-preflight.mjs manifest "$env:GITHUB_WORKSPACE/dist" "$env:GITHUB_WORKSPACE/config/pr35-release/runtime-dist-win-node24.json" 94535d50829418458bc9496f060e8a5b00d86657 | ConvertFrom-Json
+          $evidence = node --disable-warning=ExperimentalWarning scripts/pr35-release-preflight.mjs manifest "$env:GITHUB_WORKSPACE/dist" "$env:GITHUB_WORKSPACE/config/pr35-release/runtime-dist-win-node24.json" c20a7ebc51cb6ea2f60faa84844ed2198d4a56b6 | ConvertFrom-Json
           $evidence | ConvertTo-Json -Depth 5
           if ($LASTEXITCODE -ne 0 -or $evidence.ok -ne $true) { throw 'The compiled PR 35 file inventory differs from its release manifest.' }
