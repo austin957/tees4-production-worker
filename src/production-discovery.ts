@@ -175,6 +175,16 @@ function catalogShape({ descriptionHtml, hasSalesChannelPublication, variants, .
   return { ...fields, variants: variants.map(({ price, ...variant }) => variant) };
 }
 
+// A queue hint schedules a fresh scan only. It never supplies binding evidence.
+export function needsStandingVerification(item: ProductionItem) {
+  const candidate = item.candidates?.[0];
+  return item.state === 'AWAITING_BINDING' && !item.bindingId && !item.potentialDuplicate &&
+    (item.issues.includes('STANDING_VERIFICATION_PENDING') || item.issues.includes('OWNER_BINDING_REQUIRED')) &&
+    item.candidates?.length === 1 && candidate?.confidence === 'RECORDED_LINK' &&
+    candidate.reasons.includes('RECORDED_MOCKUPIFY_EXPORT') && candidate.reasons.includes('PRODUCT_SKU_COLOR_SIZE') &&
+    candidate.matchingVariants.length > 0 && candidate.matchingVariants.length === candidate.variantCount;
+}
+
 async function verifyStandingBinding(evidence: Evidence, standing: NonNullable<Evidence['standing']>,
   record: ProductionRegistry['exports'][number], assignment: BindingAssignment, row: SupervisedSourceRow,
   product: ProductRead, identity: ShopIdentity, products: ReadonlyMap<string, ReadProduct<unknown>>, clock: () => number) {
@@ -186,6 +196,9 @@ async function verifyStandingBinding(evidence: Evidence, standing: NonNullable<E
   const proof = verifiedExport(assignment, record, mockupifyCorrelation(assignment.spreadsheetId, sku));
   if (!proof.expectedVariants) throw new WorkerError('MISSING_EXPECTED_VARIANTS', 'Verify the reviewed variant set.');
   const expected = new Set(proof.expectedVariants.map(v => JSON.stringify([v.options.Color, v.options.Size])));
+  if (expected.size !== proof.expectedVariants.length || expected.size !== product.variants.length) {
+    throw new WorkerError('FINAL_SKU_VARIANT_IDENTITY', 'Review the missing, extra or duplicated variant pairs.');
+  }
   const verified = await verifyDirectSkuCompletion(store, correlationId, { shopId, readSource: evidence.readSource,
     readExport, readPublicationProduct: gid => reader.productForExport(gid) });
   const current = classifyBoundProduct({ product, approvedSnapshot: verified.product, base: sku,
@@ -193,19 +206,21 @@ async function verifyStandingBinding(evidence: Evidence, standing: NonNullable<E
   const targets = new Map(product.variants.map(v => [v.sku!, v.id!]));
   const owners = await reader.exactSkuOwners([...targets.keys()]);
   const index = await evidence.shopify.catalog();
-  if (!verified.finalSkuVerified || !confirmedSheetReceipts(store, correlationId, assignment, verified.digest, clock()) ||
-      verified.product.hasSalesChannelPublication !== false || verified.product.publishedAt !== null ||
-      mockupifyDigest(verified.source) !== mockupifyDigest(row) ||
-      mockupifyDigest(catalogShape(product)) !== mockupifyDigest(catalogShape(verified.product)) ||
-      current.finding.state !== 'COMPLETED' || expected.size !== proof.expectedVariants.length ||
-      expected.size !== product.variants.length || current.variants.some(v => !expected.has(JSON.stringify([v.option1, v.option2]))) ||
-      owners.length !== targets.size || new Set(owners.map(o => o.sku)).size !== targets.size ||
-      owners.some(o => o.productId !== productId || targets.get(o.sku) !== o.variantId) ||
-      index.length !== products.size || new Set(index.map(p => p.id)).size !== products.size ||
+  // Never reuse this scan for another assignment or refresh the sidecar after provider drift.
+  if (index.length !== products.size || new Set(index.map(p => p.id)).size !== products.size ||
       index.some(p => products.get(p.id)?.updatedAt !== p.updatedAt) ||
       !isDeepStrictEqual(await reader.productForExport(productId), verified.product) ||
       !isDeepStrictEqual(await reader.exactSkuOwners([...targets.keys()]), owners) ||
-      mockupifyDigest(await evidence.shopify.verifyShop()) !== mockupifyDigest(identity)) {
+      !isDeepStrictEqual(await evidence.shopify.verifyShop(), identity) ||
+      !isDeepStrictEqual(catalogShape(product), catalogShape(verified.product))) {
+    throw new WorkerError('SHOPIFY_CATALOG_CHANGED', 'Refresh the catalog, shop and SKU ownership before binding.');
+  }
+  if (!verified.finalSkuVerified || !confirmedSheetReceipts(store, correlationId, assignment, verified.digest, clock()) ||
+      verified.product.hasSalesChannelPublication !== false || verified.product.publishedAt !== null ||
+      mockupifyDigest(verified.source) !== mockupifyDigest(row) ||
+      current.finding.state !== 'COMPLETED' || current.variants.some(v => !expected.has(JSON.stringify([v.option1, v.option2]))) ||
+      owners.length !== targets.size || new Set(owners.map(o => o.sku)).size !== targets.size ||
+      owners.some(o => o.productId !== productId || targets.get(o.sku) !== o.variantId)) {
     throw new WorkerError('STANDING_BINDING_CHANGED', 'Reconcile the export identity before binding.');
   }
   const provenance = JSON.stringify({ ...proof.provenance, policy: policy.digest, source: mockupifyDigest([masterInput, [row]]),
@@ -286,7 +301,9 @@ async function classifyAssignments(options: {
     identity: evidence.identityCatalog ? projectCandidateIdentity(product) : undefined,
   }), stage, evidence.identityCatalog || standing ? undefined : evidence.catalogCache, shop => { identity = shop; });
   const complete = coverage.complete;
-  if (standing && coverage.drift) {
+  if (standing && (coverage.drift || coverage.knownProductsOutsideCatalog || !identity ||
+      identity.domain !== standing.policy.shopDomain || !identity.scopes.includes('read_publications') ||
+      !identity.scopes.includes('read_products'))) {
     throw new WorkerError('SHOPIFY_CATALOG_CHANGED', 'Refresh a stable catalog before standing identity verification.');
   }
   for (const { productId, snapshot } of products.values()) {
@@ -437,9 +454,8 @@ async function classifyAssignments(options: {
             other.journal.plan.correlation.sourceRow === row.sourceRow))) ||
         registry.preparations?.some(draft => draft.spreadsheetId === assignment.spreadsheetId &&
           (draft.sourceRow === row.sourceRow || draft.productSku === sku));
-      if (conflict || unsettled || coverage.knownProductsOutsideCatalog || !product ||
-          !policy.creationWindow || !policy.continuous || identity.domain !== policy.shopDomain ||
-          !identity.scopes.includes('read_publications') || !identity.scopes.includes('read_products') ||
+      if (conflict || unsettled || !product ||
+          !policy.creationWindow || !policy.continuous ||
           policy.expiresAt <= clock() || journal.creationQualityReview || !journal.directFinalization?.verifiedAt ||
           row.completion !== 'Yes' || !journal.trackedCompletion?.completedAt ||
           registry.historicalSheetHolds?.includes(journal.plan.correlation.correlationId) ||
@@ -465,7 +481,13 @@ async function classifyAssignments(options: {
               exportAssessment: 'EXISTING_PRODUCT_VERIFIED' }));
           };
         } catch (error) {
-          if (!(error instanceof WorkerError)) throw error;
+          // Only assignment-specific conflicts belong in the durable manual-review queue.
+          if (!(error instanceof WorkerError) || ![
+            'PHASE_C_POLICY_PLAN_MISMATCH', 'MOCKUPIFY_PROVENANCE_REQUIRED', 'MISSING_EXPECTED_VARIANTS',
+            'PIPELINE_EXPORT_UNVERIFIED', 'PIPELINE_SOURCE_CHANGED', 'SKU_HANDOFF_ASSIGNMENT_CONFLICT',
+            'FINAL_SKU_VARIANT_IDENTITY', 'FINAL_SKU_CONFLICT', 'FINAL_SKU_TAG_CONFLICT',
+            'FINAL_SKU_PRODUCT_CHANGED', 'STANDING_BINDING_CHANGED',
+          ].includes(error.code)) throw error;
           result = finding('MANUAL_REVIEW', error.code);
         }
       }

@@ -24,7 +24,7 @@ import { isSkippableAdmissionIssue } from '../src/production-mockupify-authorize
 import { emptyCoverage } from '../src/production-catalog.js';
 import { runProductionCommand } from '../src/production-cli.js';
 import { readLatestArtworkReport, readQueueArtworkReview, runArtworkCommand, runLocalArtworkApproval, runLocalArtworkReview, runLocalLossyArtwork } from '../src/production-artwork-cli.js';
-import { discoverProduction } from '../src/production-discovery.js';
+import { discoverProduction, needsStandingVerification } from '../src/production-discovery.js';
 import { maxDiscoveryAgeMs, prepareProduction, preparationStatus } from '../src/production-preparation.js';
 import { readPreparationEvidence } from '../src/production-preparation-input.js';
 import { readArtworkConfig } from '../src/production-artwork-config.js';
@@ -1791,15 +1791,22 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
           assert.equal(store.listProductBindings().length, 0);
           const authorized = { ...scan, standing: { policy, store, reader, guard, readExport: skuEvidence.readExport } };
           assert.equal(before.operatorApprovalRequired, false);
+          assert.ok(needsStandingVerification(before));
+          assert.ok(needsStandingVerification({ ...before, issues: ['OWNER_BINDING_REQUIRED'] }));
+          assert.ok(!needsStandingVerification({ ...before, state: 'MANUAL_REVIEW' }));
+          assert.ok(!needsStandingVerification({ ...before, potentialDuplicate: true }));
           assert.deepEqual(before.candidates![0]!.reasons, ['PRODUCT_SKU_COLOR_SIZE', 'RECORDED_MOCKUPIFY_EXPORT']);
           const negativeStart = performance.now();
           for (const fault of ['duplicate row', 'moved', 'changed', 'second product', 'shared product', 'shared row', 'missing', 'extra',
-            'duplicate owner', 'owner changed', 'owner absent', 'scope', 'publication', 'stale', 'catalog changed',
+            'duplicate owner', 'owner changed', 'owner absent', 'scope', 'publication', 'stale', 'catalog changed', 'catalog error', 'missing historical',
             'incomplete', 'uncertain', 'dispatch', 'proposed', 'stale binding', 'no export', 'missing proof', 'receipt',
             'prior review', 'policy', 'quality', 'wrong artwork', 'wrong shop', 'registry race', 'source race'] as const) {
             const isolated = new ProductionQueue(join(root, fault + '.sqlite'));
+            const sidecar = new CandidateIdentityCatalog(join(root, fault + '-catalog.sqlite'));
             try {
               const registry = scan.readRegistry();
+              if (fault === 'missing historical') registry.dispatches.push({ id: 'past', kind: 'initial',
+                productId: 'gid://shopify/Product/9999999', settled: true });
               const entry = registry.exports[0]!;
               const saved = entry.journal;
               const live = structuredClone(product);
@@ -1837,7 +1844,7 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
               if (fault === 'wrong shop') saved.plan.review.shop.id += '8';
               let scopes = 0, publications = 0, owners = 0, catalogs = 0, sources = 0, registries = 0;
               const input = {
-                ...authorized,
+                ...authorized, identityCatalog: sidecar,
                 readRegistry: () => fault === 'registry race' && ++registries > 1 ? { ...registry, exports: [] } : registry,
                 readSource: async () => fault === 'source race' && ++sources >= 4 ? [] : rows,
                 shopify: {
@@ -1846,9 +1853,16 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
                     if (fault === 'scope' && ++scopes > 1) identity.scopes.pop();
                     return identity;
                   },
-                  catalog: async () => fault === 'catalog changed' && ++catalogs > 2 ? [] :
-                    catalog.map(({ id, updatedAt }) => ({ id, updatedAt })),
-                  product: async (gid: string) => fault === 'incomplete' ? { ...live, variants: [] } : catalog.find(p => p.id === gid)!,
+                  catalog: async (progress?: (pages: number, count: number) => void) => {
+                    progress?.(1, catalog.length);
+                    if (++catalogs > 2 && fault === 'catalog error') throw new WorkerError('SHOPIFY_PAGINATION', 'Fixture failure');
+                    return fault === 'catalog changed' && catalogs > 2 ? [] : catalog.map(({ id, updatedAt }) => ({ id, updatedAt }));
+                  },
+                  product: async (gid: string) => {
+                    const found = catalog.find(p => p.id === gid);
+                    if (!found) throw new WorkerError('SHOPIFY_PRODUCT_NOT_FOUND', 'Historical fixture');
+                    return fault === 'incomplete' ? { ...live, variants: [] } : found;
+                  },
                 },
                 standing: { ...authorized.standing, reader: {
                   productForExport: async () => {
@@ -1873,7 +1887,13 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
                 assert.equal(refreshed.state, 'MANUAL_REVIEW');
               }
               const attempt = discoverProduction(isolated, input, () => state.now);
-              if (fault === 'incomplete') await assert.rejects(attempt, { code: 'SHOPIFY_VARIANT_INVENTORY_INVALID' });
+              if (['catalog changed', 'scope', 'publication', 'owner changed', 'missing historical', 'catalog error', 'stale'].includes(fault)) {
+                const code = fault === 'catalog error' ? 'SHOPIFY_PAGINATION' :
+                  fault === 'stale' ? 'FINAL_SKU_PRODUCT_IDENTITY' : 'SHOPIFY_CATALOG_CHANGED';
+                await assert.rejects(attempt, { code }, fault);
+                assert.equal(sidecar.snapshot(shop.id, state.now, []), undefined);
+                assert.equal(isolated.snapshot().items.length, 0);
+              } else if (fault === 'incomplete') await assert.rejects(attempt, { code: 'SHOPIFY_VARIANT_INVENTORY_INVALID' });
               else if (fault === 'registry race' || fault === 'source race') {
                 await assert.rejects(attempt, { code: fault === 'registry race' ? 'PRODUCTION_REGISTRY_CHANGED' : 'PRODUCTION_SOURCE_CHANGED' });
               } else {
@@ -1881,7 +1901,7 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
                 assert.equal(item.state, 'MANUAL_REVIEW', fault);
               }
               assert.equal(store.listProductBindings().length, 0, fault);
-            } finally { isolated.close(); }
+            } finally { sidecar.close(); isolated.close(); }
           }
           const negativeMs = performance.now() - negativeStart;
           const maintenance = { ...authorized, identityCatalog: identityCatalog!, shopify: {
@@ -1896,6 +1916,7 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
           const elapsed = performance.now() - workflowStart - negativeMs;
 
           assert.equal(resolved.state, 'COMPLETED', JSON.stringify(resolved.issues));
+          assert.ok(!needsStandingVerification(resolved));
           assert.equal(resolved.shopifyVariantIds.length, sizes.length);
           assert.equal(store.getProductBinding(resolved.bindingId!).confirmation?.by, 'standing-export-verification');
           const replayed = target(await discoverProduction(queue, authorized, () => state.now));
