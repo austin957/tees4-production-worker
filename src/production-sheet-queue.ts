@@ -146,6 +146,26 @@ export function selectSheetQueue(rows: SupervisedSourceRow[], items: ProductionI
   return { entries, ordered };
 }
 
+// Sharing a source key is only a candidate signal. Never drop or merge a queue row.
+export function sharedArtworkCandidates(queue: ReturnType<typeof selectSheetQueue>) {
+  const byArtwork = new Map<string, QueuedSource[]>();
+  for (const entry of queue.ordered) {
+    const key = entry.row.artworkSku;
+    if (entry.state !== 'candidate' || !key || entry.templateId === null) continue;
+    const group = byArtwork.get(key) ?? [];
+    group.push(entry);
+    byArtwork.set(key, group);
+  }
+  return [...byArtwork.values()].filter(group => {
+    const first = group[0]!.row;
+    return group.length >= 2 && group.length <= 4 &&
+      new Set(group.map(entry => entry.templateId)).size === group.length &&
+      new Set(group.map(entry => entry.productSku)).size === group.length &&
+      group.every(({ row }) => row.sheetArtworkName === first.sheetArtworkName && row.title === first.title &&
+        row.description === first.description && row.tags === first.tags && row.vendor === first.vendor);
+  });
+}
+
 export function candidateSkuSet(productSku: string, options: readonly Record<string, string>[], designId?: number) {
   const finalSkus = options.map(pair => {
     if (!pair.Color?.trim() || !pair.Size?.trim() || Object.keys(pair).length !== 2) {

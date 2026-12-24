@@ -1,6 +1,6 @@
 import { completedArchive } from './completed-export-archive.js';
 import { quarantine6240 } from './quarantine-6240.mjs';
-import { shouldAdvanceTarget, standingQueueRoute, assertQueueSource, candidateSkuSet, selectSheetQueue,
+import { sharedArtworkCandidates, shouldAdvanceTarget, standingQueueRoute, assertQueueSource, candidateSkuSet, selectSheetQueue,
   verifyCandidateSkuOwners } from './production-sheet-queue.js';
 import type { QueuedSource } from './production-sheet-queue.js';
 import { SheetQueueCheckpoint } from './production-sheet-checkpoint.js';
@@ -1299,7 +1299,8 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
               if (lastAttempt !== undefined && !recoveredAttempts.has(entry.productSku)) recoveredAttempts.set(entry.productSku, { at: lastAttempt });
             }
             sheetRows = orderStandingCandidates(selected.ordered.map(entry => entry.row), recoveredAttempts, artworkReady);
-            diagnostic({ event: 'phase_c_sheet_queue', rows: sources.length, candidates: sheetRows.length, elapsedMs: clock() - started });
+            diagnostic({ event: 'phase_c_sheet_queue', rows: sources.length, candidates: sheetRows.length,
+              sharedArtworkGroups: sharedArtworkCandidates(selected).length, elapsedMs: clock() - started });
           }
           const rows = sheetRows ?? orderStandingCandidates(snapshot.items.flatMap(item => {
             if (selectedSku && item.productSku !== selectedSku || item.source?.kind !== 'live' || item.source.columnI === 'Yes') return [];

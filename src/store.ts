@@ -1,3 +1,4 @@
+import { MockupifyExportGroupJournal } from './mockupify-export-group-journal.js';
 import { permits6240, quarantine6240, reserved6240, verified6240 } from './quarantine-6240.mjs';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
@@ -84,6 +85,15 @@ export class Store {
   close(): void {
     this.shopifyCatalogCache.close();
     this.db.close();
+  }
+
+  // No automatic DDL on existing databases. Only isolated rehearsals provision this schema.
+  simulatedExportGroups() {
+    if (this.readOnly || !this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mockupify_export_groups'").get()) {
+      throw new WorkerError('EXPORT_GROUP_SCHEMA_REQUIRED', 'Require a provisioned isolated rehearsal database.');
+    }
+    return new MockupifyExportGroupJournal(this.db, run => this.transaction(run),
+      (at, exporting) => this.takeMockupifyRequest(at, exporting));
   }
 
   private transaction<T>(run: () => T): T {
