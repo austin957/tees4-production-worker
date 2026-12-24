@@ -518,43 +518,65 @@ export class Store {
   }
 
   createProductBinding(assignment: BindingAssignment, by: string, shopifySnapshot: ProductRead, at: number): ProductBinding {
+    return this.transaction(() => this.insertBinding(assignment, by, shopifySnapshot, at));
+  }
+
+  recordStandingBinding(journal: MockupifyJournal, snapshot: ProductRead, at: number, source: string, check: () => void) {
     return this.transaction(() => {
-      const { spreadsheetId, rowNumber, productSku, shopId, productId } = assignment;
-      const conflict = this.db.prepare(`
-        SELECT id FROM product_bindings WHERE status IN ('proposed', 'approved')
-          AND ((spreadsheet_id = ? AND row_number = ?) OR (shop_id = ? AND product_id = ?)
-            OR (spreadsheet_id = ? AND product_sku = ?))
-      `).get(spreadsheetId, rowNumber, shopId, productId, spreadsheetId, productSku);
-      if (conflict) throw new WorkerError('BINDING_ASSIGNMENT_CONFLICT', 'An active binding already uses this row, Shopify product or Product SKU.');
-      const binding: ProductBinding = {
-        ...assignment, id: randomUUID(), status: 'proposed', createdAt: at, updatedAt: at, shopifySnapshot, confirmation: null,
-      };
-      this.db.prepare(`
-        INSERT INTO product_bindings (id, spreadsheet_id, row_number, product_sku, shop_id, product_id, status, created_at, body)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(binding.id, spreadsheetId, rowNumber, productSku, shopId, productId, binding.status, at, JSON.stringify(binding));
-      this.appendBindingEvent(binding.id, { event: 'proposed', at, by, from: null, to: 'proposed' });
-      return binding;
+      check();
+      const id = journal.plan.correlation.correlationId;
+      const handoff = journal.skuHandoff;
+      if (!handoff || !journal.trackedCompletion?.completedAt || !journal.directFinalization?.verifiedAt ||
+          snapshot.id !== handoff.assignment.productId || mockupifyDigest(this.getMockupifyJournal(id)) !== mockupifyDigest(journal)) {
+        throw new WorkerError('PRODUCTION_REGISTRY_CHANGED', 'Verify the current completed export before recording a binding.');
+      }
+      this.assertSupervisedMockupifyAssignmentClear(journal.plan);
+      this.assertPostExportSkuAssignment(id, handoff);
+      const assignment = handoff.assignment;
+      const by = 'standing-export-verification';
+      const proposal = this.insertBinding(assignment, by, snapshot, at);
+      return this.applyBindingReview(proposal.id, { event: 'approved', by, at, source }).binding;
     });
   }
 
+  private insertBinding(assignment: BindingAssignment, by: string, shopifySnapshot: ProductRead, at: number) {
+    const { spreadsheetId, rowNumber, productSku, shopId, productId } = assignment;
+    const conflict = this.db.prepare(`
+      SELECT id FROM product_bindings WHERE status IN ('proposed', 'approved')
+        AND ((spreadsheet_id = ? AND row_number = ?) OR (shop_id = ? AND product_id = ?)
+          OR (spreadsheet_id = ? AND product_sku = ?))
+    `).get(spreadsheetId, rowNumber, shopId, productId, spreadsheetId, productSku);
+    if (conflict) throw new WorkerError('BINDING_ASSIGNMENT_CONFLICT', 'An active binding already uses this row, Shopify product or Product SKU.');
+    const binding: ProductBinding = {
+      ...assignment, id: randomUUID(), status: 'proposed', createdAt: at, updatedAt: at, shopifySnapshot, confirmation: null,
+    };
+    this.db.prepare(`
+      INSERT INTO product_bindings (id, spreadsheet_id, row_number, product_sku, shop_id, product_id, status, created_at, body)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(binding.id, spreadsheetId, rowNumber, productSku, shopId, productId, binding.status, at, JSON.stringify(binding));
+    this.appendBindingEvent(binding.id, { event: 'proposed', at, by, from: null, to: 'proposed' });
+    return binding;
+  }
+
   recordProductBindingReview(id: string, review: BindingReviewEvent) {
-    return this.transaction(() => {
-      const binding = this.getProductBinding(id);
-      const from = binding.status;
-      const expected = review.event === 'revalidated' || ('review' in review && review.review === 'recheck') ? 'approved' : 'proposed';
-      if (from !== expected) throw new WorkerError('BINDING_REVIEW_CONFLICT', 'The binding no longer has the status required for this review.');
-      if (review.event === 'approved') binding.confirmation = { by: review.by, at: review.at, source: review.source };
-      if (review.event !== 'verification_failed' && review.event !== 'revalidated') {
-        binding.status = review.event;
-        binding.updatedAt = review.at;
-        this.db.prepare('UPDATE product_bindings SET status = ?, body = ? WHERE id = ?')
-          .run(binding.status, JSON.stringify(binding), id);
-      }
-      const event = { ...review, from, to: binding.status };
-      this.appendBindingEvent(id, event);
-      return { binding, event };
-    });
+    return this.transaction(() => this.applyBindingReview(id, review));
+  }
+
+  private applyBindingReview(id: string, review: BindingReviewEvent) {
+    const binding = this.getProductBinding(id);
+    const from = binding.status;
+    const expected = review.event === 'revalidated' || ('review' in review && review.review === 'recheck') ? 'approved' : 'proposed';
+    if (from !== expected) throw new WorkerError('BINDING_REVIEW_CONFLICT', 'The binding no longer has the status required for this review.');
+    if (review.event === 'approved') binding.confirmation = { by: review.by, at: review.at, source: review.source };
+    if (review.event !== 'verification_failed' && review.event !== 'revalidated') {
+      binding.status = review.event;
+      binding.updatedAt = review.at;
+      this.db.prepare('UPDATE product_bindings SET status = ?, body = ? WHERE id = ?')
+        .run(binding.status, JSON.stringify(binding), id);
+    }
+    const event = { ...review, from, to: binding.status };
+    this.appendBindingEvent(id, event);
+    return { binding, event };
   }
 
   private load(id: string): Job {

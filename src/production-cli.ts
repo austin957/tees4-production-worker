@@ -1247,6 +1247,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
           const snapshot = execute && !recovery && (!spreadsheetFirst || maintenanceDue) ? await discoverProduction(queue, {
             shopId: standing.shopId, shopify, readSource, readRegistry: registry, catalogCache: store.shopifyCatalogCache,
             ...(identityCatalog ? { identityCatalog } : {}),
+            ...(spreadsheetFirst ? { standing: { policy: standing, store, guard, reader: shopify, readExport: evidence.readExport } } : {}),
           }, clock, batchStages(reportWorkerStage)) : last;
           const issue = discoveryIssue(snapshot, clock());
           if (issue || snapshot.scan?.shopId !== standing.shopId) {

@@ -8,7 +8,7 @@ export const exportAssessments = [
 ] as const;
 
 export type ExportAssessment = typeof exportAssessments[number];
-export type CandidateConfidence = 'OWNER_APPROVED' | 'RECORDED_LINK' | 'SKU_SIGNAL' | 'METADATA_SIGNAL' | 'PRIOR_OBSERVATION';
+export type CandidateConfidence = 'STANDING_APPROVED' | 'OWNER_APPROVED' | 'RECORDED_LINK' | 'SKU_SIGNAL' | 'METADATA_SIGNAL' | 'PRIOR_OBSERVATION';
 
 export interface ProductionCandidate {
   productId: string;
@@ -26,6 +26,7 @@ const normalize = normalizeProductIdentity;
 const slug = productIdentitySlug;
 
 export function candidateConfidence(reasons: string[]): CandidateConfidence {
+  if (reasons.includes('STANDING_APPROVED_BINDING')) return 'STANDING_APPROVED';
   if (reasons.includes('OWNER_APPROVED_BINDING')) return 'OWNER_APPROVED';
   if (reasons.some(reason => ['PROPOSED_BINDING', 'STALE_BINDING', 'RECORDED_MOCKUPIFY_EXPORT'].includes(reason))) return 'RECORDED_LINK';
   if (reasons.some(reason => ['EXACT_PRODUCT_SKU', 'PRODUCT_SKU_COLOR_SIZE', 'EXACT_ARTWORK_SKU', 'ARTWORK_SKU_COLOR_SIZE'].includes(reason))) {

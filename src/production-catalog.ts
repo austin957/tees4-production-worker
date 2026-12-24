@@ -82,11 +82,14 @@ export async function scanCatalog<T>(
   shopify: CatalogReader,
   shopId: string, knownIds: string[], approvedIds: Set<string>, coverage: CatalogCoverage, clock: () => number,
   project: (product: ProductRead) => T, stage: RunBatchStage = withoutBatchStages, cache?: ShopifyCatalogCache,
+  observeShop?: (identity: Awaited<ReturnType<CatalogReader['verifyShop']>>) => void,
 ) {
   const detailStage = stage === withoutBatchStages ? batchStages(() => {}) : stage;
-  if ((await stage('SHOPIFY_CATALOG_IDENTITY', signal => shopify.verifyShop({ signal }))).id !== shopId) {
+  const identity = await stage('SHOPIFY_CATALOG_IDENTITY', signal => shopify.verifyShop({ signal }));
+  if (identity.id !== shopId) {
     throw new WorkerError('SHOPIFY_SHOP_MISMATCH', 'The discovery connection returned a different Shopify shop.');
   }
+  observeShop?.(identity);
   const scan = (details?: CatalogDetailScan) =>
     scanCatalogDetails(shopify, knownIds, approvedIds, coverage, clock, project, stage, detailStage, details);
   return cache ? cache.scan(shopId, scan) : scan();

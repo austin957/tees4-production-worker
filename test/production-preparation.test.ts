@@ -1376,13 +1376,14 @@ test('registration output and databases are fenced to the isolated review direct
 });
 
 for (const scenario of ['supervised', 'unattended', 'unattended quality review', 'unattended published',
-  'unattended expired readback', 'legacy full cycle', 'spreadsheet-first full cycle'] as const) {
+  'unattended expired readback', 'legacy full cycle', 'spreadsheet-first full cycle', 'standing binding full cycle'] as const) {
 test(`a new Master Input SKU admits under ${scenario} and never resends an interrupted batch create`, async t => {
   const continuous = scenario !== 'supervised';
   const quality = scenario === 'unattended quality review';
   const published = scenario === 'unattended published';
   const expired = scenario === 'unattended expired readback';
-  const spreadsheet = scenario === 'spreadsheet-first full cycle';
+  const bindingCycle = scenario === 'standing binding full cycle';
+  const spreadsheet = bindingCycle || scenario === 'spreadsheet-first full cycle';
   const integrated = spreadsheet || scenario === 'legacy full cycle';
   const scale = integrated && process.env.TEES4_SYNTHETIC_FULL_WORKFLOW === 'true';
   const { parseAdmissionPolicy, assertStandingAdmissionPlan } = await import('../src/production-admission-policy.js');
@@ -1621,7 +1622,7 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
         return result.value;
       }
       if (integrated) {
-        if (spreadsheet && !scale) {
+        if (spreadsheet && !scale && !bindingCycle) {
           api.rows[0] = { ...source, sourceRow: 444 };
           await assert.rejects(execute(), { code: 'MOCKUPIFY_SOURCE_CHANGED' });
           api.rows[0] = source;
@@ -1631,7 +1632,7 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
           clock: () => state.now, deadline: state.now + 10 * 60_000, exportMarginMinutes: 60,
           record(step) { if (interrupt && step.operation === 'upload_design') api.rows[0] = { ...source, sourceRow: 444 }; },
         });
-        if (spreadsheet && !scale) {
+        if (spreadsheet && !scale && !bindingCycle) {
           await assert.rejects(runBounded(true), { code: 'MOCKUPIFY_SOURCE_CHANGED' });
           assert.deepEqual(api.posts, ['/api/batches/', '/api/designs/']);
           assert.equal(store.getMockupifyJournal(id).claims.start_export, undefined);
@@ -1674,7 +1675,7 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
         store.close();
         store = new Store(workerPath, { existing: true });
         lock = store.productionPipeline.acquire();
-        const completionRow = spreadsheet ? 444 : source.sourceRow;
+        const completionRow = spreadsheet && !bindingCycle ? 444 : source.sourceRow;
         api.rows[0] = { ...source, sourceRow: completionRow };
         const installationId = 'gid://shopify/AppInstallation/30';
         const pilotProduct = 'gid://shopify/Product/321';
@@ -1712,7 +1713,7 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
               skuWrites.push(variant.inventoryItem.sku);
               publishedProduct!.variants.find(record => record.id === variant.id)!.sku = variant.inventoryItem.sku;
             }
-            if (spreadsheet && !scale) throw new Error('Fixture lost final-SKU response after commit');
+            if (spreadsheet && !scale && !bindingCycle) throw new Error('Fixture lost final-SKU response after commit');
             return {};
           },
         };
@@ -1733,7 +1734,7 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
             writeRanges.push(...cells.map(cell => cell.range));
             masterComplete = true;
             api.rows[0] = { ...api.rows[0]!, completion: 'Yes' };
-            if (spreadsheet && !scale) throw new Error('Fixture lost spreadsheet response after commit');
+            if (spreadsheet && !scale && !bindingCycle) throw new Error('Fixture lost spreadsheet response after commit');
           }),
         };
         const completeOptions = {
@@ -1746,7 +1747,7 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
           }),
         };
         const runCompletion = () => coordinated('completion', () => advanceAuthorizedPhaseC(store.getMockupifyJournal(id), completeOptions));
-        if (spreadsheet && !scale) {
+        if (spreadsheet && !scale && !bindingCycle) {
           api.rows.push({ ...source, sourceRow: 5000 });
           const duplicate = await runCompletion();
           assert.equal(duplicate.state, 'held');
@@ -1756,7 +1757,7 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
           assert.deepEqual(writeRanges, []);
           assert.equal(store.getMockupifyJournal(id).trackedCompletion, undefined);
         }
-        if (spreadsheet && !scale) {
+        if (spreadsheet && !scale && !bindingCycle) {
           await assert.rejects(runCompletion(), { code: 'MASTER_INPUT_COORDINATION_WRITE_UNCERTAIN' });
           assert.ok(workbookOwner, 'The workbook fence must remain owned after an uncertain Sheets write response.');
         } else {
@@ -1771,7 +1772,141 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
         assert.equal(backlog[1]?.[5], productGid);
         assert.equal(backlog[1]?.[7], 'Yes');
         assert.deepEqual(api.posts, ['/api/batches/', '/api/designs/', '/api/exports/']);
-        if (scale) console.log(JSON.stringify({ scenario, rows: api.rows.length, products: catalogueSize,
+        if (bindingCycle) {
+          const product = publishedProduct;
+          const reader = {
+            productForExport: async () => structuredClone(product),
+            exactSkuOwners: async () => product.variants.map(v => ({ variantId: v.id!, productId: product.id, sku: v.sku! })),
+          };
+          const scan = {
+            ...evidence, readRegistry: () => readProductionRegistry(workerPath, shop.id, true),
+            shopify: { ...evidence.shopify, verifyShop: async () => ({ ...shop, apiVersion: '2026-10', scopes: ['read_products', 'read_publications'] }) },
+          };
+          state.products = [product];
+          const target = (snapshot: ReturnType<ProductionQueue['snapshot']>) =>
+            snapshot.items.find(item => item.productSku === source.productSku)!;
+          const before = target(await discoverProduction(queue, scan, () => state.now));
+          assert.equal(before.candidates?.[0]?.confidence, 'RECORDED_LINK');
+          assert.equal(before.state, 'AWAITING_BINDING');
+          assert.equal(store.listProductBindings().length, 0);
+          const authorized = { ...scan, standing: { policy, store, reader, guard, readExport: skuEvidence.readExport } };
+          assert.equal(before.operatorApprovalRequired, false);
+          assert.deepEqual(before.candidates![0]!.reasons, ['PRODUCT_SKU_COLOR_SIZE', 'RECORDED_MOCKUPIFY_EXPORT']);
+          const negativeStart = performance.now();
+          for (const fault of ['duplicate row', 'moved', 'changed', 'second product', 'shared product', 'shared row', 'missing', 'extra',
+            'duplicate owner', 'owner changed', 'owner absent', 'scope', 'publication', 'stale', 'catalog changed',
+            'incomplete', 'uncertain', 'dispatch', 'proposed', 'stale binding', 'no export', 'missing proof', 'receipt',
+            'prior review', 'policy', 'quality', 'wrong artwork', 'wrong shop', 'registry race', 'source race'] as const) {
+            const isolated = new ProductionQueue(join(root, fault + '.sqlite'));
+            try {
+              const registry = scan.readRegistry();
+              const entry = registry.exports[0]!;
+              const saved = entry.journal;
+              const live = structuredClone(product);
+              const rows = structuredClone(api.rows);
+              const catalog = [live];
+              if (fault === 'duplicate row') rows.push({ ...rows[0]!, sourceRow: 222 });
+              if (fault === 'moved') rows[0]!.sourceRow++;
+              if (fault === 'changed') rows[0]!.title += ' changed';
+              if (fault === 'second product') catalog.push({ ...live, id: 'gid://shopify/Product/888' });
+              if (fault === 'shared product' || fault === 'shared row') {
+                const other = structuredClone(entry);
+                other.journal.plan.correlation.productSku += '-other';
+                if (fault === 'shared row') {
+                  other.journal.exportId = 999999;
+                  other.journal.observedProductGids = [];
+                  other.journal.shopifyProductGid = null;
+                  delete other.journal.claims.start_export;
+                }
+                registry.exports.push(other);
+              }
+              if (fault === 'missing') live.variants.pop();
+              if (fault === 'extra') live.variants.push({ ...live.variants[0]!, id: 'gid://shopify/ProductVariant/99999' });
+              if (fault === 'uncertain') saved.claims.start_export!.state = 'uncertain';
+              if (fault === 'dispatch') registry.dispatches.push({ id: 'test', kind: 'initial', productId: live.id, settled: false });
+              if (fault === 'proposed' || fault === 'stale binding') registry.bindings.push({
+                ...saved.skuHandoff!.assignment, id: 'existing', status: fault === 'proposed' ? 'proposed' : 'stale',
+                confirmation: null, shopifySnapshot: live, createdAt: state.now, updatedAt: state.now,
+              });
+              if (fault === 'no export') registry.exports.length = 0;
+              if (fault === 'missing proof') entry.history.length = 0;
+              if (fault === 'receipt') delete saved.trackedCompletion;
+              if (fault === 'policy') saved.plan.productionRow!.standingPolicyDigest = 'different';
+              if (fault === 'quality') saved.creationQualityReview = { productGid: live.id, issues: ['title'] };
+              if (fault === 'wrong artwork') saved.plan.source.artworkSku = 'other';
+              if (fault === 'wrong shop') saved.plan.review.shop.id += '8';
+              let scopes = 0, publications = 0, owners = 0, catalogs = 0, sources = 0, registries = 0;
+              const input = {
+                ...authorized,
+                readRegistry: () => fault === 'registry race' && ++registries > 1 ? { ...registry, exports: [] } : registry,
+                readSource: async () => fault === 'source race' && ++sources >= 4 ? [] : rows,
+                shopify: {
+                  verifyShop: async () => {
+                    const identity = await scan.shopify.verifyShop();
+                    if (fault === 'scope' && ++scopes > 1) identity.scopes.pop();
+                    return identity;
+                  },
+                  catalog: async () => fault === 'catalog changed' && ++catalogs > 2 ? [] :
+                    catalog.map(({ id, updatedAt }) => ({ id, updatedAt })),
+                  product: async (gid: string) => fault === 'incomplete' ? { ...live, variants: [] } : catalog.find(p => p.id === gid)!,
+                },
+                standing: { ...authorized.standing, reader: {
+                  productForExport: async () => {
+                    const snapshot = await reader.productForExport();
+                    if (fault === 'publication' && ++publications > 2) snapshot.hasSalesChannelPublication = true;
+                    if (fault === 'stale' && ++publications === 2) snapshot.title += ' stale';
+                    return snapshot;
+                  },
+                  exactSkuOwners: async () => {
+                    const result = await reader.exactSkuOwners();
+                    if (fault === 'duplicate owner') result.push(result[0]!);
+                    if (fault === 'owner absent' || (fault === 'owner changed' && ++owners > 1)) result.pop();
+                    return result;
+                  },
+                } },
+              };
+              if (fault === 'prior review') {
+                rows.push({ ...rows[0]!, sourceRow: 222 });
+                await discoverProduction(isolated, input, () => state.now);
+                rows.pop();
+                const refreshed = target(await discoverProduction(isolated, scan, () => state.now));
+                assert.equal(refreshed.state, 'MANUAL_REVIEW');
+              }
+              const attempt = discoverProduction(isolated, input, () => state.now);
+              if (fault === 'incomplete') await assert.rejects(attempt, { code: 'SHOPIFY_VARIANT_INVENTORY_INVALID' });
+              else if (fault === 'registry race' || fault === 'source race') {
+                await assert.rejects(attempt, { code: fault === 'registry race' ? 'PRODUCTION_REGISTRY_CHANGED' : 'PRODUCTION_SOURCE_CHANGED' });
+              } else {
+                const item = (await attempt).items.find(item => item.productSku === source.productSku)!;
+                assert.equal(item.state, 'MANUAL_REVIEW', fault);
+              }
+              assert.equal(store.listProductBindings().length, 0, fault);
+            } finally { isolated.close(); }
+          }
+          const negativeMs = performance.now() - negativeStart;
+          const maintenance = { ...authorized, identityCatalog: identityCatalog!, shopify: {
+            ...shopify, verifyShop: scan.shopify.verifyShop,
+            catalog: async (progress?: (pages: number, count: number) => void) => {
+              const catalog = [...unrelated, { id: product.id, updatedAt: product.updatedAt }];
+              progress?.(Math.ceil(catalog.length / 100), catalog.length);
+              return catalog;
+            },
+          } };
+          const resolved = target(await discoverProduction(queue, maintenance, () => state.now));
+          const elapsed = performance.now() - workflowStart - negativeMs;
+
+          assert.equal(resolved.state, 'COMPLETED', JSON.stringify(resolved.issues));
+          assert.equal(resolved.shopifyVariantIds.length, sizes.length);
+          assert.equal(store.getProductBinding(resolved.bindingId!).confirmation?.by, 'standing-export-verification');
+          const replayed = target(await discoverProduction(queue, authorized, () => state.now));
+          assert.equal(replayed.bindingId, resolved.bindingId);
+          assert.equal(replayed.candidates?.[0]?.confidence, 'STANDING_APPROVED');
+          assert.equal(store.listProductBindings().length, 1);
+          assert.equal(api.posts.length, 3);
+          assert.ok(masterComplete);
+          console.log(JSON.stringify({ scenario, variants: sizes.length, productsAtBinding: catalogueSize + 1, endToEndMs: elapsed, maintenanceMs }));
+        }
+        if (scale && !bindingCycle) console.log(JSON.stringify({ scenario, rows: api.rows.length, products: catalogueSize,
           maintenanceMs, selectionMs, exportMs, endToEndMs: performance.now() - workflowStart,
           variantsVerified: sizes.length, workbookFenceMs, ...counts }));
         return;
