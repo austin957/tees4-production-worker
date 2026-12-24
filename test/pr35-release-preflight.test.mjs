@@ -139,8 +139,8 @@ test('the pinned manifest enumerates every compiled runtime and test file for th
   const manifest = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/u, ''));
   assert.equal(manifest.revision, release);
   assert.equal(manifest.count, manifest.files.length);
-  assert.equal(manifest.count, 196);
-  for (const file of ['src/quarantine-6240.mjs', 'src/completed-export-archive.js', 'test/quarantine.test.js']) {
+  assert.equal(manifest.count, 199);
+  for (const file of ['src/quarantine-6240.mjs', 'src/completed-export-archive.js', 'test/quarantine.test.js', 'src/mockupify-export-group-journal.js', 'src/mockupify-export-group.js', 'test/mockupify-export-group.test.js']) {
     assert.ok(manifest.files.some(item => item.file === file));
   }
   assert.ok(manifest.files.some(item => item.file === 'src/production-cli.js'));

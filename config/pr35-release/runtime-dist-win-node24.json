@@ -1,6 +1,6 @@
 {
-  "revision": "06f7e634099e256a268e5724b3549afec1e6e90f",
-  "count": 196,
+  "revision": "94535d50829418458bc9496f060e8a5b00d86657",
+  "count": 199,
   "files": [
     {
       "file": "src/adapters.js",
@@ -151,6 +151,14 @@
       "sha256": "8d8c49eaf048136ca37be64b756ac4e427585a2fe3f0fcc1488ee414a7f22066"
     },
     {
+      "file": "src/mockupify-export-group-journal.js",
+      "sha256": "69fc64a9a729f11582a86a2e82a09ccafa5ebf6a4025fba45003b0bb4d953239"
+    },
+    {
+      "file": "src/mockupify-export-group.js",
+      "sha256": "b5a3ac24dcd4cd7d039010fc82cb1f6f61997c39c5f9588f9289642e7b42eeb6"
+    },
+    {
       "file": "src/mockupify-export-preflight.js",
       "sha256": "0a51ba4d847603448104a1b9507c6235df25398430045a7e433cb0a5a0054dae"
     },
@@ -192,7 +200,7 @@
     },
     {
       "file": "src/mockupify-writer.js",
-      "sha256": "241c93af5e70ba644df816a208bedfdef08404d120da5f8f12fe8a7edde380b0"
+      "sha256": "9bf525c62fd25b3ffa0b42eced8886b7b15f825eca16fa53e9188e5acd972e27"
     },
     {
       "file": "src/mockupify.js",
@@ -288,7 +296,7 @@
     },
     {
       "file": "src/production-cli.js",
-      "sha256": "e9752413bad30ac745c7f6cb6e87acda42247c101db909c2a355fe70981742fc"
+      "sha256": "0491a5ea03c720643b9d60456418e4b6ecc393b77490ecb0661b7f6e4361f4e5"
     },
     {
       "file": "src/production-completion-source.js",
@@ -396,7 +404,7 @@
     },
     {
       "file": "src/production-sheet-queue.js",
-      "sha256": "da7d86b62bd1391da13e1171bcb68bb69431b529d51efe783ac78c504aed8a2d"
+      "sha256": "1e8e43921533be8bc63efebc2dec52dc3b5168e7babec930e636a54edd7806f6"
     },
     {
       "file": "src/production-state.js",
@@ -524,7 +532,7 @@
     },
     {
       "file": "src/store.js",
-      "sha256": "4e308c2b222b469c3357899d4e61248681f4b9a0c47933e5c8de2a9c1e4dbc80"
+      "sha256": "62da5a7f9f1fecace54444131bc96c389b9d491f575516d06259afaaaae3e093"
     },
     {
       "file": "src/worker.js",
@@ -581,6 +589,10 @@
     {
       "file": "test/mockupify-durability.test.js",
       "sha256": "583fb29fdabcda7f5f1b73557924aa7aec33fef6e8618e815200b430bb7c8da8"
+    },
+    {
+      "file": "test/mockupify-export-group.test.js",
+      "sha256": "f5377ec90741604df2a64e25b5242ff01cc8c226f2c2209e96b63abb51daf190"
     },
     {
       "file": "test/mockupify-output-presentation.test.js",
