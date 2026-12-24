@@ -1,5 +1,5 @@
 {
-  "revision": "23984cab31769db2f061ce5abbb0e290471ac716",
+  "revision": "06f7e634099e256a268e5724b3549afec1e6e90f",
   "count": 196,
   "files": [
     {
@@ -288,7 +288,7 @@
     },
     {
       "file": "src/production-cli.js",
-      "sha256": "6aeee361418d42b637684db50dd2ad0365befb1e4bb0142b786908f218de50e4"
+      "sha256": "e9752413bad30ac745c7f6cb6e87acda42247c101db909c2a355fe70981742fc"
     },
     {
       "file": "src/production-completion-source.js",
@@ -396,7 +396,7 @@
     },
     {
       "file": "src/production-sheet-queue.js",
-      "sha256": "d2b5faa367aa7a9c6891f8b76a53079c214b1126bffccd3383653a865a80a1d9"
+      "sha256": "da7d86b62bd1391da13e1171bcb68bb69431b529d51efe783ac78c504aed8a2d"
     },
     {
       "file": "src/production-state.js",
@@ -700,7 +700,7 @@
     },
     {
       "file": "test/production-preparation.test.js",
-      "sha256": "6fe00811894b61d00be18e8ae8cd8584f23ab69167b599e2b3a6014a69f0fc06"
+      "sha256": "36a4d0f8ad650f2e08a70f5c69ebb4b35fbfd243dbdfd888b1b115edba6ba584"
     },
     {
       "file": "test/production-product-automation.test.js",
