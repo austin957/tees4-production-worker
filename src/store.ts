@@ -1,3 +1,4 @@
+import { permits6240, quarantine6240, reserved6240, verified6240 } from './quarantine-6240.mjs';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -99,6 +100,7 @@ export class Store {
 
   saveMockupifyPreparation(record: MockupifyPreparationRecord, now: number): { reused: boolean } {
     return this.transaction(() => {
+      if (record.productSku === quarantine6240.sku) throw new WorkerError('QUARANTINED_UNSETTLED', 'Reserved historical SKU.');
       const binding = this.db.prepare(`
         SELECT id FROM product_bindings WHERE spreadsheet_id = ? AND (row_number = ? OR product_sku = ?)
           AND status IN ('proposed', 'approved')
@@ -282,6 +284,7 @@ export class Store {
   }
 
   private assertMockupifyBindingClear(plan: SupervisedMockupifyPlan): void {
+    if (reserved6240({ plan })) throw new WorkerError('QUARANTINED_UNSETTLED', 'Historical assignment is permanently reserved.');
     const { spreadsheetId, sourceRow, productSku } = plan.correlation;
     const existing = this.db.prepare(`
       SELECT id FROM product_bindings WHERE spreadsheet_id = ? AND (row_number = ? OR product_sku = ?)
@@ -360,6 +363,7 @@ export class Store {
 
   private saveMockupifyJournal(journal: MockupifyJournal, event: unknown): MockupifyJournal {
     const id = journal.plan.correlation.correlationId;
+    if (reserved6240(journal)) throw new WorkerError('QUARANTINED_UNSETTLED', 'Historical evidence is immutable.');
     const next = { ...journal, revision: journal.revision + 1 };
     const result = this.db.prepare(`
       UPDATE mockupify_writer_journal SET batch_id = ?, design_id = ?, export_id = ?, body = ?
@@ -396,11 +400,22 @@ export class Store {
     }
     this.assertMockupifyBindingClear(current.plan);
     if (current.plan.electricianBatch || supervisedBatch(current.plan)) this.assertSupervisedMockupifyAssignmentClear(current.plan);
+    const c = current.plan.correlation;
+    const proof = verified6240(this.db);
+    const excluded = current.plan.productionRow?.continuousCreation && c.spreadsheetId === quarantine6240.workbook &&
+      c.sourceRow !== quarantine6240.row && permits6240(proof, current.plan.review.shop.id, current.plan.productionRow.standingPolicyDigest)
+      ? quarantine6240.correlation : null;
+    if (reserved6240(current) || (proof && (!excluded || this.db.prepare(`
+      SELECT 1 FROM mockupify_writer_journal j, json_each(j.body, '$.claims') claim
+      WHERE j.correlation_id <> ? AND json_extract(claim.value, '$.state') IN ('dispatching', 'uncertain')
+      LIMIT 1`).get(excluded)))) {
+      throw new WorkerError('PIPELINE_RECONCILE_REQUIRED', 'No authorized route around the outstanding operation.');
+    }
     const newExport = operation === 'start_export';
     if (newExport) {
       if (supervisedBatch(current.plan) && this.db.prepare(`
         SELECT 1 FROM mockupify_writer_journal
-        WHERE correlation_id <> ? AND (json_type(body, '$.plan.stars') IS NOT NULL OR json_type(body, '$.plan.productionRow') IS NOT NULL)
+        WHERE correlation_id <> ? AND correlation_id IS NOT ? AND (json_type(body, '$.plan.stars') IS NOT NULL OR json_type(body, '$.plan.productionRow') IS NOT NULL)
           AND json_type(body, '$.claims.start_export') IS NOT NULL AND
           (json_extract(body, '$.exportStatus') IS NOT 'validated_for_binding_review' OR json_extract(body, '$.publicationObserved') = 1)
           AND NOT (? = 1 AND json_extract(body, '$.publicationObserved') IS NOT 1 AND
@@ -409,14 +424,14 @@ export class Store {
             json_array_length(body, '$.observedProductGids') = 1 AND
             json_extract(body, '$.creationQualityReview.productGid') IS json_extract(body, '$.observedProductGids[0]') AND
             COALESCE(json_array_length(body, '$.creationQualityReview.issues'), 0) > 0)
-      `).get(current.plan.correlation.correlationId, current.plan.productionRow?.continuousCreation === true ? 1 : 0)) {
+      `).get(current.plan.correlation.correlationId, excluded, current.plan.productionRow?.continuousCreation === true ? 1 : 0)) {
         throw new WorkerError('STARS_PRIOR_EXPORT_REVIEW_REQUIRED', 'Verify the preceding Stars export before starting another one.');
       }
       const active = this.db.prepare(`
         SELECT export_id FROM mockupify_writer_journal
-        WHERE json_type(body, '$.claims.start_export') IS NOT NULL
+        WHERE correlation_id IS NOT ? AND json_type(body, '$.claims.start_export') IS NOT NULL
           AND json_extract(body, '$.exportTerminal') = 0
-      `).all();
+      `).all(excluded);
       const seen = new Set(active.map(row => row.export_id));
       if (supervisedBatch(current.plan) && (remoteActive.length || active.length) ||
           active.length + new Set(remoteActive.filter(id => !seen.has(id))).size >= 2) {

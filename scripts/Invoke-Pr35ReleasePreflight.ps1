@@ -91,6 +91,7 @@ function Invoke-ReleaseBackupAndRestore([string]$DatabaseInputs, [string]$Destin
     Assert-ReleaseGate (!(Test-Path -LiteralPath $Destination)) 'NEW_BACKUP_DIRECTORY_REQUIRED'
     $nodeArguments = @('backup-and-restore', $DatabaseInputs, $Destination)
     if ($ArtworkWorker) { $nodeArguments += $ArtworkWorker }
+    $nodeArguments += '--require-6240'
     try {
         # Run both stages in one Node process so SQLite data_version is comparable.
         $result = Invoke-ReleaseNode $nodeArguments
@@ -334,9 +335,9 @@ try {
         [ordered]@{ok=$lock.state -eq 'clear'; state=$lock.state; owner=$lock.owner; metadataId=$lock.metadataId; workbookId=$lock.workbookId}
     }
     Invoke-ReleaseCheck 'providerEvidence' {
-        Invoke-ReleaseNode @('provider',$ProviderEvidence,$script:shopId,$ProviderEvidenceSha256)
+        Invoke-ReleaseNode @('provider',$ProviderEvidence,$script:shopId,$ProviderEvidenceSha256,'--require-6240')
     }
-    Invoke-ReleaseCheck 'databases' { Invoke-ReleaseNode @('databases',$script:databaseInputs) }
+    Invoke-ReleaseCheck 'databases' { Invoke-ReleaseNode @('databases',$script:databaseInputs,'--require-6240') }
 
     if ($CreateBackups -and @($report.checks.Keys | Where-Object { !$report.checks[$_].ok }).Count -eq 0) {
         Invoke-ReleaseCheck 'backupsAndRestore' {
@@ -355,7 +356,7 @@ try {
                     Assert-UnchangedTasks $before @(Read-ReleaseTasks)
                     Assert-ReleaseGate (@(Read-ReleaseProcesses | Where-Object { !$_.ok }).Count -eq 0) 'PRODUCTION_PROCESS_OR_UNREVIEWED_IDENTITY'
                     Assert-ReleaseGate ((Invoke-ReleaseNode @('workbook',$script:credentials)).state -ceq 'clear' -and (Test-Tees4UnattendedWindow)) 'BACKUP_FENCE_OR_WINDOW_CHANGED'
-                    $null = Invoke-ReleaseNode @('provider',$ProviderEvidence,$script:shopId,$ProviderEvidenceSha256)
+                    $null = Invoke-ReleaseNode @('provider',$ProviderEvidence,$script:shopId,$ProviderEvidenceSha256,'--require-6240')
                 }
         }
     }

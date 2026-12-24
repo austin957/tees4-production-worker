@@ -1,3 +1,4 @@
+import { quarantine6240 as held } from '../src/quarantine-6240.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -392,4 +393,25 @@ test('a disposable restore hash failure marks the backup set NOT-VERIFIED', asyn
   await assert.rejects(checkDatabases(f.files, destination, f.evidence), /RESTORE_HASH_MISMATCH/);
   assert.match(readFileSync(join(destination, 'NOT-VERIFIED.txt'), 'utf8'), /Do not use/);
   assert.equal(existsSync(join(destination, 'backup-receipts.json')), false);
+});
+
+test('6240 preflight exception preserves raw counts and requires every pin', async t => {
+  const now = Date.now();
+  const value = { schema: 1, revision: release, shopId: held.shop, workbookId, reference: 'Synthetic', coverageComplete: true,
+    observedAt: new Date(now).toISOString(), activeMockupifyExports: 0, unresolvedMockupifyClaims: 1,
+    unsettledShopifyWrites: 0, unsettledDriveUploads: 0, quarantine: { ...held },
+    evidence: { pairedSettlement: true, shopify: { quarantinedVariants: held.variants },
+      mockupify: { historicalExportAbsent: true, pages: 2, total: 101, active: [] } } };
+  const check = patch => checkProviderEvidence({ ...value, ...patch }, held.shop, now);
+  assert.equal(check({}).unresolvedMockupifyClaims, 1);
+  for (const key of Object.keys(held)) {
+    assert.throws(() => check({ quarantine: { ...held, [key]: String(held[key]) + 'x' } }), /QUARANTINE/);
+  }
+  for (const patch of [{ unresolvedMockupifyClaims: 0 }, { unresolvedMockupifyClaims: 2 }, { activeMockupifyExports: 1 },
+    { unsettledShopifyWrites: 1 }, { unsettledDriveUploads: 1 }, { coverageComplete: false }, { quarantine: undefined },
+    { evidence: {} }, { evidence: { ...value.evidence, mockupify: { ...value.evidence.mockupify, historicalExportAbsent: false } } }]) {
+    assert.throws(() => check(patch));
+  }
+  const { files } = fixture(t);
+  await assert.rejects(checkDatabases(files, undefined, undefined, true), /QUARANTINE_6240_REQUIRED/);
 });

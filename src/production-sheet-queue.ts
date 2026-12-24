@@ -1,3 +1,4 @@
+import { excluded6240, quarantine6240 } from './quarantine-6240.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { mockupifyDigest, mockupifyInitialSku } from './mockupify-writer-model.js';
 import type { MockupifyJournal, SupervisedSourceRow } from './mockupify-writer-model.js';
@@ -37,8 +38,9 @@ export function outstandingQueueExports(journals: MockupifyJournal[], historical
     (journal.claims.start_export !== undefined || journal.exportId !== null || journal.skuHandoff));
 }
 
-export function assertQueueRegistry(registry: ProductionRegistry) {
+export function assertQueueRegistry(registry: ProductionRegistry, shop?: string, policy?: string) {
   if (registry.dispatches.some(dispatch => !dispatch.settled) || registry.exports.some(({ journal }) =>
+    !excluded6240(registry.quarantine, shop, policy, journal) &&
     Object.values(journal.claims).some(claim => claim.state === 'dispatching' || claim.state === 'uncertain'))) {
     throw new WorkerError('PIPELINE_RECONCILE_REQUIRED', 'Resolve outstanding provider writes before admitting new work.');
   }
@@ -83,7 +85,8 @@ export function selectSheetQueue(rows: SupervisedSourceRow[], items: ProductionI
       productSku: sku, row, fingerprint: sourceFingerprint(row), templateId, state: 'held', issue: null,
       correlationId: journal?.plan.correlation.correlationId ?? null,
     };
-    if (matches.length !== 1 || physicalConflict) entry.issue = 'PREPARATION_DUPLICATE_SOURCE_SKU';
+    if (sku === quarantine6240.sku) entry.issue = 'QUARANTINED_UNSETTLED';
+    else if (matches.length !== 1 || physicalConflict) entry.issue = 'PREPARATION_DUPLICATE_SOURCE_SKU';
     else if (row.completion === 'Yes' || journal?.trackedCompletion?.completedAt !== undefined) entry.state = 'complete';
     else if (journal) entry.state = 'journal';
     else if (rule.issue) entry.issue = rule.issue;

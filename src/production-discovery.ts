@@ -1,3 +1,4 @@
+import { excluded6240, quarantine6240 } from './quarantine-6240.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { pendingIntegrationKey } from './pending-integrations.js';
 import { assertStandingAdmissionPlan } from './production-admission-policy.js';
@@ -333,8 +334,9 @@ async function classifyAssignments(options: {
     }
   }
   const unsettled = standing && (registry.dispatches.some(d => !d.settled) || registry.exports.some(({ journal: j }) =>
-    Object.values(j.claims).some(c => c.state === 'dispatching' || c.state === 'uncertain') ||
-    (j.claims.start_export && !j.exportTerminal) || (j.directFinalization && !j.directFinalization.verifiedAt)));
+    !excluded6240(registry.quarantine, shopId, standing.policy.digest, j) &&
+    (Object.values(j.claims).some(c => c.state === 'dispatching' || c.state === 'uncertain') ||
+      (j.claims.start_export && !j.exportTerminal) || (j.directFinalization && !j.directFinalization.verifiedAt))));
   const manualProducts = new Set(prior.filter(item => item.state === 'MANUAL_REVIEW')
     .flatMap(item => item.observations.map(o => o.productId)));
   const previous = new Map(prior.map(item => [item.id, item]));
@@ -379,6 +381,9 @@ async function classifyAssignments(options: {
       lastError: observations.find(observation => observation.lastError)?.lastError ?? null,
     };
     const classify = (): Finding => {
+      if (sku === quarantine6240.sku || candidateIds.includes(quarantine6240.product)) {
+        return finding('MANUAL_REVIEW', 'QUARANTINED_UNSETTLED');
+      }
       if (source && source.rows.length > 1) return finding('MANUAL_REVIEW', 'DUPLICATE_SOURCE_PRODUCT_SKU');
       if (history && [...history].filter(validSku).length > 1) return finding('MANUAL_REVIEW', 'HISTORICAL_ARTWORK_SKU_CONFLICT');
       if (bindings.length > 1 || (!approved && potentialDuplicate) ||

@@ -1,3 +1,4 @@
+import { verified6240, quarantine6240 } from '../src/quarantine-6240.mjs';
 import { createHash } from 'node:crypto';
 import { closeSync, copyFileSync, createReadStream, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
   readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -156,7 +157,10 @@ function inspectDatabase(db, name, settledDispatches = []) {
     if (tables.find(table => table.name === 'identity_snapshot').count === 0 &&
         tables.some(table => table.name !== 'identity_snapshot' && table.count > 0)) blockers.incompleteProjection++;
   }
-  return { applicationId, userVersion, tables, blockers, integrity: 'ok', ok: Object.values(blockers).every(value => value === 0) };
+  const quarantine = name === 'worker' ? verified6240(db) : undefined;
+  const ok = Object.entries(blockers).every(([key, value]) =>
+    value === (key === 'unsettledMockupify' && quarantine ? 1 : 0));
+  return { applicationId, userVersion, tables, blockers, integrity: 'ok', ok, ...(quarantine ? { quarantine } : {}) };
 }
 
 function readOnlyDatabase(path) {
@@ -171,7 +175,7 @@ function databaseIdentity(path) {
   return String(info.dev) + ':' + String(info.ino);
 }
 
-export async function checkDatabases(paths, destination, settlementEvidence = legacyEvidence) {
+export async function checkDatabases(paths, destination, settlementEvidence = legacyEvidence, require6240 = false) {
   const checks = {};
   const opened = [];
   const receipts = [];
@@ -204,6 +208,7 @@ export async function checkDatabases(paths, destination, settlementEvidence = le
       checks[name] = inspectDatabase(db, name, name === 'worker' ? settledDispatches :
         name === 'artworkWorker' && settledDispatches.includes(legacyDispatch.dispatchId) ? [legacyDispatch.dispatchId] : []);
     }
+    if (require6240) requireThat(checks.worker.quarantine === quarantine6240, 'QUARANTINE_6240_REQUIRED');
     const ready = Object.values(checks).every(check => check.ok);
     if (destination && ready) {
       const parent = ordinaryPath(dirname(destination), true);
@@ -277,8 +282,16 @@ export function checkProviderEvidence(value, shopId, now = Date.now()) {
     typeof value.reference === 'string' && value.reference.trim() && Number.isFinite(observedAt) &&
     observedAt <= now && now - observedAt <= 5 * 60_000, 'PROVIDER_EVIDENCE_MISSING_STALE_OR_WRONG_SCOPE');
   const counters = ['activeMockupifyExports', 'unresolvedMockupifyClaims', 'unsettledShopifyWrites', 'unsettledDriveUploads'];
-  requireThat(value.coverageComplete === true && counters.every(counter => value[counter] === 0), 'PROVIDER_OPERATIONS_NOT_CLEAR');
-  return { ok: true, observedAt: new Date(observedAt).toISOString(), coverageComplete: true,
+  const quarantine = value.quarantine;
+  const exports = value.evidence?.mockupify;
+  requireThat(quarantine === undefined || (shopId === quarantine6240.shop && isDeepStrictEqual(quarantine, quarantine6240) &&
+    value.evidence?.shopify?.quarantinedVariants === quarantine6240.variants &&
+    value.evidence?.pairedSettlement === true && exports?.historicalExportAbsent === true &&
+    Number.isSafeInteger(exports.pages) && exports.pages > 0 && Number.isSafeInteger(exports.total) && exports.total >= 0 &&
+    Array.isArray(exports.active) && exports.active.length === 0), 'QUARANTINE_6240_PROVIDER_MISMATCH');
+  requireThat(value.coverageComplete === true && counters.every(counter =>
+    value[counter] === (counter === 'unresolvedMockupifyClaims' && quarantine ? 1 : 0)), 'PROVIDER_OPERATIONS_NOT_CLEAR');
+  return { ok: true, ...(quarantine ? { quarantine } : {}), observedAt: new Date(observedAt).toISOString(), coverageComplete: true,
     ...Object.fromEntries(counters.map(counter => [counter, value[counter]])) };
 }
 
@@ -313,7 +326,10 @@ async function readWorkbookLock(credentials) {
 
 if (import.meta.url === pathToFileURL(resolve(process.argv[1] ?? '.')).href) {
   try {
-    const [mode, first, second, third] = process.argv.slice(2);
+    const args = process.argv.slice(2);
+    const require6240 = args.at(-1) === '--require-6240';
+    if (require6240) args.pop();
+    const [mode, first, second, third] = args;
     let result;
     if (mode === 'generate') {
       requireThat(first === release, 'REVIEWED_BUILD_REQUIRED');
@@ -322,12 +338,12 @@ if (import.meta.url === pathToFileURL(resolve(process.argv[1] ?? '.')).href) {
     } else if (mode === 'manifest') result = await verifyManifest(first, readJson(second), third);
     else if (mode === 'databases') {
       requireThat(second === undefined, 'USE_BACKUP_AND_RESTORE_COMMAND');
-      result = await checkDatabases(readJson(first));
+      result = await checkDatabases(readJson(first), undefined, legacyEvidence, require6240);
     } else if (mode === 'backup-and-restore') {
       const paths = readJson(first);
       requireThat(isAbsolute(second ?? ''), 'NEW_BACKUP_DIRECTORY_REQUIRED');
       requireThat(paths.artworkWorker === third, 'ARTWORK_WORKER_RESTORE_PATH_CHANGED');
-      result = { operation: mode, ...await checkDatabases(paths, second) };
+      result = { operation: mode, ...await checkDatabases(paths, second, legacyEvidence, require6240) };
     }
     else if (mode === 'workbook') result = await readWorkbookLock(first);
     else if (mode === 'provider') {
@@ -335,6 +351,7 @@ if (import.meta.url === pathToFileURL(resolve(process.argv[1] ?? '.')).href) {
       const digest = createHash('sha256').update(bytes).digest('hex');
       requireThat(typeof third === 'string' && digest === third.toLowerCase(), 'PROVIDER_EVIDENCE_SHA256_MISMATCH');
       result = { ...checkProviderEvidence(JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/u, '')), second), sha256: digest };
+      if (require6240) requireThat(result.quarantine, 'QUARANTINE_6240_REQUIRED');
     }
     else throw new Error('UNKNOWN_PREFLIGHT_MODE');
     console.log(JSON.stringify(result));

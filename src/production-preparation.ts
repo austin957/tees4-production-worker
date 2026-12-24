@@ -1,3 +1,4 @@
+import { completedArchive } from './completed-export-archive.js';
 import { statSync } from 'node:fs';
 import { withoutBatchStages } from './batch-stages.js';
 import type { RunBatchStage } from './batch-stages.js';
@@ -343,6 +344,10 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
         const journal = owners.length === 1 ? owners[0]!.journal : undefined;
         const batch = batches.find(candidate => candidate.id === design.batchId);
         const batchExports = exports.filter(entry => entry.batch?.id === design.batchId || entry.batch?.name === design.batchName);
+        if (!batchExports.length && journal?.exportId) {
+          const archived = completedArchive(journal, journal.exportId);
+          if (archived) batchExports.push(archived);
+        }
         if (!journal || !batch || batch.name !== design.batchName || batch.designsCount !== 1 ||
             journal.batchId !== design.batchId || journal.designId !== design.id ||
             journal.plan.correlation.designReference !== design.designReference || journal.plan.correlation.batchName !== design.batchName ||

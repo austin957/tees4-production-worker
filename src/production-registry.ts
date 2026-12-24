@@ -1,3 +1,4 @@
+import { verified6240 } from './quarantine-6240.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
@@ -52,6 +53,7 @@ export function readProductionRegistry(path: string, shopId: string, includePrep
       WHERE correlation_id = ? AND json_extract(body, '$.event') = 'mockupify_export_read'
       ORDER BY sequence DESC LIMIT 1
     `);
+    const quarantine = verified6240(db);
     const exports = db.prepare('SELECT correlation_id, body FROM mockupify_writer_journal ORDER BY correlation_id').all()
       .flatMap(row => {
         const journal = JSON.parse(row.body as string) as MockupifyJournal;
@@ -96,7 +98,7 @@ export function readProductionRegistry(path: string, shopId: string, includePrep
         throw new WorkerError('PRODUCTION_REGISTRY_CHANGED', 'Artwork settlement evidence changed during the registry read.');
       }
     }
-    return { bindings, exports, dispatches, ...(historicalEvidence ? { historicalSheetHolds } : {}),
+    return { bindings, exports, dispatches, ...(quarantine ? { quarantine } : {}), ...(historicalEvidence ? { historicalSheetHolds } : {}),
       ...(preparations ? { preparations } : {}) };
   } catch (error) {
     if (error instanceof WorkerError) throw error;

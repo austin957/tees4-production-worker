@@ -43,7 +43,7 @@ import type { ProductRead } from '../src/shopify-readonly.js';
 import { ShopifyCatalogCache } from '../src/shopify-catalog-cache.js';
 import { CandidateIdentityCatalog } from '../src/shopify-candidate-catalog.js';
 import { SheetQueueCheckpoint } from '../src/production-sheet-checkpoint.js';
-import { candidateSkuSet, selectSheetQueue, outstandingQueueExports, verifyCandidateSkuOwners } from '../src/production-sheet-queue.js';
+import { assertQueueRegistry, candidateSkuSet, selectSheetQueue, outstandingQueueExports, verifyCandidateSkuOwners } from '../src/production-sheet-queue.js';
 import { trackCoordinatedWorkbookWrite, withMasterInputCoordination } from '../src/master-input-coordination.js';
 import { completeTrackedProduction } from '../src/pipeline-sheet-completion.js';
 import { pendingIntegrationHeaders } from '../src/pending-integrations.js';
@@ -1467,6 +1467,19 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
     shopId: shop.id, shopDomain: shop.domain, spreadsheetId: masterInput.spreadsheetId, observation: join(root, 'hold.json'),
     approvedAt: state.now - 1000, expiresAt: state.now + 3 * 3600_000, ...(continuous ? { creationMode: 'owner-authorized-window-v1' } : { maxProducts: 1 }),
     templates: [{ id: 10681, garment: source.garment, price, metadataDigest: '1'.repeat(64) }] }, state.now);
+  // The isolated quarantine rehearsal preloads synthetic journal and event pins.
+  const seed = (globalThis as { seedHistoricalFixture?: (path: string, digest: string) => void }).seedHistoricalFixture;
+  if (seed && scenario === 'spreadsheet-first full cycle') {
+    seed(workerPath, policy.digest);
+    evidence.readRegistry = () => readProductionRegistry(workerPath, shop.id, true);
+    const registry = evidence.readRegistry();
+    assert.equal(registry.quarantine?.status, 'QUARANTINED_UNSETTLED');
+    assert.throws(() => assertQueueRegistry(registry, shop.id, 'wrong'));
+    assertQueueRegistry(registry, shop.id, policy.digest);
+    const another = structuredClone(registry.exports[0]!);
+    another.journal.plan.correlation.correlationId = 'another';
+    assert.throws(() => assertQueueRegistry({ ...registry, exports: [...registry.exports, another] }, shop.id, policy.digest));
+  }
   const masterRowBeforeFence = structuredClone(source);
   const workflowStart = performance.now();
   let selectionMs = 0;
@@ -1555,6 +1568,17 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
           ...(observation ? { starsPreflight: { observation, verifyArtwork: async () => png } } : {}),
         });
       const id = plan.correlation.correlationId;
+      if (seed && scenario === 'spreadsheet-first full cycle') {
+        const held = evidence.readRegistry().quarantine!;
+        await assert.rejects(writer().dispatch(held.correlation, 'start_export'), { code: 'QUARANTINED_UNSETTLED' });
+        await assert.rejects(writer().reconcile(held.correlation), { code: 'QUARANTINED_UNSETTLED' });
+        const original = store.getMockupifyJournal(held.correlation);
+        assert.throws(() => store.updateMockupifyJournal({ ...original, exportTerminal: true }, {}),
+          { code: 'QUARANTINED_UNSETTLED' });
+        assert.throws(() => store.registerMockupifyPlan({ ...plan, correlation: { ...plan.correlation, productSku: held.sku } }),
+          { code: 'QUARANTINED_UNSETTLED' });
+        assert.deepEqual(api.posts, []);
+      }
       const approval = { scope: 'local_registration_only' as const, planDigest, approvedBy: policy.owner, evidence: policy.evidence };
       if (!integrated) await assert.rejects(writer(undefined, false).registerProductionRow(plan, png, approval, async () => plan),
         { code: 'PRODUCTION_ROLLOUT_DISABLED' });
@@ -1772,6 +1796,16 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
         assert.equal(backlog[1]?.[5], productGid);
         assert.equal(backlog[1]?.[7], 'Yes');
         assert.deepEqual(api.posts, ['/api/batches/', '/api/designs/', '/api/exports/']);
+        if (seed && scenario === 'spreadsheet-first full cycle') {
+          const registry = evidence.readRegistry();
+          assert.equal(registry.quarantine?.status, 'QUARANTINED_UNSETTLED');
+          assert.equal(registry.exports.length, 2);
+          assert.deepEqual((await sheet.get("'Master Input'!" + completionRow + ':' + completionRow))[0],
+            [source.productSku, source.artworkSku, 'Yes', 'Yes']);
+          assert.deepEqual((await sheet.readBacklog())[1], backlog[1]);
+          console.log('quarantine evidence preserved after both readbacks');
+          assert.equal(api.rows.find(row => row.productSku === source.productSku)?.completion, 'Yes');
+        }
         if (bindingCycle) {
           const product = publishedProduct;
           const reader = {

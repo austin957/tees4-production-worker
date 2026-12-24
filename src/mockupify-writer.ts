@@ -1,3 +1,5 @@
+import { reserved6240 } from './quarantine-6240.mjs';
+import { completedArchive } from './completed-export-archive.js';
 import type { ShopifyCatalogCache } from './shopify-catalog-cache.js';
 import { isDeepStrictEqual } from 'node:util';
 import { batchStages, withoutBatchStages } from './batch-stages.js';
@@ -566,7 +568,8 @@ export class SupervisedMockupifyWriter {
         const assignment = journal.skuHandoff?.assignment;
         if (!assignment || assignment.artworkSku !== artworkSku) continue;
         const provenance = verifiedExport(assignment, history, identity);
-        const detail = await this.reads.getExport(provenance.provenance.exportId);
+        const detail = completedArchive(journal, provenance.provenance.exportId) ??
+          await this.reads.getExport(provenance.provenance.exportId);
         if (!provenance.matchesExport(detail)) continue;
         const product = await readStableShopifyProduct({ product: id => this.options.shopify.productForExport(id) }, assignment.productId);
         if (!product) continue;
@@ -952,6 +955,7 @@ export class SupervisedMockupifyWriter {
 
   private async dispatchOperation(journal: MockupifyJournal, operation: MockupifyOperation,
     approval?: MockupifyApproval, png?: Uint8Array, register = false, pilot?: ElectricianExportPilot): Promise<MockupifyJournal> {
+    if (reserved6240(journal)) stop('QUARANTINED_UNSETTLED', 'Historical operation cannot be dispatched.');
     if (this.options.completionOnly) stop('PHASE_C_COMPLETION_DISPATCH_FORBIDDEN', 'Completion-only execution cannot claim or dispatch a Mockupify mutation.');
     if (this.options.store.readOnly) stop('MOCKUPIFY_DRY_RUN', 'A read-only journal cannot dispatch.');
     const { plan } = journal;
@@ -1086,6 +1090,7 @@ export class SupervisedMockupifyWriter {
 
   async reconcile(id: string, proof?: MockupifyRecoveryEvidence): Promise<MockupifyJournal> {
     const journal = this.options.store.getMockupifyJournal(id);
+    if (reserved6240(journal)) stop('QUARANTINED_UNSETTLED', 'Preserve the original uncertain claim.');
     const completion = this.options.completionOnly;
     if (completion && (id !== completion.correlationId || journal.exportId !== completion.exportId ||
         journal.claims.start_export?.state !== 'acknowledged')) {

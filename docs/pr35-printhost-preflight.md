@@ -1,6 +1,8 @@
 # PR #35 PRINTHOST installation preflight
 
-The proposed release target is `778b7fd1ed0329008f6a3865e649e8bec6e5eb03`. Its JavaScript runtime build must match all 193 compiled files in the Windows manifest. The installed Worker is expected to be PR #29 at `fd36bc787430ac356de261b524ac390668c1505a`, and Artwork is expected to be PR #30 at `1d37c66c18774bdb58e640281462abbaf40eec1b`. The Artwork check verifies the installed `dist` against all 188 paths and SHA-256 hashes from its successful installation receipt. The preflight stops if an installed revision, runtime file, task registration, or operating setting differs. It never switches a checkout.
+**NO-GO for the revised candidate.** The [permanent quarantine](pr35-quarantine-6240.md) changes runtime and preflight behavior. The pins and commands below describe the prior reviewed package. Do not run them for this change. Require a new clean Windows manifest, review, CI, a rollback accounting for the installed changes and disposition of both task differences. Do not alter the PR #29 or Artwork manifests.
+
+The previously reviewed release target is `778b7fd1ed0329008f6a3865e649e8bec6e5eb03`. Its JavaScript runtime build must match all 193 compiled files in the Windows manifest. The installed Worker is expected to be PR #29 at `fd36bc787430ac356de261b524ac390668c1505a`, and Artwork is expected to be PR #30 at `1d37c66c18774bdb58e640281462abbaf40eec1b`. The Artwork check verifies the installed `dist` against all 188 paths and SHA-256 hashes from its successful installation receipt. The preflight stops if an installed revision, runtime file, task registration, or operating setting differs. It never switches a checkout.
 
 ## Windows candidate reconciliation, December 24
 
@@ -29,25 +31,9 @@ The [scheduling review](https://github.com/austin957/tees4-production-worker/pul
 - Run the command from Austin's existing interactive Windows PowerShell. If using an operator wrapper, invoke it with PowerShell's call operator `&` in that same shell. The official process checks its direct parent against `-InvokingShellId $PID`, including the parent executable, stable identity, account SID, nonzero session, elevation, and High integrity. An outer `powershell.exe -File` or `-Command` wrapper creates a scripted parent that cannot qualify. The official child uses a process-scoped execution policy switch.
 - A process the script cannot identify stays a blocker. For an independently inspected unrelated process only, use `-ReviewedUnrelatedProcesses` with a JSON array of `pid`, `identitySha256` and `reason`. The digest binds its creation time, executable and complete command line. A changed PID identity or production process cannot be cleared through this input. Keep full process command lines out of reports.
 
-The provider evidence has the following shape. Fill it from a complete, authoritative readback and include a local evidence reference. It expires five minutes after observation and is checked again after backups.
+For the revised package use the tracked provider evidence collector described in the quarantine report. Keep the raw counts in order (active exports 0, unresolved Mockupify claims 1, unsettled Shopify writes 0, unsettled Drive uploads 0). Require the exact quarantine descriptor and provider observations. A hand-filled counter or missing journal fails the gate. Evidence expires after five minutes and must also pass the final recheck.
 
-```json
-{
-  "schema": 1,
-  "revision": "778b7fd1ed0329008f6a3865e649e8bec6e5eb03",
-  "shopId": "<the approved Shopify Shop GID>",
-  "workbookId": "1UxdIY03ICu5t2G0fEo0nor6-giAEF4xdMuNEvYN_JMM",
-  "observedAt": "<UTC ISO timestamp from the verified readback>",
-  "reference": "<reviewed provider report identifier>",
-  "coverageComplete": true,
-  "activeMockupifyExports": 0,
-  "unresolvedMockupifyClaims": 0,
-  "unsettledShopifyWrites": 0,
-  "unsettledDriveUploads": 0
-}
-```
-
-## Authorized PowerShell command
+## Historical PowerShell command for the prior package
 
 After separate approval for the elevated preflight and five consistent backups, use the following in the elevated session. Use the already verified evidence hash and the separate authorization reference. These placeholders are intentionally entered at run time so credentials and provider evidence stay outside Git.
 
