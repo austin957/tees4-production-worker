@@ -24,7 +24,7 @@ import { isSkippableAdmissionIssue } from '../src/production-mockupify-authorize
 import { emptyCoverage } from '../src/production-catalog.js';
 import { runProductionCommand } from '../src/production-cli.js';
 import { readLatestArtworkReport, readQueueArtworkReview, runArtworkCommand, runLocalArtworkApproval, runLocalArtworkReview, runLocalLossyArtwork } from '../src/production-artwork-cli.js';
-import { discoverProduction, needsStandingVerification } from '../src/production-discovery.js';
+import { discoverProduction, needsStandingVerification, standingVerificationDue } from '../src/production-discovery.js';
 import { maxDiscoveryAgeMs, prepareProduction, preparationStatus } from '../src/production-preparation.js';
 import { readPreparationEvidence } from '../src/production-preparation-input.js';
 import { readArtworkConfig } from '../src/production-artwork-config.js';
@@ -1785,7 +1785,19 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
           state.products = [product];
           const target = (snapshot: ReturnType<ProductionQueue['snapshot']>) =>
             snapshot.items.find(item => item.productSku === source.productSku)!;
-          const before = target(await discoverProduction(queue, scan, () => state.now));
+          const pending = queue.snapshot();
+          const completed = scan.readRegistry();
+          assert.equal(target(pending).state, 'AWAITING_EXPORT');
+          assert.ok(identityCatalog!.snapshot(shop.id, state.now, []));
+          assert.ok(standingVerificationDue(pending.items, completed, policy));
+          assert.ok(standingVerificationDue([], completed, policy));
+          assert.ok(!standingVerificationDue([{ ...target(pending), state: 'MANUAL_REVIEW' }], completed, policy));
+          const incomplete = structuredClone(completed);
+          delete incomplete.exports[0]!.journal.trackedCompletion;
+          assert.ok(!standingVerificationDue([], incomplete, policy));
+          // Reproduce the legacy report separately. The actual scheduled queue stays pre-admission.
+          const legacy = new ProductionQueue(join(root, 'legacy-report.sqlite'));
+          const before = await discoverProduction(legacy, scan, () => state.now).then(target).finally(() => legacy.close());
           assert.equal(before.candidates?.[0]?.confidence, 'RECORDED_LINK');
           assert.equal(before.state, 'AWAITING_BINDING');
           assert.equal(store.listProductBindings().length, 0);
@@ -1912,7 +1924,11 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
               return catalog;
             },
           } };
-          const resolved = target(await discoverProduction(queue, maintenance, () => state.now));
+          const last = queue.snapshot();
+          const resolved = target(standingVerificationDue(last.items, scan.readRegistry(), policy)
+            ? await discoverProduction(queue, maintenance, () => state.now) : last);
+          assert.ok(!standingVerificationDue(last.items, scan.readRegistry(), policy));
+          assert.ok(!standingVerificationDue([], scan.readRegistry(), policy));
           const elapsed = performance.now() - workflowStart - negativeMs;
 
           assert.equal(resolved.state, 'COMPLETED', JSON.stringify(resolved.issues));

@@ -185,6 +185,21 @@ export function needsStandingVerification(item: ProductionItem) {
     candidate.matchingVariants.length > 0 && candidate.matchingVariants.length === candidate.variantCount;
 }
 
+// Completion updates the worker journal independently of the last discovery snapshot.
+export function standingVerificationDue(items: ProductionItem[], registry: ProductionRegistry, policy: AdmissionPolicy) {
+  if (items.some(needsStandingVerification)) return true;
+  const previous = new Map(items.map(item => [item.productSku, item]));
+  const bound = new Set(registry.bindings.filter(b => b.spreadsheetId === masterInput.spreadsheetId).map(b => b.productSku));
+  return registry.exports.some(({ journal }) => {
+    const { productSku, spreadsheetId } = journal.plan.correlation;
+    const item = previous.get(productSku);
+    return spreadsheetId === masterInput.spreadsheetId && journal.plan.review.shop.id === policy.shopId &&
+      journal.plan.productionRow?.standingPolicyDigest === policy.digest && !!journal.directFinalization?.verifiedAt &&
+      !!journal.trackedCompletion?.completedAt && !bound.has(productSku) &&
+      (!item || item.state === 'AWAITING_EXPORT' || (item.state === 'AWAITING_SOURCE' && !item.mockupifyCorrelationId));
+  });
+}
+
 async function verifyStandingBinding(evidence: Evidence, standing: NonNullable<Evidence['standing']>,
   record: ProductionRegistry['exports'][number], assignment: BindingAssignment, row: SupervisedSourceRow,
   product: ProductRead, identity: ShopIdentity, products: ReadonlyMap<string, ReadProduct<unknown>>, clock: () => number) {

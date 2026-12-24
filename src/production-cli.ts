@@ -84,7 +84,7 @@ import { mockupifyDigest, unclaimedMockupifyJournal } from './mockupify-writer-m
 import type { MockupifyJournal } from './mockupify-writer-model.js';
 import { readApprovedMockupifyConfig } from './mockupify-preparation.js';
 import { mockupifyReadOnly } from './mockupify-readonly.js';
-import { discoverProduction, needsStandingVerification, pendingProductionItems } from './production-discovery.js';
+import { discoverProduction, pendingProductionItems, standingVerificationDue } from './production-discovery.js';
 import type { ProductionItem } from './production-discovery.js';
 import { exportAssessments } from './production-matching.js';
 import { readPreparationEvidence } from './production-preparation-input.js';
@@ -1244,7 +1244,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
             readProductionRegistry(workerPath, standing.shopId, true);
           const last = queue.snapshot();
           const maintenanceDue = identityCatalog && (!identityCatalog.snapshot(standing.shopId, clock(), []) ||
-            discoveryIssue(last, clock()) || last.items.some(needsStandingVerification));
+            discoveryIssue(last, clock()) || standingVerificationDue(last.items, records, standing));
           const snapshot = execute && !recovery && (!spreadsheetFirst || maintenanceDue) ? await discoverProduction(queue, {
             shopId: standing.shopId, shopify, readSource, readRegistry: registry, catalogCache: store.shopifyCatalogCache,
             ...(identityCatalog ? { identityCatalog } : {}),
