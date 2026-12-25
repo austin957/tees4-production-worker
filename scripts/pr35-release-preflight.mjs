@@ -1,3 +1,4 @@
+import { groupInventory } from '../src/export-group-inventory.mjs';
 import { verified6240, quarantine6240 } from '../src/quarantine-6240.mjs';
 import { createHash } from 'node:crypto';
 import { closeSync, copyFileSync, createReadStream, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync,
@@ -10,7 +11,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { legacyDispatch, legacyDispatchIds, legacyEvidence, verifiedLegacySettlement,
   verifiedHistoricalSheetHolds, verifiedWorkerLegacyDispatches } from './pr35-legacy-artwork-settlement.mjs';
 
-export const release = 'a681c4d622346199ee4ad755c9a6d7a529610b9d';
+export const release = 'e91875a1d38f5258fff4c95fe0af88182709b8a1';
 export const rollback = 'fd36bc787430ac356de261b524ac390668c1505a';
 const workbook = '1UxdIY03ICu5t2G0fEo0nor6-giAEF4xdMuNEvYN_JMM';
 const required = ['worker', 'workerQueue', 'artworkJournal', 'sheetCheckpoint', 'shopifyIdentity'];
@@ -111,6 +112,11 @@ function inspectDatabase(db, name, settledDispatches = []) {
     userVersion === (kind === 'workerQueue' ? 3 : 1), name + ': SQLITE_DATABASE_IDENTITY');
   const blockers = {};
   if (kind === 'worker') {
+    const groups = groupInventory(db);
+    if (groups) {
+      blockers.incompleteGroupChildren = groups.incomplete;
+      blockers.uncertainGroupClaims = groups.uncertain;
+    }
     const historicalHolds = name === 'worker' && db.prepare(
       "SELECT 1 FROM pragma_table_info('mockupify_writer_journal') WHERE name='correlation_id'").get() ?
       verifiedHistoricalSheetHolds(db, settledDispatches) : [];

@@ -1,3 +1,29 @@
+## Grouped production candidate e91875a1d38f5258fff4c95fe0af88182709b8a1 (OFF)
+
+This supersedes the simulator-only notes below. The sole production destination is the existing verified TEES-4 shop. No alternate store, grant renewal or test dispatch is authorized. The scheduled branch in production-cli calls production-export-group only for explicit live spreadsheet-first execution. TEES4_SHARED_ARTWORK_EXPORT remains OFF. Enabling would additionally require the absolute TEES4_SHARED_ARTWORK_GRANT path and TEES4_SHARED_ARTWORK_GRANT_SHA256 (canonical mockupifyDigest), exact Grant fields in src/production-export-group.ts, reviewed placement digests, current schema-2 template evidence, standing and writer authority and all ordinary locks, eligibility, timing, duplicate and publication checks. One grant pins one leading group of 2-4 plans. Do not synthesize a grant from the configuration approvals.
+
+Authenticated GET /api/schema/ SHA-256 5ab6fafc4c0a5402e99f978ff6c95d324b12b74fba1c0c9d8d37f7d939b0b9b7. ExportCreateRequest requires batch and colors (1-500). No per-product metadata array. Keep existing status behavior (default active), require independent publication evidence. Only a common design payload with individually verified template-derived product titles is representable. Hold incompatible source metadata. The contract allows the union of IDs but does not establish collision handling or separate successful products. Never infer a child from order, title or SKU. Inspect exact returned IDs and variant options before assigning each row's final family. Hold uncertain dispatch without replay, keep every sibling receipt and reserve pending IDs.
+
+Read-only recheck of 1,191 Master rows found 6624625722-235 at 304 and 6624625722-320Y at 306, neither completed or in Pending Integrations. Original Drive v4 SHA-256 39966d78ae34fa184007ff19bf1bd5ceb457f4dcb6a43202e7f8b8be754dea43. Both Youth derivatives df2bcaa26b063cb530858e3bc88fcf94592a7ed3f38b79928b17111934ec791f and upload previews d3ead40d0b9d948677753c2fa4ff13719e0febf6d750558bf006b6ffa85e54f6 matched. Catalog and supplier mappings matched. Dashboard print areas matched docs/pr35-owner-evidence.md for 10680 ($17.99, 25 variants, 20151/20161/20160/20179/20180) and 10682 ($29.99, five variants, 20213). Five possible overlapping initial values. Both installed reviews expired December 20. No eligible substitute with current evidence. Recheck before admission.
+
+### Offline comparison
+
+Nine historical single-product traces had median registration to completion 3332.001 seconds and nearest-rank p90 26808.752 seconds including waits. No live grouped timing exists. The synthetic 30-variant restart test took 93 ms on Windows with fake providers. For the model below S sums batch and upload claim-to-ack plus export claim to first observation. T is first observation through completion. All values in ms. Compare 2(S+T) with S+2T. This assumes identical provider latency, excludes scheduler gaps, artwork time and admission costs, and cannot predict live throughput. Median pair time falls from 1343298 to 696272 ms (1.93x theoretical throughput). Preparations fall from two to one and creation POSTs from six to three.
+
+| Export | S | T | Separate | Shared | Historical total |
+|---|---:|---:|---:|---:|---:|
+| 20290 | 642601 | 24061 | 1333324 | 690723 | 3446620 |
+| 20291 | 645375 | 23657 | 1338064 | 692689 | 3308144 |
+| 20292 | 638674 | 25247 | 1327842 | 689168 | 26808752 |
+| 20293 | 648020 | 24126 | 1344292 | 696272 | 3333902 |
+| 20294 | 655344 | 27155 | 1364998 | 709654 | 3301213 |
+| 20295 | 646309 | 25340 | 1343298 | 696989 | 3391301 |
+| 20298 | 668853 | 24893 | 1387492 | 718639 | 3329752 |
+| 20299 | 662802 | 25785 | 1377174 | 714372 | 3332001 |
+| 20300 | 642060 | 25596 | 1335312 | 693252 | 3298644 |
+
+## Earlier engineering record
+
 # One artwork, multiple garment products
 
 ## Contract and evidence

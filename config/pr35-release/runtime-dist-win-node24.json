@@ -1,6 +1,6 @@
 {
-  "revision": "a681c4d622346199ee4ad755c9a6d7a529610b9d",
-  "count": 199,
+  "revision": "e91875a1d38f5258fff4c95fe0af88182709b8a1",
+  "count": 203,
   "files": [
     {
       "file": "src/adapters.js",
@@ -99,6 +99,10 @@
       "sha256": "1e2456258e46e8d86814cd0145d3bfc08590ac7be650e992760b99ee062ac424"
     },
     {
+      "file": "src/export-group-inventory.mjs",
+      "sha256": "f6b02a3b7e1e31a63c061ac029c6e508441f79ee24c1a4d7360ff44cf5280fed"
+    },
+    {
       "file": "src/export-runner.js",
       "sha256": "21dbda2bf5d36d6ad3f568cde0085856452078f2c9adb12b4d87696492745366"
     },
@@ -132,7 +136,7 @@
     },
     {
       "file": "src/master-input-coordination.js",
-      "sha256": "bd047b3be3a465080388dd3c0d61e89247a7ecd19940b3aae0f1d25adf43a066"
+      "sha256": "f564262a45d6ff2e4eb7a7fa897a545de5bd0d2377d67187acaf5c932f5a88b5"
     },
     {
       "file": "src/mockupify-cli.js",
@@ -148,19 +152,27 @@
     },
     {
       "file": "src/mockupify-durability.js",
-      "sha256": "8d8c49eaf048136ca37be64b756ac4e427585a2fe3f0fcc1488ee414a7f22066"
+      "sha256": "b47695e82758316526c91164cdca938041d896090c0d90391ed7a7bfdf0575d0"
     },
     {
       "file": "src/mockupify-export-group-journal.js",
-      "sha256": "69fc64a9a729f11582a86a2e82a09ccafa5ebf6a4025fba45003b0bb4d953239"
+      "sha256": "25c64d8aa746e0c14c2ee895746374cb8c3490c9624fc8fa9911f50b293fd728"
     },
     {
       "file": "src/mockupify-export-group.js",
-      "sha256": "b5a3ac24dcd4cd7d039010fc82cb1f6f61997c39c5f9588f9289642e7b42eeb6"
+      "sha256": "98384c86bcd18807a525d1ca1194a82b7bb47dba8b66c30788aa974d71fd6aab"
     },
     {
       "file": "src/mockupify-export-preflight.js",
       "sha256": "0a51ba4d847603448104a1b9507c6235df25398430045a7e433cb0a5a0054dae"
+    },
+    {
+      "file": "src/mockupify-group-schema.js",
+      "sha256": "a9b2ed8ce685d911f508baeff9f1f424affe478507b1f11920c881342830f146"
+    },
+    {
+      "file": "src/mockupify-group-transport.js",
+      "sha256": "d21f5a8d5e16dd6fdfe290cab43932608530f604a3b6858ace90b16a6f36aed6"
     },
     {
       "file": "src/mockupify-output-presentation.js",
@@ -296,7 +308,7 @@
     },
     {
       "file": "src/production-cli.js",
-      "sha256": "0fc193ee161ea015ee9de64e639211efb22eb99d8b459f687fbd6f096d103ec2"
+      "sha256": "6cdc5a41ba7356b3aabd07851cc5f4da98721dc77f72770a76859ed7e761d623"
     },
     {
       "file": "src/production-completion-source.js",
@@ -305,6 +317,10 @@
     {
       "file": "src/production-discovery.js",
       "sha256": "f70a56a43a38c8dad88d51f7b6407b79d11a96b909b00d7f8be13ca1b1a95fa8"
+    },
+    {
+      "file": "src/production-export-group.js",
+      "sha256": "1c52a43750cd0746bb05b451f5a7f7f5d188e3392d9cfc28664fbd264fd01b76"
     },
     {
       "file": "src/production-festive-recovery.js",
@@ -388,7 +404,7 @@
     },
     {
       "file": "src/production-registry.js",
-      "sha256": "07dfa8c7ef604e88cdb11607a0740c9b3735cfe7676b61a5ba649cd41d2046d7"
+      "sha256": "52cc4778f63c6795fc0f08cc1114588b03dc296d6eb500b7b3f3543f335da333"
     },
     {
       "file": "src/production-retail-price-approval.js",
@@ -404,7 +420,7 @@
     },
     {
       "file": "src/production-sheet-queue.js",
-      "sha256": "796b6d7ba29bd7c3e188a8c27d2451901cfe4a23a6ffe130957a071189d63983"
+      "sha256": "b661894fcc9d24cd89743c62b8547a179478fcbb11ecaae9abd6d9afc43c77d9"
     },
     {
       "file": "src/production-state.js",
@@ -532,7 +548,7 @@
     },
     {
       "file": "src/store.js",
-      "sha256": "62da5a7f9f1fecace54444131bc96c389b9d491f575516d06259afaaaae3e093"
+      "sha256": "20cdddeedd32d7164f68064a91bce75637a3cd337ba9a8bc1f64524f86962699"
     },
     {
       "file": "src/worker.js",
@@ -592,7 +608,7 @@
     },
     {
       "file": "test/mockupify-export-group.test.js",
-      "sha256": "f5377ec90741604df2a64e25b5242ff01cc8c226f2c2209e96b63abb51daf190"
+      "sha256": "e47d90760138ab7451fdf0d4a7cc9c9cc016634229a5f422b16f84fa0c15ef5b"
     },
     {
       "file": "test/mockupify-output-presentation.test.js",

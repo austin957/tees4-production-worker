@@ -1,3 +1,13 @@
+## Current grouped candidate e91875a1d38f5258fff4c95fe0af88182709b8a1 - NO-GO
+
+Verify 203/203 Windows Node 24 files and separately review launcher changes. Leave all flags off. Read docs/shared-artwork-export.md first. Keep existing 6240 exception exact. Require current publication isolation, reviewed grants, installed file/task reconciliation and fresh host checks below. No production backup or migration has been performed.
+
+Before separately authorized additive provisioning, drain work, verify no leases or unresolved claims, verify all five backups and disposable restores under separate authority. Rehearse provisioning on an isolated restored copy first. Require exact group schema inventory, parent/child counts, claims, reservations and receipts after reopen and restore. Reject partial DDL. Reverify durability following migration. Never remove extension tables or triggers.
+
+For rollback stop dispatch, retain journals and reconcile every pending group under supervised authorization. With any uncertainty remain stopped. Use a separately staged, hash-verified schema-aware build with grouping OFF and verify reservations survive before resuming ordinary work. The current candidate provides this mode. Old installed binaries cannot be assumed to accept extended DDL. Preserve originals. A tested independent fallback build and host restore drill remain release gates. Never roll back a database across provider writes.
+
+## Prior preflight record
+
 # PR #35 PRINTHOST installation preflight
 
 **NO-GO.** [Throughput candidate](pr35-throughput.md) a681c4d622346199ee4ad755c9a6d7a529610b9d matched 199/199 Windows files across two clean builds.

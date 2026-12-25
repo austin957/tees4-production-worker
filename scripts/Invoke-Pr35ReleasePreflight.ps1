@@ -13,7 +13,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$release = 'a681c4d622346199ee4ad755c9a6d7a529610b9d'
+$release = 'e91875a1d38f5258fff4c95fe0af88182709b8a1'
 $rollback = 'fd36bc787430ac356de261b524ac390668c1505a'
 $artworkRevision = '1d37c66c18774bdb58e640281462abbaf40eec1b'
 $repo = Split-Path -Parent $PSScriptRoot
@@ -280,7 +280,7 @@ try {
         Assert-ReleaseGate ($script:cfg.exportMarginMinutes -eq 60 -and $script:cfg.masterInputCompletionWriteEnabled -eq $true) 'APPROVED_MARGIN_OR_COMPLETION_CHANGED'
         Assert-ReleaseGate (Test-Tees4UnattendedWindow) 'PROTECTED_OPERATING_WINDOW'
         foreach ($scope in @('Process','User','Machine')) {
-            foreach ($flag in @('TEES4_SPREADSHEET_FIRST_QUEUE','TEES4_PHASE_C_BOUNDED_PROGRESSION')) {
+            foreach ($flag in @('TEES4_SPREADSHEET_FIRST_QUEUE','TEES4_PHASE_C_BOUNDED_PROGRESSION','TEES4_SHARED_ARTWORK_EXPORT')) {
                 $setting = [Environment]::GetEnvironmentVariable($flag, $scope)
                 Assert-ReleaseGate ((!$setting -or $setting -ceq 'false') -and
                     (!$profile.Environment.Contains($flag) -or $profile.Environment[$flag] -ceq 'false')) ('FEATURE_FLAG_NOT_OFF: ' + $flag)
