@@ -7,7 +7,7 @@ import { handoffSnapshotDigest, verifiedExport } from './mockupify-sku-replaceme
 import { WorkerError } from './model.js';
 import { shopifyGid } from './shopify-readonly.js';
 import type { ProductRead } from './shopify-readonly.js';
-import type { mockupifyReadOnly } from './mockupify-readonly.js';
+import { MockupifyReadFailure, type mockupifyReadOnly } from './mockupify-readonly.js';
 import type { Store } from './store.js';
 import type { AdmissionPolicy } from './production-admission-policy.js';
 import { standingTultexStyles } from './production-admission-policy.js';
@@ -132,6 +132,17 @@ export function verifyTemplateCatalog(evidence: TemplateEvidence, live: Template
   }
 }
 
+export function classifyReferenceFailure(templateId: number,
+  ref: Extract<TemplateEvidence, { schemaVersion: 1 }>['reference'], error: unknown) {
+  if (templateId === 10681 && ref.exportId === 20216 && ref.batchId === 6156 && ref.designId === 70333 &&
+      ref.productSku === '7216454957-320' && ref.productGid === 'gid://shopify/Product/10504471642403' &&
+      error instanceof MockupifyReadFailure && error.status === 404 && error.endpoint === '/api/exports/20216/' &&
+      error.requestDigest === '8b4a5e08d2896bf742128adbc63fd6ce9673f80b5f44a78b5ea8b13a7acbc1d1') {
+    return new WorkerError('PHASE_C_10681_REFERENCE_UNAVAILABLE', 'Hold template 10681. Reference export 20216 returned HTTP 404.');
+  }
+  return error;
+}
+
 export async function verifyTemplateReference(evidence: Extract<TemplateEvidence, { schemaVersion: 1 }>, store: Pick<Store, 'inspectMockupifyJournal'>,
   client: Pick<Reader, 'getExport'>) {
   const ids = evidence.reference;
@@ -149,7 +160,10 @@ export async function verifyTemplateReference(evidence: Extract<TemplateEvidence
     hold('The reference must match the existing independently verified Shopify handoff and settled export.');
   }
   const proof = verifiedExport(handoff.assignment, record, identity);
-  if (!proof.matchesExport(await client.getExport(ids.exportId))) hold('The reference export no longer matches the verified Shopify handoff.');
+  const detail = await client.getExport(ids.exportId).catch((error: unknown) => {
+    throw classifyReferenceFailure(evidence.templateId, ids, error);
+  });
+  if (!proof.matchesExport(detail)) hold('The reference export no longer matches the verified Shopify handoff.');
   const readback = history.findLast(event => event && typeof event === 'object' && 'event' in event &&
     event.event === 'shopify_reconciliation' && 'ready' in event && event.ready === true) as
     { verified?: { gid: string; metadataMatches: boolean; snapshot: ProductRead | null }[] } | undefined;

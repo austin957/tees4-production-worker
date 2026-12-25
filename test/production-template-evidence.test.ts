@@ -4,7 +4,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { parseAdmissionPolicy } from '../src/production-admission-policy.js';
-import { assertTemplateEvidenceGrant, readTemplateEvidence, templateCatalogDigest, templateSupplierMappingsDigest, verifyTemplateCatalog, verifyTemplateSupplierEvidence } from '../src/production-template-evidence.js';
+import { MockupifyReadFailure } from '../src/mockupify-readonly.js';
+import { isSkippableAdmissionIssue } from '../src/production-mockupify-authorized-cycle.js';
+import { WorkerError } from '../src/model.js';
+import { classifyReferenceFailure, assertTemplateEvidenceGrant, readTemplateEvidence, templateCatalogDigest, templateSupplierMappingsDigest, verifyTemplateCatalog, verifyTemplateSupplierEvidence } from '../src/production-template-evidence.js';
 import { masterInput } from '../src/sheets.js';
 import { readApprovedMockupifyConfig } from '../src/mockupify-preparation.js';
 import { parseVerifiedSupplierColors } from '../src/production-supplier-color-mapping.js';
@@ -124,5 +127,24 @@ test('dashboard-only standing approval pins the five templates without needing a
     assert.throws(() => read({ ...input, dashboard: { ...input.dashboard, stagedPublications: 1 } }));
     assert.throws(() => read({ ...input, dashboard: { ...input.dashboard, verifiedBy: '' } }));
     assert.throws(() => read({ ...input, templateId: 10681 }));
+  }
+});
+
+test('only the pinned 10681 missing detail becomes a row hold', () => {
+  const ref = { exportId: 20216, batchId: 6156, designId: 70333, productSku: '7216454957-320',
+    productGid: 'gid://shopify/Product/10504471642403' };
+  const failure = (status: number, path: '/api/exports/20216/' | '/api/exports/20270/' = '/api/exports/20216/', query = '') =>
+    new MockupifyReadFailure(path, status, new URL(path + query, 'https://fixture.invalid'));
+  const missing = failure(404);
+  const hold = classifyReferenceFailure(10681, ref, missing);
+  assert.ok(hold instanceof WorkerError && isSkippableAdmissionIssue(hold.code));
+  assert.equal(classifyReferenceFailure(10680, ref, missing), missing);
+  for (const key of Object.keys(ref)) {
+    assert.equal(classifyReferenceFailure(10681, { ...ref, [key]: 0 }, missing), missing);
+  }
+  for (const error of [failure(401), failure(403), failure(429), failure(500), failure(404, '/api/exports/20270/'),
+    failure(404, undefined, '?page=2'), new WorkerError('MOCKUPIFY_HTTP_ERROR', '404')]) {
+    assert.equal(classifyReferenceFailure(10681, ref, error), error);
+    assert.equal(isSkippableAdmissionIssue(error.code), false);
   }
 });
