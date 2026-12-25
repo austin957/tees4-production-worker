@@ -91,3 +91,35 @@ At 08:04:17 both registrations used austi and PT15M. Worker Ready, next 08:15:15
 4. From the authorized interactive elevated PRINTHOST account use the [official preflight](pr35-printhost-preflight.md) with RunAuthorizedPreflight, authorization reference, exact CandidateRoot, RollbackRoot, isolated ReportDirectory, ProviderEvidence and ProviderEvidenceSha256. Verify invoking shell identity and separately reviewed unrelated processes where required. Omit CreateBackups. Require exact task hashes, enabled Ready tasks, live PT15M IgnoreNew and fresh next runs, no production processes, Node 24, workload SID, margin 60, approved completion setting, both rollout flags off, clean tracked files, exact installed/rollback/candidate manifests and launchers.
 5. Require clear workbook metadata lock and read-only SQLite integrity, foreign keys, identities, owners, job and pipeline leases, settlement, sidecars and quarantine. The 07:49 affiliate lock, earlier clear leases, process state, provider counters, flags and last run times are stale. Never release another owner's lock. Any failed check stops the gate.
 6. Only after all checks pass and separate execution approval is confirmed may the official wrapper repeat preflight with CreateBackups. It requires unchanged tasks, no ordinary live run within 90 seconds, fresh process and lock checks, safe time and free space at least twice the input size. The five online copies are worker, workerQueue, artworkJournal, sheetCheckpoint and shopifyIdentity. artworkWorker and artworkQueue are auxiliary checks. Require all five hashed readbacks and disposable restores, paired settlement, unchanged source versions, final task/process/workbook/window/provider rechecks and verified receipts. Reject any NOT-VERIFIED set. This is a procedure only. Installation and canary remain separate decisions.
+
+## Supplemental rollback proof | December 25, 08:54 Central
+
+Compared the PR #29 rollback inventory to the current installed runtime by exact relative path and SHA-256. In memory, replacing the six changed entries and adding the 18 extra entries to the verified 186-entry map reproduced all 204 installed entries in both directions with no unexplained path or hash. All 24 differences matched the inventory in [the quarantine report](pr35-quarantine-6240.md). None of those 24 path/hash pairs occurs in the candidate manifest. This is evidence of the changes a rollback would have to preserve. A baseline-only rollback would lose behavior. It cannot establish a bootable restore or compatibility with later journal writes. No production bytes were copied, restored or modified.
+
+For reproducibility, compute SHA-256 of UTF-8 JSON.stringify of the sorted file records returned by inventory in scripts/pr35-release-preflight.mjs for each root, without trailing newline.
+
+- Worker dist (204 files) `d5579d90f2f8def308797bfd8f38d0216eef1448960f2448b150b72c9c25545e`
+- scripts/export-retention/node_modules (344 files) `a232802826444a4c0c9b590d8f3d663d73fdceef665810ffeb42018b53d08d42`
+
+| Installed scripts path | Current SHA-256 | PR #29 launcher copy SHA-256 where applicable |
+|---|---|---|
+| invoke-production-cycle.ps1 | d6b3b38ee02df47758c758a128e1ba82a02953672de349840c4f4dea78cc098b | d6b3b38ee02df47758c758a128e1ba82a02953672de349840c4f4dea78cc098b |
+| production-worker-cycle.mjs | 3124eccc81b4acb0c87421fa71c291779dada6460e23fca395b54f912acf7ee0 | 36a2475d030fc90492758b2e2b94334e2c197199966f4339e622bc13c8c55748 |
+| production-worker-cycle.mjs.1797973116734.mjs.bak | 36a2475d030fc90492758b2e2b94334e2c197199966f4339e622bc13c8c55748 | - |
+| production-worker-cycle.mjs.1798001098185.bak | 2d118012f30271463b69e40957a6fe83de6b297da1256fbc8352d8f9aa894488 | - |
+| export-recovery.mjs | de90ea6c5aa2a60be9244f9db80f9e38a8082063aff54579a26bdc694e6efce6 | - |
+| no-export.mjs | 89ab09df40f4d82da34ddae2e577d82433e8a3b1b7619f8de911c050df2c8b9e | - |
+| export-retention/archive.mjs | 1549f4f19f704baf754342f9bdf66b5238ded0e90f7f080ae0bb4b06b2a00838 | - |
+| export-retention/dashboard.mjs | ab017091e04932ba8db602a3a72f497c4ed470326a455ddb6a60c2264c73af90 | - |
+| export-retention/media.mjs | 36f27913276774586fe5d25a99582d7621a448539dde832e7e8f4b25fcb0490f | - |
+| export-retention/retention.mjs | c6adbf4e5388f847ec337a0b3f82c4e6dee23534d9c3ae6cedcd5c3fff281689 | - |
+| export-retention/run.mjs | bd39b3a1801e7379d8c91f33571b1116946a79396a140d58e8f286522e69c771 | - |
+| export-retention/setup.mjs | f0abd4b07f43c914dc3547862cec0b809b1a57844caa480b072941de64ed97ca | - |
+| export-retention/package.json | a1c5aa83194c4234c70b679b088bbee511906b02b2166a29237570879b252392 | - |
+| export-retention/package-lock.json | 7b98884b183033c08fa6e5b9294aca0c9337e0d85e66f2adfe0863a722c3e8ed | - |
+
+Preserve these dependencies and intermediate launcher versions. The first launcher .bak is byte-identical to the rollback launcher. The intermediate launcher is distinct. The recovery preload rejects non-GET Mockupify calls in the recovery child. An isolated parity test must prove this protection before replacing the launcher. No installed helper was executed.
+
+All 92 media records across 13 confirmed cleanup snapshots matched SHA-256 of their existing export-retention/archive/{exportId}/{digest}.image bytes. This includes recovered export 20280. Matching media is supporting retention evidence only. The nine unrecognized snapshots above still need separate review.
+
+Additional attribution check for December 23 16:12:30–16:20:00 Central found no matching PowerShell Operational script-block events and no matching classic PowerShell host-start record. Security event log access was unavailable. No disablement actor can be assigned. Preserve the disabled registration pending the owner decision above.
