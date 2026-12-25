@@ -1,4 +1,4 @@
-## Grouped production candidate e91875a1d38f5258fff4c95fe0af88182709b8a1 (OFF)
+## Grouped production candidate 87b4f1a337d9bb74b9b5905eb5bdb36c80dfe800 (OFF)
 
 This supersedes the simulator-only notes below. The sole production destination is the existing verified TEES-4 shop. No alternate store, grant renewal or test dispatch is authorized. The scheduled branch in production-cli calls production-export-group only for explicit live spreadsheet-first execution. TEES4_SHARED_ARTWORK_EXPORT remains OFF. Enabling would additionally require the absolute TEES4_SHARED_ARTWORK_GRANT path and TEES4_SHARED_ARTWORK_GRANT_SHA256 (canonical mockupifyDigest), exact Grant fields in src/production-export-group.ts, reviewed placement digests, current schema-2 template evidence, standing and writer authority and all ordinary locks, eligibility, timing, duplicate and publication checks. One grant pins one leading group of 2-4 plans. Do not synthesize a grant from the configuration approvals.
 
@@ -8,7 +8,7 @@ Read-only recheck of 1,191 Master rows found 6624625722-235 at 304 and 662462572
 
 ### Offline comparison
 
-Nine historical single-product traces had median registration to completion 3332.001 seconds and nearest-rank p90 26808.752 seconds including waits. No live grouped timing exists. The synthetic 30-variant restart test took 93 ms on Windows with fake providers. For the model below S sums batch and upload claim-to-ack plus export claim to first observation. T is first observation through completion. All values in ms. Compare 2(S+T) with S+2T. This assumes identical provider latency, excludes scheduler gaps, artwork time and admission costs, and cannot predict live throughput. Median pair time falls from 1343298 to 696272 ms (1.93x theoretical throughput). Preparations fall from two to one and creation POSTs from six to three.
+Nine historical single-product traces had median registration to completion 3332.001 seconds and nearest-rank p90 26808.752 seconds including waits. No live grouped timing exists. The synthetic 30-variant restart test took 93 ms initially and 549 ms after the receipt recovery correction on Windows with fake providers. For the model below S sums batch and upload claim-to-ack plus export claim to first observation. T is first observation through completion. All values in ms. Compare 2(S+T) with S+2T. This assumes identical provider latency, excludes scheduler gaps, artwork time and admission costs, and cannot predict live throughput. Median pair time falls from 1343298 to 696272 ms (1.93x theoretical throughput). Preparations fall from two to one and creation POSTs from six to three.
 
 | Export | S | T | Separate | Shared | Historical total |
 |---|---:|---:|---:|---:|---:|

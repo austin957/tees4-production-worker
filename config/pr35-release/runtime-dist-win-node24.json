@@ -1,5 +1,5 @@
 {
-  "revision": "e91875a1d38f5258fff4c95fe0af88182709b8a1",
+  "revision": "87b4f1a337d9bb74b9b5905eb5bdb36c80dfe800",
   "count": 203,
   "files": [
     {
@@ -160,7 +160,7 @@
     },
     {
       "file": "src/mockupify-export-group.js",
-      "sha256": "98384c86bcd18807a525d1ca1194a82b7bb47dba8b66c30788aa974d71fd6aab"
+      "sha256": "0751aa6892a7698538c8cfc23eca376ea17073bf638aece44fbb64e1b2e03009"
     },
     {
       "file": "src/mockupify-export-preflight.js",
@@ -320,7 +320,7 @@
     },
     {
       "file": "src/production-export-group.js",
-      "sha256": "1c52a43750cd0746bb05b451f5a7f7f5d188e3392d9cfc28664fbd264fd01b76"
+      "sha256": "f1d600903d2ae27ab0e388bb3401761fdd3d20c4fdabbe60eff2838952d55eba"
     },
     {
       "file": "src/production-festive-recovery.js",
@@ -608,7 +608,7 @@
     },
     {
       "file": "test/mockupify-export-group.test.js",
-      "sha256": "e47d90760138ab7451fdf0d4a7cc9c9cc016634229a5f422b16f84fa0c15ef5b"
+      "sha256": "0e8eecfa31578dfb8c86434b2807a96d3d3ecb2b7d49c0f4229dbcdbeea90783"
     },
     {
       "file": "test/mockupify-output-presentation.test.js",

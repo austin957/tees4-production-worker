@@ -1,4 +1,4 @@
-## Current grouped candidate e91875a1d38f5258fff4c95fe0af88182709b8a1 - NO-GO
+## Current grouped candidate 87b4f1a337d9bb74b9b5905eb5bdb36c80dfe800 - NO-GO
 
 Verify 203/203 Windows Node 24 files and separately review launcher changes. Leave all flags off. Read docs/shared-artwork-export.md first. Keep existing 6240 exception exact. Require current publication isolation, reviewed grants, installed file/task reconciliation and fresh host checks below. No production backup or migration has been performed.
 
