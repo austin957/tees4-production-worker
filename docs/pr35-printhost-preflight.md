@@ -1,6 +1,10 @@
 # PR #35 PRINTHOST installation preflight
 
-**NO-GO.** Owner color exclusions a2628bdf109e5635a1440aa552eb61ed22cbfb31 matched 199/199 files in two clean Windows Node 24 builds. Three implementation hashes and one test hash changed. No installed or rollback pins changed. The [five candidate records](pr35-five-renewals.pending.json) are held and cannot authorize dispatch.
+**NO-GO.** [Current release evidence](pr35-release-delta.md) for runtime 70a51b51a5b7c370fde82d3495700ebf155700e4 matched 199/199 files across two clean builds.
+
+## Previous candidate
+
+Owner color exclusions a2628bdf109e5635a1440aa552eb61ed22cbfb31 matched 199/199 files in two clean Windows Node 24 builds. Three implementation hashes and one test hash changed. No installed or rollback pins changed. The [five candidate records](pr35-five-renewals.pending.json) are held and cannot authorize dispatch.
 
 ### Five-template review | 2026-12-25 UTC
 
