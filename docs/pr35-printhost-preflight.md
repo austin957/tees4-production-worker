@@ -1,6 +1,8 @@
 # PR #35 PRINTHOST installation preflight
 
-**NO-GO.** [Current release evidence](pr35-release-delta.md) for runtime 70a51b51a5b7c370fde82d3495700ebf155700e4 matched 199/199 files across two clean builds.
+**NO-GO.** [Throughput candidate](pr35-throughput.md) a681c4d622346199ee4ad755c9a6d7a529610b9d matched 199/199 Windows files across two clean builds.
+
+[Previous release evidence](pr35-release-delta.md) for runtime 70a51b51a5b7c370fde82d3495700ebf155700e4 matched 199/199 files across two clean builds.
 
 ## Previous candidate
 

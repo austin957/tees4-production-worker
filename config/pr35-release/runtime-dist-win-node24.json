@@ -1,5 +1,5 @@
 {
-  "revision": "70a51b51a5b7c370fde82d3495700ebf155700e4",
+  "revision": "a681c4d622346199ee4ad755c9a6d7a529610b9d",
   "count": 199,
   "files": [
     {
@@ -200,7 +200,7 @@
     },
     {
       "file": "src/mockupify-writer.js",
-      "sha256": "354b8fadf7c904bf7fdb70b3aba0d2482daf9cb1c0e2a3a0d5b40433162b23b9"
+      "sha256": "4f85d9cc712a4aa0b67f48b6e53b393e2cf04980574d62631ef91d271effed24"
     },
     {
       "file": "src/mockupify.js",
@@ -292,11 +292,11 @@
     },
     {
       "file": "src/production-catalog.js",
-      "sha256": "7ee56d0da6c35779061bf677df50961cb9ebfc38df483d29c4e0878b6de9b801"
+      "sha256": "fac025c72a0a890971efa7322ae52664cdcea1da88b3219e21ab183bf7743110"
     },
     {
       "file": "src/production-cli.js",
-      "sha256": "64fb371d5e13ef084da0408d3937d2ef8e27ac7fb1ef60fc96dd444e1490ba8d"
+      "sha256": "0fc193ee161ea015ee9de64e639211efb22eb99d8b459f687fbd6f096d103ec2"
     },
     {
       "file": "src/production-completion-source.js",
@@ -304,7 +304,7 @@
     },
     {
       "file": "src/production-discovery.js",
-      "sha256": "e84cf88fd0dfe21acf72b05f28a5f0f338cc40e4cdf39bf74dcb1512585b8e37"
+      "sha256": "f70a56a43a38c8dad88d51f7b6407b79d11a96b909b00d7f8be13ca1b1a95fa8"
     },
     {
       "file": "src/production-festive-recovery.js",
@@ -316,7 +316,7 @@
     },
     {
       "file": "src/production-mockupify-authorized-cycle.js",
-      "sha256": "88f4df5e45a2ca57325c96496785b9ea46ecb4445a5f5a44c8ad65c7ad8bb672"
+      "sha256": "fec38d6e6990e8d40baf99787f151c5201e36cfd7ca1d64fe284fef85e14011b"
     },
     {
       "file": "src/production-mockupify-catalog-enrichment.js",
@@ -436,7 +436,7 @@
     },
     {
       "file": "src/shopify-candidate-catalog.js",
-      "sha256": "6a6aa5a357f346aceea48b92f826a621e5e1499567498d8991964c07a468ab9b"
+      "sha256": "d160ffecbe38b3dd6c627417162bbfadf248169adfce2ec4ac162020c0d26907"
     },
     {
       "file": "src/shopify-catalog-cache.js",
@@ -676,7 +676,7 @@
     },
     {
       "file": "test/production-mockupify-authorized-cycle.test.js",
-      "sha256": "f431188e58309d37f33d304713d6587f03267c9f813c1a3b0a4f33b6efa2563e"
+      "sha256": "b278657c8af2dc6f481b941040a644ffd995f4dd49256a657d0fdfbf72babae1"
     },
     {
       "file": "test/production-mockupify-batch-registration.test.js",
@@ -712,7 +712,7 @@
     },
     {
       "file": "test/production-preparation.test.js",
-      "sha256": "36a4d0f8ad650f2e08a70f5c69ebb4b35fbfd243dbdfd888b1b115edba6ba584"
+      "sha256": "92ec827fd86f9ec62568c5f3d9ab499ee8aefeaf214d2f83dc73401c6f77dd11"
     },
     {
       "file": "test/production-product-automation.test.js",
@@ -744,7 +744,7 @@
     },
     {
       "file": "test/shopify-candidate-catalog.test.js",
-      "sha256": "dd21cad2f98cbf1f1ebfd7c6c71e1fbe7852df06dc0f1f030ec84ddd6073d8ac"
+      "sha256": "c8672345e0de8f3b36cdbcc38b266dce6094815e74f81fd7e9f253de512de465"
     },
     {
       "file": "test/shopify-catalog-cache.test.js",

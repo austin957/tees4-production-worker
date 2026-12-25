@@ -68,6 +68,6 @@ jobs:
         if: github.event.pull_request.number == 35
         shell: powershell
         run: |
-          $evidence = node --disable-warning=ExperimentalWarning scripts/pr35-release-preflight.mjs manifest "$env:GITHUB_WORKSPACE/dist" "$env:GITHUB_WORKSPACE/config/pr35-release/runtime-dist-win-node24.json" 70a51b51a5b7c370fde82d3495700ebf155700e4 | ConvertFrom-Json
+          $evidence = node --disable-warning=ExperimentalWarning scripts/pr35-release-preflight.mjs manifest "$env:GITHUB_WORKSPACE/dist" "$env:GITHUB_WORKSPACE/config/pr35-release/runtime-dist-win-node24.json" a681c4d622346199ee4ad755c9a6d7a529610b9d | ConvertFrom-Json
           $evidence | ConvertTo-Json -Depth 5
           if ($LASTEXITCODE -ne 0 -or $evidence.ok -ne $true) { throw 'The compiled PR 35 file inventory differs from its release manifest.' }
