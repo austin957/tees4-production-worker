@@ -1,5 +1,5 @@
 {
-  "revision": "d696acaa87c40d432d6c08009512d6ba0fccea43",
+  "revision": "5922fcceed1abc02dd6a3c17aa32dc25e86ac460",
   "count": 199,
   "files": [
     {
@@ -296,7 +296,7 @@
     },
     {
       "file": "src/production-cli.js",
-      "sha256": "2d26696a4e9967bb019cf0859bb67fd1c9f0ca86a655c68f365af20af7d793f4"
+      "sha256": "64fb371d5e13ef084da0408d3937d2ef8e27ac7fb1ef60fc96dd444e1490ba8d"
     },
     {
       "file": "src/production-completion-source.js",
@@ -316,7 +316,7 @@
     },
     {
       "file": "src/production-mockupify-authorized-cycle.js",
-      "sha256": "e7b164384bd0aa91ac31c35f53ecb50004b10b114321ab64f003c77e4aadf1e6"
+      "sha256": "c1b4bbaf9078f447c852dc78eedc7c7eb4df5ca7fb418a3f4d2a6b9a1ad4816b"
     },
     {
       "file": "src/production-mockupify-catalog-enrichment.js",
@@ -360,7 +360,7 @@
     },
     {
       "file": "src/production-pipeline-verification.js",
-      "sha256": "a32adc17f064286b01ff0fe1634c7301f7d38459f8174172dfd1c97bf3615efb"
+      "sha256": "9ccb7c157acbf28c9e82f553dc00a8da9e0082a1aa48c6881a754ee04257356c"
     },
     {
       "file": "src/production-pipeline.js",
@@ -676,7 +676,7 @@
     },
     {
       "file": "test/production-mockupify-authorized-cycle.test.js",
-      "sha256": "2088d82ee4e0e0906c9db77e25c356f99e16f0af323a19d4877b282a783fb61e"
+      "sha256": "bfa2ef24ce1b14bc610dd5e26ce424d968ed2cc082f7ec3d089746f11698947a"
     },
     {
       "file": "test/production-mockupify-batch-registration.test.js",

@@ -1,6 +1,10 @@
 # PR #35 PRINTHOST installation preflight
 
-**NO-GO.** [Completion latency candidate](single-product-performance.md) d696acaa87c40d432d6c08009512d6ba0fccea43 matched 199/199 outputs in two clean Windows Node 24 builds. Eight implementation and four test hashes changed. Preserve installed pins. Require fresh safety review, task and runtime reconciliation, current template evidence and full release checks.
+**NO-GO.** [Scheduled poll corrections](single-product-performance.md) 5922fcceed1abc02dd6a3c17aa32dc25e86ac460 matched 199/199 files in two clean Windows Node 24 builds. Three implementation hashes and one test hash changed. Installed and rollback pins remain unchanged. Require current template authority, installation and task reconciliation and fresh PRINTHOST evidence.
+
+## Prior latency build
+
+[Completion latency candidate](single-product-performance.md) d696acaa87c40d432d6c08009512d6ba0fccea43 matched 199/199 outputs in two clean Windows Node 24 builds. Eight implementation and four test hashes changed. Preserve installed pins. Require fresh safety review, task and runtime reconciliation, current template evidence and full release checks.
 
 ## Previous candidate
 
