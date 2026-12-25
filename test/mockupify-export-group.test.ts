@@ -140,7 +140,9 @@ async function fixture(path?: string, fullMatrix = false, youth = false) {
   const owners: string[][] = [];
   const evidence: GroupEvidence = { shopId: shop.id, readSource: async () => structuredClone(sources),
     readProduct: async gid => structuredClone(product.find(p => p.id === gid)!), verifyPreflight: async () => now + 5 * 3600_000,
-    verifyArtwork: async () => {}, assertSkuOwners: async (gid, expected) => {
+    verifyArtwork: async (plan, tracked) => {
+      if (sources.find(row => row.productSku === plan.source.productSku)?.completion === 'Yes') assert.equal(tracked, true);
+    }, assertSkuOwners: async (gid, expected) => {
       owners.push([...expected.keys()]);
       for (const p of product.filter(other => other.id !== gid)) assert.ok(p.variants.every(v => !expected.has(v.sku ?? '')));
     } };
@@ -297,6 +299,24 @@ test('catalog drift blocks the shared export before the durable write claim', as
   await assert.rejects(f.worker.advance(id), { code: 'EXPORT_GROUP_CATALOG_CHANGED' });
   assert.equal(f.journal.read(id).group.claims.start_export, undefined);
   assert.equal(f.posts.length, 2);
+});
+
+test('receipt-backed Yes survives interrupted Master Input acknowledgement without repeating SKU assignment', async t => {
+  const f = await fixture(); t.after(() => f.close());
+  const id = await f.stage(); await f.worker.advance(id); f.finishProvider(); await f.worker.observe(id);
+  const sku = f.plans[0]!.correlation.productSku;
+  f.sources[0]!.completion = 'Yes';
+  await assert.rejects(f.worker.finish(id, sku, f.writer, f.sheet));
+  f.sources[0]!.completion = null;
+  f.setSourceWriteBlocked(true);
+  await assert.rejects(f.worker.finish(id, sku, f.writer, f.sheet));
+  f.setSourceWriteBlocked(false);
+  f.sources[0]!.completion = 'Yes';
+  const child = await f.worker.finish(id, sku, f.writer, f.sheet);
+  assert.ok(child.journal.trackedCompletion?.completedAt);
+  assert.deepEqual(f.writes, [productIds[0]]);
+  assert.equal(f.backlog.length, 2);
+  assert.equal(f.sources[1]!.completion, null);
 });
 
 test('retrying one failed Master Input write preserves tracking and the other garment', async t => {

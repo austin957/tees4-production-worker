@@ -44,7 +44,7 @@ export interface GroupEvidence {
   readSource(): Promise<SupervisedSourceRow[]>;
   readProduct(gid: string): Promise<ProductRead>;
   verifyPreflight(plans: readonly SupervisedMockupifyPlan[], operation: MockupifyOperation, group: ExportGroup): Promise<number | void>;
-  verifyArtwork(plan: SupervisedMockupifyPlan): Promise<void>;
+  verifyArtwork(plan: SupervisedMockupifyPlan, tracked?: boolean): Promise<void>;
   assertSkuOwners(gid: string, expected: ReadonlyMap<string, string>): Promise<void>;
 }
 type SkuWriter = { mode: SupervisedMockupifyPlan['mode']; removeAdjustTag(gid: string): Promise<void>;
@@ -391,7 +391,7 @@ export class MockupifyExportGroupWorker {
     }
     guard();
     await this.verifySources([plan], !!child.journal.trackedCompletion);
-    await this.evidence.verifyArtwork(plan);
+    await this.evidence.verifyArtwork(plan, !!child.journal.trackedCompletion);
     const read = async () => {
       const product = await readStableShopifyProduct({ product: key => this.evidence.readProduct(key) }, gid);
       if (!product) return stop('EXPORT_GROUP_SHOPIFY_UNSTABLE', 'Require two matching Shopify reads.');

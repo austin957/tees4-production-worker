@@ -151,9 +151,14 @@ export async function scheduledGroup(input: {
   };
   await authorizeWriter();
   const assetOptions = { ...input.artwork, admissionPreview: new AdmissionPreview() };
-  const artwork = async (plan: SupervisedMockupifyPlan) => {
+  const artwork = async (plan: SupervisedMockupifyPlan, tracked = false) => {
     guard();
-    const asset = await standingArtwork(plan.source, originalFromPlan(plan), assetOptions, plan, true);
+    // Only the exact receipt-backed completion cell may differ after a crash.
+    // standingArtwork still validates uniqueness and the entire pinned source digest.
+    const options = tracked ? { ...assetOptions, readRows: async () => (await assetOptions.readRows()).map(row =>
+      row.sourceRow === plan.source.sourceRow && row.productSku === plan.source.productSku &&
+      row.completion === 'Yes' && plan.source.completion === null ? { ...row, completion: null } : row) } : assetOptions;
+    const asset = await standingArtwork(plan.source, originalFromPlan(plan), options, plan, true);
     assertCurrentMockupHandoff(plan, assetOptions.journalPath);
     const receipt = plan.productionRow!.mockupAsset!;
     if (asset.preparedSha256 !== receipt.mockupSha256 || asset.provenance.productionDriveFileId !== receipt.driveFileId ||
@@ -171,7 +176,7 @@ export async function scheduledGroup(input: {
     prepareOnce: () => artwork(plans[0]!), readPrepared: () => artwork(plans[0]!),
     planRow: async entry => plans.find(p => p.source.productSku === entry.productSku) ?? hold(),
     evidence: {
-      shopId: policy.shopId, readSource, verifyArtwork: async plan => { await artwork(plan); },
+      shopId: policy.shopId, readSource, verifyArtwork: async (plan, tracked) => { await artwork(plan, tracked); },
       readProduct: gid => shopify.productForExport(gid),
       assertSkuOwners: (gid, expected) => shopify.assertFinalSkuOwners(gid, expected),
       async verifyPreflight(children, op, group) {
