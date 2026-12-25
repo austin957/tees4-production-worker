@@ -1,6 +1,20 @@
 # PR #35 PRINTHOST installation preflight
 
-**NO-GO.** [Scheduled poll corrections](single-product-performance.md) 5922fcceed1abc02dd6a3c17aa32dc25e86ac460 matched 199/199 files in two clean Windows Node 24 builds. Three implementation hashes and one test hash changed. Installed and rollback pins remain unchanged. Require current template authority, installation and task reconciliation and fresh PRINTHOST evidence.
+**NO-GO.** Owner color exclusions a2628bdf109e5635a1440aa552eb61ed22cbfb31 matched 199/199 files in two clean Windows Node 24 builds. Three implementation hashes and one test hash changed. No installed or rollback pins changed. The [five candidate records](pr35-five-renewals.pending.json) are held and cannot authorize dispatch.
+
+### Five-template review | 2026-12-25 UTC
+
+[Austin approved unchanged configurations](https://github.com/austin957/tees4-production-worker/pull/35#issuecomment-8069340183) at 15:00:33 against the exact [placement and supplier packet](pr35-owner-evidence.md) at 55de54f. The approved scope contains 145 mappings. Excluded IDs are 10679 / 20094, 20099, 20117, 20128, 20134 and 10684 / 20248. Reject them by exact name or ID during selection and by ID again before standing dispatch. No aliases or additional mappings.
+
+For each pending record, verifiedExport matched the same journal and correlation. The original ready Shopify reconciliation had matching product ID, metadata and handoffSnapshotDigest. The current ShopifyReadonlyClient.productForExport query independently verified shop identity and read_publications. Both observations returned publishedAt null and hasSalesChannelPublication false. The latter requires an empty APP resourcePublicationsV2 connection with onlyPublished false and no next page. The two zero counts apply only to these exact products at those instants. Fresh productDigest uses mockupifyDigest over the returned ProductRead. Placement rows use mockupifyDigest over the approved packet table rows split on " | " in packet order after LF normalization. The packet file hash uses LF.
+
+The profile and blank export form identify the connected Shopify destination but show no channel defaults. The installed observation references batch 6156 and design 70333 from December 9. Do not transfer those zeros to a new route assertion. At 15:03:19 UTC the authenticated 17-product catalog matched the five approved template hashes. The crosswalk digests, approved prices and exact packet mappings matched. Existing schema 2 reviews all return PHASE_C_TEMPLATE_REVIEW_EXPIRED.
+
+Keep candidateReview, routeEvidence, expiresAt and metadataDigest unset. The configuration approval precedes these fresh reads and the existing grant timestamp precedes the approval. Require current independently referenced route evidence through owner review and a subsequent dated template review before producing executable files. Enforce observedAt <= reviewedAt <= candidate grant approvedAt <= validation time < expiresAt <= min(observedAt + 604800000, grant expiry). Refresh stale observations first. Verify the resulting exact metadata digest, shop, owner, mappings, template and price with the existing parser and grant checks. Never backdate the review, change the installed grant or substitute a product read for route evidence.
+
+## Previous scheduled build
+
+[Scheduled poll corrections](single-product-performance.md) 5922fcceed1abc02dd6a3c17aa32dc25e86ac460 matched 199/199 files in two clean Windows Node 24 builds. Three implementation hashes and one test hash changed. Installed and rollback pins remain unchanged. Require current template authority, installation and task reconciliation and fresh PRINTHOST evidence.
 
 ## Prior latency build
 

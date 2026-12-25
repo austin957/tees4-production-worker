@@ -1,5 +1,5 @@
 {
-  "revision": "5922fcceed1abc02dd6a3c17aa32dc25e86ac460",
+  "revision": "a2628bdf109e5635a1440aa552eb61ed22cbfb31",
   "count": 199,
   "files": [
     {
@@ -200,7 +200,7 @@
     },
     {
       "file": "src/mockupify-writer.js",
-      "sha256": "b8416617709bd47a6664b8d454ba93668c12d90ed15b0b981d18f89ceac88b0e"
+      "sha256": "354b8fadf7c904bf7fdb70b3aba0d2482daf9cb1c0e2a3a0d5b40433162b23b9"
     },
     {
       "file": "src/mockupify.js",
@@ -356,7 +356,7 @@
     },
     {
       "file": "src/production-phase-c-artwork-evidence.js",
-      "sha256": "7c532c887c5e72173c122ffc71f679a226628ec382ae8e0d9455fb4094ad3071"
+      "sha256": "8a9452e44dee5c222398eff34c7f6973d503eefee4028f4b655c552bc1d6bdf4"
     },
     {
       "file": "src/production-pipeline-verification.js",
@@ -412,7 +412,7 @@
     },
     {
       "file": "src/production-supplier-color-mapping.js",
-      "sha256": "a08da0abe75aeff2111a24026f455ccf7c0d626224eab50eebfaa7f08f8f7f91"
+      "sha256": "3b30825a37fd66fa111851945866c7c188261c564b00f39b162cb5c4fdea6072"
     },
     {
       "file": "src/production-template-evidence.js",
@@ -704,7 +704,7 @@
     },
     {
       "file": "test/production-phase-c-artwork-evidence.test.js",
-      "sha256": "87b8458f18896290ea411e579738e6d895258f2d91b46c09f95b2faccef7cf32"
+      "sha256": "38706c80a78107cb42ff3b1cdd830d227c5329ed3b6fc1fc33447cc787951bd4"
     },
     {
       "file": "test/production-pipeline.test.js",
