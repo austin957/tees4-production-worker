@@ -57,7 +57,7 @@ function verifiedBaseReadbackAt(store: Store, journal: MockupifyJournal, history
   return (automatic || supervisedBaseReadback(store, journal))?.at;
 }
 
-function assignedSource(rows: SupervisedSourceRow[], journal: MockupifyJournal, allowMoved = false) {
+export function assignedSource(rows: SupervisedSourceRow[], journal: MockupifyJournal, allowMoved = false) {
   const assignment = journal.skuHandoff!.assignment;
   const matching = rows.filter(row => row.productSku === assignment.productSku);
   const row = matching[0];

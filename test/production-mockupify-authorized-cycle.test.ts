@@ -1,7 +1,9 @@
+import { masterInput } from '../src/sheets.js';
+import { assignedSource } from '../src/production-pipeline-verification.js';
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 import test from 'node:test';
-import { pendingPollScope, runScheduledPasses, assertScheduledPreparationWindow, isSkippableAdmissionIssue, orderStandingCandidates, advanceAuthorizedPhaseC, advanceBoundedPhaseCCreation, continuousBacklog, parseAuthorizedCyclePolicy, productionCycleMetrics, selectStandingJournal } from '../src/production-mockupify-authorized-cycle.js';
+import { scheduledTelemetry, spreadsheetCompletionContext, pendingPollScope, runScheduledPasses, assertScheduledPreparationWindow, isSkippableAdmissionIssue, orderStandingCandidates, advanceAuthorizedPhaseC, advanceBoundedPhaseCCreation, continuousBacklog, parseAuthorizedCyclePolicy, productionCycleMetrics, selectStandingJournal } from '../src/production-mockupify-authorized-cycle.js';
 import { mockupifyDigest, mockupifyRequestDigest, phaseCRegistrationScope, standingRegistrationScope, unclaimedMockupifyJournal } from '../src/mockupify-writer-model.js';
 import type { MockupifyClaim, MockupifyJournal, MockupifyOperation, StarsProviderObservation, SupervisedMockupifyPlan } from '../src/mockupify-writer-model.js';
 import { WorkerError } from '../src/model.js';
@@ -675,4 +677,67 @@ test('polling stops on ambiguous evidence, quarantine, rate limits, contention, 
       } else assert.equal(passes, scenario === 'busy' ? 2 : 1);
     }
   }
+});
+
+test('an exact scheduled poll follows a unique moved assignment and rejects edits or duplicates', async () => {
+  const { pending, history } = completionFixture();
+  const sku = pending.plan.correlation.productSku;
+  const source = { ...pending.plan.source, sourceRow: 40, artworkSku: 'fixture', completion: null };
+  const moved = { ...source, sourceRow: 55 };
+  const plan = { ...pending.plan, source, sourceEvidence: mockupifyDigest([masterInput, [source]]),
+    correlation: { ...pending.plan.correlation, artworkSku: source.artworkSku, spreadsheetId: masterInput.spreadsheetId } };
+  const journal = { ...pending, plan, skuHandoff: { assignment: { productSku: sku,
+    artworkSku: source.artworkSku, rowNumber: source.sourceRow } } } as MockupifyJournal;
+  let now = initialTime;
+  const result = await runScheduledPasses(async (scope, arm) => {
+    if (!scope) {
+      arm(pendingPollScope({ sku, state: 'advanced', issue: null, operation: 'start_export', exportId: 3 },
+        { ...pending, plan }, history, 'policy')!);
+      return source.sourceRow;
+    }
+    const allow = spreadsheetCompletionContext(false, scope);
+    assert.throws(() => assignedSource([moved], journal, spreadsheetCompletionContext(false, undefined)));
+    for (const rows of [[source, moved], [{ ...moved, artworkSku: 'different' }], [{ ...moved, rawColors: 'changed' }],
+      [moved, { ...moved, productSku: 'other' }]]) {
+      assert.throws(() => assignedSource(rows, journal, allow), { code: 'PIPELINE_SOURCE_CHANGED' });
+    }
+    return assignedSource([moved], journal, allow).sourceRow;
+  }, () => now, async ms => { now += ms; }, () => {});
+  assert.equal(result, 55);
+});
+
+test('scheduled stdout retains creation timings and acknowledgments through pending and completion polls', async () => {
+  const { pending, history } = completionFixture();
+  const sku = pending.plan.correlation.productSku;
+  const row = { sku, state: 'advanced', issue: null, operation: 'start_export' as const, exportId: 3 };
+  const next = pendingPollScope(row, pending, history, 'policy')!;
+  const accumulate = scheduledTelemetry();
+  const receipt = { sku, productGid: 'gid://shopify/Product/99', completedAt: initialTime };
+  const steps = (['admission','create_batch','upload_design','start_export'] as const)
+    .map((operation, i) => ({ sku, operation, elapsedMs: i + 1, acknowledged: true }));
+  let now = initialTime, n = 0;
+  const result = await runScheduledPasses(async (scope, arm) => {
+    const finished = ++n === 3;
+    if (!finished) arm(next);
+    const results = finished ? [{ sku, state: 'complete', issue: null, productGid: receipt.productGid,
+      productUrl: 'fixture', shopifyVerified: true, verificationDigest: 'fixture' }] :
+      scope ? [{ sku, state: 'pending', issue: null }] : [row];
+    const after = new Map([[sku, pending]]);
+    const metrics = productionCycleMetrics(new Set(scope ? [sku] : [sku, 'screened']), results, scope ? after : new Map(), after);
+    return accumulate({ mode: 'scheduled', results, metrics, throughput: { observedAt: now,
+      productiveSteps: scope ? [] : steps, verifiedCompletions: finished ? [receipt, receipt] : [], lockDeferrals: 0 } }, now);
+  }, () => now, async ms => { now += ms; }, () => {});
+  assert.equal(result.results[0]?.state, 'complete');
+  assert.equal(result.metrics.productsEvaluated, 2);
+  assert.equal(result.metrics.productsCreatedInMockupify, 1);
+  assert.equal(result.metrics.exportsAcknowledged, 1);
+  assert.equal(result.metrics.productsAwaitingDependencies, 0);
+  assert.equal(result.metrics.productsVerifiedCompleteInShopify, 1);
+  assert.deepEqual(result.throughput.productiveSteps, steps);
+  assert.deepEqual(result.throughput.verifiedCompletions, [receipt]);
+  const busy = accumulate({ mode: 'busy', throughput: { observedAt: now, productiveSteps: [],
+    verifiedCompletions: [receipt], lockDeferrals: 1 } }, now);
+  assert.equal(busy.throughput.lockDeferrals, 1);
+  assert.deepEqual(busy.throughput.productiveSteps, steps);
+  assert.deepEqual(busy.throughput.verifiedCompletions, [receipt]);
 });

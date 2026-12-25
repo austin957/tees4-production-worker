@@ -302,6 +302,55 @@ export function assertCompletionOnlyExport(scope: CompletionOnlyExport, journal:
 
 export type PollScope = CompletionOnlyExport & { journalDigest: string; policyDigest: string };
 
+export function spreadsheetCompletionContext(spreadsheetFirst: boolean, validatedPoll: PollScope | undefined) {
+  // Only the scheduled spreadsheet-first caller supplies a poll, after checking
+  // the current policy, exact assignment and journal under the reacquired lease.
+  return spreadsheetFirst || validatedPoll !== undefined;
+}
+
+type CycleMetrics = ReturnType<typeof productionCycleMetrics>;
+type Throughput = {
+  observedAt: number;
+  productiveSteps: { sku: string; operation: 'admission' | MockupifyOperation; elapsedMs: number; acknowledged: boolean }[];
+  verifiedCompletions: { sku: string; completedAt: number; productGid: string }[];
+  lockDeferrals: number;
+};
+
+export function scheduledTelemetry() {
+  let totals: CycleMetrics | undefined;
+  const steps: Throughput['productiveSteps'] = [];
+  const receipts = new Map<string, Throughput['verifiedCompletions'][number]>();
+  let lockDeferrals = 0;
+  return <T extends { mode: string; metrics?: CycleMetrics; throughput?: Throughput }>(pass: T, now: number) => {
+    const sample = pass.throughput;
+    if (!sample && !totals) return pass;
+    if (sample) {
+      steps.push(...sample.productiveSteps);
+      for (const receipt of sample.verifiedCompletions) receipts.set(receipt.productGid, receipt);
+      lockDeferrals += sample.lockDeferrals;
+    }
+    // Follow-ups can only revisit the first pass's single acknowledged SKU.
+    // Holds and waiting counts describe the last pass, never historical polls.
+    const current = pass.metrics ?? productionCycleMetrics(new Set(), [], new Map(), new Map());
+    if (totals) {
+      const createdProducts = [...totals.createdProducts, ...current.createdProducts];
+      const exportedProducts = [...totals.exportedProducts, ...current.exportedProducts];
+      const unique = (rows: CycleMetrics['verifiedProducts']) =>
+        [...new Map(rows.map(row => [row.productGid, row])).values()];
+      const verifiedProducts = unique([...totals.verifiedProducts, ...current.verifiedProducts]);
+      const shopifyVerifiedProducts = unique([...totals.shopifyVerifiedProducts, ...current.shopifyVerifiedProducts]);
+      totals = { ...current, productsEvaluated: totals.productsEvaluated,
+        exportsAcknowledged: totals.exportsAcknowledged + current.exportsAcknowledged,
+        createdProducts, productsCreatedInMockupify: createdProducts.length,
+        exportedProducts, productsExported: exportedProducts.length,
+        verifiedProducts, productsVerifiedCompleteInShopify: verifiedProducts.length,
+        shopifyVerifiedProducts, productsVerifiedInShopify: shopifyVerifiedProducts.length };
+    } else totals = current;
+    return { ...pass, metrics: totals, throughput: { observedAt: sample?.observedAt ?? now,
+      productiveSteps: [...steps], verifiedCompletions: [...receipts.values()], lockDeferrals } };
+  };
+}
+
 export function pendingPollScope(row: ProductionCycleRow, journal: MockupifyJournal,
   history: unknown[], policyDigest: string): PollScope | undefined {
   if (!row.sku || reserved6240(journal) || row.sku === quarantine6240.sku || !journal.exportId ||

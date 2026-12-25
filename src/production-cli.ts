@@ -22,7 +22,7 @@ import { object, onlyKeys } from './config.js';
 import type { ArtworkVariation } from './production-artwork-config.js';
 import { diagnoseRegisteredMockupifySource } from './mockupify-source-diagnostic.js';
 import { advanceAuthorizedPhaseC, advanceBoundedPhaseCCreation, assertCompletionOnlyExport, assertScheduledPreparationWindow, continuousBacklog, isSkippableAdmissionIssue, orderStandingCandidates, productionCycleMetrics,
-  parseAuthorizedCyclePolicy, pendingPollScope, runScheduledPasses, selectStandingJournal } from './production-mockupify-authorized-cycle.js';
+  parseAuthorizedCyclePolicy, scheduledTelemetry, spreadsheetCompletionContext, pendingPollScope, runScheduledPasses, selectStandingJournal } from './production-mockupify-authorized-cycle.js';
 import type { PhaseCCreationStep, PollScope, ProductionCycleRow } from './production-mockupify-authorized-cycle.js';
 import type { PipelineEntry, PipelineEvidence } from './production-pipeline.js';
 import { christmasKittensPilot, verifyDirectSkuCompletion, verifyPipelineCompletion } from './production-pipeline-verification.js';
@@ -1052,6 +1052,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
         admissionHold('PHASE_C_COMPLETION_EXPORT_CHANGED', 'The acknowledged journal or policy changed between polls.');
       }
     }
+    const completionSource = spreadsheetCompletionContext(spreadsheetFirst, polling?.expected);
     if (execute && standing?.continuous) store.assertContinuousPublicationClear(standing.shopId);
     const inspectIfPresent = (sku: string) => {
       try { return store.inspectMockupifyJournal(id(sku)); }
@@ -1120,7 +1121,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
     };
     const useDirectSkus = !!standing?.creationWindow && !recovery;
     const verify = (sku: string) => (useDirectSkus ? verifyDirectSkuCompletion : verifyPipelineCompletion)(
-      store, id(sku), { ...evidence, readSource, allowMovedCompletionSource: spreadsheetFirst && !!completionOnly });
+      store, id(sku), { ...evidence, readSource, allowMovedCompletionSource: completionSource && !!completionOnly });
     const skuPolicy = env.TEES4_AUTOMATIC_SKU_POLICY_FILE;
     const skuHold = useDirectSkus ? undefined : env.TEES4_AUTOMATIC_SKU_HEXTOM_FILE;
     if (execute && (!standing?.continuous || standing.creationWindow) && (skuPolicy || skuHold) &&
@@ -1476,7 +1477,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
           new SupervisedMockupifyWriter({ store, env, clock, readSource, shopify, phaseCSupervised: true,
             mode: 'production', guardDispatch: operationGuard, authorizeProductionRow: operationGuard, batchStage: batchStages(reportWorkerStage),
             ...(completionOnly ? { completionOnly } : {}),
-            ...(spreadsheetFirst && completionOnly ? { allowMovedCompletionSource: true } : {}),
+            ...(completionSource && completionOnly ? { allowMovedCompletionSource: true } : {}),
             ...(spreadsheetFirst && standing ? { beforeNewExport: async (current: MockupifyJournal) => {
               const readRegistry = () => readStandingRegistry(standing.shopId);
               const registry = readRegistry();
@@ -1553,12 +1554,12 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
                   }
                 },
                 sheet: authenticatedTrackedCompletionSheet(), artworkJournal: journalPath,
-                ...(spreadsheetFirst && completionOnly ? { readCurrentSource: readSource } : {}),
+                ...(completionSource && completionOnly ? { readCurrentSource: readSource } : {}),
                 headerRow: configuredSourceHeaders(values)[0], clock,
               }),
             } : {}),
             ...(useDirectSkus && skuEvidence ? { directSku: () => finalizeShopifySkus(store, id(sku), {
-              ...skuEvidence, readSource, ...(completionOnly ? { completionOnly: true, allowMovedCompletionSource: spreadsheetFirst } : {}),
+              ...skuEvidence, readSource, ...(completionOnly ? { completionOnly: true, allowMovedCompletionSource: completionSource } : {}),
               assertSkuOwners: (productId, targets) => shopify.assertFinalSkuOwners(productId, targets),
             }, () => shopifySkuWriter(env, fetch, clock), clock) } : {}),
             ...(skuEvidence ? { automaticSku: {
@@ -1856,6 +1857,7 @@ export async function runProductionCommand(command: string, positionals: string[
   const workerPath = resolve(requiredText(env.TEES4_DATABASE ?? '.tees4/worker.sqlite', 'TEES4_DATABASE'));
   const path = separateQueuePath(configuredPath, workerPath);
   if (command === 'production-mockupify-authorized-cycle') {
+    const accumulate = scheduledTelemetry();
     const cycle = async (scope?: PollScope, arm?: (next: PollScope) => void) => {
       const spreadsheetFirst = values.execute === true && values.admit === true && values.candidate === undefined &&
         values['festive-recovery'] === undefined && values['completion-only-export'] === undefined &&
@@ -1889,7 +1891,10 @@ export async function runProductionCommand(command: string, positionals: string[
       const retryAt = unattendedDeferredUntil(clock());
       if (retryAt !== undefined) return { mode: 'unattended', summary: { deferred: 1 },
         results: [{ sku: null, state: 'deferred', issue: 'PRODUCTION_WINDOW', retryAt }] };
-      return runInUnattendedWindow(clock, () => runScheduledPasses(cycle, clock,
+      return runInUnattendedWindow(clock, () => runScheduledPasses(async (scope, arm) => {
+        const pass = await cycle(scope, arm);
+        return accumulate(pass, clock());
+      }, clock,
         ms => new Promise(resolve => setTimeout(resolve, ms)), diagnostic));
     }
     return cycle();
