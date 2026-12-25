@@ -124,3 +124,24 @@ test('expired, disappeared, unstable, and partially paginated evidence cannot ap
   f.reader.changedVariantOwners = async () => { throw Object.assign(new Error('partial page'), { code: 'SHOPIFY_PAGINATION' }); };
   await assert.rejects(f.run(), { code: 'SHOPIFY_PAGINATION' });
 });
+
+test('two independent batches include every projected candidate and reject truncation or same-version drift', async t => {
+  for (const fault of ['none', 'partial', 'drift', 'order']) {
+    const f = fixture(t, [product(1, { title: source.title! }), product(2, { title: source.title! })]);
+    let batches = 0;
+    Object.assign(f.reader, { async *catalogDetails(ids: string[]) {
+      batches++;
+      for (const id of fault === 'order' ? [...ids].reverse() : ids) {
+        const snapshot = structuredClone(f.state.products.find(p => p.id === id)!);
+        if (fault === 'drift' && batches === 2) snapshot.variants[0]!.sku = null;
+        yield { id, snapshot };
+        if (fault === 'partial') return;
+      }
+    } });
+    if (fault === 'none') {
+      assert.equal((await f.run())?.products.size, 2);
+      assert.equal(batches, 2);
+      assert.equal(f.state.detailReads.length, 0);
+    } else await assert.rejects(f.run(), { code: 'SHOPIFY_CANDIDATE_CHANGED' });
+  }
+});

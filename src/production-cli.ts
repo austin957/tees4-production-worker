@@ -1326,12 +1326,20 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
               }
             }
             const recoveredAttempts = new Map<string, Pick<PipelineEntry, 'at'>>(attempts);
+            const holds: Record<string, number> = {};
+            for (const entry of selected.entries.values()) {
+              if (entry.state !== 'held') continue;
+              const issue = entry.issue ?? 'UNCLASSIFIED';
+              holds[issue] = (holds[issue] ?? 0) + 1;
+            }
             for (const entry of selected.ordered) {
               const lastAttempt = checkpoint.lastAttempt(entry, clock());
               if (lastAttempt !== undefined && !recoveredAttempts.has(entry.productSku)) recoveredAttempts.set(entry.productSku, { at: lastAttempt });
             }
-            sheetRows = orderStandingCandidates(selected.ordered.map(entry => entry.row), recoveredAttempts, artworkReady);
-            diagnostic({ event: 'phase_c_sheet_queue', rows: sources.length, candidates: sheetRows.length,
+            const candidates = selected.ordered.map(entry => entry.row);
+            sheetRows = recoveredAttempts.size === attempts.size ? candidates :
+              orderStandingCandidates(candidates, recoveredAttempts, artworkReady);
+            diagnostic({ event: 'phase_c_sheet_queue', rows: sources.length, candidates: sheetRows.length, holds,
               sharedArtworkGroups: sharedArtworkCandidates(selected).length, elapsedMs: clock() - started });
           }
           const rows = sheetRows ?? orderStandingCandidates(snapshot.items.flatMap(item => {

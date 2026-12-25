@@ -41,7 +41,7 @@ import { assertProductionRowPlan } from '../src/stars-supervised.js';
 import { masterInput } from '../src/sheets.js';
 import type { ProductRead } from '../src/shopify-readonly.js';
 import { ShopifyCatalogCache } from '../src/shopify-catalog-cache.js';
-import { CandidateIdentityCatalog } from '../src/shopify-candidate-catalog.js';
+import { CandidateIdentityCatalog, candidateIdentityKeys, scanCandidateIdentity } from '../src/shopify-candidate-catalog.js';
 import { SheetQueueCheckpoint } from '../src/production-sheet-checkpoint.js';
 import { shouldAdvanceTarget, standingQueueRoute, assertQueueRegistry, candidateSkuSet, selectSheetQueue, outstandingQueueExports, verifyCandidateSkuOwners } from '../src/production-sheet-queue.js';
 import { trackCoordinatedWorkbookWrite, withMasterInputCoordination } from '../src/master-input-coordination.js';
@@ -2088,3 +2088,66 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
   } finally { store.close(); identityCatalog?.close(); legacyCache?.close(); }
 });
 }
+
+test('sealed incremental discovery invalidates variant-only edits, damaged keys, new products and expired anchors', async t => {
+  const { root, state, queue, evidence } = fixture(t);
+  const timestamp = new Date(state.now - 60_000).toISOString();
+  const path = join(root, 'projection.sqlite');
+  const identityCatalog = new CandidateIdentityCatalog(path);
+  const catalogCache = new ShopifyCatalogCache(join(root, 'details.sqlite'), false);
+  const original = state.now;
+  const rows = Number(process.env.TEES4_SYNTHETIC_BENCHMARK === '1' ? 4354 : 4);
+  const make = (i: number): ProductRead => ({
+    id: 'gid://shopify/Product/' + i, handle: 'fixture-' + i, title: 'Other ' + i, vendor: 'Fixture',
+    status: 'ACTIVE', tags: [], productType: '', createdAt: timestamp, updatedAt: timestamp, publishedAt: null,
+    options: [], variants: Array.from({ length: rows === 4 ? 2 : (i <= 1080 ? 98 : 97) }, (_, j) => ({
+      id: 'gid://shopify/ProductVariant/' + (1000 * i + j), sku: j ? i + '-TEMP-' + j : null, selectedOptions: [] })),
+  });
+  state.products.push(...Array.from({length: rows}, (_, i) => make(i + 1)));
+  const byId = new Map(state.products.map(p => [p.id, p]));
+  let reads = 0, drift = false, calls = 0;
+  const changes: { variantId: string; productId: string; updatedAt: string }[] = [];
+  const shopify = { ...evidence.shopify, async product(id: string) { reads++; return byId.get(id)!; },
+    async changedVariantOwners() { return drift && ++calls === 2 ? [] : structuredClone(changes); } };
+  const run = async (expected: number) => {
+    reads = 0;
+    const start = performance.now();
+    const result = await discoverProduction(queue, { ...evidence, shopify, identityCatalog, catalogCache }, () => state.now);
+    assert.equal(result.coverage?.complete, true);
+    assert.equal(reads, expected);
+    if (rows > 4) console.log(JSON.stringify({ rows, reads, elapsed: Math.round(performance.now()-start) }));
+  };
+  try {
+    await run(rows);
+    state.now += 1000;
+    await run(0);
+    const first = state.products[0]!;
+    first.variants[0]!.sku = sku;
+    changes.push({ variantId: first.variants[0]!.id!, productId:first.id, updatedAt:new Date(state.now).toISOString() });
+    const added = make(rows + 1);
+    state.products.push(added);
+    byId.set(added.id, added);
+    await run(2);
+    const scoped = { ...shopify, variantSkuPrefixOwners: async () => [] };
+    for (let i = 0; i < 2; i++) {
+      reads = 0;
+      const start = performance.now();
+      const result = await scanCandidateIdentity(identityCatalog, scoped, shop.id, candidateIdentityKeys([], [sku]),
+        () => state.now, withoutBatchStages, p => p.variants.some(v => v.sku === sku));
+      assert.equal(result?.products.get(first.id)?.snapshot, true);
+      assert.equal(reads, 2);
+      if (rows > 4) console.log(JSON.stringify({ candidate: i, reads, elapsed: Math.round(performance.now()-start) }));
+    }
+    if (rows > 4) return;
+    assert.equal(identityCatalog.snapshot(shop.id, state.now, [])!.startedAt, original);
+    drift = true;
+    await assert.rejects(run(2), { code: 'SHOPIFY_CANDIDATE_CHANGED' });
+    drift = false;
+    using db = new DatabaseSync(path);
+    db.exec("DELETE FROM identity_keys WHERE key LIKE '%inventory%'");
+    assert.equal(identityCatalog.snapshot(shop.id, state.now, []), undefined);
+    await run(rows + 1);
+    state.now += 86_400_000;
+    await run(rows + 1);
+  } finally { catalogCache.close(); identityCatalog.close(); }
+});

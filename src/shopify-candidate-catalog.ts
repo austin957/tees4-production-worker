@@ -8,11 +8,11 @@ import { emptyCoverage } from './production-catalog.js';
 import type { CatalogCoverage, ReadProduct } from './production-catalog.js';
 import { normalizeProductIdentity as normalize, productIdentitySlug as slug } from './production-matching.js';
 import { readStableShopifyProduct } from './shopify-readonly.js';
-import type { CatalogProduct, ProductRead, ShopifyReadonlyClient } from './shopify-readonly.js';
+import type { CatalogProduct, ProductRead, ShopifyReadContext, ShopifyReadonlyClient } from './shopify-readonly.js';
 
 const applicationId = 0x54344349;
 export const candidateCatalogMaxAgeMs = 24 * 60 * 60_000;
-const versionOverlapMs = 2_000;
+export const versionOverlapMs = 2_000;
 const maxProductReads = 60;
 const key = (...parts: string[]) => JSON.stringify(parts);
 const normalizedSet = (values: string[]) => JSON.stringify([...new Set(values.map(normalize).filter(Boolean))].sort());
@@ -37,6 +37,9 @@ export function projectCandidateIdentity(product: ProductRead): Projection {
   const keys = new Set(metadataKeys(product.title, product.handle, product.productType,
     options.length === 1 ? options[0]!.values : [], product.vendor, product.tags.filter(tag => tag !== 'adjust')));
   for (const tag of product.tags) if (tag !== 'adjust') keys.add(key('artwork-tag', tag));
+  // Preserve nulls, empty strings, temporary and unexpected values without normalizing ownership.
+  keys.add(key('inventory', JSON.stringify(product.variants.map(v => [v.id, v.sku]))));
+  keys.add('detail:' + mockupifyDigest(product));
   for (const { sku } of product.variants) {
     if (!sku) continue;
     keys.add(key('sku', sku));
@@ -56,7 +59,11 @@ export function candidateIdentityKeys(rows: SupervisedSourceRow[], ids: string[]
   return { keys, skuPrefixes };
 }
 
-type Snapshot = { shopId: string; startedAt: number; finishedAt: number; index: CatalogProduct[]; hits: string[] };
+type Snapshot = { shopId: string; startedAt: number; finishedAt: number; index: CatalogProduct[]; hits: string[]; details: Map<string, string> };
+function seal(shopId: string, start: number, end: number, product: CatalogProduct, keys: string[]) {
+  return 'seal:' + mockupifyDigest([shopId, start, end, product.id, product.updatedAt, [...keys].sort()]);
+}
+
 const schema = `
   CREATE TABLE identity_snapshot (singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     shop_id TEXT NOT NULL, started_at INTEGER NOT NULL, finished_at INTEGER NOT NULL, product_count INTEGER NOT NULL) STRICT;
@@ -66,6 +73,7 @@ const schema = `
 
 export class CandidateIdentityCatalog {
   private readonly db: DatabaseSync;
+  private checked: { version: number; details: Map<string, string> } | undefined;
 
   constructor(path: string) {
     this.db = new DatabaseSync(path, { timeout: 5000 });
@@ -90,6 +98,7 @@ export class CandidateIdentityCatalog {
         new Set(products.map(product => product.id)).size !== products.length) {
       throw new WorkerError('SHOPIFY_IDENTITY_PROJECTION_INCOMPLETE', 'Require complete catalog reconciliation to publish the identity projection.');
     }
+    this.checked = undefined;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       this.db.exec('DELETE FROM identity_keys; DELETE FROM identity_products; DELETE FROM identity_snapshot');
@@ -97,6 +106,7 @@ export class CandidateIdentityCatalog {
       const keyStatement = this.db.prepare('INSERT INTO identity_keys VALUES (?, ?)');
       for (const product of products) {
         productStatement.run(product.id, product.updatedAt);
+        keyStatement.run(seal(shopId, startedAt, finishedAt, product, product.keys), product.id);
         for (const value of product.keys) keyStatement.run(value, product.id);
       }
       this.db.prepare('INSERT INTO identity_snapshot VALUES (1, ?, ?, ?, ?)').run(shopId, startedAt, finishedAt, products.length);
@@ -115,12 +125,36 @@ export class CandidateIdentityCatalog {
           saved.started_at > saved.finished_at || saved.finished_at > now || now - saved.started_at >= candidateCatalogMaxAgeMs) return;
       const index = this.db.prepare('SELECT id, updated_at FROM identity_products ORDER BY LENGTH(id), id').all()
         .map(row => ({ id: String(row.id), updatedAt: String(row.updated_at) }));
-      if (index.length !== saved.product_count) {
-        throw new WorkerError('SHOPIFY_IDENTITY_PROJECTION_INCOMPLETE', 'The identity projection is missing catalog records.');
+      if (index.length !== saved.product_count) return;
+      // A product count cannot detect a missing title, blank variant or SKU key.
+      // Older unsealed snapshots force a complete scan without a schema migration.
+      // External commits change data_version. Our sole local writer clears checked before BEGIN.
+      const version = this.db.prepare('PRAGMA data_version').get()?.data_version;
+      if (typeof version !== 'number') return;
+      if (this.checked?.version !== version) {
+        const details = new Map<string, string>();
+        const groups = new Map<string, string[]>();
+        for (const row of this.db.prepare('SELECT id, key FROM identity_keys').iterate()) {
+          const id = String(row.id);
+          if (!groups.has(id)) groups.set(id, []);
+          groups.get(id)!.push(String(row.key));
+        }
+        if (groups.size !== index.length) return;
+        for (const product of index) {
+          const values = groups.get(product.id);
+          if (!values) return;
+          const body = values.filter(v => !v.startsWith('seal:'));
+          const digest = body.find(v => v.startsWith('detail:'));
+          if (!digest || body.length + 1 !== values.length ||
+              !values.includes(seal(shopId, saved.started_at, saved.finished_at, product, body))) return;
+          details.set(product.id, digest.slice(7));
+        }
+        this.checked = { version, details };
       }
+      const details = new Map(this.checked.details);
       const lookup = this.db.prepare('SELECT id FROM identity_keys WHERE key = ?');
       const hits = [...new Set(keys.flatMap(value => lookup.all(value).map(row => String(row.id))))];
-      return { shopId, index, hits, startedAt: saved.started_at, finishedAt: saved.finished_at };
+      return { shopId, index, hits, details, startedAt: saved.started_at, finishedAt: saved.finished_at };
     } finally {
       this.db.exec('COMMIT');
     }
@@ -130,8 +164,29 @@ export class CandidateIdentityCatalog {
 }
 
 export type CandidateCatalogReader = Pick<ShopifyReadonlyClient,
-  'verifyShop' | 'catalog' | 'product' | 'changedVariantOwners' | 'variantSkuPrefixOwners'>;
+  'verifyShop' | 'catalog' | 'product' | 'changedVariantOwners' | 'variantSkuPrefixOwners'> & Partial<Pick<ShopifyReadonlyClient, 'catalogDetails'>>;
 export type ScopedIdentityCatalog = { catalog: CandidateIdentityCatalog; shopify: CandidateCatalogReader };
+
+// Two complete independent reads, preserving the single-product stability contract.
+async function stableBatch(reader: CandidateCatalogReader, ids: string[], context: ShopifyReadContext) {
+  const batch = reader.catalogDetails;
+  if (!batch || ids.length < 2) return;
+  const read = async () => {
+    const rows = new Map<string, ProductRead>();
+    for await (const { id, snapshot, issue } of batch.call(reader, ids, context)) {
+      if (issue || !snapshot || id !== ids[rows.size] || snapshot.id !== id) {
+        throw new WorkerError('SHOPIFY_CANDIDATE_CHANGED', 'Require exact candidate detail batch membership.');
+      }
+      rows.set(id, snapshot);
+    }
+    if (rows.size !== ids.length) throw new WorkerError('SHOPIFY_CANDIDATE_CHANGED', 'Incomplete candidate detail batch.');
+    return rows;
+  };
+  const first = await read();
+  const second = await read();
+  if (!isDeepStrictEqual(first, second)) throw new WorkerError('SHOPIFY_CANDIDATE_CHANGED', 'Candidate detail batch changed.');
+  return second;
+}
 
 export async function scanCandidateIdentity<T>(catalog: CandidateIdentityCatalog, shopify: CandidateCatalogReader,
   shopId: string, { keys, skuPrefixes }: ReturnType<typeof candidateIdentityKeys>, clock: () => number, stage: RunBatchStage,
@@ -140,8 +195,9 @@ export async function scanCandidateIdentity<T>(catalog: CandidateIdentityCatalog
   const snapshot = catalog.snapshot(shopId, clock(), keys);
   if (!snapshot) return;
   const coverage = emptyCoverage();
+  const metrics = { requests: 0, retries: 0, throttles: 0, waitMs: 0 };
   const known = new Map(snapshot.index.map(product => [product.id, product.updatedAt]));
-  const identity = await stage('CANDIDATE_CATALOG_SHOP', signal => shopify.verifyShop({ signal }));
+  const identity = await stage('CANDIDATE_CATALOG_SHOP', signal => shopify.verifyShop({ signal, metrics }));
   if (identity.id !== shopId) throw new WorkerError('SHOPIFY_SHOP_MISMATCH', 'The identity projection belongs to another shop.');
   const readIndex = (label: string) => stage(label, signal => shopify.catalog((pages, count) => {
     if (label === 'CANDIDATE_CATALOG_INITIAL_INDEX') {
@@ -151,11 +207,11 @@ export async function scanCandidateIdentity<T>(catalog: CandidateIdentityCatalog
       coverage.verificationPages = pages;
       coverage.verificationProducts = count;
     }
-  }, { signal }));
+  }, { signal, metrics }));
   const since = Math.max(0, snapshot.startedAt - versionOverlapMs);
-  const readChanges = () => stage('CANDIDATE_CATALOG_VARIANT_CHANGES', signal => shopify.changedVariantOwners(since, { signal }));
+  const readChanges = () => stage('CANDIDATE_CATALOG_VARIANT_CHANGES', signal => shopify.changedVariantOwners(since, { signal, metrics }));
   if (skuPrefixes.some(prefix => !/^[A-Za-z0-9_-]+$/u.test(prefix))) return;
-  const readSkuPrefixes = () => stage('CANDIDATE_CATALOG_SKU_PREFIXES', signal => shopify.variantSkuPrefixOwners(skuPrefixes, { signal }));
+  const readSkuPrefixes = () => stage('CANDIDATE_CATALOG_SKU_PREFIXES', signal => shopify.variantSkuPrefixOwners(skuPrefixes, { signal, metrics }));
   const initial = await readIndex('CANDIDATE_CATALOG_INITIAL_INDEX');
   const versions = new Map(initial.map(product => [product.id, product.updatedAt]));
   const changes = await readChanges();
@@ -166,9 +222,11 @@ export async function scanCandidateIdentity<T>(catalog: CandidateIdentityCatalog
   // A disappeared projected hit or journal binding remains ambiguous until a full reconciliation.
   if ([...ids].some(id => !versions.has(id)) || ids.size > maxProductReads) return;
   const products = new Map<string, ReadProduct<T>>();
-  await stage('CANDIDATE_CATALOG_AUTHORITATIVE_DETAILS', async signal => {
+  await stage('CANDIDATE_CATALOG_AUTHORITATIVE_DETAILS', async (signal, report) => {
+    const prior = metrics.requests;
+    const batch = await stableBatch(shopify, [...ids], { signal, metrics });
     for (const id of ids) {
-      const product = await readStableShopifyProduct(shopify, id, { signal });
+      const product = batch ? batch.get(id) : await readStableShopifyProduct(shopify, id, { signal, metrics });
       if (!product || product.id !== id || product.updatedAt !== versions.get(id) || !product.variants.length ||
           product.variants.some(variant => !variant.id) || new Set(product.variants.map(variant => variant.id)).size !== product.variants.length ||
           skuOwners.some(owner => owner.productId === id && !product.variants.some(variant =>
@@ -178,11 +236,16 @@ export async function scanCandidateIdentity<T>(catalog: CandidateIdentityCatalog
       products.set(id, { productId: id, updatedAt: product.updatedAt, digest: mockupifyDigest(product), title: product.title,
         hasExactAdjustTag: product.tags.includes('adjust'), lastError: null, observedAt: clock(), snapshot: project(product) });
     }
+    report({ products: products.size, detailRequests: metrics.requests - prior });
   });
   const verified = await readIndex('CANDIDATE_CATALOG_FINAL_INDEX');
   const latestChanges = await readChanges();
   const latestSkuOwners = await readSkuPrefixes();
-  const latestIdentity = await stage('CANDIDATE_CATALOG_SHOP', signal => shopify.verifyShop({ signal }));
+  const latestIdentity = await stage('CANDIDATE_CATALOG_SHOP', async (signal, report) => {
+    const current = await shopify.verifyShop({ signal, metrics });
+    report({ ...metrics, products: products.size });
+    return current;
+  });
   if (!isDeepStrictEqual(verified, initial) || !isDeepStrictEqual(latestChanges, changes) || !isDeepStrictEqual(latestSkuOwners, skuOwners) ||
       latestIdentity.id !== identity.id || latestIdentity.domain !== identity.domain ||
       !isDeepStrictEqual(catalog.snapshot(shopId, clock(), keys), snapshot)) {

@@ -675,6 +675,8 @@ test('polling stops on ambiguous evidence, quarantine, rate limits, contention, 
         assert.ok(delays.length <= 10 && delays.length > 3);
         assert.ok(now - initialTime < 720_000);
         assert.ok(Math.max(...delays) <= 90_000);
+        assert.deepEqual(delays.slice(-2), [60_000, 60_000]);
+        assert.equal(now - initialTime, 675_000);
       } else assert.equal(passes, scenario === 'busy' ? 2 : 1);
     }
   }

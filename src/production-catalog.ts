@@ -78,11 +78,16 @@ export function observeCatalog(
 
 // Project each verified product before reading the next batch. Keep the full snapshot digest and
 // indexed version even when the caller only needs a match flag or an aggregate count.
+export type DetailReuse = {
+  details: ReadonlyMap<string, string>;
+  excluded: ReadonlySet<string>;
+};
+
 export async function scanCatalog<T>(
   shopify: CatalogReader,
   shopId: string, knownIds: string[], approvedIds: Set<string>, coverage: CatalogCoverage, clock: () => number,
   project: (product: ProductRead) => T, stage: RunBatchStage = withoutBatchStages, cache?: ShopifyCatalogCache,
-  observeShop?: (identity: Awaited<ReturnType<CatalogReader['verifyShop']>>) => void,
+  observeShop?: (identity: Awaited<ReturnType<CatalogReader['verifyShop']>>) => void, reuse?: DetailReuse,
 ) {
   const detailStage = stage === withoutBatchStages ? batchStages(() => {}) : stage;
   const identity = await stage('SHOPIFY_CATALOG_IDENTITY', signal => shopify.verifyShop({ signal }));
@@ -91,13 +96,13 @@ export async function scanCatalog<T>(
   }
   observeShop?.(identity);
   const scan = (details?: CatalogDetailScan) =>
-    scanCatalogDetails(shopify, knownIds, approvedIds, coverage, clock, project, stage, detailStage, details);
+    scanCatalogDetails(shopify, knownIds, approvedIds, coverage, clock, project, stage, detailStage, details, reuse);
   return cache ? cache.scan(shopId, scan) : scan();
 }
 
 async function scanCatalogDetails<T>(shopify: CatalogReader, knownIds: string[], approvedIds: Set<string>,
   coverage: CatalogCoverage, clock: () => number, project: (product: ProductRead) => T,
-  stage: RunBatchStage, detailStage: RunBatchStage, cache?: CatalogDetailScan) {
+  stage: RunBatchStage, detailStage: RunBatchStage, cache?: CatalogDetailScan, reuse?: DetailReuse) {
   const scanStartedAt = clock();
   const initial = await stage('SHOPIFY_INITIAL_INDEX', signal => shopify.catalog((pages, count) => {
     coverage.initialPages = pages;
@@ -215,7 +220,7 @@ async function scanCatalogDetails<T>(shopify: CatalogReader, knownIds: string[],
     const updatedAt = byId.get(id);
     if (updatedAt === undefined || approvedIds.has(id)) return true;
     const product = cache?.get(id, updatedAt);
-    if (!product) return true;
+    if (!product || (reuse && (reuse.excluded.has(id) || reuse.details.get(id) !== mockupifyDigest(product)))) return true;
     if (!saveObservation(id, true, product, null)) return true;
     coverage.reusedProductDetails = (coverage.reusedProductDetails ?? 0) + 1;
     return false;

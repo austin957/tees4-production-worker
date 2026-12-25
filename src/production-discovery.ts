@@ -7,7 +7,8 @@ import { verifyDirectSkuCompletion } from './production-pipeline-verification.js
 import type { Store } from './store.js';
 import type { ShopIdentity } from './shopify-readonly.js';
 import type { ShopifyCatalogCache } from './shopify-catalog-cache.js';
-import { projectCandidateIdentity } from './shopify-candidate-catalog.js';
+import { withoutBatchStages } from './batch-stages.js';
+import { projectCandidateIdentity, versionOverlapMs } from './shopify-candidate-catalog.js';
 import type { CandidateIdentityCatalog } from './shopify-candidate-catalog.js';
 import { discoveryHeartbeatMs } from './production-queue.js';
 import type { RunBatchStage } from './batch-stages.js';
@@ -101,7 +102,7 @@ type Evidence = {
   };
   catalogCache?: ShopifyCatalogCache;
   identityCatalog?: CandidateIdentityCatalog;
-  shopify: Pick<ShopifyReadonlyClient, 'verifyShop' | 'catalog' | 'product'>;
+  shopify: Pick<ShopifyReadonlyClient, 'verifyShop' | 'catalog' | 'product'> & Partial<Pick<ShopifyReadonlyClient, 'changedVariantOwners'>>;
   readSource: () => Promise<SupervisedSourceRow[]>;
   readRegistry: () => ProductionRegistry;
 };
@@ -310,12 +311,27 @@ async function classifyAssignments(options: {
   const standing = evidence.standing;
   let identity: ShopIdentity | undefined;
   let commit: ((check: () => void) => void) | undefined;
+  const projection = evidence.identityCatalog;
+  const baseline = projection && evidence.catalogCache && evidence.shopify.changedVariantOwners
+    ? projection.snapshot(shopId, clock(), []) : undefined;
+  const changes = () => (stage ?? withoutBatchStages)('CANDIDATE_CATALOG_VARIANT_CHANGES', signal =>
+    evidence.shopify.changedVariantOwners!(Math.max(0, baseline!.startedAt - versionOverlapMs), { signal }));
+  const before = baseline ? await changes() : [];
+  // A changed variant need not advance its parent timestamp. Never reuse known bindings,
+  // recorded export targets or any unsealed detail from the ordinary discovery cache.
+  const reuse = projection ? { details: baseline?.details ?? new Map<string, string>(),
+    excluded: new Set([...knownIds, ...before.map(v => v.productId)]) } : undefined;
   const products = await scanCatalog(evidence.shopify, shopId, [...knownIds], approvedIds, coverage, clock, product => ({
     matches: match(product, hintsByProduct.has(product.id) || productBindings.has(product.id)),
     product: approvedIds.has(product.id) || (standing && hintsByProduct.has(product.id)) ? product : { ...product, variants: [] } satisfies ProductRead,
     variantCount: product.variants.length,
     identity: evidence.identityCatalog ? projectCandidateIdentity(product) : undefined,
-  }), stage, evidence.identityCatalog || standing ? undefined : evidence.catalogCache, shop => { identity = shop; });
+  }), stage, standing && !projection ? undefined : evidence.catalogCache, shop => { identity = shop; }, reuse);
+  const anchor = coverage.reusedProductDetails ? baseline?.startedAt : undefined;
+  if (anchor !== undefined && (!isDeepStrictEqual(before, await changes()) ||
+      !isDeepStrictEqual(baseline, projection!.snapshot(shopId, clock(), [])))) {
+    throw new WorkerError('SHOPIFY_CANDIDATE_CHANGED', 'Variant changes or projection drift during incremental discovery.');
+  }
   const complete = coverage.complete;
   if (standing && (coverage.drift || coverage.knownProductsOutsideCatalog || !identity ||
       identity.domain !== standing.policy.shopDomain || !identity.scopes.includes('read_publications') ||
@@ -544,7 +560,7 @@ async function classifyAssignments(options: {
     items.push(makeItem(`shopify:${mockupifyDigest([shopId, product.productId])}`, result,
       { observations, dispatches, lastError: product.lastError, productEvidenceDigest: product.digest }));
   }
-  return { items, commit, projections: [...products.values()].flatMap(product => product.snapshot?.identity ? [product.snapshot.identity] : []) };
+  return { items, commit, anchor, projections: [...products.values()].flatMap(product => product.snapshot?.identity ? [product.snapshot.identity] : []) };
 }
 
 export async function discoverProduction(queue: ProductionQueue, evidence: Evidence, clock = Date.now, stage?: RunBatchStage) {
@@ -568,7 +584,7 @@ export async function discoverProduction(queue: ProductionQueue, evidence: Evide
     ]);
     const approvedIds = new Set(registry.bindings.filter(binding => binding.shopId === evidence.shopId && confirmed(binding))
       .map(binding => binding.productId));
-    const { items, projections, commit } = await classifyAssignments({ shopId: evidence.shopId, groups, captured, registry, prior, knownIds,
+    const { items, projections, commit, anchor } = await classifyAssignments({ shopId: evidence.shopId, groups, captured, registry, prior, knownIds,
       evidence, approvedIds, coverage, clock, stage });
     const after = groupRows(await evidence.readSource());
     const digest = (value: typeof groups) => mockupifyDigest([...value].sort(([a], [b]) => (a ?? '').localeCompare(b ?? '')));
@@ -597,7 +613,7 @@ export async function discoverProduction(queue: ProductionQueue, evidence: Evide
     queue.renew(run, clock());
     if (commit) commit(check);
     else check();
-    if (coverage.complete) evidence.identityCatalog?.replace(evidence.shopId, startedAt, clock(), projections, coverage);
+    if (coverage.complete) evidence.identityCatalog?.replace(evidence.shopId, anchor ?? startedAt, clock(), projections, coverage);
     queue.publish(run, items, clock(), coverage);
     return queue.snapshot();
   } catch (error) {

@@ -934,8 +934,8 @@ export class SupervisedMockupifyWriter {
       await this.confirmBatch(journal, 0, stage);
     }
     if (operation === 'start_export') {
-      // Fetch every product's current details before dispatch, including SKU
-      // changes that Shopify's product timestamp may not distinguish.
+      // Require stable candidate coverage including independent variant changes.
+      // A missing projection falls back to complete uncached detail verification.
       const duplicates = await inspectMockupifyShopifyDuplicates(plan, journal.designId!, this.options.shopify, this.clock, stage,
         starsObservation ? await this.verifiedArtworkSiblings(plan.correlation.artworkSku, plan.correlation.productSku, plan.review.shop) : undefined,
         undefined, this.options.identityCatalog);
