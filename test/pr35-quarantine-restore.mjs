@@ -18,7 +18,7 @@ if (!restored) {
   mkdirSync(join(directory, 'src'));
   mkdirSync(join(directory, 'scripts'));
   for (const file of ['scripts/pr35-release-preflight.mjs', 'scripts/pr35-legacy-artwork-settlement.mjs',
-    'src/pr35-legacy-artwork-settlement.mjs']) copyFileSync(new URL('../' + file, import.meta.url), join(directory, file));
+    'src/export-group-inventory.mjs', 'src/pr35-legacy-artwork-settlement.mjs']) copyFileSync(new URL('../' + file, import.meta.url), join(directory, file));
   writeFileSync(validator, pinFixture(readFileSync(new URL('../src/quarantine-6240.mjs', import.meta.url), 'utf8')));
   const { checkDatabases } = await import(pathToFileURL(probe));
   const files = createDatabaseFixtures(directory);
