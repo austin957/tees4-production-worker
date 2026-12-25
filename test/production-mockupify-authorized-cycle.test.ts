@@ -1,3 +1,4 @@
+import { completedArchive } from '../src/completed-export-archive.js';
 import { masterInput } from '../src/sheets.js';
 import { assignedSource } from '../src/production-pipeline-verification.js';
 import assert from 'node:assert/strict';
@@ -740,4 +741,23 @@ test('scheduled stdout retains creation timings and acknowledgments through pend
   assert.equal(busy.throughput.lockDeferrals, 1);
   assert.deepEqual(busy.throughput.productiveSteps, steps);
   assert.deepEqual(busy.throughput.verifiedCompletions, [receipt]);
+});
+
+test('retention rejects self-consistent substitute evidence and quarantine collisions', () => {
+  const { journal, sku } = fixture();
+  for (const id of [20275, 20290, 20291, 20292, 20293, 20294, 20295, 20298, 20299, 20300, 20301]) {
+    const productId = 'gid://shopify/Product/100';
+    const snapshot = { detail: { id, batch: { id: 101 }, status: 'finished' }, productId,
+      correlationId: journal.plan.correlation.correlationId, verificationDigest: 'fixture' };
+    const synthetic = { ...journal, batchId: 101, designId: 102, exportId: id, shopifyProductGid: productId,
+      trackedCompletion: { completedAt: initialTime, verificationDigest: 'fixture' },
+      exportCleanup: { state: 'confirmed', batchId: 101, exportId: id, snapshot, digest: mockupifyDigest(snapshot) } };
+    for (const change of [{}, { batchId: 6240 }, { designId: 70493 }, { exportId: 20275 },
+      { trackedCompletion: undefined }, { shopifyProductGid: 'gid://shopify/Product/10537620439331' },
+      { plan: { ...journal.plan, correlation: { ...journal.plan.correlation, productSku: '3596288524-320' } } },
+      { exportCleanup: { ...synthetic.exportCleanup, state: 'pending' } }]) {
+      assert.equal(completedArchive({ ...synthetic, ...change } as unknown as MockupifyJournal, id), undefined);
+    }
+    assert.equal(journal.plan.correlation.productSku, sku);
+  }
 });
