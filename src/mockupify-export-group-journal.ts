@@ -1,3 +1,8 @@
+import { checkSchema } from './mockupify-durability.js';
+import { exportGroupSchema } from './mockupify-group-schema.js';
+export { exportGroupSchema } from './mockupify-group-schema.js';
+import { groupInventory } from './export-group-inventory.mjs';
+import { originalFromPlan } from './production-admission-artwork.js';
 import type { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import { WorkerError } from './model.js';
@@ -34,79 +39,26 @@ export interface GroupChild {
 
 function fail(code: string, message: string): never { throw new WorkerError(code, message); }
 
-const claimsSchema = `
-CREATE TABLE IF NOT EXISTS mockupify_export_groups (
-  id TEXT PRIMARY KEY,
-  batch_id INTEGER UNIQUE,
-  design_id INTEGER UNIQUE,
-  export_id INTEGER UNIQUE,
-  revision INTEGER NOT NULL,
-  body TEXT NOT NULL
-) STRICT;
-CREATE TABLE IF NOT EXISTS mockupify_export_group_children (
-  group_id TEXT NOT NULL REFERENCES mockupify_export_groups(id),
-  product_sku TEXT PRIMARY KEY,
-  source_row INTEGER NOT NULL UNIQUE,
-  template_id INTEGER NOT NULL,
-  shopify_gid TEXT UNIQUE,
-  revision INTEGER NOT NULL,
-  body TEXT NOT NULL,
-  UNIQUE(group_id, template_id)
-) STRICT;
-CREATE TABLE IF NOT EXISTS mockupify_export_group_events (
-  sequence INTEGER PRIMARY KEY,
-  group_id TEXT NOT NULL REFERENCES mockupify_export_groups(id),
-  product_sku TEXT,
-  body TEXT NOT NULL
-) STRICT;
-`;
-
-const legacySkuTables = ['mockupify_writer_journal', 'mockupify_export_preparations', 'mockupify_export_reservations', 'product_bindings'];
-const rowMatch = `json_extract(body, '$.plan.correlation.spreadsheetId') = '${masterInput.spreadsheetId}' AND
-            json_extract(body, '$.plan.correlation.sourceRow') = NEW.source_row`;
-const legacyGid = `json_extract(body, '$.shopifyProductGid') = NEW.shopify_gid OR
-    EXISTS (SELECT 1 FROM json_each(body, '$.observedProductGids') WHERE value = NEW.shopify_gid)`;
-
-function guards(): string {
-  const sql: string[] = [];
-  for (const event of ['INSERT', 'UPDATE']) {
-    const prior = event === 'INSERT' ? '' : "AND json_type(OLD.body, '$.claims.' || c.key) IS NULL";
-    sql.push(`CREATE TRIGGER IF NOT EXISTS export_group_single_dispatch_${event.toLowerCase()} BEFORE ${event} ON mockupify_writer_journal
-      WHEN EXISTS (SELECT 1 FROM json_each(NEW.body, '$.claims') c WHERE 1=1 ${prior})
-        AND EXISTS (SELECT 1 FROM mockupify_export_group_children
-          WHERE json_extract(body, '$.journal.trackedCompletion.completedAt') IS NULL)
-      BEGIN SELECT RAISE(ABORT, 'A grouped Mockupify export requires reconciliation'); END;`);
-    const suffix = event.toLowerCase();
-    for (const table of legacySkuTables) {
-      const extra = table === 'mockupify_writer_journal' ? ` OR source_row = json_extract(NEW.body, '$.plan.correlation.sourceRow')
-        OR shopify_gid = json_extract(NEW.body, '$.shopifyProductGid')
-        OR shopify_gid IN (SELECT value FROM json_each(NEW.body, '$.observedProductGids'))` :
-        table === 'mockupify_export_preparations' ? ` OR (NEW.spreadsheet_id = '${masterInput.spreadsheetId}'
-          AND source_row = json_extract(NEW.body, '$.sourceRow'))` :
-        table === 'product_bindings' ? ' OR source_row = NEW.row_number OR shopify_gid = NEW.product_id' : '';
-      sql.push(`CREATE TRIGGER IF NOT EXISTS export_group_${table}_${suffix} BEFORE ${event} ON ${table}
-        WHEN EXISTS (SELECT 1 FROM mockupify_export_group_children WHERE product_sku = NEW.product_sku${extra})
-        BEGIN SELECT RAISE(ABORT, 'Mockupify export group owns this assignment'); END;`);
+// Explicit provisioning only, never run on Store open. DDL is additive so old
+// binaries retain all conflict triggers. Never drop tables on rollback.
+export function provisionExportGroups(db: DatabaseSync) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    checkSchema(db);
+    const control = db.prepare('SELECT token, paused FROM production_pipeline_control WHERE id=1').get();
+    if (!control || control.token !== null || control.paused !== 0 || db.prepare('PRAGMA foreign_key_check').get()) {
+      fail('EXPORT_GROUP_MIGRATION_BUSY', 'Require an idle checked Worker database.');
     }
-    sql.push(`CREATE TRIGGER IF NOT EXISTS export_group_child_${suffix} BEFORE ${event} ON mockupify_export_group_children
-      WHEN ${legacySkuTables.map(table => `EXISTS (SELECT 1 FROM ${table} WHERE product_sku = NEW.product_sku${
-        table === 'mockupify_writer_journal' ? ` OR (${rowMatch}) OR (${legacyGid})` :
-        table === 'mockupify_export_preparations' ? ` OR (spreadsheet_id = '${masterInput.spreadsheetId}'
-          AND json_extract(body, '$.sourceRow') = NEW.source_row)` :
-        table === 'product_bindings' ? ' OR row_number = NEW.source_row OR product_id = NEW.shopify_gid' : ''})`).join(' OR ')}
-      BEGIN SELECT RAISE(ABORT, 'Existing production record owns this assignment'); END;`);
-    for (const [table, other] of [['mockupify_writer_journal', 'mockupify_export_groups'],
-      ['mockupify_export_groups', 'mockupify_writer_journal']]) {
-      sql.push(`CREATE TRIGGER IF NOT EXISTS export_group_ids_${table}_${suffix} BEFORE ${event} ON ${table}
-        WHEN EXISTS (SELECT 1 FROM ${other} WHERE batch_id = NEW.batch_id OR design_id = NEW.design_id OR export_id = NEW.export_id)
-        BEGIN SELECT RAISE(ABORT, 'Mockupify provider identity is already reserved'); END;`);
-    }
+    if (!groupInventory(db)) db.exec(exportGroupSchema());
+    checkSchema(db);
+    const result = groupInventory(db);
+    if (!result || result.pending) fail('EXPORT_GROUP_CAPACITY', 'Reconcile the existing group first.');
+    db.exec('COMMIT');
+    return result;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
   }
-  return sql.join('\n');
-}
-
-export function exportGroupSchema() {
-  return claimsSchema + guards();
 }
 
 export function exportGroupDigest(plans: readonly SupervisedMockupifyPlan[]) {
@@ -120,7 +72,7 @@ export function exportGroupIdentity(plans: readonly SupervisedMockupifyPlan[]) {
 
 export class MockupifyExportGroupJournal {
   constructor(private readonly db: DatabaseSync, private readonly transaction: <T>(run: () => T) => T,
-    private readonly reserveRequest: (at: number, exporting: boolean) => number) {}
+    private readonly reserveRequest: (at: number, exporting: boolean) => number, readonly mode: SupervisedMockupifyPlan['mode'] = 'simulate') {}
 
   pending() {
     const row = this.db.prepare(`SELECT group_id FROM mockupify_export_group_children
@@ -138,6 +90,12 @@ export class MockupifyExportGroupJournal {
       fail('EXPORT_GROUP_SCOPE', 'Require two to four eligible rows under the current standing policy.');
     }
     for (const plan of sorted) assertStandingAdmissionPlan(policy, plan);
+    if (this.mode === 'production') {
+      const pin = originalFromPlan(first);
+      if (!/^[a-f0-9]{64}$/.test(pin.sha256) || sorted.some(p => !isDeepStrictEqual(originalFromPlan(p), pin))) {
+        fail('EXPORT_GROUP_INCOMPATIBLE', 'Require the same Drive file, revision, version and checksum.');
+      }
+    }
     const asset = first.productionRow?.mockupAsset;
     const approvedTemplates = readApprovedMockupifyConfig().config.mappings;
     const colorIds = sorted.flatMap(p => p.correlation.mockupifyColorIds);
@@ -157,7 +115,7 @@ export class MockupifyExportGroupJournal {
           const design = p.review.design;
           return design.title !== row.title || design.description !== description || design.vendor !== row.vendor ||
             design.extra_title !== '' || design.search_tags !== tags.join(', ') || p.review.product.vendor !== row.vendor ||
-            p.mode !== 'simulate' || reserved6240({ plan: p }) || p.review.design.extra_price !== '0.00' ||
+            p.mode !== this.mode || reserved6240({ plan: p }) || p.review.design.extra_price !== '0.00' ||
             row.title !== first.source.title || row.description !== first.source.description ||
             row.vendor !== first.source.vendor || row.tags !== first.source.tags ||
             row.sheetArtworkName !== first.source.sheetArtworkName || !row.rawColors?.trim() ||
@@ -232,6 +190,20 @@ export class MockupifyExportGroupJournal {
     });
   }
 
+  beginTransport(group: ExportGroup, operation: MockupifyOperation, digest: string, guard: () => void) {
+    this.transaction(() => {
+      const current = this.read(group.id).group;
+      const claim = current.claims[operation];
+      if (this.mode !== 'production' || !isDeepStrictEqual(current, group) || claim?.state !== 'dispatching' ||
+          claim.requestDigest !== digest || this.db.prepare(`SELECT 1 FROM mockupify_export_group_events
+            WHERE group_id=? AND json_extract(body,'$.event')='transport' AND json_extract(body,'$.operation')=?`).get(group.id, operation)) {
+        fail('EXPORT_GROUP_ALREADY_CLAIMED', 'Require a fresh durable transport claim.');
+      }
+      guard();
+      this.event(group.id, null, { event: 'transport', operation, digest });
+    });
+  }
+
   private saveGroup(group: ExportGroup, event: object) {
     if (reserved6240(group)) fail('QUARANTINED_UNSETTLED', 'Reserved historical provider identity.');
     const next = { ...group, revision: group.revision + 1 };
@@ -263,6 +235,9 @@ export class MockupifyExportGroupJournal {
 
   private saveChild(child: GroupChild, event: object) {
     const j = child.journal;
+    const prior = this.read(child.groupId).children.find(c => c.templateId === child.templateId);
+    if (!prior || prior.journal.trackedCompletion?.completedAt !== undefined ||
+        !isDeepStrictEqual(prior.journal.plan, j.plan)) fail('EXPORT_GROUP_CHILD_CHANGED', 'Preserve completed and registered assignments.');
     if (reserved6240(j)) fail('QUARANTINED_UNSETTLED', 'Reserved historical garment.');
     const sku = j.plan.correlation.productSku;
     if (j.skuHandoff) {

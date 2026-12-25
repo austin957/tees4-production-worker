@@ -15,6 +15,11 @@ type Call = <T>(endpoint: string, data: object) => Promise<T>;
 type WriteState = { pending: number; uncertain: boolean };
 const writes = new AsyncLocalStorage<WriteState>();
 
+export function assertCoordinatedGroup() {
+  const state = writes.getStore();
+  if (!state || state.uncertain) throw new WorkerError('MASTER_INPUT_COORDINATION_CONFLICT', 'Require active workbook coordination.');
+}
+
 function malformed() {
   return new WorkerError('MASTER_INPUT_COORDINATION_CONFLICT', 'The reserved workbook metadata ID has an unrecognized identity.');
 }

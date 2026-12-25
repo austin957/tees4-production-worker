@@ -1,0 +1,214 @@
+import { isDeepStrictEqual } from 'node:util';
+import { resolveStandingPhaseCColors } from './production-phase-c-artwork-evidence.js';
+import { assertCurrentMockupHandoff } from './production-mockupify-upload-policy.js';
+import { isAbsolute } from 'node:path';
+import { readJson } from './config.js';
+import { WorkerError } from './model.js';
+import type { Store } from './store.js';
+import type { AdmissionPolicy } from './production-admission-policy.js';
+import { assertStandingAdmissionPlan } from './production-admission-policy.js';
+import { readTemplateEvidence, assertTemplateEvidenceGrant, verifyTemplateCatalog, verifyTemplateSupplierEvidence, projectedTemplateTags } from './production-template-evidence.js';
+import { readVerifiedSupplierColors, assertStandingColorScope } from './production-supplier-color-mapping.js';
+import { assertProductionRowPlan } from './stars-supervised.js';
+import { assertCoordinatedGroup } from './master-input-coordination.js';
+import { assertProductionWindow, assertSkuWindow, assertExportWindow, unattendedCheckpointReserveMs } from './production-schedule.js';
+import { mockupifyDigest } from './mockupify-writer-model.js';
+import type { SupervisedMockupifyPlan, MockupifyOperation, SupervisedSourceRow } from './mockupify-writer-model.js';
+import { groupedProvider } from './mockupify-group-transport.js';
+import { exportGroupIdentity } from './mockupify-export-group-journal.js';
+import type { ExportGroup } from './mockupify-export-group-journal.js';
+import { runSharedArtworkCycle } from './mockupify-export-group.js';
+import { candidateSkuSet, verifyCandidateSkuOwners, standingQueueRoute, sharedArtworkCandidates, selectSheetQueue } from './production-sheet-queue.js';
+import { ProductionQueue } from './production-queue.js';
+import { discoveryIssue } from './production-preparation.js';
+import type { ProductionRegistry } from './production-registry.js';
+import { completionReads } from './mockupify-readonly.js';
+import { inspectMockupifyShopifyDuplicates } from './mockupify-export-preflight.js';
+import { withoutBatchStages } from './batch-stages.js';
+import { originalFromPlan, standingArtwork } from './production-admission-artwork.js';
+import { AdmissionPreview } from './production-mockupify-preview.js';
+import { authenticatedTrackedCompletionSheet } from './pending-integrations.js';
+import type { ShopifyReadonlyClient } from './shopify-readonly.js';
+import { verifyAutomaticSkuAuthority } from './shopify-sku-automatic.js';
+import { shopifySkuWriter, skuUpdateAcknowledged, skuWriteScope } from './shopify-sku-write-adapter.js';
+import type { ScopedIdentityCatalog } from './shopify-candidate-catalog.js';
+
+function hold(): never {
+  throw new WorkerError('EXPORT_GROUP_AUTHORIZATION', 'Require an exact current grouped release, placement, isolation and assignment grant.');
+}
+
+type Grant = { version: 1; groupId: string; policyDigest: string; owner: string; approval: string;
+  startsAt: number; endsAt: number; placements: Record<string, string>; plans: SupervisedMockupifyPlan[] };
+
+export function validateGroupGrant(grant: Grant, policy: AdmissionPolicy, now: number) {
+  if (grant.version !== 1 || !grant.approval?.trim() || grant.owner !== policy.owner ||
+      grant.policyDigest !== mockupifyDigest(policy) || !policy.continuous || !policy.creationWindow ||
+      !Number.isSafeInteger(grant.startsAt) || !Number.isSafeInteger(grant.endsAt) ||
+      grant.startsAt < policy.approvedAt || grant.endsAt > policy.expiresAt || grant.endsAt - grant.startsAt > 7 * 86400000 ||
+      now < grant.startsAt || now >= grant.endsAt || !Array.isArray(grant.plans) || grant.plans.length < 2 ||
+      grant.plans.length > 4 || exportGroupIdentity(grant.plans) !== grant.groupId) hold();
+  // Austin's reviewed placementRowsDigest values from pr35-five-renewals.pending.json.
+  const reviewed = new Map([
+    [10679, '5ce053a693dde7047507f4fab0a261e1c6f7d73eeb1e5c801a1238d65befe8d4'],
+    [10680, '33840c8c418437440cbe748590e03aac924f0b36064215be1268d39cc12e9690'],
+    [10682, '5026be0324a998583c84df8c45a34651f47aaa7a5b8fe7cd68e29b8d56a53d32'],
+    [10683, 'ad738f19a764102860b4c13718b950c934598f743905511c1a0d38ffa3c0e2bc'],
+    [10684, 'aa51cde188d71b96fdbb674a312026b922b1b4181026df463e4dc390bdf35629'],
+  ]);
+  if (Object.keys(grant.placements).length !== grant.plans.length) hold();
+  for (const plan of grant.plans) {
+    if (plan.mode !== 'production' || !reviewed.has(plan.correlation.mockupifyTemplateId) ||
+        grant.placements[plan.correlation.mockupifyTemplateId] !== reviewed.get(plan.correlation.mockupifyTemplateId)) hold();
+    if (!isDeepStrictEqual(Object.keys(plan.review.design).sort(),
+        ['description', 'extra_price', 'extra_title', 'search_tags', 'title', 'vendor'])) hold();
+    assertStandingAdmissionPlan(policy, plan);
+    assertProductionRowPlan(plan);
+    originalFromPlan(plan);
+  }
+}
+
+export async function scheduledGroup(input: {
+  env: NodeJS.ProcessEnv; store: Store; lease: string; clock: () => number; policy: AdmissionPolicy;
+  queuePath: string; margin: number; colors: string; shopify: ShopifyReadonlyClient;
+  identity: ScopedIdentityCatalog; guard(): void; readPolicy(): unknown; readRegistry(): ProductionRegistry;
+  readSource(): Promise<SupervisedSourceRow[]>; artwork: Parameters<typeof standingArtwork>[2];
+  verifyRoute(plan: SupervisedMockupifyPlan, group: ExportGroup, op: MockupifyOperation): number;
+}) {
+  const { env, store, policy, clock, margin, shopify, readRegistry, readSource } = input;
+  const registry = readRegistry();
+  const pending = registry.groups?.pending;
+  if (!pending) {
+    const route = standingQueueRoute(registry, policy.shopId, policy.digest);
+    if (!route.allowAdmission || route.actionable.some(j => !j.trackedCompletion?.completedAt)) return;
+  }
+  const file = env.TEES4_SHARED_ARTWORK_GRANT;
+  const digest = env.TEES4_SHARED_ARTWORK_GRANT_SHA256;
+  if (env.TEES4_SHARED_ARTWORK_EXPORT !== 'true' || !file || !isAbsolute(file) || !digest || !/^[a-f0-9]{64}$/.test(digest) ||
+      !Number.isSafeInteger(margin) || margin < 60 || !registry.groups) hold();
+  const load = () => {
+    const raw = readJson(file, 'Exact approved group');
+    if (mockupifyDigest(raw) !== digest) hold();
+    const grant = raw as Grant;
+    validateGroupGrant(grant, policy, clock());
+    return grant;
+  };
+  const grant = load();
+  const { groupId, plans } = grant;
+  if (pending && pending !== groupId) hold();
+  if (!pending && registry.groups.reservations.some(r => r.groupId === groupId)) return;
+  const before = store.productionExportGroups().pending();
+  if ((before?.group.id ?? null) !== pending) hold();
+  let selection: ReturnType<typeof selectSheetQueue> | undefined;
+  if (!pending) {
+    const queue = new ProductionQueue(input.queuePath, true);
+    try {
+      const snapshot = queue.snapshot();
+      if (snapshot.scan?.shopId !== policy.shopId || discoveryIssue(snapshot, clock())) return;
+      selection = selectSheetQueue(await readSource(), snapshot.items, ds => queue.readSourceObservations(ds), registry,
+        policy, new Map(store.productionPipeline.status().rows.map(row => [row.row.productSku, row])));
+      const leading = sharedArtworkCandidates(selection).find(rows => rows.includes(selection!.ordered[0]!));
+      if (!leading || leading.length !== plans.length || !leading.every(entry =>
+        plans.some(p => p.source.productSku === entry.productSku && p.source.sourceRow === entry.row.sourceRow))) return;
+    } finally { queue.close(); }
+    assertExportWindow(clock(), margin);
+  }
+  const skuAuthority = () => verifyAutomaticSkuAuthority(store, { shopId: policy.shopId, readPolicy: input.readPolicy }, clock());
+  const authority = skuAuthority();
+  const template = (plan: SupervisedMockupifyPlan) => {
+    const id = plan.correlation.mockupifyTemplateId;
+    const rule = policy.templates.find(t => t.id === id);
+    if (!rule?.metadataEvidence) return hold();
+    const evidence = readTemplateEvidence(rule.metadataEvidence, clock(), true);
+    assertTemplateEvidenceGrant(evidence, policy, rule);
+    if (evidence.schemaVersion !== 2) return hold();
+    const colors = readVerifiedSupplierColors(input.colors);
+    verifyTemplateSupplierEvidence(evidence, colors);
+    assertStandingColorScope(id, plan.catalogColors, plan.correlation.mockupifyColorIds);
+    const text = plan.review.design.description.replace(/[&<>]/g, c => c === '&' ? '&amp;' : c === '<' ? '&lt;' : '&gt;');
+    if (plan.review.product.title !== plan.review.design.title + ' ' + evidence.title ||
+        plan.review.product.descriptionHtml !== '<p>' + text + '</p>' ||
+        !isDeepStrictEqual(plan.review.product.tags, projectedTemplateTags(plan.review.design.search_tags, evidence.tags))) hold();
+    return evidence;
+  };
+  const guard = () => {
+    assertCoordinatedGroup();
+    input.guard();
+    store.productionPipeline.guard(input.lease);
+    if (env.TEES4_SHARED_ARTWORK_EXPORT !== 'true' || load().groupId !== groupId ||
+        !store.hasVerifiedMockupifyDurability() || skuAuthority().digest !== authority.digest) hold();
+    for (const plan of plans) template(plan);
+    assertProductionWindow(clock(), unattendedCheckpointReserveMs);
+  };
+  guard();
+  const writer = shopifySkuWriter(env);
+  const authorizeWriter = async () => {
+    guard();
+    const id = await writer.verifyShop();
+    if (id.id !== policy.shopId || id.domain !== policy.shopDomain || id.installationId !== authority.installationId ||
+        !id.scopes.includes(skuWriteScope)) hold();
+    guard();
+    assertSkuWindow(clock());
+  };
+  await authorizeWriter();
+  const assetOptions = { ...input.artwork, admissionPreview: new AdmissionPreview() };
+  const artwork = async (plan: SupervisedMockupifyPlan) => {
+    guard();
+    const asset = await standingArtwork(plan.source, originalFromPlan(plan), assetOptions, plan, true);
+    assertCurrentMockupHandoff(plan, assetOptions.journalPath);
+    const receipt = plan.productionRow!.mockupAsset!;
+    if (asset.preparedSha256 !== receipt.mockupSha256 || asset.provenance.productionDriveFileId !== receipt.driveFileId ||
+        asset.provenance.productionSha256 !== receipt.productionSha256 || asset.variation !== receipt.variation) hold();
+    return asset.png;
+  };
+  const reads = completionReads(env, store, clock);
+  const provider = groupedProvider(store, env, clock, margin, groupId, guard);
+  const readerShop = await shopify.verifyShop();
+  if (readerShop.id !== policy.shopId || readerShop.domain !== policy.shopDomain ||
+      !readerShop.scopes.includes('read_publications') || !readerShop.scopes.includes('read_products')) hold();
+  const result = await runSharedArtworkCycle({
+    store, policy, production: { env, lease: input.lease, groupId, guard }, provider, clock, readRegistry,
+    select: () => selection ?? hold(),
+    prepareOnce: () => artwork(plans[0]!), readPrepared: () => artwork(plans[0]!),
+    planRow: async entry => plans.find(p => p.source.productSku === entry.productSku) ?? hold(),
+    evidence: {
+      shopId: policy.shopId, readSource, verifyArtwork: async plan => { await artwork(plan); },
+      readProduct: gid => shopify.productForExport(gid),
+      assertSkuOwners: (gid, expected) => shopify.assertFinalSkuOwners(gid, expected),
+      async verifyPreflight(children, op, group) {
+        await shopify.verifyExportPublicationAccess();
+        const searched = new Set<string>(), finals = new Set<string>();
+        let until = grant.endsAt;
+        for (const plan of children) {
+          const evidence = template(plan);
+          const live = await reads.listProductsForExportReview(evidence.templateId, true);
+          verifyTemplateCatalog(evidence, live);
+          const resolved = resolveStandingPhaseCColors(plan.source, evidence.templateId, live.catalog, readVerifiedSupplierColors(input.colors));
+          if (!isDeepStrictEqual(resolved.chosen.map(x => x.color.id), plan.correlation.mockupifyColorIds)) hold();
+          const check = await inspectMockupifyShopifyDuplicates(plan, group.designId, shopify, clock, withoutBatchStages,
+            undefined, undefined, input.identity);
+          if (!check.coverage.complete || check.candidateCount) hold();
+          const keys = candidateSkuSet(plan.correlation.productSku, plan.review.product.variants!.map(v => v.options), group.designId ?? undefined);
+          for (const key of keys.finalSkus) { if (finals.has(key)) hold(); finals.add(key); }
+          for (const key of keys.searched) searched.add(key);
+          until = Math.min(until, input.verifyRoute(plan, group, op));
+        }
+        if ((await verifyCandidateSkuOwners(shopify, plans[0]!.review.shop, [...searched])).length) hold();
+        guard();
+        if (op === 'start_export' && until - clock() <= margin * 60000) hold();
+        return until;
+      },
+    },
+    writer: { mode: 'production',
+      async removeAdjustTag(gid) { await authorizeWriter(); await writer.removeAdjustTag(gid); },
+      async updateSkus(request) {
+        await authorizeWriter();
+        const response = await writer.updateSkus(request);
+        if (!skuUpdateAcknowledged({ productId: request.variables.productId, variants: request.variables.variants.map(v =>
+          ({ variantId: v.id, targetSku: v.inventoryItem.sku })) }, response)) hold();
+      },
+    },
+    sheet: { ...authenticatedTrackedCompletionSheet(), mode: 'production' },
+  });
+  if (!result.acquired) return hold();
+  return { ...result.value, before };
+}

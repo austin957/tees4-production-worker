@@ -1,3 +1,4 @@
+import { groupInventory } from './export-group-inventory.mjs';
 import { MockupifyExportGroupJournal } from './mockupify-export-group-journal.js';
 import { permits6240, quarantine6240, reserved6240, verified6240 } from './quarantine-6240.mjs';
 import { randomUUID } from 'node:crypto';
@@ -87,7 +88,15 @@ export class Store {
     this.db.close();
   }
 
-  // No automatic DDL on existing databases. Only isolated rehearsals provision this schema.
+  // No automatic DDL. The release migration is separate from ordinary startup.
+  productionExportGroups() {
+    if (this.readOnly || !groupInventory(this.db)) {
+      throw new WorkerError('EXPORT_GROUP_SCHEMA_REQUIRED', 'Require the checked additive group schema.');
+    }
+    return new MockupifyExportGroupJournal(this.db, run => this.transaction(run),
+      (at, exporting) => this.takeMockupifyRequest(at, exporting), 'production');
+  }
+
   simulatedExportGroups() {
     if (this.readOnly || !this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mockupify_export_groups'").get()) {
       throw new WorkerError('EXPORT_GROUP_SCHEMA_REQUIRED', 'Require a provisioned isolated rehearsal database.');

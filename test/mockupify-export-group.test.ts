@@ -1,3 +1,8 @@
+import { checkSchema } from '../src/mockupify-durability.js';
+import { groupInventory } from '../src/export-group-inventory.mjs';
+import { groupedProvider } from '../src/mockupify-group-transport.js';
+import { standingQueueRoute } from '../src/production-sheet-queue.js';
+import { provisionExportGroups, exportGroupIdentity } from '../src/mockupify-export-group-journal.js';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -7,7 +12,7 @@ import { test } from 'node:test';
 import { Store } from '../src/store.js';
 import { masterInput } from '../src/sheets.js';
 import { mockupifyCorrelation } from '../src/mockupify-preparation.js';
-import { mockupifyDigest, mockupifyInitialSku, sha256 } from '../src/mockupify-writer-model.js';
+import { mockupifyDigest, mockupifyInitialSku, mockupifyRequestDigest, sha256 } from '../src/mockupify-writer-model.js';
 import type { MockupifyPost, SupervisedMockupifyPlan } from '../src/mockupify-writer-model.js';
 import { exportGroupSchema } from '../src/mockupify-export-group-journal.js';
 import { parseAdmissionPolicy } from '../src/production-admission-policy.js';
@@ -29,18 +34,19 @@ const productIds = ['gid://shopify/Product/8101', 'gid://shopify/Product/8102'];
 
 const sharedSizes = ['Small', 'Medium', 'Large', 'X-Small', 'X-Large', '2X-Large', '3X-Large', '4X-Large'];
 
-async function plans(fullMatrix = false) {
+async function plans(fullMatrix = false, youth = false) {
   const fixture = new Store(':memory:');
   let base: SupervisedMockupifyPlan;
   try { base = fixture.getMockupifyJournal(await prepare(fixture, new FakeMockupify())).plan; }
   finally { fixture.close(); }
-  return [[10679, '202', 'Adult Shirt', '19.99'], [10680, '235', 'Youth Shirt', '17.99']].map(
+  return (youth ? [[10680, '235', 'Youth Shirt', '17.99'], [10682, '320Y', 'Youth Sweatshirt', '29.99']] :
+    [[10679, '202', 'Adult Shirt', '19.99'], [10680, '235', 'Youth Shirt', '17.99']]).map(
     ([template, suffix, garment, price], index): SupervisedMockupifyPlan => {
       const productSku = `000123-${suffix}`;
       const source = { ...base.source, sourceRow: 31 + index, description: review.design.description, garment: String(garment), productSku };
-      const names = fullMatrix ? ['White', 'Black', 'Heather Charcoal', 'Heather Grey', ...(index ? ['Vintage White'] : [])] : ['Black'];
+      const names = youth ? (index ? ['Heather Grey'] : ['Baby Blue','Heather Kelly','Heather Grey','Silver','Vintage White']) : fullMatrix ? ['White', 'Black', 'Heather Charcoal', 'Heather Grey', ...(index ? ['Vintage White'] : [])] : ['Black'];
       const catalogColors = names.map((name, colorIndex) => ({ id: 300 + index + colorIndex * 2, name,
-        sizes: fullMatrix ? [...sharedSizes, ...(index ? [] : ['5X-Large'])] : ['M'], price: String(price) }));
+        sizes: youth ? sharedSizes.slice(0, 5) : fullMatrix ? [...sharedSizes, ...(index ? [] : ['5X-Large'])] : ['M'], price: String(price) }));
       return { ...base, mode: 'simulate', source, sourceEvidence: mockupifyDigest([masterInput, [source]]),
         correlation: { ...base.correlation, ...mockupifyCorrelation(masterInput.spreadsheetId, productSku),
           spreadsheetId: masterInput.spreadsheetId, sourceRow: source.sourceRow, productSku,
@@ -48,9 +54,9 @@ async function plans(fullMatrix = false) {
         artwork: { ...base.artwork, originalSha256: assetHash, preparedSha256: assetHash },
         catalogColors,
         productionRow: { continuousCreation: true, phaseCPlanDigest: 'phase-c-fixture', artworkApprovalDigest: 'artwork-fixture',
-          exportEvidenceDigest: 'export-fixture', preparationEvidenceDigest: 'preparation-fixture', variation: index ? 'Youth' : 'Adult', mockupAsset: {
+          exportEvidenceDigest: 'export-fixture', preparationEvidenceDigest: 'preparation-fixture', variation: youth || index ? 'Youth' : 'Adult', mockupAsset: {
             status: 'MOCKUP_ASSET_METHOD_APPROVED', policy: 'mockup-only-resize-palette-v1', mockupSha256: assetHash,
-            productionSha256: assetHash, driveFileId: 'fixture-drive-png', variation: index ? 'Youth' : 'Adult', width: 1, height: 1, bytes: png.length,
+            productionSha256: assetHash, driveFileId: 'fixture-drive-png', variation: youth || index ? 'Youth' : 'Adult', width: 1, height: 1, bytes: png.length,
           } },
         review: { ...review, design: { ...review.design, extra_title: '', search_tags: 'test, audit' }, publicationSafety: { evidence: 'fixture publication interval', minimumMinutes: 60,
           startsAt: initialTime - 60_000, endsAt: initialTime + 24 * 3600_000 },
@@ -59,8 +65,8 @@ async function plans(fullMatrix = false) {
     });
 }
 
-async function fixture(path?: string, fullMatrix = false) {
-  const targetPlans = await plans(fullMatrix);
+async function fixture(path?: string, fullMatrix = false, youth = false) {
+  const targetPlans = await plans(fullMatrix, youth);
   const mode = 'simulate' as const;
   const dir = path ? undefined : mkdtempSync(join(tmpdir(), 'tees4-group-'));
   const filename = path ?? join(dir!, 'fixture.sqlite');
@@ -460,4 +466,169 @@ test('an existing uncertain operation prevents a grouped provider request', asyn
   const id = (await f.register()).id;
   await assert.rejects(f.worker.advance(id), { code: 'EXPORT_GROUP_CAPACITY' });
   assert.deepEqual(f.posts, []);
+});
+
+test('Youth shirt and sweatshirt retain distinct prices and all 30 exact variants across reordered results and restart', async t => {
+  const f = await fixture(undefined, false, true);
+  t.after(() => f.close());
+  const start = performance.now();
+  const id = await f.stage();
+  assert.equal(groupedTemporarySkuOverlap(f.plans).count, 5);
+  await f.worker.advance(id);
+  assert.equal(f.writes.length, 0);
+  f.finishProvider();
+  f.detail.products.reverse();
+  f.products.forEach(p => p.variants.reverse());
+  await f.worker.observe(id);
+  await f.worker.finish(id, '000123-235', f.writer, f.sheet);
+  f.restart();
+  const completed = f.journal.read(id).children[0]!;
+  assert.throws(() => f.journal.updateChild(completed, {}), { code: 'EXPORT_GROUP_CHILD_CHANGED' });
+  using db = new DatabaseSync(f.filename);
+  const groups = groupInventory(db)!;
+  assert.equal(groups.pending, id);
+  assert.equal(groups.incomplete, 1);
+  assert.throws(() => standingQueueRoute({ ...f.registry, groups }, shop.id, f.policy.digest), { code: 'EXPORT_GROUP_CAPACITY' });
+  await f.worker.finish(id, '000123-320Y', f.writer, f.sheet);
+  assert.equal(groupInventory(db)!.pending, null);
+  assert.deepEqual(f.journal.read(id).children[0], completed);
+  assert.deepEqual(f.sources.map(r => r.completion), ['Yes', 'Yes']);
+  assert.equal(f.backlog.length, 3);
+  assert.deepEqual(f.products.map(p => p.variants.length), [25, 5]);
+  for (const [i, p] of f.products.entries()) for (const variant of p.variants) {
+    const [color, size] = variant.selectedOptions;
+    assert.equal(variant.sku, f.sources[i]!.productSku + '-' + color!.value + '-' + size!.value);
+    assert.equal(variant.price, i ? '29.99' : '17.99');
+  }
+  assert.equal(f.posts.length, 3);
+  assert.equal(f.prepared, 1);
+  console.log(JSON.stringify({ scenario: 'offline Youth pair', products: 2, variants: 30, posts: f.posts.length,
+    preparations: f.prepared, elapsedMs: Math.round(performance.now() - start) }));
+});
+
+test('moved or duplicate rows, missing variants, conflicting final owner and incomplete Shopify ID fail before child write', async t => {
+  for (const fault of ['moved', 'duplicate', 'missing', 'otherOwner', 'incompleteId']) {
+    const f = await fixture(undefined, false, true);
+    t.after(() => f.close());
+    const id = await f.stage();
+    await f.worker.advance(id);
+    f.finishProvider();
+    if (fault === 'incompleteId') f.detail.products[0]!.shopifyProductId = null;
+    await f.worker.observe(id);
+    if (fault === 'moved') f.sources[0]!.sourceRow++;
+    if (fault === 'duplicate') f.sources.push({ ...f.sources[0]!, sourceRow: 86 });
+    if (fault === 'missing') f.products[0]!.variants.pop();
+    if (fault === 'otherOwner') f.products[1]!.variants[0]!.sku = '000123-235-Baby Blue-Small';
+    await assert.rejects(f.worker.finish(id, '000123-235', f.writer, f.sheet));
+    assert.equal(f.writes.length, 0);
+    assert.equal(f.backlog.length, 1);
+    assert.equal(f.posts.length, 3);
+    assert.equal(f.journal.pending()?.group.id, id);
+  }
+});
+
+test('additive group migration is explicit, accepts repeat verification and rejects partial rollback or trigger loss', t => {
+  const root = mkdtempSync(join(tmpdir(), 'group-schema-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, 'isolated.sqlite');
+  const store = new Store(file);
+  store.productionPipeline.release(store.productionPipeline.acquire());
+  store.close();
+  using db = new DatabaseSync(file);
+  assert.equal(groupInventory(db), undefined);
+  checkSchema(db);
+  assert.equal(provisionExportGroups(db).parents, 0);
+  const version = db.prepare('PRAGMA schema_version').get();
+  assert.equal(provisionExportGroups(db).incomplete, 0);
+  assert.deepEqual(db.prepare('PRAGMA schema_version').get(), version);
+  checkSchema(db);
+  db.exec('DROP TRIGGER export_group_single_dispatch_insert');
+  assert.throws(() => checkSchema(db));
+  assert.throws(() => groupInventory(db));
+  assert.throws(() => provisionExportGroups(db));
+});
+
+test('production transport requires explicit enablement and sends a durable claimed export at most once across restart', async t => {
+  const f = await fixture(undefined, false, true);
+  t.after(() => f.close());
+  const approved = structuredClone(f.plans);
+  for (const plan of approved) {
+    plan.mode = 'production';
+    plan.artwork.originalRef = 'drive:fixture@revision:v1';
+    plan.productionRow!.mockupAsset!.originalVersion = '1';
+  }
+  const id = exportGroupIdentity(approved);
+  const env: NodeJS.ProcessEnv = { TEES4_MOCKUPIFY_API_KEY: 'fixture-key' };
+  let attempts = 0;
+  const send: typeof fetch = async (url, init) => {
+    assert.equal(url, 'https://mockupify.io/api/exports/');
+    assert.equal(init?.method, 'POST');
+    assert.equal(init?.redirect, 'error');
+    assert.deepEqual(JSON.parse(String(init?.body)), { batch: 71, colors: approved.flatMap(p => p.correlation.mockupifyColorIds) });
+    using db = new DatabaseSync(f.filename, { readOnly: true });
+    assert.equal(groupInventory(db)?.uncertain, 1);
+    attempts++;
+    throw Error('lost');
+  };
+  const provider = () => groupedProvider(f.store, env, () => initialTime, 60, id, () => {}, send);
+  assert.throws(provider, { code: 'EXPORT_GROUP_TRANSPORT' });
+  env.TEES4_SHARED_ARTWORK_EXPORT = 'true';
+  const j = f.store.productionExportGroups();
+  const bad = structuredClone(approved);
+  bad[0]!.productionRow!.mockupAsset!.originalVersion = '2';
+  assert.throws(() => j.register(bad, f.policy, initialTime), { code: 'EXPORT_GROUP_INCOMPATIBLE' });
+  const parent = j.register(approved, f.policy, initialTime);
+  const seed = (request: MockupifyPost) => ({
+    request, requestDigest: mockupifyRequestDigest(request), state: 'acknowledged' as const, designId: null, claimedAt: initialTime,
+    approval: { operation: request.operation, by: 'fixture', evidence: 'fixture', digest: parent.digest, expiresAt: initialTime + 7200000 },
+  });
+  const withIds = j.updateGroup({ ...parent, batchId: 71, designId: 72, claims: {
+    create_batch: seed({ operation: 'create_batch', path: '/api/batches/', json: { name: parent.batchName } }),
+    upload_design: seed({ operation: 'upload_design', path: '/api/designs/', fields: { ...approved[0]!.review.design,
+      batch: 71, design_id: parent.designReference }, file: { name: 'review.png', type: 'image/png', sha256: assetHash } }),
+  } }, { event: 'fixture' });
+  const request: MockupifyPost = { operation: 'start_export', path: '/api/exports/',
+    json: { batch: 71, colors: approved.flatMap(p => p.correlation.mockupifyColorIds) } };
+  const group = j.claim(withIds, { request, requestDigest: mockupifyRequestDigest(request), designId: 72,
+    claimedAt: initialTime, state: 'dispatching', approval: { operation: 'start_export', by: 'fixture', digest: parent.digest,
+      evidence: 'fixture', expiresAt: initialTime + 7200000 } }, () => {});
+  const dispatch = () => provider().send(request, undefined, { group, plans: approved, guard: () => {} });
+  await assert.rejects(dispatch(), /lost/);
+  f.restart();
+  await assert.rejects(dispatch(), { code: 'EXPORT_GROUP_ALREADY_CLAIMED' });
+  assert.equal(attempts, 1);
+});
+
+test('a pending Shopify ID stays reserved, missing child can arrive later, and a sibling never reopens', async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const id = await f.stage();
+  await f.worker.advance(id);
+  await f.worker.observe(id);
+  f.finishProvider();
+  const missing = f.detail.products.pop()!;
+  await f.worker.observe(id);
+  await f.worker.finish(id, '000123-202', f.writer, f.sheet);
+  const completed = f.journal.read(id).children[0]!;
+  assert.equal(f.journal.read(id).children[1]!.journal.shopifyProductGid, productIds[1]);
+  f.detail.products.push({ ...missing, shopifyProductId: '888', shopifyProductGid: 'gid://shopify/Product/888' });
+  await assert.rejects(f.worker.observe(id), { code: 'EXPORT_GROUP_LINKAGE' });
+  f.detail.products[1] = missing;
+  await f.worker.observe(id);
+  await f.worker.finish(id, '000123-235', f.writer, f.sheet);
+  assert.deepEqual(f.journal.read(id).children[0], completed);
+  assert.equal(f.posts.length, 3);
+});
+
+test('6240 identities cannot become a group parent or a child product', async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const group = await f.register();
+  for (const key of [{ batchId: 6240 }, { designId: 70493 }, { exportId: 20275 }]) {
+    assert.throws(() => f.journal.updateGroup({ ...group, ...key }, {}), { code: 'QUARANTINED_UNSETTLED' });
+  }
+  const child = f.journal.read(group.id).children[0]!;
+  assert.throws(() => f.journal.updateChild({ ...child, journal: { ...child.journal,
+    shopifyProductGid: 'gid://shopify/Product/10537620439331' } }, {}), { code: 'QUARANTINED_UNSETTLED' });
+  assert.equal(f.posts.length, 0);
 });

@@ -1,4 +1,5 @@
-import { trackCoordinatedWorkbookWrite, withMasterInputCoordination } from './master-input-coordination.js';
+import { assertStandingColorScope } from './production-supplier-color-mapping.js';
+import { assertCoordinatedGroup, trackCoordinatedWorkbookWrite, withMasterInputCoordination } from './master-input-coordination.js';
 import type { Store } from './store.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -29,7 +30,7 @@ import type { ProductionRegistry } from './production-registry.js';
 
 type Reads = Pick<ReturnType<typeof mockupifyReadOnly>, 'listBatches' | 'listDesigns' | 'listProducts' | 'listExports' | 'getExport'>;
 type Detail = Awaited<ReturnType<Reads['getExport']>>;
-export type GroupProvider = Reads & { mode: 'simulate';
+export type GroupProvider = Reads & { mode: SupervisedMockupifyPlan['mode'];
   send(request: MockupifyPost, png: Uint8Array | undefined, dispatch: GroupDispatch): Promise<number>;
   verifyDesign(group: ExportGroup, plan: SupervisedMockupifyPlan): Promise<void>;
 };
@@ -42,13 +43,13 @@ export interface GroupEvidence {
   shopId: string;
   readSource(): Promise<SupervisedSourceRow[]>;
   readProduct(gid: string): Promise<ProductRead>;
-  verifyPreflight(plans: readonly SupervisedMockupifyPlan[], operation: MockupifyOperation): Promise<number | void>;
+  verifyPreflight(plans: readonly SupervisedMockupifyPlan[], operation: MockupifyOperation, group: ExportGroup): Promise<number | void>;
   verifyArtwork(plan: SupervisedMockupifyPlan): Promise<void>;
   assertSkuOwners(gid: string, expected: ReadonlyMap<string, string>): Promise<void>;
 }
-type SkuWriter = { mode: 'simulate'; removeAdjustTag(gid: string): Promise<void>;
+type SkuWriter = { mode: SupervisedMockupifyPlan['mode']; removeAdjustTag(gid: string): Promise<void>;
   updateSkus(request: ReturnType<typeof skuBulkUpdateRequest>): Promise<void> };
-type Sheet = TrackedCompletionSheet & { mode: 'simulate' };
+type Sheet = TrackedCompletionSheet & { mode: SupervisedMockupifyPlan['mode'] };
 
 function stop(code: string, message: string): never { throw new WorkerError(code, message); }
 
@@ -88,10 +89,10 @@ export class MockupifyExportGroupWorker {
   private authorize(id: string, writing = true) {
     const state = this.journal.read(id);
     const plans = state.children.map(child => child.journal.plan);
-    if (this.provider.mode !== 'simulate' || plans.length < 2 || this.policy.shopId !== this.evidence.shopId ||
-        plans.some(plan => plan.mode !== 'simulate') || exportGroupDigest(plans) !== state.group.digest ||
+    if (this.provider.mode !== this.journal.mode || plans.length < 2 || this.policy.shopId !== this.evidence.shopId ||
+        plans.some(plan => plan.mode !== this.journal.mode) || exportGroupDigest(plans) !== state.group.digest ||
         exportGroupIdentity(plans) !== id || (writing && this.policy.expiresAt <= this.clock())) {
-      stop('EXPORT_GROUP_SCOPE', 'Require the original approved plans, shop and simulation adapters.');
+      stop('EXPORT_GROUP_SCOPE', 'Require the original approved plans, shop and corresponding adapters.');
     }
     for (const plan of plans) assertStandingAdmissionPlan(this.policy, plan);
     return state;
@@ -101,7 +102,7 @@ export class MockupifyExportGroupWorker {
   // durable group ID instead of running the artwork preparation again.
   async prepare<Asset>(queue: ReturnType<typeof selectSheetQueue>, registry: ProductionRegistry,
     prepareOnce: (rows: readonly QueuedSource[]) => Promise<Asset>,
-    planRow: (row: QueuedSource, asset: Asset) => Promise<SupervisedMockupifyPlan>) {
+    planRow: (row: QueuedSource, asset: Asset) => Promise<SupervisedMockupifyPlan>, approvedId?: string) {
     this.guardAuthority();
     const route = standingQueueRoute(registry, this.policy.shopId, this.policy.digest);
     const rows = sharedArtworkCandidates(queue).find(group => group.includes(queue.ordered[0]!));
@@ -136,13 +137,14 @@ export class MockupifyExportGroupWorker {
       plans.push(plan);
     }
     await this.verifySources(plans);
+    if (approvedId && exportGroupIdentity(plans) !== approvedId) stop('EXPORT_GROUP_SCOPE', 'Exact plans must match the approved group.');
     return this.register(plans);
   }
 
   register(plans: readonly SupervisedMockupifyPlan[]) {
     this.guardAuthority();
-    if (this.provider.mode !== 'simulate' || this.policy.shopId !== this.evidence.shopId) {
-      stop('EXPORT_GROUP_SCOPE', 'Require isolated simulation and the authorized shop.');
+    if (this.provider.mode !== this.journal.mode || this.policy.shopId !== this.evidence.shopId) {
+      stop('EXPORT_GROUP_SCOPE', 'Require matching journal mode and the authorized shop.');
     }
     return this.journal.register(plans, this.policy, this.clock());
   }
@@ -193,6 +195,7 @@ export class MockupifyExportGroupWorker {
       const templates = catalog.filter(template => template.id === plan.correlation.mockupifyTemplateId && !template.library);
       const ids = plan.correlation.mockupifyColorIds;
       const selected = templates[0]?.colors.filter(color => ids.includes(color.id)) ?? [];
+      assertStandingColorScope(plan.correlation.mockupifyTemplateId, selected, ids);
       const shape = (color: typeof selected[number]) => ({ ...color, sizes: [...color.sizes].sort() });
       const sameCatalog = selected.every(color => plan.catalogColors.some(expected => isDeepStrictEqual(shape(color), shape(expected))));
       const extra = plan.review.design.extra_price;
@@ -236,7 +239,7 @@ export class MockupifyExportGroupWorker {
     await this.verifySources(plans);
     for (const child of plans) await this.evidence.verifyArtwork(child);
     await this.verifyTemplates(plans);
-    const safeUntil = await this.evidence.verifyPreflight(plans, op);
+    const safeUntil = await this.evidence.verifyPreflight(plans, op, group);
     const guard = () => {
       this.protect(id, op === 'start_export');
       const reserve = op === 'start_export' ? 60 * 60_000 : unattendedCheckpointReserveMs;
@@ -304,7 +307,7 @@ export class MockupifyExportGroupWorker {
     if (op === 'upload_design') await this.provider.verifyDesign({ ...group, designId: ids[0]! }, children[0]!.journal.plan);
     if (op === 'start_export') {
       const detail = await this.exportDetail({ ...group, exportId: ids[0]! }, children);
-      if (detail.products.some(row => !row.shopifyProductGid)) {
+      if (detail.products.some(row => !row.shopifyProductGid || !row.shopifyProductId)) {
         stop('EXPORT_GROUP_UNCERTAIN', 'Hold until each provider product has a trusted Shopify identity.');
       }
     }
@@ -342,14 +345,23 @@ export class MockupifyExportGroupWorker {
     const { group, children } = this.authorize(id, false);
     this.guardAuthority();
     if (group.exportId === null) stop('EXPORT_GROUP_EXPORT_REQUIRED', 'Recover the shared export ID first.');
-    if (group.terminal) return group;
+    if (group.terminal && !children.some(c => c.issue === 'EXPORT_GROUP_CHILD_MISSING')) return group;
     const detail = await this.exportDetail(group, children);
-    if (detail.status !== 'finished' && detail.status !== 'failed') return group;
-    const observed = children.map(child => {
+    if (detail.status !== 'finished' && detail.status !== 'failed') {
+      if (group.terminal) stop('EXPORT_GROUP_LINKAGE', 'A terminal export cannot become pending.');
+      const updates = children.flatMap(child => {
+        const row = detail.products.find(item => item.product.id === child.templateId);
+        const gid = row && observedProductId(row);
+        if (!gid || child.journal.shopifyProductGid) return [];
+        return [{ ...child, journal: { ...child.journal, shopifyProductGid: gid, observedProductGids: [gid] } }];
+      });
+      return updates.length ? this.journal.saveObserved(group, updates, { event: 'pending_product_ids', detail, at: this.clock() }) : group;
+    }
+    const observed = children.filter(child => !group.terminal || child.issue === 'EXPORT_GROUP_CHILD_MISSING').map(child => {
       const row = detail.products.find(item => item.product.id === child.templateId);
       const j = child.journal;
-      const gid = row ? observedProductId(row) : null;
-      const eligible = row?.status === 'created' && !!row.shopifyProductGid &&
+      const gid = (row && observedProductId(row)) ?? j.shopifyProductGid;
+      const eligible = row?.status === 'created' && !!row.shopifyProductGid && !!row.shopifyProductId &&
         sameSelection(row.colorIds, j.plan.correlation.mockupifyColorIds) &&
         !detail.errors.some(error => error.designId === group.designId && error.productId === child.templateId);
       return { ...child, issue: eligible ? null : row ? 'EXPORT_GROUP_CHILD_UNVERIFIED' : 'EXPORT_GROUP_CHILD_MISSING',
@@ -363,7 +375,7 @@ export class MockupifyExportGroupWorker {
   async finish(id: string, sku: string, writer: SkuWriter, sheet: Sheet) {
     const { group, children } = this.authorize(id);
     let child = children.find(item => item.journal.plan.correlation.productSku === sku);
-    if (!child || !group.terminal || child.issue || !child.journal.shopifyProductGid || writer.mode !== 'simulate' || sheet.mode !== 'simulate') {
+    if (!child || !group.terminal || child.issue || !child.journal.shopifyProductGid || writer.mode !== this.journal.mode || sheet.mode !== this.journal.mode) {
       return stop('EXPORT_GROUP_CHILD_UNVERIFIED', 'Require a verified group member and authorized downstream adapters.');
     }
     if (child.journal.trackedCompletion?.completedAt !== undefined) return child;
@@ -372,7 +384,7 @@ export class MockupifyExportGroupWorker {
     const gid = child.journal.shopifyProductGid!;
     const detail = await this.exportDetail(group, children);
     const published = detail.products.find(row => row.product.id === child!.templateId);
-    if ((detail.status !== 'finished' && detail.status !== 'failed') || published?.status !== 'created' || published.shopifyProductGid !== gid ||
+    if ((detail.status !== 'finished' && detail.status !== 'failed') || published?.status !== 'created' || published.shopifyProductGid !== gid || !published.shopifyProductId ||
         !sameSelection(published.colorIds, plan.correlation.mockupifyColorIds) ||
         detail.errors.some(error => error.designId === group.designId && error.productId === child!.templateId)) {
       stop('EXPORT_GROUP_LINKAGE', 'The authoritative garment export evidence changed.');
@@ -402,6 +414,9 @@ export class MockupifyExportGroupWorker {
     }
     const skuHandoff = child.journal.skuHandoff!;
     const expected = new Map(skuHandoff.variants.map(row => [`${sku}-${row.color}-${row.size}`, row.variantId]));
+    if (expected.size !== skuHandoff.variants.length || new Set(expected.values()).size !== expected.size) {
+      stop('EXPORT_GROUP_VARIANT_COLLISION', 'Require one distinct final SKU per Shopify variant.');
+    }
     const current = () => this.journal.read(id).children.find(c => c.templateId === child!.templateId)!;
     const verify = async () => {
       const latest = current();
@@ -483,17 +498,17 @@ export class MockupifyExportGroupWorker {
   }
 }
 
-// Isolated adapter entry point. No live transport, schema migration or implicit
-// credentials. Acquire the workbook before the ordinary Worker pipeline lease.
+// Acquire the workbook before the ordinary Worker pipeline lease.
 export async function runSharedArtworkCycle(options: {
   store: Store;
+  production?: { lease: string; env: NodeJS.ProcessEnv; groupId: string; guard: () => void };
   policy: AdmissionPolicy;
   clock: () => number;
   provider: GroupProvider;
   evidence: GroupEvidence;
   writer: SkuWriter;
   sheet: Sheet;
-  coordinate: NonNullable<Parameters<typeof withMasterInputCoordination>[2]>;
+  coordinate?: NonNullable<Parameters<typeof withMasterInputCoordination>[2]>;
   readRegistry: () => ProductionRegistry;
   select: () => ReturnType<typeof selectSheetQueue>;
   prepareOnce: (rows: readonly QueuedSource[]) => Promise<Uint8Array>;
@@ -501,8 +516,11 @@ export async function runSharedArtworkCycle(options: {
   readPrepared: (sha256: string) => Promise<Uint8Array>;
 }) {
   const { store, policy, provider, evidence, writer, sheet, clock } = options;
-  if (typeof options.coordinate !== 'function' || [provider, writer, sheet].some(adapter => adapter.mode !== 'simulate')) {
-    stop('EXPORT_GROUP_SCOPE', 'Require explicit isolated adapters.');
+  const production = options.production;
+  const mode = production ? 'production' : 'simulate';
+  if ((!production && typeof options.coordinate !== 'function') || [provider, writer, sheet].some(adapter => adapter.mode !== mode) ||
+      (production && (production.env.TEES4_SHARED_ARTWORK_EXPORT !== 'true' || !/^[a-f0-9]{64}$/.test(production.groupId)))) {
+    stop('EXPORT_GROUP_SCOPE', 'Require matching adapters and explicit group authorization.');
   }
   const coordinated: Sheet = {
     mode: sheet.mode, get: range => sheet.get(range), readBacklog: () => sheet.readBacklog(),
@@ -511,13 +529,17 @@ export async function runSharedArtworkCycle(options: {
     insertBacklog: (key, values) => trackCoordinatedWorkbookWrite(() => sheet.insertBacklog(key, values)),
     updateBacklog: (row, values) => trackCoordinatedWorkbookWrite(() => sheet.updateBacklog(row, values)),
   };
-  return withMasterInputCoordination('worker', async () => {
-    const lease = store.productionPipeline.acquire();
+  const run = async () => {
+    const lease = production ? production.lease : store.productionPipeline.acquire();
     try {
-      const journal = store.simulatedExportGroups();
+      const journal = production ? store.productionExportGroups() : store.simulatedExportGroups();
       const guard = () => {
         store.productionPipeline.guard(lease);
-        if (!standingQueueRoute(options.readRegistry(), policy.shopId, policy.digest).allowAdmission) {
+        if (production) { assertCoordinatedGroup(); production.guard(); }
+        const registry = options.readRegistry();
+        const { groups, ...ordinary } = registry;
+        if ((groups?.pending && groups.pending !== production?.groupId) ||
+            !standingQueueRoute(ordinary, policy.shopId, policy.digest).allowAdmission) {
           stop('EXPORT_GROUP_CAPACITY', 'Another operation owns the slot.');
         }
       };
@@ -525,7 +547,8 @@ export async function runSharedArtworkCycle(options: {
       guard();
       let asset: Uint8Array | undefined;
       const group = journal.pending()?.group ?? await worker.prepare(options.select(), options.readRegistry(),
-        async rows => asset = await options.prepareOnce(rows), options.planRow);
+        async rows => asset = await options.prepareOnce(rows), options.planRow, production?.groupId);
+      if (production && group.id !== production.groupId) stop('EXPORT_GROUP_SCOPE', 'The registered parent differs from the approved group.');
       let current = group;
       // Never enter a second dispatch after an uncertain response. Each step
       // commits independently and restarts from the same parent identity.
@@ -535,23 +558,28 @@ export async function runSharedArtworkCycle(options: {
         }
         current = await worker.advance(group.id, asset);
       }
-      if (!current.terminal) current = await worker.observe(group.id);
+      current = await worker.observe(group.id);
       if (current.terminal) {
         for (const child of journal.read(group.id).children) {
-          if (!child.issue && !child.journal.trackedCompletion?.completedAt) {
+          if (child.issue === 'EXPORT_GROUP_SHOPIFY_MISMATCH' && !child.journal.skuHandoff && !child.journal.trackedCompletion) {
+            journal.updateChild({ ...child, issue: null }, { event: 'recheck_initial_product', at: clock() });
+          } else if (child.issue || child.journal.trackedCompletion?.completedAt) continue;
+          const fresh = journal.read(group.id).children.find(c => c.templateId === child.templateId)!;
+          if (!fresh.issue && !fresh.journal.trackedCompletion?.completedAt) {
             try {
               await worker.finish(group.id, child.journal.plan.correlation.productSku, writer, coordinated);
             } catch (error) {
               // Only a local pre-write product mismatch can be isolated here.
               if (!(error instanceof WorkerError) || error.code !== 'EXPORT_GROUP_SHOPIFY_MISMATCH') throw error;
-              journal.updateChild({ ...child, issue: error.code }, { event: 'garment_held', at: clock() });
+              journal.updateChild({ ...fresh, issue: error.code }, { event: 'garment_held', at: clock() });
             }
           }
         }
       }
       return journal.read(group.id);
     } finally {
-      store.productionPipeline.release(lease);
+      if (!production) store.productionPipeline.release(lease);
     }
-  }, options.coordinate);
+  };
+  return production ? { acquired: true as const, value: await run() } : withMasterInputCoordination('worker', run, options.coordinate);
 }

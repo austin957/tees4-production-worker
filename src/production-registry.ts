@@ -1,3 +1,4 @@
+import { groupInventory } from './export-group-inventory.mjs';
 import { verified6240 } from './quarantine-6240.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { statSync } from 'node:fs';
@@ -32,6 +33,7 @@ export function readProductionRegistry(path: string, shopId: string, includePrep
     if (!tables.has('product_bindings') || !tables.has('mockupify_writer_journal')) {
       throw new WorkerError('PRODUCTION_REGISTRY_SCHEMA', 'Use an existing worker database with the binding and Mockupify registries.');
     }
+    const groups = groupInventory(db);
     const pairedPath = historicalEvidence?.artworkWorkerPath;
     const workIdentity = statSync(path, { bigint: true });
     const pairedIdentity = pairedPath && isAbsolute(pairedPath) ? statSync(pairedPath, { bigint: true }) : null;
@@ -98,7 +100,7 @@ export function readProductionRegistry(path: string, shopId: string, includePrep
         throw new WorkerError('PRODUCTION_REGISTRY_CHANGED', 'Artwork settlement evidence changed during the registry read.');
       }
     }
-    return { bindings, exports, dispatches, ...(quarantine ? { quarantine } : {}), ...(historicalEvidence ? { historicalSheetHolds } : {}),
+    return { bindings, exports, dispatches, ...(groups ? { groups } : {}), ...(quarantine ? { quarantine } : {}), ...(historicalEvidence ? { historicalSheetHolds } : {}),
       ...(preparations ? { preparations } : {}) };
   } catch (error) {
     if (error instanceof WorkerError) throw error;

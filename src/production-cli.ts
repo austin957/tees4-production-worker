@@ -1,3 +1,4 @@
+import { scheduledGroup } from './production-export-group.js';
 import { completedArchive } from './completed-export-archive.js';
 import { quarantine6240 } from './quarantine-6240.mjs';
 import { sharedArtworkCandidates, shouldAdvanceTarget, standingQueueRoute, assertQueueSource, candidateSkuSet, selectSheetQueue,
@@ -1133,6 +1134,59 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
       readPolicy: () => readJson(skuPolicy, 'Owner automatic SKU policy'),
       ...(skuHold ? { readShopHold: () => readJson(skuHold, 'Current independent Hextom shop hold') } : {}),
     } : undefined;
+    if (execute && env.TEES4_SHARED_ARTWORK_EXPORT === 'true' && spreadsheetFirst && !completionOnly) {
+      if (!lock || !standing?.continuous || !standing.creationWindow || !completionWriteEnabled || !skuEvidence ||
+          env.TEES4_SCHEDULED_PRODUCT_CYCLE !== 'true' || env.TEES4_PHASE_C_BOUNDED_PROGRESSION !== 'true' ||
+          exportMarginMinutes === undefined || exportMarginMinutes < 60 || configuredSourceHeaders(values)[0] !== 1) {
+        admissionHold('EXPORT_GROUP_SCOPE', 'Require the scheduled standing one-slot direct completion route.');
+      }
+      const catalog = new CandidateIdentityCatalog(queuePath + '.shopify-identity.sqlite');
+      try {
+        const outcome = await scheduledGroup({
+          store, lease: lock, env, policy: standing, clock, queuePath, margin: exportMarginMinutes,
+          colors: requiredText(values['color-mappings'], 'Supplier evidence'), shopify, identity: { catalog, shopify },
+          readSource, readRegistry: () => readStandingRegistry(standing.shopId), readPolicy: skuEvidence.readPolicy,
+          artwork: standingArtworkOptions(values, env, journalPath, clock, dirname(workerPath)), guard,
+          verifyRoute(plan, parent, op) {
+            const row = { ...unclaimedMockupifyJournal(plan), batchId: parent.batchId, designId: parent.designId };
+            const observation = standingObservation(standing, row);
+            assertStarsObservation(row, op, observation, clock(), exportMarginMinutes);
+            const safety = starsSafety(observation);
+            if (!safety || !observation.publication || observation.publication.verifiedAt > clock() ||
+                clock() - observation.publication.verifiedAt > 30 * 60_000) {
+              admissionHold('EXPORT_GROUP_PUBLICATION_WINDOW', 'Refresh independent route evidence.');
+            }
+            return safety.endsAt;
+          },
+        });
+        if (outcome) {
+          const { group, children, before: prior } = outcome;
+          const before = new Map(prior?.children.map(c => [c.journal.plan.correlation.productSku, c.journal]));
+          const after = new Map(children.map(c => [c.journal.plan.correlation.productSku, c.journal]));
+          const results: ProductionCycleRow[] = [];
+          const verifiedCompletions = [];
+          for (const { journal, issue } of children) {
+            const sku = journal.plan.correlation.productSku;
+            if (before.get(sku)?.trackedCompletion?.completedAt) continue;
+            const gid = journal.shopifyProductGid;
+            const receipt = journal.trackedCompletion;
+            if (receipt?.completedAt && gid) {
+              verifiedCompletions.push({ sku, productGid: gid, completedAt: receipt.completedAt });
+              results.push({ sku, state: 'completed', issue: null, shopifyVerified: true, productGid: gid,
+                productUrl: 'https://' + standing.shopDomain + '/admin/products/' + gid.split('/').at(-1),
+                verificationDigest: receipt.verificationDigest });
+            } else results.push({ sku, state: issue ? 'held' : 'pending', issue: issue ?? 'EXPORT_AND_SHOPIFY_READBACK_PENDING' });
+          }
+          const metrics = productionCycleMetrics(new Set(after.keys()), results, before, after);
+          metrics.exportsAcknowledged = Number(!!group.exportId && !prior?.group.exportId);
+          const summary: Record<string, number> = {};
+          for (const row of results) summary[row.state] = (summary[row.state] ?? 0) + 1;
+          return { mode: 'shared_artwork', summary, results, metrics, exportId: group.exportId,
+            throughput: { observedAt: clock(), verifiedCompletions, productiveSteps: [], lockDeferrals: 0 },
+            outcome: verifiedCompletions.length ? 'SHOPIFY_COMPLETION_VERIFIED' : 'ZERO_SHOPIFY_COMPLETIONS' };
+        }
+      } finally { catalog.close(); }
+    }
     const replacement = standing && !standing.continuous && !recovery ? inspectIfPresent(festiveRecoverySku) : undefined;
     const completedReplacement = replacement?.journal.trackedCompletion;
     const replacementHandoff = replacement?.journal.skuHandoff;

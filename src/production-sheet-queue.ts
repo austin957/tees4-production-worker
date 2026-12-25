@@ -49,6 +49,9 @@ export function assertQueueRegistry(registry: ProductionRegistry, shop?: string,
 // Use the full inventory for conflicts before deriving any actionable subset.
 export function standingQueueRoute(registry: ProductionRegistry, shop: string, policy: string, selectedSku?: string) {
   assertQueueRegistry(registry, shop, policy);
+  if (registry.groups?.pending || (selectedSku && registry.groups?.reservations.some(r => r.sku === selectedSku))) {
+    throw new WorkerError('EXPORT_GROUP_CAPACITY', 'A durable group owns this slot or assignment.');
+  }
   if (selectedSku === quarantine6240.sku) {
     throw new WorkerError('QUARANTINED_UNSETTLED', 'This historical assignment is permanently reserved.');
   }
@@ -128,6 +131,7 @@ export function selectSheetQueue(rows: SupervisedSourceRow[], items: ProductionI
     if (sku === quarantine6240.sku) entry.issue = 'QUARANTINED_UNSETTLED';
     else if (matches.length !== 1 || physicalConflict) entry.issue = 'PREPARATION_DUPLICATE_SOURCE_SKU';
     else if (row.completion === 'Yes' || journal?.trackedCompletion?.completedAt !== undefined) entry.state = 'complete';
+    else if (registry.groups?.reservations.some(r => r.sku === sku || r.row === row.sourceRow)) entry.issue = 'EXPORT_GROUP_RESERVED';
     else if (journal) entry.state = 'journal';
     else if (rule.issue) entry.issue = rule.issue;
     else if (!row.rawColors?.trim()) entry.issue = 'PREPARATION_COLOR_EVIDENCE';

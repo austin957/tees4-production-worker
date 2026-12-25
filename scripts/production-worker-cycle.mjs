@@ -91,6 +91,14 @@ function phaseCArguments() {
   }
   const args = [workerScript, 'production-mockupify-authorized-cycle', '--policy', policy, ...(admit ? ['--admit'] : []),
     ...(candidate ? ['--candidate', candidate] : []), ...(completionExport ? ['--completion-only-export', completionExport] : [])];
+  if (requestedLive && process.env.TEES4_SHARED_ARTWORK_EXPORT === 'true' &&
+      (!admit || candidate || completionExport || process.env.TEES4_SPREADSHEET_FIRST_QUEUE !== 'true' ||
+       process.env.TEES4_PHASE_C_BOUNDED_PROGRESSION !== 'true' ||
+       process.env.TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED !== 'true' ||
+       !isAbsolute(process.env.TEES4_SHARED_ARTWORK_GRANT ?? '') ||
+       !/^[a-f0-9]{64}$/.test(process.env.TEES4_SHARED_ARTWORK_GRANT_SHA256 ?? ''))) {
+    throw new Error('CYCLE_GROUP_AUTHORIZATION_REQUIRED');
+  }
   const colors = process.env.TEES4_PHASE_C_COLOR_MAPPINGS;
   if (!requestedLive) return admit && artworkConfig && colors ? [...args, '--config', artworkConfig, '--color-mappings', colors] : args;
   const manifests = JSON.parse(process.env.TEES4_PHASE_C_MANIFESTS ?? '[]');
