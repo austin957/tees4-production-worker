@@ -52,3 +52,20 @@ export function parseVerifiedSupplierColors(input: unknown): VerifiedSupplierCol
 export function readVerifiedSupplierColors(path: string): VerifiedSupplierColors {
   return parseVerifiedSupplierColors(readJson(path, 'verified supplier-to-Mockupify color mappings'));
 }
+
+// PR #35 owner decision 8069340183. A named sheet selection bypasses the
+// numeric crosswalk, so check both catalog identity and the outgoing IDs.
+const excludedColors = [
+  [10679, 20094, 'Coral'], [10679, 20099, 'Fuchsia'], [10679, 20117, 'Heather Orange'],
+  [10679, 20128, 'Lime'], [10679, 20134, 'Orange'], [10684, 20248, 'Fucshia'],
+] as const;
+
+export function assertStandingColorScope(templateId: number,
+  selected: readonly { id: number; name: string }[], outgoing: readonly number[] = []) {
+  for (const [template, id, name] of excludedColors) {
+    if (template === templateId && (outgoing.includes(id) ||
+        selected.some(color => color.id === id || color.name === name))) {
+      throw new WorkerError('SUPPLIER_COLOR_UNAVAILABLE', 'The owner excluded this color from the standing template authorization.');
+    }
+  }
+}

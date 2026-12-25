@@ -1,3 +1,4 @@
+import { assertStandingColorScope } from './production-supplier-color-mapping.js';
 import { reserved6240 } from './quarantine-6240.mjs';
 import { completedArchive } from './completed-export-archive.js';
 import type { ShopifyCatalogCache } from './shopify-catalog-cache.js';
@@ -692,6 +693,7 @@ export class SupervisedMockupifyWriter {
     if (!this.options.authorizeStandingPlan) {
       stop('PRODUCTION_ROLLOUT_DISABLED', 'Use the bounded standing-policy cycle for this plan.');
     }
+    assertStandingColorScope(plan.correlation.mockupifyTemplateId, plan.catalogColors, plan.correlation.mockupifyColorIds);
     this.options.authorizeStandingPlan(plan);
   }
 
