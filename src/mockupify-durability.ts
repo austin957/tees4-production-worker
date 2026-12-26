@@ -1,3 +1,4 @@
+import { exportGroupSchema } from './mockupify-group-schema.js';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, constants, copyFileSync, fsyncSync, mkdtempSync, openSync, readSync, realpathSync,
@@ -88,6 +89,7 @@ export function checkSchema(db: DatabaseSync, evidence?: boolean, legacyPipeline
   // Older workers stored this exact cache table in the journal itself.
   const legacyCache = actual.some(row => row.name === 'shopify_catalog_detail_cache_v1') ? catalogDetailCacheSchema : '';
   reference.exec(workerSchema + skuSchema + recoverySchema + pipeline + legacyCache + (evidence === false ? '' : evidenceSchema));
+  if (actual.some(row => row.name === 'mockupify_export_groups')) reference.exec(exportGroupSchema());
   const expected = schema(reference);
   const comparable = actual.some(row => row.name === 'mockupify_durability') || evidence !== undefined
     ? expected : expected.filter(row => row.name !== 'mockupify_durability');

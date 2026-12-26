@@ -2,6 +2,18 @@
 
 Production discovery inventories work and records its latest evidence in a dedicated local SQLite queue. Discovery reads the authoritative **Master Input** tab of Design Input Master with the existing read-only Google ADC adapter. It uses the existing Shopify credentials and validates the Shopify shop GID and domain through the read client. It opens the existing worker database in read-only mode to inspect explicit product bindings, supervised Mockupify export records, and original and recovery SKU dispatch claims. Mockupify evidence comes from the journal. No additional provider connection is required.
 
+## Standing verification of an existing export
+
+Only the executing spreadsheet-first creation window supplies the standing policy, pipeline lock, and registry writer to maintenance discovery. The commands below stay read-only against the worker registry. A recorded final-SKU candidate can show `STANDING_VERIFICATION_PENDING` without a request for individual approval. The queue report cannot create a binding.
+
+The normal export route still persists a claim before dispatch. One outstanding export takes precedence and uses completion-only reconciliation. Its final Shopify SKUs and independent Pending Integrations and Master Input readbacks must already be journaled before maintenance can bind it. Never send another export to establish identity.
+
+A maintenance scan can commit one binding. A pending or legacy owner hold with a single recorded export and complete final SKU clues requests fresh discovery on the next eligible cycle, without waiting for the daily catalog refresh. A completed unbound journal under the current policy also triggers discovery if the queue still shows the pre-admission row or has no entry. Outstanding exports keep priority. A changed shop, publication, scope, owner set or catalog, or a missing historical product, stops the scan before queue or identity catalog publication. Reconcile persistent gaps before retrying.
+
+The binding requires a complete stable catalog, one live physical row matching the registered digest and both SKUs, and one product in both directions. The grant, settled claims, original export detail and fresh Mockupify read must all identify that assignment. The verifier compares the reviewed Color and Size pairs, handoff variant IDs, exact final SKU owners, unpublished product snapshots, shop and scopes, and both ordered sheet receipts. A changed source or registry aborts publication. Missing provenance, ambiguous owners, stale or proposed records, quality holds and existing manual review block approval.
+
+The worker checks the registry again under a SQLite write transaction and records proposal and approval together. The actor is `standing-export-verification`. Confirmation evidence includes the policy and source digests, export identifiers, product digest and finalization digest. A retry uses the durable binding. These records grant no authority to publish, change SKUs or mark sheets complete.
+
 ## Commands
 
 ```sh
@@ -107,13 +119,14 @@ Candidate reasons are ordered deterministically. Several assignments can share o
 
 | Confidence | Evidence |
 | --- | --- |
+| `STANDING_APPROVED` | A durable binding verified under the recorded standing grant. |
 | `OWNER_APPROVED` | An owner-approved binding in the correct registry and shop. Product and variant verification is reported separately. |
 | `RECORDED_LINK` | A proposed or stale binding or a same-shop Mockupify journal that names the GID. Its status and provenance still need review. |
 | `SKU_SIGNAL` | An exact Product or Artwork SKU on a variant, including a base recovered by removing one exact suffix from verified Color and Size option positions. Matched variants and their option values are included. |
 | `METADATA_SIGNAL` | Normalized title or title-derived handle equality, an exact Artwork SKU tag, or matching garment type and color set with shared vendor or tags. Vendor, garment, color, and tag overlap can support another clue. |
 | `PRIOR_OBSERVATION` | A candidate previously observed for this assignment and retained for review when the current evidence no longer supplies a clue. |
 
-Product SKU clues and explicit same-shop registry links take priority over weaker shared metadata and Artwork SKU clues for that product. Historical source evidence is used when a row is deleted. Missing vendor information never dismisses a title or SKU candidate. Metadata comparisons normalize case and whitespace while SKU comparisons preserve the exact strings. Unrelated untagged products count toward coverage without becoming queue items. A new binding still requires independent provenance and owner approval. Candidate scores, metadata, SKU patterns, and tags cannot establish provenance.
+Product SKU clues and explicit same-shop registry links take priority over weaker shared metadata and Artwork SKU clues for that product. Historical source evidence is used when a row is deleted. Missing vendor information never dismisses a title or SKU candidate. Metadata comparisons normalize case and whitespace while SKU comparisons preserve the exact strings. Unrelated untagged products count toward coverage without becoming queue items. A new binding requires independent provenance and either the narrow standing verification above or explicit owner confirmation. Candidate scores, metadata, SKU patterns, and tags cannot establish provenance.
 
 ## Export assessments
 
@@ -137,7 +150,7 @@ For bound products, Shopify must return the complete approved set of variant GID
 | --- | --- | --- |
 | `AWAITING_SOURCE` | A missing or invalid SKU, missing artwork or garment inputs, an unbound Shopify candidate with no authoritative assignment, or a deleted unbound row. The row-based identity of an incomplete record is provisional. | Resolve the listed source evidence. |
 | `AWAITING_EXPORT` | Unique live assignment with both SKUs, artwork name, title, vendor, garment and colors. Column I is blank. A complete scan found no Shopify candidate, no active binding is known, and no unresolved Mockupify operation or recorded export requires reconciliation. | Prepare a read-only Mockupify plan or review the existing preparation. |
-| `AWAITING_BINDING` | Unique live assignment and one Shopify candidate or proposed binding. Shopify evidence is stable and there are no unresolved claims or source conflicts. | Verify independent export provenance and review the exact assignment for owner confirmation. |
+| `AWAITING_BINDING` | Unique live assignment and one Shopify candidate or proposed binding. Shopify evidence is stable and there are no unresolved claims or source conflicts. | Allow standing verification for eligible recorded exports. Otherwise review the exact assignment for owner confirmation. |
 | `PRE_HEXTOM` | Approved active product, unchanged variant identities, exact `adjust`, live source with blank I, and no unsettled or prior SKU dispatch. All SKUs are the exact base or blank, or all match the exact initial SKUs from an independently validated Mockupify journal. | Review variant preparation and any required operator approval. |
 | `HEXTOM_PENDING` | Approved active product with intact variant identities, exact `adjust`, and I marked `Yes` in live or retained evidence. All variants are either exact base or exact final SKUs, and at least one still has the base. | Wait for Hextom and run discovery again. |
 | `POST_HEXTOM_REVIEW` | Approved active product with intact variants and uncertain progress. Examples include final SKUs with `adjust` still present, mixed base/final SKUs without the expected readiness or tag, and an `I = Yes` product whose tag or SKU evidence needs review. | Reconcile column I, the tag, and variant exceptions with the operator. |

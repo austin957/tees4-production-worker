@@ -1,3 +1,6 @@
+import { assertStandingColorScope } from './production-supplier-color-mapping.js';
+import { reserved6240 } from './quarantine-6240.mjs';
+import { completedArchive } from './completed-export-archive.js';
 import type { ShopifyCatalogCache } from './shopify-catalog-cache.js';
 import { isDeepStrictEqual } from 'node:util';
 import { batchStages, withoutBatchStages } from './batch-stages.js';
@@ -8,6 +11,7 @@ import { inspectSupervisedSource, reviewedPhaseCPlan } from './production-mockup
 import { assertSameRegistrationPlan, isRegistrationPilotSku, registrationApproval } from './production-mockupify-registration.js';
 import { assertCurrentMockupHandoff, assertProductionMockupPreview } from './production-mockupify-upload-policy.js';
 import { inspectMockupifyShopifyDuplicates, verifyElectricianExportSource } from './mockupify-export-preflight.js';
+import { resolveRegisteredSheetSource } from './production-completion-source.js';
 import { assertElectricianBatchPlan, assertElectricianPilotReviewOnly, electricianExportSelections, electricianPilot } from './electrician-mockupify-pilot.js';
 import { WorkerError } from './model.js';
 import { readMasterInputSupervisedRows } from './google-sheets.js';
@@ -18,7 +22,7 @@ import { postExportSkuHandoff, verifiedExport } from './mockupify-sku-replacemen
 import { encodeMockupifyDesignMultipart, isMockupifyDesignText } from './mockupify-design-upload.js';
 import { mockupifyPilot } from './mockupify-pilot.js';
 import {
-  mockupifyOrigin, mockupifyReadOnly, mockupifyRetryDelay,
+  completionReads, mockupifyOrigin, mockupifyReadOnly, mockupifyRetryDelay,
   parseBatch, parseDesignEvidence, parseExportDetail,
 } from './mockupify-readonly.js';
 import { assertMockupifyPng, mockupifyCorrelation, parseMockupifyPreparationInput, prepareMockupifyExport, readApprovedMockupifyConfig } from './mockupify-preparation.js';
@@ -216,7 +220,7 @@ function planHasApprovedDescription(plan: SupervisedMockupifyPlan): boolean {
     matchesInitialDescription(plan.review.product.descriptionHtml, plan.review.design.description);
 }
 
-function checkProduct(product: ProductRead | null, gid: string, plan: SupervisedMockupifyPlan, designId: number, createdAt: string,
+export function checkProduct(product: ProductRead | null, gid: string, plan: SupervisedMockupifyPlan, designId: number, createdAt: string,
   descriptionMatches: boolean, requireUnpublished = true): boolean {
   if (!product || product.id !== gid || product.status !== 'ACTIVE' || product.status !== plan.review.product.status ||
     requireUnpublished && (product.publishedAt !== null || product.hasSalesChannelPublication !== false)) return false;
@@ -349,6 +353,9 @@ export class SupervisedMockupifyWriter {
     env: NodeJS.ProcessEnv;
     shopify: ShopifyReader;
     catalogCache?: ShopifyCatalogCache;
+    beforeNewExport?: (journal: MockupifyJournal) => Promise<void>;
+    identityCatalog?: Parameters<typeof inspectMockupifyShopifyDuplicates>[7];
+    allowMovedCompletionSource?: boolean;
     readSource?: () => Promise<SupervisedSourceRow[]>;
     mode?: 'dry_run' | 'simulate' | 'production';
     simulationFetch?: typeof fetch;
@@ -377,13 +384,17 @@ export class SupervisedMockupifyWriter {
     this.origin = simulated ? simulationOrigin : mockupifyOrigin;
     // The GET client validates the credential before the writer can be used.
     this.credential = env.TEES4_MOCKUPIFY_API_KEY ?? '';
-    this.reads = mockupifyReadOnly(env, async (input, init) => {
-      if (!options.store.readOnly) options.store.reserveMockupifyRead(this.clock());
+    const transport: typeof fetch = (input, init) => {
       const url = new URL(String(input));
-      const response = await this.transport(new URL(url.pathname + url.search, this.origin), init);
-      if (response.status === 429 && !options.store.readOnly) this.recordRateLimit(response);
-      return response;
-    }, options.sleep);
+      return this.transport(new URL(url.pathname + url.search, this.origin), init);
+    };
+    this.reads = options.completionOnly && !options.store.readOnly ?
+      completionReads(env, options.store, this.clock, transport) : mockupifyReadOnly(env, async (input, init) => {
+        if (!options.store.readOnly) options.store.reserveMockupifyRead(this.clock());
+        const response = await transport(input, init);
+        if (response.status === 429 && !options.store.readOnly) this.recordRateLimit(response);
+        return response;
+      }, options.sleep);
   }
 
   private recordRateLimit(response: Response) {
@@ -562,7 +573,8 @@ export class SupervisedMockupifyWriter {
         const assignment = journal.skuHandoff?.assignment;
         if (!assignment || assignment.artworkSku !== artworkSku) continue;
         const provenance = verifiedExport(assignment, history, identity);
-        const detail = await this.reads.getExport(provenance.provenance.exportId);
+        const detail = completedArchive(journal, provenance.provenance.exportId) ??
+          await this.reads.getExport(provenance.provenance.exportId);
         if (!provenance.matchesExport(detail)) continue;
         const product = await readStableShopifyProduct({ product: id => this.options.shopify.productForExport(id) }, assignment.productId);
         if (!product) continue;
@@ -653,7 +665,8 @@ export class SupervisedMockupifyWriter {
     await stage('REGISTRATION_SHOP_IDENTITY', () => this.verifyShop(plan));
     await this.verifyCatalog(plan, stage);
     await this.confirmNewBatch(plan, stage);
-    const duplicate = await inspectMockupifyShopifyDuplicates(plan, null, this.options.shopify, this.clock, stage, undefined, this.options.catalogCache);
+    const duplicate = await inspectMockupifyShopifyDuplicates(plan, null, this.options.shopify, this.clock, stage, undefined,
+      this.options.catalogCache, this.options.identityCatalog);
     if (!duplicate.coverage.complete || duplicate.candidateCount) {
       stop('SHOPIFY_EXPORT_DUPLICATE_CANDIDATES', 'Fresh complete Shopify scan without product candidates is required to register a production-row batch.');
     }
@@ -680,6 +693,7 @@ export class SupervisedMockupifyWriter {
     if (!this.options.authorizeStandingPlan) {
       stop('PRODUCTION_ROLLOUT_DISABLED', 'Use the bounded standing-policy cycle for this plan.');
     }
+    assertStandingColorScope(plan.correlation.mockupifyTemplateId, plan.catalogColors, plan.correlation.mockupifyColorIds);
     this.options.authorizeStandingPlan(plan);
   }
 
@@ -697,7 +711,8 @@ export class SupervisedMockupifyWriter {
     const stage = this.options.batchStage ?? withoutBatchStages;
     await this.verifyPlanSource(plan);
     await this.options.shopify.verifyExportPublicationAccess();
-    const duplicates = await inspectMockupifyShopifyDuplicates(plan, null, this.options.shopify, this.clock, stage, undefined, this.options.catalogCache);
+    const duplicates = await inspectMockupifyShopifyDuplicates(plan, null, this.options.shopify, this.clock, stage, undefined,
+      this.options.catalogCache, this.options.identityCatalog);
     if (!duplicates.coverage.complete || duplicates.candidateCount) {
       stop('SHOPIFY_EXPORT_DUPLICATE_CANDIDATES', 'Complete Shopify coverage without duplicate candidates is required for provider review.');
     }
@@ -880,7 +895,8 @@ export class SupervisedMockupifyWriter {
     if (starsObservation && operation !== 'start_export') {
       await this.options.shopify.verifyExportPublicationAccess();
       const siblings = await this.verifiedArtworkSiblings(plan.correlation.artworkSku, plan.correlation.productSku, plan.review.shop);
-      const duplicates = await inspectMockupifyShopifyDuplicates(plan, null, this.options.shopify, this.clock, stage, siblings, this.options.catalogCache);
+      const duplicates = await inspectMockupifyShopifyDuplicates(plan, null, this.options.shopify, this.clock, stage, siblings,
+        this.options.catalogCache, this.options.identityCatalog);
       if (!duplicates.coverage.complete || duplicates.candidateCount) {
         stop('SHOPIFY_EXPORT_DUPLICATE_CANDIDATES', 'Complete Shopify coverage without duplicate candidates is required.');
       }
@@ -918,10 +934,11 @@ export class SupervisedMockupifyWriter {
       await this.confirmBatch(journal, 0, stage);
     }
     if (operation === 'start_export') {
-      // Fetch every product's current details before dispatch, including SKU
-      // changes that Shopify's product timestamp may not distinguish.
+      // Require stable candidate coverage including independent variant changes.
+      // A missing projection falls back to complete uncached detail verification.
       const duplicates = await inspectMockupifyShopifyDuplicates(plan, journal.designId!, this.options.shopify, this.clock, stage,
-        starsObservation ? await this.verifiedArtworkSiblings(plan.correlation.artworkSku, plan.correlation.productSku, plan.review.shop) : undefined);
+        starsObservation ? await this.verifiedArtworkSiblings(plan.correlation.artworkSku, plan.correlation.productSku, plan.review.shop) : undefined,
+        undefined, this.options.identityCatalog);
       if (!duplicates.coverage.complete) stop('SHOPIFY_CATALOG_INCOMPLETE', 'Complete Shopify coverage is required immediately before claiming an export.');
       if (duplicates.candidateCount) stop('SHOPIFY_EXPORT_DUPLICATE_CANDIDATES', 'Reconcile existing Shopify candidates before claiming an export.');
       // The catalog scan can take minutes. Refresh the remote inventory and source before claiming.
@@ -944,12 +961,16 @@ export class SupervisedMockupifyWriter {
 
   private async dispatchOperation(journal: MockupifyJournal, operation: MockupifyOperation,
     approval?: MockupifyApproval, png?: Uint8Array, register = false, pilot?: ElectricianExportPilot): Promise<MockupifyJournal> {
+    if (reserved6240(journal)) stop('QUARANTINED_UNSETTLED', 'Historical operation cannot be dispatched.');
     if (this.options.completionOnly) stop('PHASE_C_COMPLETION_DISPATCH_FORBIDDEN', 'Completion-only execution cannot claim or dispatch a Mockupify mutation.');
     if (this.options.store.readOnly) stop('MOCKUPIFY_DRY_RUN', 'A read-only journal cannot dispatch.');
     const { plan } = journal;
     const { stage, preview, starsObservation, checkWindow, checkElectricianPlan, checkDurability,
       bytes, remoteActive, electricianUpload, reviewedApproval } =
       await this.prepareOperation(journal, operation, approval, png, pilot);
+    if (operation === 'start_export' && this.options.beforeNewExport) {
+      await stage('CANDIDATE_EXACT_EXPORT_GATE', () => this.options.beforeNewExport!(journal));
+    }
     checkWindow();
     checkElectricianPlan();
     assertApproval(reviewedApproval, operation, preview.approvalDigest, this.clock());
@@ -1075,6 +1096,7 @@ export class SupervisedMockupifyWriter {
 
   async reconcile(id: string, proof?: MockupifyRecoveryEvidence): Promise<MockupifyJournal> {
     const journal = this.options.store.getMockupifyJournal(id);
+    if (reserved6240(journal)) stop('QUARANTINED_UNSETTLED', 'Preserve the original uncertain claim.');
     const completion = this.options.completionOnly;
     if (completion && (id !== completion.correlationId || journal.exportId !== completion.exportId ||
         journal.claims.start_export?.state !== 'acknowledged')) {
@@ -1265,7 +1287,11 @@ export class SupervisedMockupifyWriter {
       !pilot && terminal ? { ...event, skuHandoffStatus: 'HELD_FOR_REVIEW', skuHandoffIssue: 'SKU_HANDOFF_EXPORT_READBACK_UNVERIFIED' } : event);
     let handoff;
     try {
-      await this.verifyPlanSource(journal.plan);
+      if (this.options.allowMovedCompletionSource && this.options.completionOnly && this.options.readSource) {
+        resolveRegisteredSheetSource(journal.plan, await this.options.readSource());
+      } else {
+        await this.verifyPlanSource(journal.plan);
+      }
       if (!windowContains(this.clock())) stop('MOCKUPIFY_PUBLICATION_WINDOW', 'The reviewed interval expired before the SKU handoff.');
       handoff = postExportSkuHandoff(result, verified[0].snapshot, exportId);
     } catch (error) {

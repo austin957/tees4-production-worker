@@ -1,3 +1,5 @@
+import { productionStage } from './process-diagnostics.js';
+import { quarantine6240, reserved6240 } from './quarantine-6240.mjs';
 import { isAbsolute } from 'node:path';
 import { integer, object, onlyKeys, requiredText } from './config.js';
 import { mockupifyDigest, mockupifyRequestDigest } from './mockupify-writer-model.js';
@@ -9,7 +11,7 @@ import { nextProductionMockupifyOperation } from './production-mockupify-operati
 import { isRegistrationPilotSku } from './production-mockupify-registration.js';
 import type { StarsProviderObservation, SupervisedSourceRow } from './mockupify-writer-model.js';
 import type { PipelineEntry } from './production-pipeline.js';
-import { assertExportWindow, ProductionWriteDeferred, unattendedDeferredUntil } from './production-schedule.js';
+import { assertExportWindow, ProductionWriteDeferred, sameProductionWindow, unattendedDeferredUntil } from './production-schedule.js';
 
 const firstPilotSku = '7216454957-320';
 const week = 7 * 24 * 60 * 60_000;
@@ -63,7 +65,10 @@ const rowAdmissionHolds = new Set([
   'ARTWORK_DESTINATION_CONFLICT', 'ARTWORK_FILENAME_VARIATION_COLLISION', 'ARTWORK_LEGACY_OUTPUT_REVIEW_REQUIRED',
   'ARTWORK_EXISTING_PRODUCT_OR_DISPATCH', 'MOCKUP_ASSET_REVIEW_REQUIRED',
   'PREPARATION_COLOR_EVIDENCE', 'SUPPLIER_COLOR_CODE_MAPPING_REQUIRED', 'SUPPLIER_COLOR_UNAVAILABLE',
-  'PREPARATION_COMPLETED_TITLE_MATCH',
+  'PHASE_C_TEMPLATE_REVIEW_EXPIRED', 'PHASE_C_10681_REFERENCE_UNAVAILABLE',
+  'PREPARATION_COMPLETED_TITLE_MATCH', 'PHASE_C_DESCRIPTION_REQUIRED',
+  'ARTWORK_APPROVED_REVISION_MISMATCH', 'ARTWORK_UPLOAD_SIZE_LIMIT',
+  'SHOPIFY_CANDIDATE_SKU_CONFLICT',
 ]);
 
 export type ProductionCycleRow = {
@@ -140,9 +145,23 @@ export function productionCycleMetrics(evaluated: Set<string>, results: Producti
 
 export function orderStandingCandidates(rows: SupervisedSourceRow[], attempts: ReadonlyMap<string, Pick<PipelineEntry, 'at'>>,
   artworkReady: (row: SupervisedSourceRow) => boolean = () => false) {
-  return [...rows].sort((a, b) => Number(artworkReady(b)) - Number(artworkReady(a)) ||
+  const ready = new Set(rows.filter(row => artworkReady(row)));
+  return [...rows].sort((a, b) => Number(ready.has(b)) - Number(ready.has(a)) ||
     (attempts.get(a.productSku!)?.at ?? 0) - (attempts.get(b.productSku!)?.at ?? 0) ||
     a.sourceRow - b.sourceRow);
+}
+
+// Scheduled single-step cycles consume a separate PT15M invocation per remaining
+// operation. Forecast conservatively. This never authorizes an actual dispatch.
+export function assertScheduledPreparationWindow(journal: MockupifyJournal | undefined,
+  now: number, margin: number | undefined, bounded: boolean) {
+  const next = journal && nextProductionMockupifyOperation(journal);
+  if (journal && (journal.skuHandoff || journal.claims.start_export || journal.exportId !== null ||
+      next?.stage === 'RECONCILE_REMOTE_OPERATION' || (next?.stage === 'HOLD' && journal.registrationState !== 'pending_review'))) return;
+  const ticks = bounded ? 0 : !journal || journal.registrationState === 'pending_review' ? 3 :
+    next?.operation === 'create_batch' ? 2 : next?.operation === 'upload_design' ? 1 : 0;
+  assertExportWindow(now, margin);
+  if (margin !== undefined) assertExportWindow(now, Math.max(60, margin) + ticks * 15);
 }
 
 export function continuousBacklog(journals: MockupifyJournal[],
@@ -155,7 +174,7 @@ export function continuousBacklog(journals: MockupifyJournal[],
   if (!pendingExport && exportWindow) {
     const windowDeferred = unfinished.find(journal =>
       attempts.get(journal.plan.correlation.productSku)?.issue === 'EXPORT_SAFETY_MARGIN' &&
-      nextProductionMockupifyOperation(journal).stage === 'EXPORT_WINDOW_PREFLIGHT');
+      ['CREATE_ISOLATED_BATCH', 'UPLOAD_APPROVED_MOCKUP', 'EXPORT_WINDOW_PREFLIGHT'].includes(nextProductionMockupifyOperation(journal).stage));
     if (windowDeferred) {
       try {
         assertExportWindow(exportWindow.now, exportWindow.marginMinutes);
@@ -170,6 +189,9 @@ export function continuousBacklog(journals: MockupifyJournal[],
 }
 
 export function selectStandingJournal(journals: MockupifyJournal[], productSku: string) {
+  if (productSku === quarantine6240.sku) {
+    throw new WorkerError('QUARANTINED_UNSETTLED', 'Historical assignment cannot be selected.');
+  }
   const selected = journals.find(journal => journal.plan.correlation.productSku === productSku);
   const pendingExport = journals.some(journal => journal !== selected && journal.claims.start_export &&
     !journal.skuHandoff && !journal.creationQualityReview && !journal.shopifyCreationVerification);
@@ -278,6 +300,102 @@ export function assertCompletionOnlyExport(scope: CompletionOnlyExport, journal:
   }
 }
 
+export type PollScope = CompletionOnlyExport & { journalDigest: string; policyDigest: string };
+
+export function spreadsheetCompletionContext(spreadsheetFirst: boolean, validatedPoll: PollScope | undefined) {
+  // Only the scheduled spreadsheet-first caller supplies a poll, after checking
+  // the current policy, exact assignment and journal under the reacquired lease.
+  return spreadsheetFirst || validatedPoll !== undefined;
+}
+
+type CycleMetrics = ReturnType<typeof productionCycleMetrics>;
+type Throughput = {
+  observedAt: number;
+  productiveSteps: { sku: string; operation: 'admission' | MockupifyOperation; elapsedMs: number; acknowledged: boolean }[];
+  verifiedCompletions: { sku: string; completedAt: number; productGid: string }[];
+  lockDeferrals: number;
+};
+
+export function scheduledTelemetry() {
+  let totals: CycleMetrics | undefined;
+  const steps: Throughput['productiveSteps'] = [];
+  const receipts = new Map<string, Throughput['verifiedCompletions'][number]>();
+  let lockDeferrals = 0;
+  return <T extends { mode: string; metrics?: CycleMetrics; throughput?: Throughput }>(pass: T, now: number) => {
+    const sample = pass.throughput;
+    if (!sample && !totals) return pass;
+    if (sample) {
+      steps.push(...sample.productiveSteps);
+      for (const receipt of sample.verifiedCompletions) receipts.set(receipt.productGid, receipt);
+      lockDeferrals += sample.lockDeferrals;
+    }
+    // Follow-ups can only revisit the first pass's single acknowledged SKU.
+    // Holds and waiting counts describe the last pass, never historical polls.
+    const current = pass.metrics ?? productionCycleMetrics(new Set(), [], new Map(), new Map());
+    if (totals) {
+      const createdProducts = [...totals.createdProducts, ...current.createdProducts];
+      const exportedProducts = [...totals.exportedProducts, ...current.exportedProducts];
+      const unique = (rows: CycleMetrics['verifiedProducts']) =>
+        [...new Map(rows.map(row => [row.productGid, row])).values()];
+      const verifiedProducts = unique([...totals.verifiedProducts, ...current.verifiedProducts]);
+      const shopifyVerifiedProducts = unique([...totals.shopifyVerifiedProducts, ...current.shopifyVerifiedProducts]);
+      totals = { ...current, productsEvaluated: totals.productsEvaluated,
+        exportsAcknowledged: totals.exportsAcknowledged + current.exportsAcknowledged,
+        createdProducts, productsCreatedInMockupify: createdProducts.length,
+        exportedProducts, productsExported: exportedProducts.length,
+        verifiedProducts, productsVerifiedCompleteInShopify: verifiedProducts.length,
+        shopifyVerifiedProducts, productsVerifiedInShopify: shopifyVerifiedProducts.length };
+    } else totals = current;
+    return { ...pass, metrics: totals, throughput: { observedAt: sample?.observedAt ?? now,
+      productiveSteps: [...steps], verifiedCompletions: [...receipts.values()], lockDeferrals } };
+  };
+}
+
+export function pendingPollScope(row: ProductionCycleRow, journal: MockupifyJournal,
+  history: unknown[], policyDigest: string): PollScope | undefined {
+  if (!row.sku || reserved6240(journal) || row.sku === quarantine6240.sku || !journal.exportId ||
+      row.exportId !== journal.exportId || journal.exportTerminal || journal.exportStatus !== 'pending' ||
+      journal.skuHandoff || journal.directFinalization || journal.trackedCompletion ||
+      journal.observedProductGids.length || journal.shopifyProductGid ||
+      !(row.state === 'advanced' && row.operation === 'start_export' && row.issue === null ||
+        row.state === 'pending' && row.issue === 'EXPORT_AND_SHOPIFY_READBACK_PENDING')) return;
+  const scope = { sku: row.sku, correlationId: journal.plan.correlation.correlationId, exportId: journal.exportId };
+  assertCompletionOnlyExport(scope, journal, history);
+  return { ...scope, journalDigest: mockupifyDigest(journal), policyDigest };
+}
+
+// The caller must finish releasing the workbook and SQLite lease before returning
+// from each pass. No retry after errors, uncertain claims, holds or contention.
+export async function runScheduledPasses<T>(
+  pass: (scope: PollScope | undefined, arm: (next: PollScope) => void) => Promise<T>,
+  clock: () => number, sleep: (ms: number) => Promise<void>, record: (event: object) => void,
+) {
+  const start = clock();
+  let scope: PollScope | undefined;
+  for (let index = 0; ; index++) {
+    const armed: PollScope[] = [];
+    const result = await pass(scope, next => armed.push(next));
+    const next = armed[0];
+    if (!next || armed.length !== 1 || index >= 10) return result;
+    if (scope && (next.sku !== scope.sku || next.correlationId !== scope.correlationId ||
+        next.exportId !== scope.exportId || next.policyDigest !== scope.policyDigest)) {
+      throw new WorkerError('PHASE_C_COMPLETION_EXPORT_CHANGED', 'Stop polling a changed assignment.');
+    }
+    // First historical finished observations clustered around 10-11 minutes.
+    // Keep early probes and the same cap, tighten the final two intervals.
+    const delay = index >= 8 ? 60_000 : Math.min(90_000, 15_000 * 2 ** index);
+    const before = clock();
+    const allowed = (at: number) => sameProductionWindow(start, at) && at - start < 12 * 60_000 &&
+      unattendedDeferredUntil(at) === undefined;
+    if (!allowed(before) || !allowed(before + delay)) return result;
+    await sleep(delay);
+    const now = clock();
+    record({ event: 'phase_c_poll_wait', stage: 'POLL_WAIT', state: 'completed', exportId: next.exportId, poll: index + 1, elapsedMs: now - before });
+    if (now < before + delay || !allowed(now)) return result;
+    scope = next;
+  }
+}
+
 export async function advanceAuthorizedPhaseC(journal: MockupifyJournal, options: {
   execute: boolean;
   policy: Omit<AuthorizedCyclePolicy, 'pilot'> & Partial<Pick<AuthorizedCyclePolicy, 'pilot'>>;
@@ -325,21 +443,21 @@ export async function advanceAuthorizedPhaseC(journal: MockupifyJournal, options
     const productIdentity = shopifyIdentity(current.skuHandoff!.assignment.productId);
     if (current.trackedCompletion?.completedAt !== undefined) {
       if (options.completionOnly) {
-        const verified = await options.verifyCompletion();
+        const verified = await productionStage('VERIFY_COMPLETION', options.verifyCompletion);
         if (!verified.finalSkuVerified || verified.digest !== current.trackedCompletion.verificationDigest) {
           return report('held', 'PIPELINE_FINAL_SKUS_UNVERIFIED');
         }
       }
       return { ...report('complete'), ...productIdentity };
     }
-    let result = await options.verifyCompletion();
+    let result = await productionStage('VERIFY_COMPLETION', options.verifyCompletion);
     if (result.finalSkuVerified === false) {
       if (!options.execute || !options.directSku) {
         return { ...report('waiting_dependency', 'PIPELINE_FINAL_SKUS_PENDING'), ...productIdentity, shopifyVerified: true };
       }
       options.guard();
-      await options.directSku();
-      result = await options.verifyCompletion();
+      await productionStage('SHOPIFY_FINALIZATION', options.directSku);
+      result = await productionStage('VERIFY_COMPLETION', options.verifyCompletion);
       if (!result.finalSkuVerified) return { ...report('held', 'PIPELINE_FINAL_SKUS_UNVERIFIED'), ...productIdentity, shopifyVerified: true };
     }
     const identity = { ...productIdentity, ...(result.shopifyVerified || result.hextomVerified || result.finalSkuVerified ? { shopifyVerified: true } : {}) };
@@ -351,7 +469,7 @@ export async function advanceAuthorizedPhaseC(journal: MockupifyJournal, options
           ...(continuous ? finalSkuEvidence : {}) };
       }
       options.guard();
-      await options.complete();
+      await productionStage('TRACKED_COMPLETION', options.complete);
       return { ...report('complete'), ...identity, ...finalSkuEvidence };
     }
     if (result.baseVerified) return { ...report('waiting_hextom', 'PIPELINE_HEXTOM_PENDING'), ...identity, baseVerified: true };
@@ -385,7 +503,7 @@ export async function advanceAuthorizedPhaseC(journal: MockupifyJournal, options
       return current.journal;
     };
     const current = read(journal);
-    const verified = current.skuHandoff ? current : read(await options.writer().reconcile(id));
+    const verified = current.skuHandoff ? current : read(await productionStage('RECONCILE_EXPORT_OR_CLAIM', () => options.writer().reconcile(id)));
     if (verified.skuHandoff) return finishHandoff(verified);
     return verified.exportStatus === 'pending' ? report('pending', 'EXPORT_AND_SHOPIFY_READBACK_PENDING') :
       report('held', 'PIPELINE_RECONCILE_REQUIRED');
@@ -399,7 +517,7 @@ export async function advanceAuthorizedPhaseC(journal: MockupifyJournal, options
     if (!plan.productionRow?.continuousCreation && holdUntil !== undefined && options.clock() >= holdUntil) {
       return report('held', 'MOCKUPIFY_PUBLICATION_WINDOW');
     }
-    const result = await options.writer().reconcile(id);
+    const result = await productionStage('RECONCILE_EXPORT_OR_CLAIM', () => options.writer().reconcile(id));
     if (plan.productionRow?.continuousCreation && result.publicationObserved) return report('held', 'PHASE_C_UNEXPECTED_PUBLICATION');
     if (plan.productionRow?.continuousCreation && result.creationQualityReview) {
       return { ...report('created_needs_review', 'SHOPIFY_CREATION_QUALITY_REVIEW'), ...result.creationQualityReview,

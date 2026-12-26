@@ -1,0 +1,15 @@
+query Isolation {
+  shop { id myshopifyDomain }
+  currentAppInstallation { accessScopes { handle } }
+  publications(first: 1) { nodes { id } pageInfo { hasNextPage } }
+  products(first: 2) {
+    pageInfo { hasNextPage }
+    nodes {
+      id status publishedAt onlineStoreUrl
+      resourcePublicationsV2(first: 1, onlyPublished: false) {
+        nodes { isPublished publishDate publication { id } }
+        pageInfo { hasNextPage }
+      }
+    }
+  }
+}

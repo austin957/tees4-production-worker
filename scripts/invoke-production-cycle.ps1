@@ -96,6 +96,7 @@ try {
                 if ($ArtworkProfile.UserSid -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {
                     throw 'ARTWORK_SCHEDULE_IDENTITY'
                 }
+                $env:TEES4_LEGACY_ARTWORK_WORKER_DATABASE = $ArtworkProfile.Environment['TEES4_DATABASE']
                 if (!$env:TEES4_ARTWORK_DRIVE_WRITER_CREDENTIALS) {
                     $env:TEES4_ARTWORK_DRIVE_WRITER_CREDENTIALS = $ArtworkProfile.Environment['TEES4_ARTWORK_DRIVE_WRITER_CREDENTIALS']
                 }

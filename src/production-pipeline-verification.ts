@@ -1,3 +1,4 @@
+import { productionStage } from './process-diagnostics.js';
 import { isDeepStrictEqual } from 'node:util';
 import { mockupifyCorrelation } from './mockupify-preparation.js';
 import { completionIdentityDigest, handoffSnapshotDigest, readUnpublishedSkuProduct, verifiedExport } from './mockupify-sku-replacement.js';
@@ -13,10 +14,12 @@ import { adjustTag, readStableShopifyProduct, shopifyGid } from './shopify-reado
 import type { ProductRead } from './shopify-readonly.js';
 import type { Store } from './store.js';
 import { festiveRecoverySku } from './production-festive-recovery.js';
+import { resolveRegisteredSheetSource } from './production-completion-source.js';
 
 type Evidence = Pick<SkuReplacementEvidence, 'shopId' | 'readPublicationProduct'> & {
   readSource: () => Promise<SupervisedSourceRow[]>;
   readExport: (id: number) => Promise<ReturnType<typeof parseExportDetail>>;
+  allowMovedCompletionSource?: boolean;
 };
 
 export const christmasKittensPilot = {
@@ -54,13 +57,14 @@ function verifiedBaseReadbackAt(store: Store, journal: MockupifyJournal, history
   return (automatic || supervisedBaseReadback(store, journal))?.at;
 }
 
-function assignedSource(rows: SupervisedSourceRow[], journal: MockupifyJournal) {
+export function assignedSource(rows: SupervisedSourceRow[], journal: MockupifyJournal, allowMoved = false) {
   const assignment = journal.skuHandoff!.assignment;
   const matching = rows.filter(row => row.productSku === assignment.productSku);
   const row = matching[0];
   if (!row && journal.trackedCompletion?.completedAt !== undefined) {
     return { ...journal.plan.source, completion: 'Yes' };
   }
+  if (allowMoved && journal.plan.productionRow?.continuousCreation) return resolveRegisteredSheetSource(journal.plan, rows);
   if (!row || matching.length !== 1 || rows.filter(item => item.sourceRow === assignment.rowNumber).length !== 1 ||
       row.sourceRow !== assignment.rowNumber || row.artworkSku !== assignment.artworkSku ||
       (row.completion !== null && row.completion !== 'Yes') ||
@@ -123,12 +127,12 @@ async function readCompletionEvidence(store: Store, id: string, evidence: Eviden
   store.assertPostExportSkuAssignment(id, handoff);
   const { assignment } = handoff;
   const proof = verifiedExport(assignment, record, mockupifyCorrelation(assignment.spreadsheetId, assignment.productSku));
-  if (!proof.matchesExport(await evidence.readExport(handoff.exportId))) {
+  if (!proof.matchesExport(await productionStage('VERIFY_EXPORT', () => evidence.readExport(handoff.exportId)))) {
     throw new WorkerError('PIPELINE_EXPORT_UNVERIFIED', 'The provider export must still match the journal and Shopify Product GID.');
   }
-  const source = assignedSource(await evidence.readSource(), journal);
-  const product = await readProduct(evidence, assignment.productId);
-  if (!isDeepStrictEqual(source, assignedSource(await evidence.readSource(), journal)) ||
+  const source = assignedSource(await productionStage('VERIFY_SOURCE', () => evidence.readSource()), journal, evidence.allowMovedCompletionSource);
+  const product = await productionStage('SHOPIFY_STABLE_PRODUCT', () => readProduct(evidence, assignment.productId));
+  if (!isDeepStrictEqual(source, assignedSource(await productionStage('VERIFY_SOURCE', () => evidence.readSource()), journal, evidence.allowMovedCompletionSource)) ||
       journal.revision !== store.getMockupifyJournal(id).revision) {
     throw new WorkerError('PIPELINE_VERIFICATION_CHANGED', 'The source or export journal changed during verification.');
   }
@@ -141,7 +145,7 @@ const publishedRecovery = {
   productSku: '7578068523-213', artworkSku: '7578068523', rowNumber: 374, variants: 28,
 } as const;
 
-export function directSkuTargets(journal: MockupifyJournal, product: ProductRead, baseReadbackAt?: number) {
+export function directSkuTargets(journal: MockupifyJournal, product: ProductRead, baseReadbackAt?: number, originalTags?: readonly string[]) {
   const handoff = journal.skuHandoff!;
   const { assignment, variants } = handoff;
   const published = product.publishedAt !== null || product.hasSalesChannelPublication !== false;
@@ -189,8 +193,15 @@ export function directSkuTargets(journal: MockupifyJournal, product: ProductRead
   }
   const tagPresent = product.tags.includes(adjustTag);
   const matches = (tags: string[]) => handoffSnapshotDigest({ ...shape, tags }, handoff.priceReview) === handoff.productSnapshotDigest;
-  if (tagPresent ? !matches(product.tags) : !Array.from({ length: product.tags.length + 1 }, (_, index) => index)
-    .some(index => matches([...product.tags.slice(0, index), adjustTag, ...product.tags.slice(index)]))) {
+  // Try the recorded tag position first. Never use the hint as evidence:
+  // recompute the complete digest over current metadata and variant data.
+  const preferred = originalTags?.indexOf(adjustTag) ?? -1;
+  const restore = (index: number) => matches([...product.tags.slice(0, index), adjustTag, ...product.tags.slice(index)]);
+  let matched = tagPresent ? matches(product.tags) : preferred >= 0 && preferred <= product.tags.length && restore(preferred);
+  for (let index = 0; !tagPresent && !matched && index <= product.tags.length; index++) {
+    if (index !== preferred) matched = restore(index);
+  }
+  if (!matched) {
     throw new WorkerError('FINAL_SKU_PRODUCT_CHANGED', 'Export metadata or approved pricing changed before finalization.');
   }
   const digest = mockupifyDigest({ assignment, exportId: handoff.exportId, publishedAt: product.publishedAt,
@@ -205,7 +216,8 @@ export async function readDirectSkuEvidence(store: Store, id: string, evidence: 
     if (!product || product.id !== productId) throw new WorkerError('FINAL_SKU_PRODUCT_IDENTITY', 'Require a stable read of the exact Shopify product.');
     return product;
   });
-  const state = directSkuTargets(result.journal, result.product, verifiedBaseReadbackAt(store, result.journal, result.history));
+  const state = directSkuTargets(result.journal, result.product, verifiedBaseReadbackAt(store, result.journal, result.history),
+    result.journal.plan.review.product.tags);
   return { ...result, ...state };
 }
 
@@ -213,7 +225,8 @@ export async function verifyDirectSkuCompletion(store: Store, id: string, eviden
   const { journal, source, product, assignment, targets, digest, finished } = await readDirectSkuEvidence(store, id, evidence);
   const finalSkuVerified = finished && journal.directFinalization?.verifiedAt !== undefined &&
     journal.directFinalization.digest === digest;
-  return { source, product, assignment, verifiedVariants: finalSkuVerified ? targets.length : 0,
+  return { source, product, assignment: evidence.allowMovedCompletionSource ? { ...assignment, rowNumber: source.sourceRow } : assignment,
+    verifiedVariants: finalSkuVerified ? targets.length : 0,
     digest, skuStage: finalSkuVerified ? 'final' as const : 'pending_final' as const, finalSkuVerified,
     baseVerified: false, hextomVerified: false, shopifyVerified: true };
 }

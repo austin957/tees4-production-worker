@@ -1,7 +1,10 @@
+import { completedArchive } from '../src/completed-export-archive.js';
+import { masterInput } from '../src/sheets.js';
+import { assignedSource } from '../src/production-pipeline-verification.js';
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 import test from 'node:test';
-import { advanceAuthorizedPhaseC, advanceBoundedPhaseCCreation, continuousBacklog, parseAuthorizedCyclePolicy, productionCycleMetrics, selectStandingJournal } from '../src/production-mockupify-authorized-cycle.js';
+import { scheduledTelemetry, spreadsheetCompletionContext, pendingPollScope, runScheduledPasses, assertScheduledPreparationWindow, isSkippableAdmissionIssue, orderStandingCandidates, advanceAuthorizedPhaseC, advanceBoundedPhaseCCreation, continuousBacklog, parseAuthorizedCyclePolicy, productionCycleMetrics, selectStandingJournal } from '../src/production-mockupify-authorized-cycle.js';
 import { mockupifyDigest, mockupifyRequestDigest, phaseCRegistrationScope, standingRegistrationScope, unclaimedMockupifyJournal } from '../src/mockupify-writer-model.js';
 import type { MockupifyClaim, MockupifyJournal, MockupifyOperation, StarsProviderObservation, SupervisedMockupifyPlan } from '../src/mockupify-writer-model.js';
 import { WorkerError } from '../src/model.js';
@@ -551,4 +554,212 @@ test('bounded progression preserves a pending export and rejects an unacknowledg
   missing.save({ ...missing.journal(), batchId: 11 });
   const held = await missing.run(() => assert.fail('No design upload without the prior durable acknowledgment'));
   assert.equal(held.issue, 'PIPELINE_RECONCILE_REQUIRED');
+});
+
+test('scheduled row 543 replay reserves future single-step ticks and resumes only export at 22:00 Central', () => {
+  const { journal, sku } = fixture();
+  const ack = { state: 'acknowledged' } as MockupifyClaim;
+  const batch = { ...journal, batchId: 6251, claims: { create_batch: ack } };
+  const design = { ...batch, designId: 70526, claims: { ...batch.claims, upload_design: ack } };
+  const ct = (time: string) => Date.parse('2026-12-24T' + time + '-06:00');
+  const check = (entry: MockupifyJournal | undefined, time: string, bounded = false) =>
+    assertScheduledPreparationWindow(entry, ct(time), 60, bounded);
+  check(undefined, '14:29:59');
+  for (const [entry, time] of [[undefined, '14:49:11.436'], [journal, '15:00:51.308'],
+    [batch, '15:16:00.252'], [design, '15:15:00'], [design, '15:30:04.006']] as const) {
+    assert.throws(() => check(entry, time), { code: 'EXPORT_SAFETY_MARGIN', retryAt: ct('22:00:00') });
+  }
+  check(batch, '14:59:59');
+  assert.throws(() => check(batch, '15:00:00'), { code: 'EXPORT_SAFETY_MARGIN' });
+  check(design, '15:14:59');
+  check(undefined, '14:49:11', true);
+  assert.throws(() => check(undefined, '15:15:00', true), { code: 'EXPORT_SAFETY_MARGIN' });
+  assert.throws(() => check(design, '16:15:00'), { code: 'MOCKUPIFY_WINDOW' });
+  assert.throws(() => assertScheduledPreparationWindow(batch, ct('10:00:00'), undefined, false), { code: 'EXPORT_MARGIN_REQUIRED' });
+  for (const current of [batch, design]) {
+    check(current, '22:00:00');
+    const attempts = new Map([[sku, { at: 1, issue: 'EXPORT_SAFETY_MARGIN' }]]);
+    assert.equal(continuousBacklog([current], attempts, { now: ct('22:00:00'), marginMinutes: 60 }).priority, current);
+  }
+  assert.equal(nextProductionMockupifyOperation(design).operation, 'start_export');
+  assert.equal(design.batchId, 6251);
+  assert.equal(design.designId, 70526);
+  const uncertain = { ...design, claims: { ...design.claims, start_export: { state: 'uncertain' } as MockupifyClaim } };
+  check(uncertain, '15:30:00');
+  assert.equal(nextProductionMockupifyOperation(uncertain).stage, 'RECONCILE_REMOTE_OPERATION');
+});
+
+test('bounded row-local holds can advance, global failures still stop and ranking probes each row once', () => {
+  for (const issue of ['PHASE_C_DESCRIPTION_REQUIRED', 'ARTWORK_APPROVED_REVISION_MISMATCH',
+    'ARTWORK_UPLOAD_SIZE_LIMIT', 'PHASE_C_TEMPLATE_REVIEW_EXPIRED']) assert.ok(isSkippableAdmissionIssue(issue));
+  for (const issue of ['MOCKUPIFY_HTTP_ERROR', 'QUARANTINED_UNSETTLED', 'PIPELINE_RECONCILE_REQUIRED',
+    'EXPORT_SAFETY_MARGIN', 'PHASE_C_TEMPLATE_EVIDENCE_INVALID']) assert.equal(isSkippableAdmissionIssue(issue), false);
+  const rows = Array.from({ length: 100 }, (_, n) => ({ sourceRow: n + 2, productSku: 'fixture-' + n })) as SupervisedMockupifyPlan['source'][];
+  let probes = 0;
+  assert.equal(orderStandingCandidates(rows, new Map(), row => { probes++; return row.sourceRow === 101; })[0], rows.at(-1));
+  assert.equal(probes, rows.length);
+});
+
+test('bounded polling yields both locks, reconciles only the acknowledged ID and finishes SKU and sheets in the ready pass', async () => {
+  const { pending, history, options, calls, setJournal } = completionFixture();
+  const sku = pending.plan.correlation.productSku;
+  const handoff = { ...pending, exportTerminal: true, exportStatus: 'validated_for_binding_review' as const,
+    skuHandoff: { assignment: { productId: 'gid://shopify/Product/1234' } } as NonNullable<MockupifyJournal['skuHandoff']> };
+  let now = initialTime;
+  let owned = false;
+  const waits: number[] = [];
+  let verified = false;
+  options.verifyCompletion = async () => ({ baseVerified: false, hextomVerified: false, finalSkuVerified: verified, digest: 'final' });
+  options.directSku = async () => { calls.push('sku'); verified = true; };
+  options.writer = () => ({
+    dispatch: () => assert.fail('never redispatch'),
+    reconcile: async () => {
+      calls.push('read');
+      if (waits.length < 3) return pending;
+      setJournal(handoff);
+      return handoff;
+    },
+  });
+  const result = await runScheduledPasses(async (scope, arm) => {
+    assert.equal(owned, false);
+    owned = true;
+    try {
+      if (scope) {
+        assert.equal(scope.journalDigest, mockupifyDigest(pending));
+        assert.equal(scope.exportId, 3);
+      }
+      const row: ProductionCycleRow = scope ? await advanceAuthorizedPhaseC(pending, options) :
+        { sku, state: 'advanced', issue: null, operation: 'start_export' };
+      const next = pendingPollScope({ ...row, exportId: 3 }, pending, history, 'policy');
+      if (next) arm(next);
+      return row.state;
+    } finally { owned = false; }
+  }, () => now, async ms => { assert.equal(owned, false); waits.push(ms); now += ms; }, () => {});
+  assert.equal(result, 'complete');
+  assert.deepEqual(waits, [15_000, 30_000, 60_000]);
+  assert.deepEqual(calls, ['read', 'read', 'read', 'sku', 'sheets']);
+});
+
+test('polling stops on ambiguous evidence, quarantine, rate limits, contention, clock jumps and deadline', async () => {
+  const { pending, history } = completionFixture();
+  const row = { sku: pending.plan.correlation.productSku, exportId: 3, state: 'pending', issue: 'EXPORT_AND_SHOPIFY_READBACK_PENDING' };
+  const poll = (journal: MockupifyJournal) => pendingPollScope(row, journal, history, 'policy');
+  const scope = poll(pending)!;
+  assert.ok(scope);
+  assert.throws(() => poll({ ...pending, claims: { start_export: { ...pending.claims.start_export!, state: 'uncertain' } } }));
+  assert.throws(() => pendingPollScope(row, pending, [], 'policy'));
+  for (const journal of [{ ...pending, batchId: 6240 }, { ...pending, exportTerminal: true },
+    { ...pending, observedProductGids: ['gid://shopify/Product/88'] }, { ...pending, exportId: 4 }]) {
+    assert.equal(poll(journal), undefined);
+  }
+  for (const scenario of ['busy', 'rate', 'late', 'rollback', 'deadline', 'changed', 'cutoff']) {
+    let now = scenario === 'cutoff' ? Date.parse('2026-12-24T16:12:50-06:00') : initialTime;
+    const delays: number[] = [];
+    let passes = 0;
+    const run = () => runScheduledPasses(async (current, arm) => {
+      passes++;
+      if (current && scenario === 'rate') throw new WorkerError('MOCKUPIFY_RATE_LIMITED', 'fixture');
+      if (current && scenario === 'busy') return 'busy';
+      arm(current && scenario === 'changed' ? { ...scope, exportId: 7 } : scope);
+      return 'pending';
+    }, () => now, async ms => {
+      delays.push(ms);
+      now += scenario === 'late' ? 800_000 : scenario === 'rollback' ? -1 : ms;
+    }, () => {});
+    if (scenario === 'rate' || scenario === 'changed') {
+      await assert.rejects(run(), { code: scenario === 'rate' ? 'MOCKUPIFY_RATE_LIMITED' : 'PHASE_C_COMPLETION_EXPORT_CHANGED' });
+      assert.equal(passes, 2);
+    } else {
+      await run();
+      if (scenario === 'deadline') {
+        assert.ok(delays.length <= 10 && delays.length > 3);
+        assert.ok(now - initialTime < 720_000);
+        assert.ok(Math.max(...delays) <= 90_000);
+        assert.deepEqual(delays.slice(-2), [60_000, 60_000]);
+        assert.equal(now - initialTime, 675_000);
+      } else assert.equal(passes, scenario === 'busy' ? 2 : 1);
+    }
+  }
+});
+
+test('an exact scheduled poll follows a unique moved assignment and rejects edits or duplicates', async () => {
+  const { pending, history } = completionFixture();
+  const sku = pending.plan.correlation.productSku;
+  const source = { ...pending.plan.source, sourceRow: 40, artworkSku: 'fixture', completion: null };
+  const moved = { ...source, sourceRow: 55 };
+  const plan = { ...pending.plan, source, sourceEvidence: mockupifyDigest([masterInput, [source]]),
+    correlation: { ...pending.plan.correlation, artworkSku: source.artworkSku, spreadsheetId: masterInput.spreadsheetId } };
+  const journal = { ...pending, plan, skuHandoff: { assignment: { productSku: sku,
+    artworkSku: source.artworkSku, rowNumber: source.sourceRow } } } as MockupifyJournal;
+  let now = initialTime;
+  const result = await runScheduledPasses(async (scope, arm) => {
+    if (!scope) {
+      arm(pendingPollScope({ sku, state: 'advanced', issue: null, operation: 'start_export', exportId: 3 },
+        { ...pending, plan }, history, 'policy')!);
+      return source.sourceRow;
+    }
+    const allow = spreadsheetCompletionContext(false, scope);
+    assert.throws(() => assignedSource([moved], journal, spreadsheetCompletionContext(false, undefined)));
+    for (const rows of [[source, moved], [{ ...moved, artworkSku: 'different' }], [{ ...moved, rawColors: 'changed' }],
+      [moved, { ...moved, productSku: 'other' }]]) {
+      assert.throws(() => assignedSource(rows, journal, allow), { code: 'PIPELINE_SOURCE_CHANGED' });
+    }
+    return assignedSource([moved], journal, allow).sourceRow;
+  }, () => now, async ms => { now += ms; }, () => {});
+  assert.equal(result, 55);
+});
+
+test('scheduled stdout retains creation timings and acknowledgments through pending and completion polls', async () => {
+  const { pending, history } = completionFixture();
+  const sku = pending.plan.correlation.productSku;
+  const row = { sku, state: 'advanced', issue: null, operation: 'start_export' as const, exportId: 3 };
+  const next = pendingPollScope(row, pending, history, 'policy')!;
+  const accumulate = scheduledTelemetry();
+  const receipt = { sku, productGid: 'gid://shopify/Product/99', completedAt: initialTime };
+  const steps = (['admission','create_batch','upload_design','start_export'] as const)
+    .map((operation, i) => ({ sku, operation, elapsedMs: i + 1, acknowledged: true }));
+  let now = initialTime, n = 0;
+  const result = await runScheduledPasses(async (scope, arm) => {
+    const finished = ++n === 3;
+    if (!finished) arm(next);
+    const results = finished ? [{ sku, state: 'complete', issue: null, productGid: receipt.productGid,
+      productUrl: 'fixture', shopifyVerified: true, verificationDigest: 'fixture' }] :
+      scope ? [{ sku, state: 'pending', issue: null }] : [row];
+    const after = new Map([[sku, pending]]);
+    const metrics = productionCycleMetrics(new Set(scope ? [sku] : [sku, 'screened']), results, scope ? after : new Map(), after);
+    return accumulate({ mode: 'scheduled', results, metrics, throughput: { observedAt: now,
+      productiveSteps: scope ? [] : steps, verifiedCompletions: finished ? [receipt, receipt] : [], lockDeferrals: 0 } }, now);
+  }, () => now, async ms => { now += ms; }, () => {});
+  assert.equal(result.results[0]?.state, 'complete');
+  assert.equal(result.metrics.productsEvaluated, 2);
+  assert.equal(result.metrics.productsCreatedInMockupify, 1);
+  assert.equal(result.metrics.exportsAcknowledged, 1);
+  assert.equal(result.metrics.productsAwaitingDependencies, 0);
+  assert.equal(result.metrics.productsVerifiedCompleteInShopify, 1);
+  assert.deepEqual(result.throughput.productiveSteps, steps);
+  assert.deepEqual(result.throughput.verifiedCompletions, [receipt]);
+  const busy = accumulate({ mode: 'busy', throughput: { observedAt: now, productiveSteps: [],
+    verifiedCompletions: [receipt], lockDeferrals: 1 } }, now);
+  assert.equal(busy.throughput.lockDeferrals, 1);
+  assert.deepEqual(busy.throughput.productiveSteps, steps);
+  assert.deepEqual(busy.throughput.verifiedCompletions, [receipt]);
+});
+
+test('retention rejects self-consistent substitute evidence and quarantine collisions', () => {
+  const { journal, sku } = fixture();
+  for (const id of [20275, 20290, 20291, 20292, 20293, 20294, 20295, 20298, 20299, 20300, 20301]) {
+    const productId = 'gid://shopify/Product/100';
+    const snapshot = { detail: { id, batch: { id: 101 }, status: 'finished' }, productId,
+      correlationId: journal.plan.correlation.correlationId, verificationDigest: 'fixture' };
+    const synthetic = { ...journal, batchId: 101, designId: 102, exportId: id, shopifyProductGid: productId,
+      trackedCompletion: { completedAt: initialTime, verificationDigest: 'fixture' },
+      exportCleanup: { state: 'confirmed', batchId: 101, exportId: id, snapshot, digest: mockupifyDigest(snapshot) } };
+    for (const change of [{}, { batchId: 6240 }, { designId: 70493 }, { exportId: 20275 },
+      { trackedCompletion: undefined }, { shopifyProductGid: 'gid://shopify/Product/10537620439331' },
+      { plan: { ...journal.plan, correlation: { ...journal.plan.correlation, productSku: '3596288524-320' } } },
+      { exportCleanup: { ...synthetic.exportCleanup, state: 'pending' } }]) {
+      assert.equal(completedArchive({ ...synthetic, ...change } as unknown as MockupifyJournal, id), undefined);
+    }
+    assert.equal(journal.plan.correlation.productSku, sku);
+  }
 });

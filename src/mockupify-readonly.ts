@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { guardUnattendedRequest } from './production-schedule.js';
 import { WorkerError } from './model.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -9,6 +10,24 @@ const maxAttempts = 4;
 const maxRetryDelay = 30_000;
 type ListPath = '/api/batches/' | '/api/designs/' | '/api/products/' | '/api/exports/';
 type ReadPath = ListPath | `/api/exports/${number}/` | `/api/products/${number}/`;
+
+// Only the internal GET route and a fingerprint leave the adapter. Never attach
+// the response, request headers, provider text, query string or original error.
+export class MockupifyReadFailure extends WorkerError {
+  readonly requestDigest: string;
+  constructor(readonly endpoint: ReadPath, readonly status: number, url: URL) {
+    super(status === 401 || status === 403 ? 'MOCKUPIFY_AUTH_FAILED' :
+      status === 429 ? 'MOCKUPIFY_RATE_LIMITED' : 'MOCKUPIFY_HTTP_ERROR',
+      status === 401 || status === 403 ? 'Mockupify rejected authentication or access (HTTP ' + status + ').' :
+      status === 429 ? 'Mockupify rate limited the request. Retry later.' : 'Mockupify returned HTTP ' + status + '.',
+      status >= 500 || status === 429);
+    this.requestDigest = createHash('sha256').update('GET ' + url.pathname + url.search).digest('hex');
+  }
+  diagnostic() {
+    return { errorClass: 'MockupifyReadFailure', method: 'GET', endpoint: this.endpoint,
+      status: this.status, requestDigest: this.requestDigest };
+  }
+}
 
 interface Batch { id: number; name: string; designsCount: number }
 interface ProductRef { id: number; title: string }
@@ -220,6 +239,25 @@ export function parseDesignEvidence(value: unknown) {
   };
 }
 
+// Completion traffic shares the durable writer budget. Exit the pass on 429
+// instead of sleeping or retrying while holding workbook and pipeline ownership.
+export function completionReads(env: NodeJS.ProcessEnv, store: {
+  reserveMockupifyRead(now: number): void;
+  deferMockupifyRequests(until: number): void;
+}, clock: () => number, transport: typeof fetch = fetch) {
+  return mockupifyReadOnly(env, async (input, init) => {
+    store.reserveMockupifyRead(clock());
+    const response = await transport(input, init);
+    if (response.status === 429) {
+      const now = clock();
+      store.deferMockupifyRequests(Math.min(Number.MAX_SAFE_INTEGER, now + mockupifyRetryDelay(response.headers.get('retry-after'), 0, now)));
+      await response.body?.cancel().catch(() => {});
+      throw new WorkerError('MOCKUPIFY_RATE_LIMITED', 'Defer completion until the persisted Retry-After expires.', true);
+    }
+    return response;
+  });
+}
+
 export function mockupifyReadOnly(
   env: NodeJS.ProcessEnv = process.env,
   fetcher: typeof fetch = fetch,
@@ -258,18 +296,14 @@ export function mockupifyReadOnly(
       }
 
       await response.body?.cancel().catch(() => {});
-      if (response.status === 401 || response.status === 403) {
-        throw new WorkerError('MOCKUPIFY_AUTH_FAILED', `Mockupify rejected authentication or access (HTTP ${response.status}).`);
-      }
       if (response.status === 429) {
         const delay = mockupifyRetryDelay(response.headers.get('retry-after'), attempt);
         if (attempt + 1 < maxAttempts && delay <= maxRetryDelay) {
           await sleep(delay);
           continue;
         }
-        throw new WorkerError('MOCKUPIFY_RATE_LIMITED', 'Mockupify rate limited the request. Retry later.', true);
       }
-      throw new WorkerError('MOCKUPIFY_HTTP_ERROR', `Mockupify returned HTTP ${response.status}.`, response.status >= 500);
+      throw new MockupifyReadFailure(path, response.status, url);
     }
   }
 
@@ -316,8 +350,7 @@ export function mockupifyReadOnly(
       let value: unknown;
       try { value = await read(`/api/products/${templateId}/`); }
       catch (error) {
-        if (!(error instanceof WorkerError) || error.code !== 'MOCKUPIFY_HTTP_ERROR' ||
-            !/^Mockupify returned HTTP (404|405)\.$/u.test(error.message)) throw error;
+        if (!(error instanceof MockupifyReadFailure) || ![404, 405].includes(error.status)) throw error;
         return { catalog, templateFields: listed };
       }
       const detail = parseProduct(value);

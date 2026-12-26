@@ -1,10 +1,11 @@
+import { WorkerError } from '../src/model.js';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { runMockupifyCommand } from '../src/mockupify-cli.js';
 import { templateCatalogDigest } from '../src/production-template-evidence.js';
 import { reviewedTemplateMetadata } from '../src/production-admission-policy.js';
 import { mockupifyDigest } from '../src/mockupify-writer-model.js';
-import { mockupifyReadOnly } from '../src/mockupify-readonly.js';
+import { completionReads, MockupifyReadFailure, mockupifyReadOnly } from '../src/mockupify-readonly.js';
 
 const env = { TEES4_MOCKUPIFY_API_KEY: 'fixture-key' };
 const created = '2026-01-01T00:00:00Z';
@@ -314,4 +315,48 @@ test('export parsing distinguishes an empty array from malformed or unsupported 
   for (let index = 0; index < 3; index++) {
     await assert.rejects(client.getExport(1), { code: 'MOCKUPIFY_INVALID_RESPONSE' });
   }
+});
+
+test('a missing historical reference reports the exact GET route and digest without body, token or retries', async () => {
+  const hashes: string[] = [];
+  for (const status of [404, 503, 403]) {
+    let calls = 0;
+    const client = mockupifyReadOnly(env, async (_, options) => {
+      calls++;
+      assert.equal(options?.method, 'GET');
+      return new Response('sensitive provider response', { status });
+    });
+    await assert.rejects(client.getExport(20216), error => {
+      assert.ok(error instanceof MockupifyReadFailure);
+      const report = error.diagnostic();
+      assert.equal(report.endpoint, '/api/exports/20216/');
+      assert.equal(report.status, status);
+      assert.equal(report.method, 'GET');
+      assert.match(report.requestDigest, /^[a-f0-9]{64}$/);
+      hashes.push(report.requestDigest);
+      assert.doesNotMatch(JSON.stringify(error), /sensitive|fixture-key|Bearer/);
+      assert.equal(error.retryable, status === 503);
+      return true;
+    });
+    assert.equal(calls, 1);
+  }
+  assert.equal(new Set(hashes).size, 1);
+});
+
+test('completion polls meter each GET and persist Retry-After without a second HTTP attempt', async () => {
+  let calls = 0;
+  let until = 0;
+  const now = Date.parse('2026-12-24T15:00:00Z');
+  const client = completionReads(env, {
+    reserveMockupifyRead(at) { if (at < until) throw new WorkerError('MOCKUPIFY_RATE_LIMITED', 'budget blocked'); },
+    deferMockupifyRequests(at) { until = at; },
+  }, () => now, async (_, init) => {
+    calls++;
+    assert.equal(init?.method, 'GET');
+    return new Response('sensitive', { status: 429, headers: { 'Retry-After': '45' } });
+  });
+  await assert.rejects(client.getExport(3), { code: 'MOCKUPIFY_RATE_LIMITED' });
+  assert.equal(until, now + 45_000);
+  await assert.rejects(client.getExport(3), { code: 'MOCKUPIFY_RATE_LIMITED' });
+  assert.equal(calls, 1);
 });

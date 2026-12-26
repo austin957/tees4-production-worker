@@ -1,4 +1,4 @@
-import { supplierColorKey, type VerifiedSupplierColors } from './production-supplier-color-mapping.js';
+import { assertStandingColorScope, supplierColorKey, type VerifiedSupplierColors } from './production-supplier-color-mapping.js';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
@@ -291,6 +291,7 @@ function resolvePhaseCColors<T>(templateId: number, catalog: ColorCatalog, selec
     if (colors.length !== 1 || !color?.sizes.length || idCounts.get(color.id) !== 1) {
       return stop('SUPPLIER_COLOR_UNAVAILABLE', 'A selected color is unavailable or ambiguous in the current template. Hold the entire product.');
     }
+    assertStandingColorScope(templateId, [color]);
     return { ...selection, color };
   });
   if (new Set(chosen.map(entry => entry.color.id)).size !== chosen.length) {

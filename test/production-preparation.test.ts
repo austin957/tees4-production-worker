@@ -24,7 +24,7 @@ import { isSkippableAdmissionIssue } from '../src/production-mockupify-authorize
 import { emptyCoverage } from '../src/production-catalog.js';
 import { runProductionCommand } from '../src/production-cli.js';
 import { readLatestArtworkReport, readQueueArtworkReview, runArtworkCommand, runLocalArtworkApproval, runLocalArtworkReview, runLocalLossyArtwork } from '../src/production-artwork-cli.js';
-import { discoverProduction } from '../src/production-discovery.js';
+import { discoverProduction, needsStandingVerification, standingVerificationDue } from '../src/production-discovery.js';
 import { maxDiscoveryAgeMs, prepareProduction, preparationStatus } from '../src/production-preparation.js';
 import { readPreparationEvidence } from '../src/production-preparation-input.js';
 import { readArtworkConfig } from '../src/production-artwork-config.js';
@@ -41,6 +41,15 @@ import { assertProductionRowPlan } from '../src/stars-supervised.js';
 import { masterInput } from '../src/sheets.js';
 import type { ProductRead } from '../src/shopify-readonly.js';
 import { ShopifyCatalogCache } from '../src/shopify-catalog-cache.js';
+import { CandidateIdentityCatalog, candidateIdentityKeys, scanCandidateIdentity } from '../src/shopify-candidate-catalog.js';
+import { SheetQueueCheckpoint } from '../src/production-sheet-checkpoint.js';
+import { shouldAdvanceTarget, standingQueueRoute, assertQueueRegistry, candidateSkuSet, selectSheetQueue, outstandingQueueExports, verifyCandidateSkuOwners } from '../src/production-sheet-queue.js';
+import { trackCoordinatedWorkbookWrite, withMasterInputCoordination } from '../src/master-input-coordination.js';
+import { completeTrackedProduction } from '../src/pipeline-sheet-completion.js';
+import { pendingIntegrationHeaders } from '../src/pending-integrations.js';
+import type { TrackedCompletionSheet } from '../src/pending-integrations.js';
+import { finalizeShopifySkus } from '../src/shopify-direct-finalization.js';
+import { verifyDirectSkuCompletion } from '../src/production-pipeline-verification.js';
 import { shopifyRecoverySchema, shopifySkuSchema } from '../src/store-schema.js';
 import { Store } from '../src/store.js';
 import { env as mockupifyEnv, FakeMockupify, initialTime, input, png, productGid, review, shop } from './mockupify-writer-fixture.js';
@@ -1366,20 +1375,65 @@ test('registration output and databases are fenced to the isolated review direct
   assert.throws(() => writeRegistrationPreview(join(root, 'outside.json'), env, plan), { code: 'PHASE_C_ISOLATED_PATH' });
 });
 
-for (const scenario of ['supervised', 'unattended', 'unattended quality review', 'unattended published', 'unattended expired readback'] as const) {
+for (const scenario of ['supervised', 'unattended', 'unattended quality review', 'unattended published',
+  'unattended expired readback', 'legacy full cycle', 'spreadsheet-first full cycle', 'standing binding full cycle'] as const) {
 test(`a new Master Input SKU admits under ${scenario} and never resends an interrupted batch create`, async t => {
   const continuous = scenario !== 'supervised';
   const quality = scenario === 'unattended quality review';
   const published = scenario === 'unattended published';
   const expired = scenario === 'unattended expired readback';
+  const bindingCycle = scenario === 'standing binding full cycle';
+  const spreadsheet = bindingCycle || scenario === 'spreadsheet-first full cycle';
+  const integrated = spreadsheet || scenario === 'legacy full cycle';
+  const scale = integrated && process.env.TEES4_SYNTHETIC_FULL_WORKFLOW === 'true';
   const { parseAdmissionPolicy, assertStandingAdmissionPlan } = await import('../src/production-admission-policy.js');
-  const { advanceAuthorizedPhaseC } = await import('../src/production-mockupify-authorized-cycle.js');
+  const { advanceAuthorizedPhaseC, advanceBoundedPhaseCCreation } = await import('../src/production-mockupify-authorized-cycle.js');
   const { mockupifyDigest, standingRegistrationScope } = await import('../src/mockupify-writer-model.js');
-  const { api, evidence, state, discover, workerPath, root } = fixture(t, shop);
+  const { api, evidence, state, discover, workerPath, root, queue } = fixture(t, shop);
+  const identityCatalog = spreadsheet ? new CandidateIdentityCatalog(join(root, 'identity.sqlite')) : undefined;
+  const counts = { catalogIndexes: 0, catalogPages: 0, catalogDetails: 0, variantsInspected: 0, variantDelta: 0, exactSkuRequests: 0,
+    skuPrefixRequests: 0 };
+  const catalogueSize = scale ? 4267 : 0;
+  const unrelated = Array.from({ length: catalogueSize }, (_, index) => ({
+    id: 'gid://shopify/Product/' + (index + 20000), updatedAt: '2026-01-01T18:00:00Z',
+  }));
+  const byId = new Map(unrelated.map((row, index) => [row.id, index]));
+  const readProduct = async (id: string) => {
+    const index = byId.get(id);
+    if (index === undefined) return evidence.shopify.product(id);
+    const length = 97 + Number(index < 415973 - 97 * 4267);
+    counts.variantsInspected += length;
+    return { ...unrelated[index]!, title: 'Existing art ' + index, handle: 'existing-' + index, status: 'ACTIVE',
+      tags: [], publishedAt: null, vendor: 'Existing vendor', productType: 'Existing type', createdAt: '2026-01-01T18:00:00Z',
+      options: [], variants: Array.from({ length }, (_, n) => ({ id: 'gid://shopify/ProductVariant/' + (20000 + index * 100 + n),
+        sku: 'CAT-' + index + '-' + n, selectedOptions: [] })) };
+  };
+  const shopify = {
+    ...evidence.shopify,
+    async catalog(progress?: (pages: number, products: number) => void) {
+      counts.catalogIndexes++;
+      const pages = Math.max(1, Math.ceil(catalogueSize / 100));
+      counts.catalogPages += pages;
+      progress?.(pages, catalogueSize);
+      return unrelated;
+    },
+    async product(id: string) { counts.catalogDetails++; return readProduct(id); },
+    async *catalogDetails(ids: string[]) {
+      for (let n = 0; n < ids.length; n += 10) {
+        counts.catalogDetails++;
+        for (const id of ids.slice(n, n + 10)) yield { id, snapshot: await readProduct(id) };
+      }
+    },
+    async changedVariantOwners() { counts.variantDelta++; return []; },
+    async variantSkuPrefixOwners() { counts.skuPrefixRequests++; return []; },
+    async exactSkuOwners(skus: readonly string[]) { counts.exactSkuRequests += Math.ceil(skus.length / 20); return []; },
+  };
+  const candidateReader = identityCatalog ? { catalog: identityCatalog, shopify } : undefined;
+  const legacyCache = integrated && !spreadsheet ? new ShopifyCatalogCache(join(root, 'legacy-catalog-cache.sqlite'), false) : undefined;
   const source = { ...api.rows[0]!, productSku: '1234567890-320', artworkSku: '1234567890',
     sourceRow: 31, title: 'New fixture design', garment: 'Adult Sweatshirt' };
   api.rows = [source];
-  await discover();
+  if (!integrated) await discover();
   const png = await sharp({ create: { width: 900, height: 600, channels: 4, background: '#ff660080' } })
     .withMetadata({ density: 300 }).png({ palette: true }).toBuffer();
   const sha = createHash('sha256').update(png).digest('hex');
@@ -1393,14 +1447,139 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
       source: { sha256: sha }, output: { sha256: sha, sizeBytes: png.length } },
   ] }));
   const price = '5.00';
-  api.catalog.find(entry => entry.id === 10681)!.colors = [{ id: 959, name: 'Black', price, sizes: ['M'] }];
+  const sizes = integrated ? ['S', 'M', 'L', 'XL', '2XL'] : ['M'];
+  api.catalog.find(entry => entry.id === 10681)!.colors = [{ id: 959, name: 'Black', price, sizes }];
   source.rawColors = '50';
-  await discover();
+  if (scale) api.rows.push(...Array.from({ length: 402 }, (_, n) => ({
+    ...source, sourceRow: n + 32, productSku: (7000000000 + n) + '-320', artworkSku: String(7000000000 + n),
+    title: 'Queued art ' + n, completion: 'Yes',
+  })));
+  const maintenanceStarted = performance.now();
+  if (identityCatalog || legacyCache) {
+    await discoverProduction(queue, { ...evidence, shopify,
+      ...(identityCatalog ? { identityCatalog } : {}), ...(legacyCache ? { catalogCache: legacyCache } : {}),
+    }, () => state.now);
+    for (const field of Object.keys(counts) as (keyof typeof counts)[]) counts[field] = 0;
+  }
+  const maintenanceMs = performance.now() - maintenanceStarted;
+  if (!integrated) await discover();
   const policy = parseAdmissionPolicy({ schemaVersion: continuous ? 3 : 2, enabled: true, owner: 'Fixture owner', evidence: 'Standing authorization',
     shopId: shop.id, shopDomain: shop.domain, spreadsheetId: masterInput.spreadsheetId, observation: join(root, 'hold.json'),
     approvedAt: state.now - 1000, expiresAt: state.now + 3 * 3600_000, ...(continuous ? { creationMode: 'owner-authorized-window-v1' } : { maxProducts: 1 }),
     templates: [{ id: 10681, garment: source.garment, price, metadataDigest: '1'.repeat(64) }] }, state.now);
-  const preview = (readOnly = false) => previewPhaseCRegistration(source.productSku, { ...evidence, inputs: new Map(), readStaged: async () => ({
+  // The isolated quarantine rehearsal preloads synthetic journal and event pins.
+  const seed = (globalThis as { seedHistoricalFixture?: (path: string, digest: string) => void }).seedHistoricalFixture;
+  if (seed && scenario === 'spreadsheet-first full cycle') {
+    seed(workerPath, policy.digest);
+    evidence.readRegistry = () => readProductionRegistry(workerPath, shop.id, true);
+    const registry = evidence.readRegistry();
+    assert.equal(registry.quarantine?.status, 'QUARANTINED_UNSETTLED');
+    assert.throws(() => assertQueueRegistry(registry, shop.id, 'wrong'));
+    assertQueueRegistry(registry, shop.id, policy.digest);
+    const { selectStandingJournal } = await import('../src/production-mockupify-authorized-cycle.js');
+    const held = registry.exports[0]!.journal;
+    const reserved = held.plan.correlation.productSku;
+    const route = (records: ProductionRegistry, sku?: string) => standingQueueRoute(records, shop.id, policy.digest, sku);
+    assert.equal(route(registry).actionable.length, 0);
+    assert.equal(selectStandingJournal(route(registry, source.productSku).actionable, source.productSku), undefined);
+    assert.throws(() => route(registry, reserved), { code: 'QUARANTINED_UNSETTLED' });
+    assert.throws(() => selectStandingJournal([held], reserved), { code: 'QUARANTINED_UNSETTLED' });
+    const duplicate = { ...source, productSku: reserved, completion: null };
+    assert.equal(selectSheetQueue([duplicate, { ...duplicate, sourceRow: 999 }], [], () => new Map(),
+      registry, policy, new Map()).ordered.length, 0);
+    const pending = structuredClone(held);
+    delete pending.trackedCompletion;
+    pending.plan.correlation.correlationId = 'pending';
+    pending.plan.correlation.productSku = source.productSku;
+    pending.plan.productionRow!.standingPolicyDigest = policy.digest;
+    pending.designId = 88001;
+    pending.batchId = 88002;
+    pending.exportId = 88003;
+    pending.shopifyProductGid = null;
+    pending.observedProductGids = [];
+    Reflect.deleteProperty(pending, 'externalShopifyReadback');
+    pending.exportStatus = 'pending';
+    pending.claims.start_export!.state = 'acknowledged';
+    const completing = { ...registry, exports: [...registry.exports, { journal: pending, history: [] }] };
+    assert.equal(route(completing).outstanding, pending);
+    assert.equal(route(registry).allowAdmission, true);
+    assert.equal(shouldAdvanceTarget(true, true, () => route(registry, source.productSku)), true);
+    assert.equal(shouldAdvanceTarget(true, false, () => route(completing, 'deferred-second')), false);
+    assert.equal(shouldAdvanceTarget(false, false, () => route(completing, source.productSku)), true);
+    const handoff = structuredClone(pending);
+    handoff.skuHandoff = { exportId: handoff.exportId! } as NonNullable<typeof pending.skuHandoff>;
+    handoff.exportTerminal = true;
+    const unstarted = structuredClone(pending);
+    unstarted.plan.correlation.correlationId = 'fresh';
+    unstarted.plan.correlation.productSku = 'fresh';
+    unstarted.claims = {};
+    unstarted.exportId = null;
+    const waiting = route({ ...registry, exports: [...registry.exports,
+      { journal: unstarted, history: [] }, { journal: handoff, history: [] }] });
+    assert.equal(waiting.allowAdmission, false);
+    assert.deepEqual(waiting.actionable, [handoff]);
+    assert.equal(selectStandingJournal(route(completing, source.productSku).actionable, source.productSku), pending);
+    assert.throws(() => route(completing, 'other'), { code: 'PHASE_C_CANDIDATE_UNAVAILABLE' });
+    assert.throws(() => route({ ...completing, dispatches: [{ id: 'other', kind: 'initial', productId: 'p', settled: false }] }));
+    for (const operation of ['create_batch', 'upload_design', 'start_export'] as const) {
+      for (const state of ['uncertain', 'dispatching'] as const) {
+        for (const identity of ['same SKU', 'same batch', 'same design', 'different', 'same correlation']) {
+          const other = structuredClone(held);
+          if (identity !== 'same SKU') other.plan.correlation.productSku = 'other';
+          if (identity !== 'same correlation') other.plan.correlation.correlationId = 'other';
+          if (identity !== 'same batch') other.batchId = 99001;
+          if (identity !== 'same design') other.designId = 99002;
+          if (identity !== 'same correlation') delete other.trackedCompletion;
+          other.claims = { [operation]: { ...held.claims.start_export!, state, request: { operation } } };
+          for (const records of [registry, completing]) {
+            const conflict = { ...records, exports: [...records.exports, { journal: other, history: [] }] };
+            assert.throws(() => route(conflict), { code: 'PIPELINE_RECONCILE_REQUIRED' });
+            assert.throws(() => route(conflict, source.productSku), { code: 'PIPELINE_RECONCILE_REQUIRED' });
+          }
+        }
+      }
+    }
+    const extra = structuredClone(pending);
+    extra.exportId = 99003;
+    extra.plan.correlation.correlationId = 'other-active';
+    assert.throws(() => route({ ...completing, exports: [...completing.exports, { journal: extra, history: [] }] }),
+      { code: 'PHASE_C_OUTSTANDING_EXPORT_LIMIT' });
+    assert.deepEqual(api.posts, []);
+  }
+  const masterRowBeforeFence = structuredClone(source);
+  const workflowStart = performance.now();
+  let selectionMs = 0;
+  const select = async () => {
+    const started = performance.now();
+    if (!spreadsheet) await discoverProduction(queue, { ...evidence, shopify,
+      ...(legacyCache ? { catalogCache: legacyCache } : {}),
+    }, () => state.now);
+    else {
+      const live = await evidence.readSource();
+      const selected = selectSheetQueue(live, queue.snapshot().items, keys => queue.readSourceObservations(keys),
+        evidence.readRegistry(), policy, new Map());
+      assert.equal(selected.ordered[0]?.productSku, source.productSku);
+      assert.equal(masterRowBeforeFence.productSku, selected.ordered[0]?.productSku);
+      const checkpointPath = join(root, 'checkpoint.sqlite');
+      const first = new SheetQueueCheckpoint(checkpointPath);
+      first.record(selected.ordered[0]!, state.now, undefined, undefined, true);
+      first.close();
+      const reopened = new SheetQueueCheckpoint(checkpointPath);
+      assert.equal(reopened.lastAttempt(selected.ordered[0]!, state.now), state.now);
+      reopened.close();
+    }
+    selectionMs = performance.now() - started;
+  };
+  if (integrated) await select();
+  const expectedVariants = sizes.map(Size => ({ Color: 'Black', Size }));
+  const candidateCheck = async (designId?: number) => {
+    const owners = await verifyCandidateSkuOwners(shopify, shop, candidateSkuSet(source.productSku, expectedVariants, designId).searched);
+    assert.deepEqual(owners, []);
+  };
+  if (spreadsheet) await candidateCheck();
+  const preview = (readOnly = false) => previewPhaseCRegistration(source.productSku, { ...evidence,
+    ...(integrated ? { shopify } : {}), ...(candidateReader ? { identityCatalog: candidateReader } : {}),
+    ...(legacyCache ? { catalogCache: legacyCache } : {}), inputs: new Map(), readStaged: async () => ({
     artworkSku: source.artworkSku, sheetArtworkName: source.sheetArtworkName!, designerAttribution: 'Fixture Designer',
     artwork: null, expectedShopifyTitle: null, approvedRetailPrice: price,
     supplierColors: [{ brand: 'Tultex', style: '320', code: '50', name: 'Black',
@@ -1414,40 +1593,60 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
   }) }, journalPath, () => state.now, { digest: policy.digest, price, continuous, ...(readOnly ? { readOnly: true } : {}) });
   const { plan, planDigest } = await preview();
   assert.equal(plan.productionRow?.registrationScope, standingRegistrationScope);
-  const before = readFileSync(workerPath);
-  const offline = await preview(true);
-  assert.equal(offline.executionAuthorized, false);
-  assert.equal(offline.pngPath, null);
-  assert.equal(offline.planDigest, planDigest);
-  assert.ok(offline.coverage?.complete);
-  assert.deepEqual(readFileSync(workerPath), before);
+  if (!integrated) {
+    const before = readFileSync(workerPath);
+    const offline = await preview(true);
+    assert.equal(offline.executionAuthorized, false);
+    assert.equal(offline.pngPath, null);
+    assert.equal(offline.planDigest, planDigest);
+    assert.ok(offline.coverage?.complete);
+    assert.deepEqual(readFileSync(workerPath), before);
+  }
   assert.deepEqual(api.posts, []);
   t.mock.method(globalThis, 'fetch', async (url: URL, init: RequestInit) => {
     const headers = new Headers(init.headers);
     headers.set('authorization', 'Bearer mockupify-simulation');
     return api.fetch(new URL(url.pathname + url.search, 'https://mockupify.invalid'), { ...init, headers });
   });
-  const store = new Store(workerPath, { existing: true });
+  let store = new Store(workerPath, { existing: true });
   try {
     await store.verifyMockupifyDurability(root);
-    const lock = store.productionPipeline.acquire();
+    let lock = store.productionPipeline.acquire();
     try {
       const guard = () => store.productionPipeline.guard(lock);
       let publishedProduct: ProductRead | undefined;
       let baseVerified = false;
       api.exportTemplate = { id: 10681, title: 'Hoodie' };
-      const writer = (observation?: Parameters<Parameters<typeof advanceAuthorizedPhaseC>[1]['writer']>[0], standing = true) =>
+      const completionId = () => store.getMockupifyJournal(plan.correlation.correlationId).exportId!;
+      const completionScope = () => ({ sku: source.productSku, correlationId: plan.correlation.correlationId, exportId: completionId(),
+        read: () => store.inspectMockupifyJournal(plan.correlation.correlationId) });
+      const writer = (observation?: Parameters<Parameters<typeof advanceAuthorizedPhaseC>[1]['writer']>[0], standing = true, completion = false) =>
         new SupervisedMockupifyWriter({ store, env: { ...mockupifyEnv, TEES4_ARTWORK_UPLOAD_JOURNAL: journalPath },
           mode: 'production', phaseCSupervised: true, guardDispatch: guard, authorizeProductionRow: guard,
           ...(standing ? { authorizeStandingPlan: (candidate: typeof plan) => { guard(); assertStandingAdmissionPlan(policy, candidate); } } : {}),
-          batchStage: withoutBatchStages, shopify: { ...evidence.shopify,
+          batchStage: withoutBatchStages, shopify: { ...(integrated ? shopify : evidence.shopify),
             productForExport: async () => publishedProduct!, verifyExportPublicationAccess: async () => {} },
+          ...(candidateReader ? { identityCatalog: candidateReader } : {}),
+          ...(spreadsheet ? { beforeNewExport: async (current: { designId: number | null }) => candidateCheck(current.designId!) } : {}),
+          ...(legacyCache ? { catalogCache: legacyCache } : {}),
+          ...(completion ? { completionOnly: completionScope(), allowMovedCompletionSource: spreadsheet } : {}),
           readSource: evidence.readSource, clock: () => state.now, exportMarginMinutes: 60,
           ...(observation ? { starsPreflight: { observation, verifyArtwork: async () => png } } : {}),
         });
       const id = plan.correlation.correlationId;
+      if (seed && scenario === 'spreadsheet-first full cycle') {
+        const held = evidence.readRegistry().quarantine!;
+        await assert.rejects(writer().dispatch(held.correlation, 'start_export'), { code: 'QUARANTINED_UNSETTLED' });
+        await assert.rejects(writer().reconcile(held.correlation), { code: 'QUARANTINED_UNSETTLED' });
+        const original = store.getMockupifyJournal(held.correlation);
+        assert.throws(() => store.updateMockupifyJournal({ ...original, exportTerminal: true }, {}),
+          { code: 'QUARANTINED_UNSETTLED' });
+        assert.throws(() => store.registerMockupifyPlan({ ...plan, correlation: { ...plan.correlation, productSku: held.sku } }),
+          { code: 'QUARANTINED_UNSETTLED' });
+        assert.deepEqual(api.posts, []);
+      }
       const approval = { scope: 'local_registration_only' as const, planDigest, approvedBy: policy.owner, evidence: policy.evidence };
-      await assert.rejects(writer(undefined, false).registerProductionRow(plan, png, approval, async () => plan),
+      if (!integrated) await assert.rejects(writer(undefined, false).registerProductionRow(plan, png, approval, async () => plan),
         { code: 'PRODUCTION_ROLLOUT_DISABLED' });
       const pending = await writer().registerProductionRow(plan, png, approval, async () => (await preview()).plan);
       assert.equal(pending.registrationState, 'pending_review');
@@ -1464,7 +1663,7 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
       assert.deepEqual(api.posts, []);
       api.expectedDesign = journal.plan.review.design;
       api.expectedPng = png;
-      const execute = () => advanceAuthorizedPhaseC(store.getMockupifyJournal(id), {
+      const options = (): Parameters<typeof advanceAuthorizedPhaseC>[1] => ({
         execute: true, policy: { ...policy, pilot: { productSku: 'pilot', productGid, exportId: 1 },
           targets: [{ productSku: source.productSku, planDigest: mockupifyDigest(journal.plan), observation: policy.observation }] },
         guard, clock: () => state.now, verifyPilot: async () => { if (continuous) assert.fail('Unattended creation read a pilot'); },
@@ -1488,18 +1687,65 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
                 verifiedBy: policy.owner, paused: true as const, noPendingWork: true as const, noInFlightWork: true as const } } : {}) };
         },
       });
-      api.afterPost = async () => { throw new Error('Fixture lost batch response after create'); };
-      assert.equal((await execute()).issue, 'PIPELINE_RECONCILE_REQUIRED');
-      assert.equal(store.getMockupifyJournal(id).claims.create_batch?.state, 'uncertain');
-      assert.equal((await execute()).issue, 'PIPELINE_RECONCILE_REQUIRED');
-      assert.equal((await execute()).issue, 'PIPELINE_RECONCILE_REQUIRED');
-      assert.deepEqual(api.posts, ['/api/batches/']);
-      delete api.afterPost;
-      const claim = store.getMockupifyJournal(id).claims.create_batch!;
-      await writer().reconcile(id, { operation: 'create_batch', remoteId: api.nextBatchId, requestDigest: claim.requestDigest,
-        by: policy.owner, evidence: 'Fixture exact remote batch', dispatcherStoppedEvidence: 'Fixture request ended' });
-      assert.equal((await execute()).state, 'advanced');
-      assert.equal((await execute()).state, 'advanced');
+      const execute = () => advanceAuthorizedPhaseC(store.getMockupifyJournal(id), options());
+      let workbookOwner: object | undefined;
+      const workbookFenceMs = { creation: 0, completion: 0 };
+      async function coordinated<T>(phase: keyof typeof workbookFenceMs, operation: () => Promise<T>) {
+        const result = await withMasterInputCoordination('worker', async () => {
+          const started = performance.now();
+          try { return await operation(); }
+          finally { workbookFenceMs[phase] += performance.now() - started; }
+        }, async <R>(endpoint: string, body: object) => {
+          assert.equal(endpoint, ':batchUpdate');
+          const request = (body as { requests: Record<string, { developerMetadata?: object }>[] }).requests[0]!;
+          if (request.createDeveloperMetadata) {
+            assert.equal(workbookOwner, undefined);
+            workbookOwner = request.createDeveloperMetadata.developerMetadata!;
+            return { replies: [{ createDeveloperMetadata: { developerMetadata: workbookOwner } }] } as R;
+          }
+          assert.ok(workbookOwner);
+          const record = workbookOwner;
+          workbookOwner = undefined;
+          return { replies: [{ deleteDeveloperMetadata: { deletedDeveloperMetadata: [record] } }] } as R;
+        });
+        assert.ok(result.acquired);
+        return result.value;
+      }
+      if (integrated) {
+        if (spreadsheet && !scale && !bindingCycle) {
+          api.rows[0] = { ...source, sourceRow: 444 };
+          await assert.rejects(execute(), { code: 'MOCKUPIFY_SOURCE_CHANGED' });
+          api.rows[0] = source;
+        }
+        const runBounded = (interrupt = false) => advanceBoundedPhaseCCreation(store.getMockupifyJournal(id), {
+          advance: current => advanceAuthorizedPhaseC(current, options()), readJournal: () => store.getMockupifyJournal(id),
+          clock: () => state.now, deadline: state.now + 10 * 60_000, exportMarginMinutes: 60,
+          record(step) { if (interrupt && step.operation === 'upload_design') api.rows[0] = { ...source, sourceRow: 444 }; },
+        });
+        if (spreadsheet && !scale && !bindingCycle) {
+          await assert.rejects(runBounded(true), { code: 'MOCKUPIFY_SOURCE_CHANGED' });
+          assert.deepEqual(api.posts, ['/api/batches/', '/api/designs/']);
+          assert.equal(store.getMockupifyJournal(id).claims.start_export, undefined);
+          api.rows[0] = source;
+        }
+        const bounded = await coordinated('creation', () => runBounded());
+        assert.equal(bounded.state, 'advanced');
+        assert.equal(store.getMockupifyJournal(id).claims.start_export?.state, 'acknowledged');
+      } else {
+        api.afterPost = async () => { throw new Error('Fixture lost batch response after create'); };
+        assert.equal((await execute()).issue, 'PIPELINE_RECONCILE_REQUIRED');
+        assert.equal(store.getMockupifyJournal(id).claims.create_batch?.state, 'uncertain');
+        assert.equal((await execute()).issue, 'PIPELINE_RECONCILE_REQUIRED');
+        assert.equal((await execute()).issue, 'PIPELINE_RECONCILE_REQUIRED');
+        assert.deepEqual(api.posts, ['/api/batches/']);
+        delete api.afterPost;
+        const claim = store.getMockupifyJournal(id).claims.create_batch!;
+        await writer().reconcile(id, { operation: 'create_batch', remoteId: api.nextBatchId, requestDigest: claim.requestDigest,
+          by: policy.owner, evidence: 'Fixture exact remote batch', dispatcherStoppedEvidence: 'Fixture request ended' });
+        assert.equal((await execute()).state, 'advanced');
+        assert.equal((await execute()).state, 'advanced');
+      }
+      const exportMs = performance.now() - workflowStart;
       api.finish([959]);
       publishedProduct = {
         id: productGid, title: quality ? 'Fixture altered title' : journal.plan.review.product.title!, descriptionHtml, vendor: source.vendor!,
@@ -1507,11 +1753,301 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
         publishedAt: published ? new Date(state.now).toISOString() : null, hasSalesChannelPublication: published, createdAt: new Date(state.now).toISOString(),
         updatedAt: new Date(state.now).toISOString(), options: [
           { id: 'gid://shopify/ProductOption/1', name: 'Color', position: 1, values: ['Black'] },
-          { id: 'gid://shopify/ProductOption/2', name: 'Size', position: 2, values: ['M'] },
+          { id: 'gid://shopify/ProductOption/2', name: 'Size', position: 2, values: sizes },
         ],
-        variants: [{ id: 'gid://shopify/ProductVariant/999', sku: api.designId + '-Black-M', price: quality ? '5.01' : price,
-          selectedOptions: [{ name: 'Color', value: 'Black' }, { name: 'Size', value: 'M' }] }],
+        variants: sizes.map((size, index) => ({ id: 'gid://shopify/ProductVariant/' + (999 + index), sku: api.designId + '-Black-' + size,
+          price: quality ? '5.01' : price, selectedOptions: [{ name: 'Color', value: 'Black' }, { name: 'Size', value: size }] })),
       };
+      if (integrated) {
+        assert.deepEqual(api.posts, ['/api/batches/', '/api/designs/', '/api/exports/']);
+        assert.equal(outstandingQueueExports([store.getMockupifyJournal(id)]).length, 1);
+        store.productionPipeline.release(lock);
+        store.close();
+        store = new Store(workerPath, { existing: true });
+        lock = store.productionPipeline.acquire();
+        const completionRow = spreadsheet && !bindingCycle ? 444 : source.sourceRow;
+        api.rows[0] = { ...source, sourceRow: completionRow };
+        const installationId = 'gid://shopify/AppInstallation/30';
+        const pilotProduct = 'gid://shopify/Product/321';
+        const pilotVariant = { variantId: 'gid://shopify/ProductVariant/33', targetSku: 'fixture-pilot-sku' };
+        const dispatch = { id: 'fixture-pilot-dispatch', approvalSequence: 1 };
+        Object.assign(store.shopifySkuJournal, {
+          dispatchFor: () => dispatch,
+          inspect: () => ({ plan: { shopId: shop.id, productId: pilotProduct, hextomShapeDigest: 'fixture', variants: [pilotVariant] },
+            approvals: [{ sequence: 1, forLive: true }], events: [
+              { event: 'claimed', dispatchId: dispatch.id, live: { installationId } },
+              { event: 'shopify_response', dispatchId: dispatch.id, response: { productId: pilotProduct, userErrors: [],
+                variants: [{ id: pilotVariant.variantId, sku: pilotVariant.targetSku }] } },
+              { event: 'readback', dispatchId: dispatch.id, at: state.now - 2000, status: 'AWAITING_HEXTOM', hextomPauseVerified: true,
+                variants: [{ ...pilotVariant, status: 'AT_TARGET', observedSku: pilotVariant.targetSku }] },
+            ] }),
+        });
+        const skuEvidence = {
+          shopId: shop.id, readSource: evidence.readSource, readPublicationProduct: async () => structuredClone(publishedProduct!),
+          readExport: evidence.mockupify().getExport, guard,
+          allowMovedCompletionSource: spreadsheet, completionOnly: true,
+          assertSkuOwners: async (gid: string, targets: ReadonlyMap<string, string>) => {
+            assert.equal(gid, productGid);
+            assert.deepEqual(targets, new Map(sizes.map((size, index) =>
+              [source.productSku + '-Black-' + size, 'gid://shopify/ProductVariant/' + (999 + index)])));
+          },
+          readPolicy: () => ({ enabled: true, shopId: shop.id, installationId, owner: 'Fixture', approvalReference: 'Fixture',
+            pilotPlanId: 'fixture', approvedAt: state.now - 1000, expiresAt: state.now + 180 * 60_000 }),
+        };
+        const skuWrites: string[] = [];
+        const finalWriter = {
+          verifyShop: async () => ({ id: shop.id, domain: shop.domain, installationId, scopes: ['write_products'] }),
+          removeAdjustTag: async () => { publishedProduct!.tags = publishedProduct!.tags.filter(tag => tag !== 'adjust'); },
+          updateSkus: async (request: Parameters<ReturnType<typeof import('../src/shopify-sku-write-adapter.js').shopifySkuWriter>['updateSkus']>[0]) => {
+            for (const variant of request.variables.variants) {
+              skuWrites.push(variant.inventoryItem.sku);
+              publishedProduct!.variants.find(record => record.id === variant.id)!.sku = variant.inventoryItem.sku;
+            }
+            if (spreadsheet && !scale && !bindingCycle) throw new Error('Fixture lost final-SKU response after commit');
+            return {};
+          },
+        };
+        const backlog: unknown[][] = [[...pendingIntegrationHeaders]];
+        const writeRanges: string[] = [];
+        let masterComplete = false;
+        const sheet: TrackedCompletionSheet = {
+          ensureBacklog: async () => {},
+          readBacklog: async () => structuredClone(backlog),
+          insertBacklog: async (_key, values) => { backlog.push(values); },
+          updateBacklog: async () => assert.fail('Unexpected duplicate tracking update'),
+          get: async range => range.endsWith('!1:1') ? [['Product SKU', 'Artwork SKU', 'Tees-4 Completed', 'Shopify Completed']] :
+            range === "'Master Input'!" + completionRow + ':' + completionRow ? [[source.productSku, source.artworkSku,
+              masterComplete ? 'Yes' : '', masterComplete ? 'Yes' : '']] :
+              [['unrelated-sku', 'unrelated-art', '', '']],
+          putCells: cells => trackCoordinatedWorkbookWrite(async () => {
+            assert.equal(backlog[1]?.[5], productGid);
+            writeRanges.push(...cells.map(cell => cell.range));
+            masterComplete = true;
+            api.rows[0] = { ...api.rows[0]!, completion: 'Yes' };
+            if (spreadsheet && !scale && !bindingCycle) throw new Error('Fixture lost spreadsheet response after commit');
+          }),
+        };
+        const completeOptions = {
+          ...options(), writer: () => writer(undefined, true, spreadsheet), ...(spreadsheet ? { completionOnly: completionScope() } : {}),
+          verifyCompletion: () => verifyDirectSkuCompletion(store, id, skuEvidence),
+          directSku: () => finalizeShopifySkus(store, id, skuEvidence, () => finalWriter, () => state.now),
+          complete: () => completeTrackedProduction(store, id, { verify: () => verifyDirectSkuCompletion(store, id, skuEvidence),
+            guard, sheet, artworkJournal: journalPath, clock: () => state.now,
+            ...(spreadsheet ? { readCurrentSource: evidence.readSource } : {}),
+          }),
+        };
+        const runCompletion = () => coordinated('completion', () => advanceAuthorizedPhaseC(store.getMockupifyJournal(id), completeOptions));
+        if (spreadsheet && !scale && !bindingCycle) {
+          api.rows.push({ ...source, sourceRow: 5000 });
+          const duplicate = await runCompletion();
+          assert.equal(duplicate.state, 'held');
+          assert.deepEqual(writeRanges, []);
+          api.rows.pop();
+          await assert.rejects(runCompletion(), /lost final-SKU response/);
+          assert.deepEqual(writeRanges, []);
+          assert.equal(store.getMockupifyJournal(id).trackedCompletion, undefined);
+        }
+        if (spreadsheet && !scale && !bindingCycle) {
+          await assert.rejects(runCompletion(), { code: 'MASTER_INPUT_COORDINATION_WRITE_UNCERTAIN' });
+          assert.ok(workbookOwner, 'The workbook fence must remain owned after an uncertain Sheets write response.');
+        } else {
+          assert.equal((await runCompletion()).state, 'complete');
+          assert.equal(workbookOwner, undefined);
+        }
+        assert.equal(await verifyDirectSkuCompletion(store, id, skuEvidence).then(v => v.verifiedVariants), sizes.length);
+        assert.equal(outstandingQueueExports([store.getMockupifyJournal(id)]).length, 0);
+        assert.deepEqual(writeRanges, ["'Master Input'!C" + completionRow, "'Master Input'!D" + completionRow]);
+        assert.deepEqual(skuWrites.sort(), sizes.map(size => source.productSku + '-Black-' + size).sort());
+        assert.equal(backlog[1]?.[4], String(completionRow));
+        assert.equal(backlog[1]?.[5], productGid);
+        assert.equal(backlog[1]?.[7], 'Yes');
+        assert.deepEqual(api.posts, ['/api/batches/', '/api/designs/', '/api/exports/']);
+        if (seed && scenario === 'spreadsheet-first full cycle') {
+          const registry = evidence.readRegistry();
+          assert.equal(registry.quarantine?.status, 'QUARANTINED_UNSETTLED');
+          assert.equal(registry.exports.length, 2);
+          assert.deepEqual((await sheet.get("'Master Input'!" + completionRow + ':' + completionRow))[0],
+            [source.productSku, source.artworkSku, 'Yes', 'Yes']);
+          assert.deepEqual((await sheet.readBacklog())[1], backlog[1]);
+          console.log('quarantine evidence preserved after both readbacks');
+          assert.equal(api.rows.find(row => row.productSku === source.productSku)?.completion, 'Yes');
+        }
+        if (bindingCycle) {
+          const product = publishedProduct;
+          const reader = {
+            productForExport: async () => structuredClone(product),
+            exactSkuOwners: async () => product.variants.map(v => ({ variantId: v.id!, productId: product.id, sku: v.sku! })),
+          };
+          const scan = {
+            ...evidence, readRegistry: () => readProductionRegistry(workerPath, shop.id, true),
+            shopify: { ...evidence.shopify, verifyShop: async () => ({ ...shop, apiVersion: '2026-10', scopes: ['read_products', 'read_publications'] }) },
+          };
+          state.products = [product];
+          const target = (snapshot: ReturnType<ProductionQueue['snapshot']>) =>
+            snapshot.items.find(item => item.productSku === source.productSku)!;
+          const pending = queue.snapshot();
+          const completed = scan.readRegistry();
+          assert.equal(target(pending).state, 'AWAITING_EXPORT');
+          assert.ok(identityCatalog!.snapshot(shop.id, state.now, []));
+          assert.ok(standingVerificationDue(pending.items, completed, policy));
+          assert.ok(standingVerificationDue([], completed, policy));
+          assert.ok(!standingVerificationDue([{ ...target(pending), state: 'MANUAL_REVIEW' }], completed, policy));
+          const incomplete = structuredClone(completed);
+          delete incomplete.exports[0]!.journal.trackedCompletion;
+          assert.ok(!standingVerificationDue([], incomplete, policy));
+          // Reproduce the legacy report separately. The actual scheduled queue stays pre-admission.
+          const legacy = new ProductionQueue(join(root, 'legacy-report.sqlite'));
+          const before = await discoverProduction(legacy, scan, () => state.now).then(target).finally(() => legacy.close());
+          assert.equal(before.candidates?.[0]?.confidence, 'RECORDED_LINK');
+          assert.equal(before.state, 'AWAITING_BINDING');
+          assert.equal(store.listProductBindings().length, 0);
+          const authorized = { ...scan, standing: { policy, store, reader, guard, readExport: skuEvidence.readExport } };
+          assert.equal(before.operatorApprovalRequired, false);
+          assert.ok(needsStandingVerification(before));
+          assert.ok(needsStandingVerification({ ...before, issues: ['OWNER_BINDING_REQUIRED'] }));
+          assert.ok(!needsStandingVerification({ ...before, state: 'MANUAL_REVIEW' }));
+          assert.ok(!needsStandingVerification({ ...before, potentialDuplicate: true }));
+          assert.deepEqual(before.candidates![0]!.reasons, ['PRODUCT_SKU_COLOR_SIZE', 'RECORDED_MOCKUPIFY_EXPORT']);
+          const negativeStart = performance.now();
+          for (const fault of ['duplicate row', 'moved', 'changed', 'second product', 'shared product', 'shared row', 'missing', 'extra',
+            'duplicate owner', 'owner changed', 'owner absent', 'scope', 'publication', 'stale', 'catalog changed', 'catalog error', 'missing historical',
+            'incomplete', 'uncertain', 'dispatch', 'proposed', 'stale binding', 'no export', 'missing proof', 'receipt',
+            'prior review', 'policy', 'quality', 'wrong artwork', 'wrong shop', 'registry race', 'source race'] as const) {
+            const isolated = new ProductionQueue(join(root, fault + '.sqlite'));
+            const sidecar = new CandidateIdentityCatalog(join(root, fault + '-catalog.sqlite'));
+            try {
+              const registry = scan.readRegistry();
+              if (fault === 'missing historical') registry.dispatches.push({ id: 'past', kind: 'initial',
+                productId: 'gid://shopify/Product/9999999', settled: true });
+              const entry = registry.exports[0]!;
+              const saved = entry.journal;
+              const live = structuredClone(product);
+              const rows = structuredClone(api.rows);
+              const catalog = [live];
+              if (fault === 'duplicate row') rows.push({ ...rows[0]!, sourceRow: 222 });
+              if (fault === 'moved') rows[0]!.sourceRow++;
+              if (fault === 'changed') rows[0]!.title += ' changed';
+              if (fault === 'second product') catalog.push({ ...live, id: 'gid://shopify/Product/888' });
+              if (fault === 'shared product' || fault === 'shared row') {
+                const other = structuredClone(entry);
+                other.journal.plan.correlation.productSku += '-other';
+                if (fault === 'shared row') {
+                  other.journal.exportId = 999999;
+                  other.journal.observedProductGids = [];
+                  other.journal.shopifyProductGid = null;
+                  delete other.journal.claims.start_export;
+                }
+                registry.exports.push(other);
+              }
+              if (fault === 'missing') live.variants.pop();
+              if (fault === 'extra') live.variants.push({ ...live.variants[0]!, id: 'gid://shopify/ProductVariant/99999' });
+              if (fault === 'uncertain') saved.claims.start_export!.state = 'uncertain';
+              if (fault === 'dispatch') registry.dispatches.push({ id: 'test', kind: 'initial', productId: live.id, settled: false });
+              if (fault === 'proposed' || fault === 'stale binding') registry.bindings.push({
+                ...saved.skuHandoff!.assignment, id: 'existing', status: fault === 'proposed' ? 'proposed' : 'stale',
+                confirmation: null, shopifySnapshot: live, createdAt: state.now, updatedAt: state.now,
+              });
+              if (fault === 'no export') registry.exports.length = 0;
+              if (fault === 'missing proof') entry.history.length = 0;
+              if (fault === 'receipt') delete saved.trackedCompletion;
+              if (fault === 'policy') saved.plan.productionRow!.standingPolicyDigest = 'different';
+              if (fault === 'quality') saved.creationQualityReview = { productGid: live.id, issues: ['title'] };
+              if (fault === 'wrong artwork') saved.plan.source.artworkSku = 'other';
+              if (fault === 'wrong shop') saved.plan.review.shop.id += '8';
+              let scopes = 0, publications = 0, owners = 0, catalogs = 0, sources = 0, registries = 0;
+              const input = {
+                ...authorized, identityCatalog: sidecar,
+                readRegistry: () => fault === 'registry race' && ++registries > 1 ? { ...registry, exports: [] } : registry,
+                readSource: async () => fault === 'source race' && ++sources >= 4 ? [] : rows,
+                shopify: {
+                  verifyShop: async () => {
+                    const identity = await scan.shopify.verifyShop();
+                    if (fault === 'scope' && ++scopes > 1) identity.scopes.pop();
+                    return identity;
+                  },
+                  catalog: async (progress?: (pages: number, count: number) => void) => {
+                    progress?.(1, catalog.length);
+                    if (++catalogs > 2 && fault === 'catalog error') throw new WorkerError('SHOPIFY_PAGINATION', 'Fixture failure');
+                    return fault === 'catalog changed' && catalogs > 2 ? [] : catalog.map(({ id, updatedAt }) => ({ id, updatedAt }));
+                  },
+                  product: async (gid: string) => {
+                    const found = catalog.find(p => p.id === gid);
+                    if (!found) throw new WorkerError('SHOPIFY_PRODUCT_NOT_FOUND', 'Historical fixture');
+                    return fault === 'incomplete' ? { ...live, variants: [] } : found;
+                  },
+                },
+                standing: { ...authorized.standing, reader: {
+                  productForExport: async () => {
+                    const snapshot = await reader.productForExport();
+                    if (fault === 'publication' && ++publications > 2) snapshot.hasSalesChannelPublication = true;
+                    if (fault === 'stale' && ++publications === 2) snapshot.title += ' stale';
+                    return snapshot;
+                  },
+                  exactSkuOwners: async () => {
+                    const result = await reader.exactSkuOwners();
+                    if (fault === 'duplicate owner') result.push(result[0]!);
+                    if (fault === 'owner absent' || (fault === 'owner changed' && ++owners > 1)) result.pop();
+                    return result;
+                  },
+                } },
+              };
+              if (fault === 'prior review') {
+                rows.push({ ...rows[0]!, sourceRow: 222 });
+                await discoverProduction(isolated, input, () => state.now);
+                rows.pop();
+                const refreshed = target(await discoverProduction(isolated, scan, () => state.now));
+                assert.equal(refreshed.state, 'MANUAL_REVIEW');
+              }
+              const attempt = discoverProduction(isolated, input, () => state.now);
+              if (['catalog changed', 'scope', 'publication', 'owner changed', 'missing historical', 'catalog error', 'stale'].includes(fault)) {
+                const code = fault === 'catalog error' ? 'SHOPIFY_PAGINATION' :
+                  fault === 'stale' ? 'FINAL_SKU_PRODUCT_IDENTITY' : 'SHOPIFY_CATALOG_CHANGED';
+                await assert.rejects(attempt, { code }, fault);
+                assert.equal(sidecar.snapshot(shop.id, state.now, []), undefined);
+                assert.equal(isolated.snapshot().items.length, 0);
+              } else if (fault === 'incomplete') await assert.rejects(attempt, { code: 'SHOPIFY_VARIANT_INVENTORY_INVALID' });
+              else if (fault === 'registry race' || fault === 'source race') {
+                await assert.rejects(attempt, { code: fault === 'registry race' ? 'PRODUCTION_REGISTRY_CHANGED' : 'PRODUCTION_SOURCE_CHANGED' });
+              } else {
+                const item = (await attempt).items.find(item => item.productSku === source.productSku)!;
+                assert.equal(item.state, 'MANUAL_REVIEW', fault);
+              }
+              assert.equal(store.listProductBindings().length, 0, fault);
+            } finally { sidecar.close(); isolated.close(); }
+          }
+          const negativeMs = performance.now() - negativeStart;
+          const maintenance = { ...authorized, identityCatalog: identityCatalog!, shopify: {
+            ...shopify, verifyShop: scan.shopify.verifyShop,
+            catalog: async (progress?: (pages: number, count: number) => void) => {
+              const catalog = [...unrelated, { id: product.id, updatedAt: product.updatedAt }];
+              progress?.(Math.ceil(catalog.length / 100), catalog.length);
+              return catalog;
+            },
+          } };
+          const last = queue.snapshot();
+          const resolved = target(standingVerificationDue(last.items, scan.readRegistry(), policy)
+            ? await discoverProduction(queue, maintenance, () => state.now) : last);
+          assert.ok(!standingVerificationDue(last.items, scan.readRegistry(), policy));
+          assert.ok(!standingVerificationDue([], scan.readRegistry(), policy));
+          const elapsed = performance.now() - workflowStart - negativeMs;
+
+          assert.equal(resolved.state, 'COMPLETED', JSON.stringify(resolved.issues));
+          assert.ok(!needsStandingVerification(resolved));
+          assert.equal(resolved.shopifyVariantIds.length, sizes.length);
+          assert.equal(store.getProductBinding(resolved.bindingId!).confirmation?.by, 'standing-export-verification');
+          const replayed = target(await discoverProduction(queue, authorized, () => state.now));
+          assert.equal(replayed.bindingId, resolved.bindingId);
+          assert.equal(replayed.candidates?.[0]?.confidence, 'STANDING_APPROVED');
+          assert.equal(store.listProductBindings().length, 1);
+          assert.equal(api.posts.length, 3);
+          assert.ok(masterComplete);
+          console.log(JSON.stringify({ scenario, variants: sizes.length, productsAtBinding: catalogueSize + 1, endToEndMs: elapsed, maintenanceMs }));
+        }
+        if (scale && !bindingCycle) console.log(JSON.stringify({ scenario, rows: api.rows.length, products: catalogueSize,
+          maintenanceMs, selectionMs, exportMs, endToEndMs: performance.now() - workflowStart,
+          variantsVerified: sizes.length, workbookFenceMs, ...counts }));
+        return;
+      }
       if (expired) state.now += 62 * 60_000;
       const creation = published || expired ? 'held' : quality ? 'created_needs_review' : continuous ? 'waiting_dependency' : 'created';
       const readback = await execute();
@@ -1549,6 +2085,69 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
       }
       assert.deepEqual(api.posts, ['/api/batches/', '/api/designs/', '/api/exports/']);
     } finally { store.productionPipeline.release(lock); }
-  } finally { store.close(); }
+  } finally { store.close(); identityCatalog?.close(); legacyCache?.close(); }
 });
 }
+
+test('sealed incremental discovery invalidates variant-only edits, damaged keys, new products and expired anchors', async t => {
+  const { root, state, queue, evidence } = fixture(t);
+  const timestamp = new Date(state.now - 60_000).toISOString();
+  const path = join(root, 'projection.sqlite');
+  const identityCatalog = new CandidateIdentityCatalog(path);
+  const catalogCache = new ShopifyCatalogCache(join(root, 'details.sqlite'), false);
+  const original = state.now;
+  const rows = Number(process.env.TEES4_SYNTHETIC_BENCHMARK === '1' ? 4354 : 4);
+  const make = (i: number): ProductRead => ({
+    id: 'gid://shopify/Product/' + i, handle: 'fixture-' + i, title: 'Other ' + i, vendor: 'Fixture',
+    status: 'ACTIVE', tags: [], productType: '', createdAt: timestamp, updatedAt: timestamp, publishedAt: null,
+    options: [], variants: Array.from({ length: rows === 4 ? 2 : (i <= 1080 ? 98 : 97) }, (_, j) => ({
+      id: 'gid://shopify/ProductVariant/' + (1000 * i + j), sku: j ? i + '-TEMP-' + j : null, selectedOptions: [] })),
+  });
+  state.products.push(...Array.from({length: rows}, (_, i) => make(i + 1)));
+  const byId = new Map(state.products.map(p => [p.id, p]));
+  let reads = 0, drift = false, calls = 0;
+  const changes: { variantId: string; productId: string; updatedAt: string }[] = [];
+  const shopify = { ...evidence.shopify, async product(id: string) { reads++; return byId.get(id)!; },
+    async changedVariantOwners() { return drift && ++calls === 2 ? [] : structuredClone(changes); } };
+  const run = async (expected: number) => {
+    reads = 0;
+    const start = performance.now();
+    const result = await discoverProduction(queue, { ...evidence, shopify, identityCatalog, catalogCache }, () => state.now);
+    assert.equal(result.coverage?.complete, true);
+    assert.equal(reads, expected);
+    if (rows > 4) console.log(JSON.stringify({ rows, reads, elapsed: Math.round(performance.now()-start) }));
+  };
+  try {
+    await run(rows);
+    state.now += 1000;
+    await run(0);
+    const first = state.products[0]!;
+    first.variants[0]!.sku = sku;
+    changes.push({ variantId: first.variants[0]!.id!, productId:first.id, updatedAt:new Date(state.now).toISOString() });
+    const added = make(rows + 1);
+    state.products.push(added);
+    byId.set(added.id, added);
+    await run(2);
+    const scoped = { ...shopify, variantSkuPrefixOwners: async () => [] };
+    for (let i = 0; i < 2; i++) {
+      reads = 0;
+      const start = performance.now();
+      const result = await scanCandidateIdentity(identityCatalog, scoped, shop.id, candidateIdentityKeys([], [sku]),
+        () => state.now, withoutBatchStages, p => p.variants.some(v => v.sku === sku));
+      assert.equal(result?.products.get(first.id)?.snapshot, true);
+      assert.equal(reads, 2);
+      if (rows > 4) console.log(JSON.stringify({ candidate: i, reads, elapsed: Math.round(performance.now()-start) }));
+    }
+    if (rows > 4) return;
+    assert.equal(identityCatalog.snapshot(shop.id, state.now, [])!.startedAt, original);
+    drift = true;
+    await assert.rejects(run(2), { code: 'SHOPIFY_CANDIDATE_CHANGED' });
+    drift = false;
+    using db = new DatabaseSync(path);
+    db.exec("DELETE FROM identity_keys WHERE key LIKE '%inventory%'");
+    assert.equal(identityCatalog.snapshot(shop.id, state.now, []), undefined);
+    await run(rows + 1);
+    state.now += 86_400_000;
+    await run(rows + 1);
+  } finally { catalogCache.close(); identityCatalog.close(); }
+});

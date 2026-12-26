@@ -93,6 +93,32 @@ test('the scheduled completion-only route defers before opening the journal when
   assert.equal(sheets.metadata.size, 0);
 });
 
+test('the scheduled spreadsheet-first route reads the source without taking an Artwork-owned workbook fence', async t => {
+  const sheets = workbook();
+  const now = () => Date.parse('2026-12-19T10:00:00-06:00');
+  let reads = 0;
+  t.mock.method(GoogleAuth.prototype, 'getClient', async () => ({
+    request: async ({ url, data, method }: { url: string; data: unknown; method?: string }) => {
+      if (method === 'GET') {
+        reads++;
+        assert.match(sheets.metadata.get(coordinationId)?.metadataValue ?? '', /^artwork:/u);
+        return { data: { values: [['Artwork Name', 'Product Title', 'Product Description', 'Vendor', 'Product', 'Colors', 'Tags',
+          'Product SKU', 'Tees-4 Completed', '', 'Artwork SKU']] } };
+      }
+      return { data: await sheets.call(url, data) };
+    },
+  }));
+  await runInUnattendedWindow(now, () => withMasterInputCoordination('artwork', async () => {
+    const owner = sheets.metadata.get(coordinationId)?.metadataValue;
+    const result = await runProductionCommand('production-mockupify-authorized-cycle', [], { execute: true, admit: true },
+      { TEES4_SCHEDULED_PRODUCT_CYCLE: 'true', TEES4_SPREADSHEET_FIRST_QUEUE: 'true',
+        TEES4_DATABASE: resolve('fixture-worker.sqlite'), TEES4_PRODUCTION_QUEUE_DATABASE: resolve('fixture-queue.sqlite') }, now);
+    assert.partialDeepStrictEqual(result, { results: [{ state: 'deferred', issue: 'MASTER_INPUT_BUSY', holder: 'artwork' }] });
+    assert.equal(sheets.metadata.get(coordinationId)?.metadataValue, owner);
+  }, sheets.call));
+  assert.equal(reads, 1);
+});
+
 test('long Worker discovery excludes the actual Apps Script implementation and Artwork, then the importer can retry', async () => {
   const sheets = workbook();
   const started = Promise.withResolvers<void>();
@@ -198,4 +224,90 @@ test('an uncertain release reports a failure without retrying, and protected tim
     withMasterInputCoordination('worker', async () => assert.fail('worker blackout'), sheets.call)),
   { code: 'PRODUCTION_WINDOW' });
   assert.equal(sheets.createCount, 1);
+});
+
+import { syncShopifyBlockers } from '../src/pending-integrations.js';
+
+function blockerFixture(formula = true) {
+  const book = workbook();
+  const sku = '1234567890-202LS';
+  const result = { sku, state: 'held', issue: 'SHOPIFY_TRANSIENT' };
+  const header = ['Product SKU', 'Tees-4 Completed', '', 'Artwork SKU', '', '', '', '', '', 'Shopify Blocker'];
+  const row = [sku, '', '', '1234567890', '', '', '', '', '', ''];
+  const calls: unknown[] = [];
+  let reads = 0;
+  const options = { duplicate: false, move: false, lose: false, ignore: false };
+  const sheet = {
+    async get(range: string, render?: string) {
+      assert.equal(range, "'Master Input'!H:Q");
+      assert(book.metadata.has(coordinationId));
+      reads++;
+      const data = [...row];
+      if (render === 'FORMULA' && formula) data[0] = '=K2&"-202LS"';
+      if (render === 'FORMATTED_VALUE' && data[9]?.startsWith('=')) data[9] = '';
+      return [header, ...(options.move && reads > 2 ? [[]] : []), data, ...(options.duplicate ? [data] : [])];
+    },
+    async putCells(cells: { range: string; value: string }[]) {
+      assert(book.metadata.has(coordinationId));
+      calls.push(cells);
+      if (!options.ignore) row[9] = cells[0]!.value;
+      if (options.lose) throw Error('lost POST');
+    },
+  };
+  const run = (completed = false) => withMasterInputCoordination('worker', () =>
+    syncShopifyBlockers(sheet, [result], new Set(completed ? [sku] : []), () => {}), book.call);
+  return { run, book, row, result, calls, options };
+}
+
+for (const formula of [true, false]) test('verified blocker and completion release the lock, formula=' + formula, async () => {
+  const f = blockerFixture(formula);
+  await f.run();
+  assert.deepEqual(f.calls, [[{ range: "'Master Input'!Q2", value: 'Shopify temporarily unavailable (SHOPIFY_TRANSIENT)' }]]);
+  assert.equal(f.book.metadata.size, 0);
+  await f.run();
+  assert.equal(f.calls.length, 1);
+  f.row[1] = 'Yes';
+  await f.run(true);
+  assert.deepEqual(f.calls[1], [{ range: "'Master Input'!Q2", value: '' }]);
+  assert.equal(f.book.metadata.size, 0);
+});
+
+test('blockers skip duplicate, mismatched, formula-protected, manual and deferred rows', async () => {
+  for (const kind of ['duplicate', 'artwork', 'formula', 'note', 'deferred']) {
+    const f = blockerFixture();
+    if (kind === 'duplicate') f.options.duplicate = true;
+    if (kind === 'artwork') f.row[3] = '999';
+    if (kind === 'formula') f.row[9] = '=""';
+    if (kind === 'note') f.row[9] = 'owner note';
+    if (kind === 'deferred') f.result.issue = 'PHASE_C_CYCLE_CANDIDATE_LIMIT';
+    await f.run();
+    assert.equal(f.calls.length, 0);
+    assert.equal(f.book.metadata.size, 0);
+  }
+});
+
+test('pre-dispatch row movement releases without writing', async () => {
+  const f = blockerFixture();
+  f.options.move = true;
+  await assert.rejects(f.run(), { code: 'SHOPIFY_BLOCKER_WRITE_UNVERIFIED' });
+  assert.equal(f.calls.length + f.book.metadata.size, 0);
+});
+
+test('ambiguous blocker POST or missing readback fences replay', async () => {
+  for (const key of ['lose', 'ignore'] as const) {
+    const f = blockerFixture();
+    f.options[key] = true;
+    await assert.rejects(f.run(), { code: 'MASTER_INPUT_COORDINATION_WRITE_UNCERTAIN' });
+    assert.equal(f.book.metadata.size, 1);
+    assert.equal((await f.run()).acquired, false);
+    assert.equal(f.calls.length, 1);
+  }
+});
+
+test('lost release after verified blocker never replays the write', async () => {
+  const f = blockerFixture();
+  f.book.loseNextRelease();
+  await assert.rejects(f.run(), { code: 'MASTER_INPUT_COORDINATION_RELEASE_UNKNOWN' });
+  await f.run();
+  assert.equal(f.calls.length, 1);
 });

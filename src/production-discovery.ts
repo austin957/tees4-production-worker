@@ -1,4 +1,15 @@
+import { excluded6240, quarantine6240 } from './quarantine-6240.mjs';
+import { isDeepStrictEqual } from 'node:util';
+import { pendingIntegrationKey } from './pending-integrations.js';
+import { assertStandingAdmissionPlan } from './production-admission-policy.js';
+import type { AdmissionPolicy } from './production-admission-policy.js';
+import { verifyDirectSkuCompletion } from './production-pipeline-verification.js';
+import type { Store } from './store.js';
+import type { ShopIdentity } from './shopify-readonly.js';
 import type { ShopifyCatalogCache } from './shopify-catalog-cache.js';
+import { withoutBatchStages } from './batch-stages.js';
+import { projectCandidateIdentity, versionOverlapMs } from './shopify-candidate-catalog.js';
+import type { CandidateIdentityCatalog } from './shopify-candidate-catalog.js';
 import { discoveryHeartbeatMs } from './production-queue.js';
 import type { RunBatchStage } from './batch-stages.js';
 import { emptyCoverage, scanCatalog } from './production-catalog.js';
@@ -14,7 +25,7 @@ import { verifiedExport } from './mockupify-sku-replacement.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
 import type { SupervisedSourceRow } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
-import type { ProductBinding } from './product-bindings.js';
+import type { BindingAssignment, ProductBinding } from './product-bindings.js';
 import type { ProductRead, ShopifyReadonlyClient } from './shopify-readonly.js';
 import { masterInput } from './sheets.js';
 
@@ -82,8 +93,16 @@ function confirmed(binding: ProductBinding) {
 
 type Evidence = {
   shopId: string;
+  standing?: {
+    policy: AdmissionPolicy;
+    store: Store;
+    guard: () => void;
+    readExport: Parameters<typeof verifyDirectSkuCompletion>[2]['readExport'];
+    reader: Pick<ShopifyReadonlyClient, 'productForExport' | 'exactSkuOwners'>;
+  };
   catalogCache?: ShopifyCatalogCache;
-  shopify: Pick<ShopifyReadonlyClient, 'verifyShop' | 'catalog' | 'product'>;
+  identityCatalog?: CandidateIdentityCatalog;
+  shopify: Pick<ShopifyReadonlyClient, 'verifyShop' | 'catalog' | 'product'> & Partial<Pick<ShopifyReadonlyClient, 'changedVariantOwners'>>;
   readSource: () => Promise<SupervisedSourceRow[]>;
   readRegistry: () => ProductionRegistry;
 };
@@ -96,6 +115,14 @@ function makeItem(id: string, result: Finding, details: Partial<ProductionItem> 
     ...result, requiredNextAction: actions[result.state],
     operatorApprovalRequired: result.state !== 'COMPLETED' && result.state !== 'HEXTOM_PENDING', ...details,
   };
+}
+
+export function sheetSourceCandidate(row: SupervisedSourceRow): ProductionItem {
+  const digest = mockupifyDigest([masterInput, [row]]);
+  return makeItem(`assignment:${mockupifyDigest([masterInput.spreadsheetId, row.productSku])}`, finding('AWAITING_EXPORT'), {
+    productSku: row.productSku, artworkSku: row.artworkSku, source: sourceRef({ digest, rows: [row] }, true),
+    exportAssessment: 'INSUFFICIENT_EVIDENCE',
+  });
 }
 
 function listObservations<T>(ids: string[], products: Map<string, ReadProduct<T>>): ProductObservation[] {
@@ -127,6 +154,95 @@ export function pendingProductionItems(sources: SourceObservation[]): Production
         exportAssessment: 'SCAN_INCOMPLETE',
       }));
   });
+}
+
+function confirmedSheetReceipts(store: Store, id: string, assignment: BindingAssignment, digest: string, now: number) {
+  const { journal, history } = store.inspectMockupifyJournal(id);
+  const receipt = journal.trackedCompletion;
+  if (!receipt?.completedAt || receipt.key !== pendingIntegrationKey(assignment) || receipt.verificationDigest !== digest ||
+      ![receipt.firstVerifiedAt, receipt.backlogVerifiedAt, receipt.completedAt].every(Number.isSafeInteger) ||
+      receipt.firstVerifiedAt < (journal.directFinalization?.verifiedAt ?? Infinity) ||
+      receipt.backlogVerifiedAt < receipt.firstVerifiedAt || receipt.completedAt < receipt.backlogVerifiedAt ||
+      receipt.completedAt > now) return false;
+  const { completedAt, ...pending } = receipt;
+  const fields = { ...pending, sourceRow: assignment.rowNumber, artworkSku: assignment.artworkSku,
+    productSku: assignment.productSku, productGid: assignment.productId };
+  const first = history.findIndex(event => isDeepStrictEqual(event, { event: 'pending_integrations_readback', ...fields }));
+  return first >= 0 && history.slice(first + 1).some(event => isDeepStrictEqual(event,
+    { event: 'tracked_master_input_completion', ...fields, completedAt }));
+}
+
+// Compare the common fields of catalog and publication-sensitive reads.
+function catalogShape({ descriptionHtml, hasSalesChannelPublication, variants, ...fields }: ProductRead) {
+  return { ...fields, variants: variants.map(({ price, ...variant }) => variant) };
+}
+
+// A queue hint schedules a fresh scan only. It never supplies binding evidence.
+export function needsStandingVerification(item: ProductionItem) {
+  const candidate = item.candidates?.[0];
+  return item.state === 'AWAITING_BINDING' && !item.bindingId && !item.potentialDuplicate &&
+    (item.issues.includes('STANDING_VERIFICATION_PENDING') || item.issues.includes('OWNER_BINDING_REQUIRED')) &&
+    item.candidates?.length === 1 && candidate?.confidence === 'RECORDED_LINK' &&
+    candidate.reasons.includes('RECORDED_MOCKUPIFY_EXPORT') && candidate.reasons.includes('PRODUCT_SKU_COLOR_SIZE') &&
+    candidate.matchingVariants.length > 0 && candidate.matchingVariants.length === candidate.variantCount;
+}
+
+// Completion updates the worker journal independently of the last discovery snapshot.
+export function standingVerificationDue(items: ProductionItem[], registry: ProductionRegistry, policy: AdmissionPolicy) {
+  if (items.some(needsStandingVerification)) return true;
+  const previous = new Map(items.map(item => [item.productSku, item]));
+  const bound = new Set(registry.bindings.filter(b => b.spreadsheetId === masterInput.spreadsheetId).map(b => b.productSku));
+  return registry.exports.some(({ journal }) => {
+    const { productSku, spreadsheetId } = journal.plan.correlation;
+    const item = previous.get(productSku);
+    return spreadsheetId === masterInput.spreadsheetId && journal.plan.review.shop.id === policy.shopId &&
+      journal.plan.productionRow?.standingPolicyDigest === policy.digest && !!journal.directFinalization?.verifiedAt &&
+      !!journal.trackedCompletion?.completedAt && !bound.has(productSku) &&
+      (!item || item.state === 'AWAITING_EXPORT' || (item.state === 'AWAITING_SOURCE' && !item.mockupifyCorrelationId));
+  });
+}
+
+async function verifyStandingBinding(evidence: Evidence, standing: NonNullable<Evidence['standing']>,
+  record: ProductionRegistry['exports'][number], assignment: BindingAssignment, row: SupervisedSourceRow,
+  product: ProductRead, identity: ShopIdentity, products: ReadonlyMap<string, ReadProduct<unknown>>, clock: () => number) {
+  const { policy, store, reader, readExport } = standing;
+  const { shopId, productId, productSku: sku } = assignment;
+  const { journal } = record;
+  assertStandingAdmissionPlan(policy, journal.plan);
+  const correlationId = journal.plan.correlation.correlationId;
+  const proof = verifiedExport(assignment, record, mockupifyCorrelation(assignment.spreadsheetId, sku));
+  if (!proof.expectedVariants) throw new WorkerError('MISSING_EXPECTED_VARIANTS', 'Verify the reviewed variant set.');
+  const expected = new Set(proof.expectedVariants.map(v => JSON.stringify([v.options.Color, v.options.Size])));
+  if (expected.size !== proof.expectedVariants.length || expected.size !== product.variants.length) {
+    throw new WorkerError('FINAL_SKU_VARIANT_IDENTITY', 'Review the missing, extra or duplicated variant pairs.');
+  }
+  const verified = await verifyDirectSkuCompletion(store, correlationId, { shopId, readSource: evidence.readSource,
+    readExport, readPublicationProduct: gid => reader.productForExport(gid) });
+  const current = classifyBoundProduct({ product, approvedSnapshot: verified.product, base: sku,
+    completion: row.completion, liveSource: true, dispatches: [], designId: proof.provenance.designId });
+  const targets = new Map(product.variants.map(v => [v.sku!, v.id!]));
+  const owners = await reader.exactSkuOwners([...targets.keys()]);
+  const index = await evidence.shopify.catalog();
+  // Never reuse this scan for another assignment or refresh the sidecar after provider drift.
+  if (index.length !== products.size || new Set(index.map(p => p.id)).size !== products.size ||
+      index.some(p => products.get(p.id)?.updatedAt !== p.updatedAt) ||
+      !isDeepStrictEqual(await reader.productForExport(productId), verified.product) ||
+      !isDeepStrictEqual(await reader.exactSkuOwners([...targets.keys()]), owners) ||
+      !isDeepStrictEqual(await evidence.shopify.verifyShop(), identity) ||
+      !isDeepStrictEqual(catalogShape(product), catalogShape(verified.product))) {
+    throw new WorkerError('SHOPIFY_CATALOG_CHANGED', 'Refresh the catalog, shop and SKU ownership before binding.');
+  }
+  if (!verified.finalSkuVerified || !confirmedSheetReceipts(store, correlationId, assignment, verified.digest, clock()) ||
+      verified.product.hasSalesChannelPublication !== false || verified.product.publishedAt !== null ||
+      mockupifyDigest(verified.source) !== mockupifyDigest(row) ||
+      current.finding.state !== 'COMPLETED' || current.variants.some(v => !expected.has(JSON.stringify([v.option1, v.option2]))) ||
+      owners.length !== targets.size || new Set(owners.map(o => o.sku)).size !== targets.size ||
+      owners.some(o => o.productId !== productId || targets.get(o.sku) !== o.variantId)) {
+    throw new WorkerError('STANDING_BINDING_CHANGED', 'Reconcile the export identity before binding.');
+  }
+  const provenance = JSON.stringify({ ...proof.provenance, policy: policy.digest, source: mockupifyDigest([masterInput, [row]]),
+    finalization: verified.digest, product: mockupifyDigest(product) });
+  return { current, provenance };
 }
 
 async function classifyAssignments(options: {
@@ -179,7 +295,8 @@ async function classifyAssignments(options: {
     if (binding.spreadsheetId !== masterInput.spreadsheetId || binding.shopId !== shopId ||
         binding.status === 'rejected' || !assignments.has(binding.productSku)) continue;
     if (binding.status === 'stale' && skuBindings.has(binding.productSku)) continue;
-    const reason = confirmed(binding) ? 'OWNER_APPROVED_BINDING' : binding.status === 'stale' ? 'STALE_BINDING' :
+    const approval = binding.confirmation?.by === 'standing-export-verification' ? 'STANDING_APPROVED_BINDING' : 'OWNER_APPROVED_BINDING';
+    const reason = confirmed(binding) ? approval : binding.status === 'stale' ? 'STALE_BINDING' :
       binding.status === 'approved' ? 'INVALID_APPROVED_BINDING' : 'PROPOSED_BINDING';
     hint(binding.productId, binding.productSku, [reason]);
   }
@@ -191,12 +308,36 @@ async function classifyAssignments(options: {
   const match = indexProductionSources(captured.latest, assignments);
   // Match each product once, then retain full variant details only for bindings
   // that need per-variant verification. Other observations need only match evidence.
+  const standing = evidence.standing;
+  let identity: ShopIdentity | undefined;
+  let commit: ((check: () => void) => void) | undefined;
+  const projection = evidence.identityCatalog;
+  const baseline = projection && evidence.catalogCache && evidence.shopify.changedVariantOwners
+    ? projection.snapshot(shopId, clock(), []) : undefined;
+  const changes = () => (stage ?? withoutBatchStages)('CANDIDATE_CATALOG_VARIANT_CHANGES', signal =>
+    evidence.shopify.changedVariantOwners!(Math.max(0, baseline!.startedAt - versionOverlapMs), { signal }));
+  const before = baseline ? await changes() : [];
+  // A changed variant need not advance its parent timestamp. Never reuse known bindings,
+  // recorded export targets or any unsealed detail from the ordinary discovery cache.
+  const reuse = projection ? { details: baseline?.details ?? new Map<string, string>(),
+    excluded: new Set([...knownIds, ...before.map(v => v.productId)]) } : undefined;
   const products = await scanCatalog(evidence.shopify, shopId, [...knownIds], approvedIds, coverage, clock, product => ({
     matches: match(product, hintsByProduct.has(product.id) || productBindings.has(product.id)),
-    product: approvedIds.has(product.id) ? product : { ...product, variants: [] } satisfies ProductRead,
+    product: approvedIds.has(product.id) || (standing && hintsByProduct.has(product.id)) ? product : { ...product, variants: [] } satisfies ProductRead,
     variantCount: product.variants.length,
-  }), stage, evidence.catalogCache);
+    identity: evidence.identityCatalog ? projectCandidateIdentity(product) : undefined,
+  }), stage, standing && !projection ? undefined : evidence.catalogCache, shop => { identity = shop; }, reuse);
+  const anchor = coverage.reusedProductDetails ? baseline?.startedAt : undefined;
+  if (anchor !== undefined && (!isDeepStrictEqual(before, await changes()) ||
+      !isDeepStrictEqual(baseline, projection!.snapshot(shopId, clock(), [])))) {
+    throw new WorkerError('SHOPIFY_CANDIDATE_CHANGED', 'Variant changes or projection drift during incremental discovery.');
+  }
   const complete = coverage.complete;
+  if (standing && (coverage.drift || coverage.knownProductsOutsideCatalog || !identity ||
+      identity.domain !== standing.policy.shopDomain || !identity.scopes.includes('read_publications') ||
+      !identity.scopes.includes('read_products'))) {
+    throw new WorkerError('SHOPIFY_CATALOG_CHANGED', 'Refresh a stable catalog before standing identity verification.');
+  }
   for (const { productId, snapshot } of products.values()) {
     for (const [sku, signals] of snapshot?.matches ?? []) {
       hint(productId, sku, [...signals.reasons], [...signals.variants]);
@@ -208,6 +349,12 @@ async function classifyAssignments(options: {
       if (item.shopifyProductId !== productId && !productBindings.has(productId)) hint(productId, item.productSku, ['PRIOR_OBSERVATION']);
     }
   }
+  const unsettled = standing && (registry.dispatches.some(d => !d.settled) || registry.exports.some(({ journal: j }) =>
+    !excluded6240(registry.quarantine, shopId, standing.policy.digest, j) &&
+    (Object.values(j.claims).some(c => c.state === 'dispatching' || c.state === 'uncertain') ||
+      (j.claims.start_export && !j.exportTerminal) || (j.directFinalization && !j.directFinalization.verifiedAt))));
+  const manualProducts = new Set(prior.filter(item => item.state === 'MANUAL_REVIEW')
+    .flatMap(item => item.observations.map(o => o.productId)));
   const previous = new Map(prior.map(item => [item.id, item]));
   const liveByRow = new Map([...groups.values()].flat().map(row => [row.sourceRow, row]));
   const items: ProductionItem[] = [];
@@ -250,6 +397,9 @@ async function classifyAssignments(options: {
       lastError: observations.find(observation => observation.lastError)?.lastError ?? null,
     };
     const classify = (): Finding => {
+      if (sku === quarantine6240.sku || candidateIds.includes(quarantine6240.product)) {
+        return finding('MANUAL_REVIEW', 'QUARANTINED_UNSETTLED');
+      }
       if (source && source.rows.length > 1) return finding('MANUAL_REVIEW', 'DUPLICATE_SOURCE_PRODUCT_SKU');
       if (history && [...history].filter(validSku).length > 1) return finding('MANUAL_REVIEW', 'HISTORICAL_ARTWORK_SKU_CONFLICT');
       if (bindings.length > 1 || (!approved && potentialDuplicate) ||
@@ -280,12 +430,25 @@ async function classifyAssignments(options: {
       if (journal && Object.values(journal.claims).some(claim => claim.state === 'dispatching' || claim.state === 'uncertain')) {
         return finding('MANUAL_REVIEW', 'MOCKUPIFY_OPERATION_RECONCILIATION_REQUIRED');
       }
+      // A read-only refresh must never clear an outstanding review before the next standing scan.
+      if (!approved && journal?.claims.start_export &&
+          (previous.get(id)?.state === 'MANUAL_REVIEW' || candidateIds.some(gid => manualProducts.has(gid)))) {
+        return finding('MANUAL_REVIEW', 'PRIOR_REVIEW_REQUIRED');
+      }
       if (!validSku(artworkSku)) return finding('AWAITING_SOURCE', 'MISSING_OR_INVALID_ARTWORK_SKU');
       if (!approved) {
         if (dispatches.length) return finding('MANUAL_REVIEW', 'SKU_DISPATCH_WITHOUT_APPROVED_BINDING');
         if (!binding && stale.has(sku)) return finding('MANUAL_REVIEW', 'STALE_BINDING');
         if (!live) return finding('AWAITING_SOURCE', 'LIVE_SOURCE_REQUIRED_FOR_BINDING_OR_EXPORT');
-        if (candidates.length) return finding('AWAITING_BINDING', 'OWNER_BINDING_REQUIRED');
+        if (candidates.length) {
+          if (record && !standing && !binding && journal?.directFinalization?.verifiedAt && journal.trackedCompletion?.completedAt &&
+              candidates[0]?.reasons.includes('RECORDED_MOCKUPIFY_EXPORT') && candidates[0].reasons.includes('PRODUCT_SKU_COLOR_SIZE') &&
+              candidates[0].matchingVariants.length === candidates[0].variantCount) {
+            return finding('AWAITING_BINDING', 'STANDING_VERIFICATION_PENDING');
+          }
+          if (standing && (!record || binding || !complete)) return finding('MANUAL_REVIEW', 'UNVERIFIED_EXPORT_IDENTITY');
+          return finding('AWAITING_BINDING', 'OWNER_BINDING_REQUIRED');
+        }
         if (row?.completion !== null) return finding('MANUAL_REVIEW', 'COLUMN_I_WITHOUT_BOUND_PRODUCT');
         if (!row || ![row.sheetArtworkName, row.title, row.vendor, row.garment, row.rawColors].every(hasText)) {
           return finding('AWAITING_SOURCE', 'MISSING_ARTWORK_OR_GARMENT_DETAILS');
@@ -311,11 +474,68 @@ async function classifyAssignments(options: {
       if (current.variantIds.length) detail.lastVerifiedAt = observation.observedAt;
       return current.finding;
     };
-    const result = classify();
+    let result = classify();
+    if (result.state === 'AWAITING_BINDING' && standing && record && journal && row && identity) {
+      const candidate = candidates[0]!;
+      const productId = candidate.productId;
+      const product = products.get(productId)?.snapshot?.product;
+      const { policy, store } = standing;
+      const assignment = { spreadsheetId: masterInput.spreadsheetId, rowNumber: row.sourceRow, productSku: sku,
+        artworkSku: row.artworkSku!, shopId, productId };
+      const conflict = registry.bindings.some(b => (b.shopId === shopId && b.productId === productId) ||
+        (b.spreadsheetId === assignment.spreadsheetId && (b.productSku === sku || b.rowNumber === row.sourceRow))) ||
+        registry.exports.some(other => other !== record && (exportGids(other).includes(productId) ||
+          other.journal.exportId === journal.exportId || other.journal.plan.correlation.productSku === sku ||
+          (other.journal.plan.correlation.spreadsheetId === assignment.spreadsheetId &&
+            other.journal.plan.correlation.sourceRow === row.sourceRow))) ||
+        registry.preparations?.some(draft => draft.spreadsheetId === assignment.spreadsheetId &&
+          (draft.sourceRow === row.sourceRow || draft.productSku === sku));
+      if (conflict || unsettled || !product ||
+          !policy.creationWindow || !policy.continuous ||
+          policy.expiresAt <= clock() || journal.creationQualityReview || !journal.directFinalization?.verifiedAt ||
+          row.completion !== 'Yes' || !journal.trackedCompletion?.completedAt ||
+          registry.historicalSheetHolds?.includes(journal.plan.correlation.correlationId) ||
+          mockupifyDigest(journal.skuHandoff?.assignment ?? null) !== mockupifyDigest(assignment) ||
+          candidates.length !== 1 || candidate.confidence !== 'RECORDED_LINK' ||
+          !candidate.reasons.includes('RECORDED_MOCKUPIFY_EXPORT') || !candidate.reasons.includes('PRODUCT_SKU_COLOR_SIZE') ||
+          candidate.matchingVariants.length !== product.variants.length || product.variants.length === 0) {
+        result = finding('MANUAL_REVIEW', 'UNVERIFIED_EXPORT_IDENTITY');
+      } else if (commit) {
+        result = finding('AWAITING_BINDING', 'STANDING_VERIFICATION_PENDING');
+      } else {
+        try {
+          const { current, provenance } = await verifyStandingBinding(evidence, standing, record, assignment, row,
+            product, identity, products, clock);
+          const snapshot = structuredClone(product);
+          commit = check => {
+            standing.guard();
+            if (clock() >= policy.expiresAt) throw new WorkerError('PHASE_C_POLICY_CHANGED', 'Refresh the standing grant.');
+            const binding = store.recordStandingBinding(journal, snapshot, clock(), provenance, check);
+            const item = items.find(item => item.id === id)!;
+            Object.assign(item, makeItem(id, current.finding, { ...detail, bindingId: binding.id, shopifyProductId: productId,
+              shopifyVariantIds: current.variantIds, variants: current.variants, lastVerifiedAt: clock(),
+              exportAssessment: 'EXISTING_PRODUCT_VERIFIED' }));
+          };
+        } catch (error) {
+          // Only assignment-specific conflicts belong in the durable manual-review queue.
+          if (!(error instanceof WorkerError) || ![
+            'PHASE_C_POLICY_PLAN_MISMATCH', 'MOCKUPIFY_PROVENANCE_REQUIRED', 'MISSING_EXPECTED_VARIANTS',
+            'PIPELINE_EXPORT_UNVERIFIED', 'PIPELINE_SOURCE_CHANGED', 'SKU_HANDOFF_ASSIGNMENT_CONFLICT',
+            'FINAL_SKU_VARIANT_IDENTITY', 'FINAL_SKU_CONFLICT', 'FINAL_SKU_TAG_CONFLICT',
+            'FINAL_SKU_PRODUCT_CHANGED', 'STANDING_BINDING_CHANGED',
+          ].includes(error.code)) throw error;
+          result = finding('MANUAL_REVIEW', error.code);
+        }
+      }
+    }
     detail.exportAssessment = detail.shopifyProductId && detail.shopifyVariantIds?.length ? 'EXISTING_PRODUCT_VERIFIED'
       : !complete ? 'SCAN_INCOMPLETE'
       : candidates.some(candidate => candidate.product !== null) ? 'POSSIBLE_EXISTING_PRODUCT'
       : result.state === 'AWAITING_EXPORT' ? 'NO_MATCH_IN_COMPLETE_SCAN' : 'INSUFFICIENT_EVIDENCE';
+    if (result.issues.includes('STANDING_VERIFICATION_PENDING')) {
+      detail.operatorApprovalRequired = false;
+      detail.requiredNextAction = 'Verify the recorded export during standing discovery.';
+    }
     const priorItem = previous.get(id);
     if (detail.lastVerifiedAt === undefined && detail.bindingId && priorItem?.bindingId === detail.bindingId) {
       detail.lastVerifiedAt = priorItem.lastVerifiedAt;
@@ -340,11 +560,12 @@ async function classifyAssignments(options: {
     items.push(makeItem(`shopify:${mockupifyDigest([shopId, product.productId])}`, result,
       { observations, dispatches, lastError: product.lastError, productEvidenceDigest: product.digest }));
   }
-  return items;
+  return { items, commit, anchor, projections: [...products.values()].flatMap(product => product.snapshot?.identity ? [product.snapshot.identity] : []) };
 }
 
 export async function discoverProduction(queue: ProductionQueue, evidence: Evidence, clock = Date.now, stage?: RunBatchStage) {
-  const run = queue.begin(evidence.shopId, clock());
+  const startedAt = clock();
+  const run = queue.begin(evidence.shopId, startedAt);
   const heartbeat = setInterval(() => {
     try { queue.renew(run, clock()); }
     catch { /* Retry on the next tick. Publication still requires the durable owner token. */ }
@@ -363,7 +584,7 @@ export async function discoverProduction(queue: ProductionQueue, evidence: Evide
     ]);
     const approvedIds = new Set(registry.bindings.filter(binding => binding.shopId === evidence.shopId && confirmed(binding))
       .map(binding => binding.productId));
-    const items = await classifyAssignments({ shopId: evidence.shopId, groups, captured, registry, prior, knownIds,
+    const { items, projections, commit, anchor } = await classifyAssignments({ shopId: evidence.shopId, groups, captured, registry, prior, knownIds,
       evidence, approvedIds, coverage, clock, stage });
     const after = groupRows(await evidence.readSource());
     const digest = (value: typeof groups) => mockupifyDigest([...value].sort(([a], [b]) => (a ?? '').localeCompare(b ?? '')));
@@ -385,9 +606,14 @@ export async function discoverProduction(queue: ProductionQueue, evidence: Evide
       throw new WorkerError('PRODUCTION_SOURCE_CHANGED',
         `Master Input changed during discovery (${summary || 'group structure changed'}${extra}). Run discovery again.`);
     }
-    if (mockupifyDigest(registry) !== mockupifyDigest(evidence.readRegistry())) {
+    const check = () => {
+      if (mockupifyDigest(registry) === mockupifyDigest(evidence.readRegistry())) return;
       throw new WorkerError('PRODUCTION_REGISTRY_CHANGED', 'Worker evidence changed during discovery. Run discovery again.');
-    }
+    };
+    queue.renew(run, clock());
+    if (commit) commit(check);
+    else check();
+    if (coverage.complete) evidence.identityCatalog?.replace(evidence.shopId, anchor ?? startedAt, clock(), projections, coverage);
     queue.publish(run, items, clock(), coverage);
     return queue.snapshot();
   } catch (error) {

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { GoogleAuth } from 'google-auth-library';
 import { WorkerError } from './model.js';
 import { trackCoordinatedWorkbookWrite } from './master-input-coordination.js';
@@ -103,7 +104,7 @@ export async function verifyPendingIntegration(record: PendingIntegration, sheet
   const rows = await sheet.readBacklog();
   const index = indexOfBacklog(rows, record);
   const row = index === undefined ? undefined : rows[index];
-  if (!row || row[5] !== record.productGid || row[7] !== 'Yes' || row[15] !== record.correlationId ||
+  if (!row || row[4] !== String(record.sourceRow) || row[5] !== record.productGid || row[7] !== 'Yes' || row[15] !== record.correlationId ||
       !row[8] || !row[9] || !row[10] || row[2] !== record.title || row[3] !== record.designer ||
       (record.artworkDriveId !== undefined && row[16] !== record.artworkDriveId) ||
       (record.artworkSha256 !== undefined && row[17] !== record.artworkSha256)) {
@@ -115,7 +116,8 @@ function columnName(index: number): string {
   return (index < 26 ? '' : columnName(Math.floor(index / 26) - 1)) + String.fromCharCode(65 + index % 26);
 }
 
-export async function markTrackedMasterInput(record: PendingIntegration, sheet: TrackedCompletionSheet, guard: () => void, headerRow = 1) {
+export async function markTrackedMasterInput(record: PendingIntegration, sheet: TrackedCompletionSheet, guard: () => void,
+  headerRow = 1, verifyBinding?: () => Promise<void>) {
   const tab = `'${masterInput.tab}'`;
   const headersRange = `${tab}!${headerRow}:${headerRow}`;
   const normalize = (value: unknown) => typeof value === 'string' ? value.trim().toLowerCase() : '';
@@ -154,6 +156,7 @@ export async function markTrackedMasterInput(record: PendingIntegration, sheet: 
     if (mockupifyDigest((await sheet.get(headersRange))[0]?.map(normalize)) !== mockupifyDigest(headers)) {
       backlogHold('MASTER_INPUT_COMPLETION_HEADERS', 'The completion headers changed during writeback.');
     }
+    await verifyBinding?.();
     const latest = await inspect();
     if (columns.some(index => latest[index] !== values[index])) {
       backlogHold('MASTER_INPUT_COMPLETION_CONFLICT', 'Completion values changed before writeback.');
@@ -215,4 +218,81 @@ export function authenticatedTrackedCompletionSheet(): TrackedCompletionSheet {
     },
     updateBacklog: (row, values) => putCells(values.map(({ column, value }) => ({ range: `'${tab}'!${columnName(column)}${row}`, value }))),
   };
+}
+
+// Only replace messages with a known Worker signature. Bare codes can also be manual notes.
+const blockerLabels = new Map(Object.entries({
+    ARTWORK_ORIGINAL_NOT_FOUND: 'Original artwork was not found',
+    ARTWORK_APPROVED_REVISION_MISMATCH: 'Current artwork revision differs from the approved revision',
+    ARTWORK_DESTINATION_CHECKSUM: 'Uploaded artwork failed checksum verification',
+    ARTWORK_UPSCALE_APPROVAL_REQUIRED: 'Artwork upscale approval is required',
+    PHASE_C_DESCRIPTION_REQUIRED: 'A valid product description is required',
+    PREPARATION_MOCKUPIFY_RECONCILIATION_REQUIRED: 'Existing Mockupify activity needs reconciliation',
+    PREPARATION_COMPLETED_TITLE_MATCH: 'Title matches an already completed product',
+    MOCKUPIFY_HTTP_ERROR: 'Mockupify returned an HTTP error',
+    SUPPLIER_COLOR_CODE_MAPPING_REQUIRED: 'Supplier color mapping is required',
+    PHASE_C_UNSUPPORTED_GARMENT: 'Garment is outside the supported templates',
+    SHOPIFY_TRANSIENT: 'Shopify temporarily unavailable',
+    INVALID_INPUT: 'The worker rejected a required input',
+}));
+const generatedBlockers = new Set([...blockerLabels].map(([code, label]) => label + ' (' + code + ')'));
+
+export async function syncShopifyBlockers(sheet: Pick<TrackedCompletionSheet, 'get' | 'putCells'>,
+  results: readonly { sku: string | null; state: string; issue: string | null }[],
+  completed: ReadonlySet<string>, guard: () => void) {
+  const targets = new Map<string, string>();
+  for (const { sku, state, issue } of results) {
+    if (!sku) continue;
+    targets.delete(sku);
+    if (!['held', 'failed', 'created_needs_review', 'waiting_hextom'].includes(state) ||
+        !issue || !/^[A-Z][A-Z0-9_]{1,95}$/.test(issue) || issue === 'PHASE_C_CYCLE_CANDIDATE_LIMIT') continue;
+    const label = blockerLabels.get(issue);
+    targets.set(sku, label ? label + ' (' + issue + ')' : issue);
+  }
+  for (const sku of completed) targets.set(sku, '');
+  if (!targets.size) return 0;
+  const range = "'Master Input'!H:Q";
+  const fail = (): never => { throw new WorkerError('SHOPIFY_BLOCKER_WRITE_UNVERIFIED', 'Verify Shopify blocker identity and readback.'); };
+  async function inspect() {
+    guard();
+    const displayed = await sheet.get(range, 'FORMATTED_VALUE');
+    guard();
+    const entered = await sheet.get(range, 'FORMULA');
+    for (const [header] of [displayed, entered]) {
+      if (header?.[0] !== 'Product SKU' || header[1] !== 'Tees-4 Completed' ||
+          header[3] !== 'Artwork SKU' || header[9] !== 'Shopify Blocker') fail();
+    }
+    const matches = new Map<string, number>();
+    for (const [index, [value]] of displayed.entries()) {
+      const key = String(value ?? '').trim();
+      if (index && targets.has(key)) matches.set(key, matches.has(key) ? -1 : index);
+    }
+    return [...targets].flatMap(([sku, value]) => {
+      const index = matches.get(sku);
+      if (!index || index < 0) return [];
+      const row = displayed[index]!;
+      const raw = entered[index];
+      const artwork = row[3];
+      const agrees = (input: unknown, text: string) => String(input) === text ||
+        (typeof input === 'string' && input.startsWith('='));
+      if (!raw || row[0] !== sku || typeof artwork !== 'string' || !artwork ||
+          !sku.startsWith(artwork + '-') || !agrees(raw[0], sku) || !agrees(raw[3], artwork) ||
+          (row[1] ?? '') !== (value ? '' : 'Yes') || (raw[1] ?? '') !== (row[1] ?? '')) return [];
+      return [{ index, sku, artwork, h: raw[0], k: raw[3], value, current: raw[9] ?? '', shown: row[9] ?? '' }];
+    });
+  }
+  const before = await inspect();
+  const edits = before.filter(r => typeof r.current === 'string' && r.current === r.shown && r.current !== r.value &&
+    (r.current === '' || generatedBlockers.has(r.current)));
+  if (!edits.length) return 0;
+  if (!isDeepStrictEqual(before, await inspect())) fail();
+  const cells = edits.map(({ index, value }) => ({ range: "'Master Input'!Q" + (index + 1), value }));
+  const expected = before.map(r => edits.includes(r) ? { ...r, current: r.value, shown: r.value } : r);
+  guard();
+  // Keep the fence through reconciliation, including lost POST or GET responses.
+  await trackCoordinatedWorkbookWrite(async () => {
+    await sheet.putCells(cells);
+    if (!isDeepStrictEqual(expected, await inspect())) fail();
+  });
+  return cells.length;
 }
