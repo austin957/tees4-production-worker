@@ -12,7 +12,7 @@ import { assertTemplateEvidenceGrant, projectedTemplateTags, readTemplateEvidenc
   verifyTemplateReference, verifyTemplateSupplierEvidence } from './production-template-evidence.js';
 import type { TemplateReview } from './production-template-evidence.js';
 import { completeTrackedProduction } from './pipeline-sheet-completion.js';
-import { authenticatedTrackedCompletionSheet } from './pending-integrations.js';
+import { authenticatedTrackedCompletionSheet, syncShopifyBlockers } from './pending-integrations.js';
 import { withMasterInputCoordination } from './master-input-coordination.js';
 import { admissionHold, admissionTemplate, standingRowAdmission, assertStandingAdmissionPlan, parseAdmissionPolicy, reviewedTemplateMetadata } from './production-admission-policy.js';
 import { originalFromPlan, originalFromRun, standingArtwork, standingArtworkPriority, standingOriginalProbe } from './production-admission-artwork.js';
@@ -1740,6 +1740,16 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
       return completedAt === undefined || before.get(sku)?.trackedCompletion?.completedAt !== undefined || !journal.shopifyProductGid
         ? [] : [{ sku, completedAt, productGid: journal.shopifyProductGid }];
     });
+    if (lock && completionWriteEnabled && standing?.continuous && env.TEES4_SCHEDULED_PRODUCT_CYCLE === 'true') {
+      try {
+        const updated = await syncShopifyBlockers(authenticatedTrackedCompletionSheet(), results,
+          new Set(verifiedCompletions.map(c => c.sku)), guard);
+        diagnostic({ event: 'shopify_blockers_synced', updated });
+      } catch {
+        diagnostic({ event: 'shopify_blockers_sync_failed', issue: 'SHOPIFY_BLOCKER_WRITE_UNVERIFIED' });
+        throw new WorkerError('SHOPIFY_BLOCKER_WRITE_UNVERIFIED', 'Review Shopify blocker synchronization.');
+      }
+    }
     for (const completion of verifiedCompletions) {
       const journal = after.get(completion.sku)!;
       const registered = journal.plan.productionRow && journal.claims.create_batch?.claimedAt;
