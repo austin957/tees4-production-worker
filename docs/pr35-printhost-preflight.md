@@ -1,6 +1,6 @@
-## Current grouped candidate 87b4f1a337d9bb74b9b5905eb5bdb36c80dfe800 - NO-GO
+## Current grouped candidate 46e2386a1869bdd9e4738fe04cf4fa765d7afb5c - NO-GO
 
-Verify 203/203 Windows Node 24 files and separately review launcher changes. Leave all flags off. Read docs/shared-artwork-export.md first. Keep existing 6240 exception exact. Require current publication isolation, reviewed grants, installed file/task reconciliation and fresh host checks below. No production backup or migration has been performed.
+See [workbook recovery hold](pr35-workbook-recovery.md) before any restart. Verify 203/203 Windows Node 24 files and separately review launcher changes. Leave all flags off. Read docs/shared-artwork-export.md first. Keep existing 6240 exception exact. Require current publication isolation, reviewed grants, installed file/task reconciliation and fresh host checks below. No production backup or migration has been performed.
 
 Before separately authorized additive provisioning, drain work, verify no leases or unresolved claims, verify all five backups and disposable restores under separate authority. Rehearse provisioning on an isolated restored copy first. Require exact group schema inventory, parent/child counts, claims, reservations and receipts after reopen and restore. Reject partial DDL. Reverify durability following migration. Never remove extension tables or triggers.
 
