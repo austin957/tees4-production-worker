@@ -1,5 +1,5 @@
 {
-  "revision": "d05b859a76e73586431ba4bdc091f0056d43acc3",
+  "revision": "860429952137454ab3f051afb256ba645f570c51",
   "count": 203,
   "files": [
     {
@@ -156,7 +156,7 @@
     },
     {
       "file": "src/mockupify-export-group-journal.js",
-      "sha256": "25c64d8aa746e0c14c2ee895746374cb8c3490c9624fc8fa9911f50b293fd728"
+      "sha256": "aee48355d57179e1f41fa5de9e5c6f46ef1b63384d7858b52bf539cc90a6cc05"
     },
     {
       "file": "src/mockupify-export-group.js",
@@ -264,7 +264,7 @@
     },
     {
       "file": "src/production-artwork-automatic.js",
-      "sha256": "c201895f796844229acdcea1733a077f0e5ca6da94a8e6c1b870a05283fd7b62"
+      "sha256": "845d5d5e41917471760da0ac52085827d645876e1d067eb3c6bfce98aa1c99c0"
     },
     {
       "file": "src/production-artwork-cli.js",
@@ -284,7 +284,7 @@
     },
     {
       "file": "src/production-artwork-intake.js",
-      "sha256": "098cf2956fe205fdbf677fedb7a0e1b6e008e75c5adf47ff42b220fec5896a03"
+      "sha256": "9ed90d4ba3e47e5f9930865c906fcae9028ffa58edfd5e0e4d2a1e6bc3d11337"
     },
     {
       "file": "src/production-artwork-resize.js",
@@ -316,11 +316,11 @@
     },
     {
       "file": "src/production-discovery.js",
-      "sha256": "f70a56a43a38c8dad88d51f7b6407b79d11a96b909b00d7f8be13ca1b1a95fa8"
+      "sha256": "f9aa65ea3d92399c302444fae17c8253be1dcac6ce3daf05afe7684d4c01690d"
     },
     {
       "file": "src/production-export-group.js",
-      "sha256": "44b25b9a25aa7f1198d2044b592fcfc0fc67bd5eb8f88ab7f85cfdd614d70ca2"
+      "sha256": "e837605cb7597e88784590edd57c3bc935cd4f3768c610fc5769ddb96c975535"
     },
     {
       "file": "src/production-festive-recovery.js",
@@ -424,7 +424,7 @@
     },
     {
       "file": "src/production-state.js",
-      "sha256": "8d77deca0a035014e0e328a173ea2b6a913a55b066643583619b92a8865bfcdc"
+      "sha256": "ed9490a898fd39ee891de11ace3f75903acb24f200fe981dd90fccc17fb94d03"
     },
     {
       "file": "src/production-supplier-color-mapping.js",
@@ -608,7 +608,7 @@
     },
     {
       "file": "test/mockupify-export-group.test.js",
-      "sha256": "0e8eecfa31578dfb8c86434b2807a96d3d3ecb2b7d49c0f4229dbcdbeea90783"
+      "sha256": "8c541f8870bb70096b23741fda0cf57622162152629b76a4e3fc96860f564617"
     },
     {
       "file": "test/mockupify-output-presentation.test.js",
@@ -660,7 +660,7 @@
     },
     {
       "file": "test/production-artwork-automatic.test.js",
-      "sha256": "56579d2a55b45318801c8398d740007358ac56cdb1dc43ef6898e6844eb9fb28"
+      "sha256": "7aea6fc1a55e48ee1d650646f91bf89138b3bfacf103105b99977ee108f814fc"
     },
     {
       "file": "test/production-artwork-handoff.test.js",
@@ -728,7 +728,7 @@
     },
     {
       "file": "test/production-preparation.test.js",
-      "sha256": "92ec827fd86f9ec62568c5f3d9ab499ee8aefeaf214d2f83dc73401c6f77dd11"
+      "sha256": "09b13b24c19d371ec7f3334bc43f4b8692b9933828f0a2de185fc001d1ad0f98"
     },
     {
       "file": "test/production-product-automation.test.js",

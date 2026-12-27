@@ -1,6 +1,6 @@
 # PR 35 production decisions and remaining technical gates
 
-Draft only. Runtime d05b859a76e73586431ba4bdc091f0056d43acc3 supersedes d4c9528. This register supersedes the renewal and global publication-hold language in earlier handoffs. No launch authorization is implied.
+Draft only. Runtime 860429952137454ab3f051afb256ba645f570c51 supersedes d4c9528. This register supersedes the renewal and global publication-hold language in earlier handoffs. No launch authorization is implied.
 
 | Owner decision on PR 35 | Candidate behavior and limits |
 | --- | --- |
@@ -12,6 +12,10 @@ Draft only. Runtime d05b859a76e73586431ba4bdc091f0056d43acc3 supersedes d4c9528.
 | 8110279289, 8110296192, 8110417879 | Bounded GET retry covers 408, 429 and transient server responses. No blind POST retry. Screen beyond five rows and reacquire fences after new verified receipts. Linked terminal integrations remain reserved. Unverified write claims, unresolved exports and conflicting evidence still stop progression. Preserve the 6240 exclusion, 16:15 Central cutoff, 60-minute margin and 16:15-22:00 blackout. |
 | 8110347548 | On-demand preparation uses existing receipts first. A linked export and ready featured image are checked before new color-policy completion. The journal and pipeline issue identify pending work. Media readiness cannot verify the rendered pixels. Missing provider media still requires reconciliation. |
 | 8110446243 | Grouping stays off. When released, derive two to four distinct child plans from compatible rows or resume stored plans. No individual group file. Keep original grant and placement pins. The pinned installed launcher is preserved, so reconcile its older external grant requirement before grouped activation. |
+
+## Review corrections
+
+The first candidate 7c8097e is withdrawn. Hosted review found a legacy file was dropped before automatic preparation, and discovery still assumed size-bearing SKUs. The current reader verifies ancestry again before generation. Standing discovery matches each handoff variant GID to its own size and color and checks stable product readback plus both completion receipts. Repeated color targets cannot collapse the variant set. The separate capacity review found that a historical sheet hold could strand a group. The scheduler now defers grouped admission in that case, preserving ordinary row processing. Registration and claim use the same transactional capacity check. Grouping therefore needs historical hold resolution before activation.
 
 ## Release status
 
