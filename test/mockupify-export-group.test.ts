@@ -1,3 +1,4 @@
+import { conflictingSingleExport } from '../src/mockupify-export-group-journal.js';
 import { checkSchema } from '../src/mockupify-durability.js';
 import { groupInventory } from '../src/export-group-inventory.mjs';
 import { groupedProvider } from '../src/mockupify-group-transport.js';
@@ -483,6 +484,14 @@ test('an existing uncertain operation prevents a grouped provider request', asyn
   using db = new DatabaseSync(f.filename);
   db.prepare('INSERT INTO mockupify_writer_journal(correlation_id,product_sku,body) VALUES (?,?,?)')
     .run('prior', 'prior', JSON.stringify({ claims: { upload_design: { state: 'uncertain' } } }));
+  assert.ok(conflictingSingleExport(db, 'fixture', null, ['prior']));
+  for (const state of ['acknowledged', 'uncertain']) {
+    db.prepare('UPDATE mockupify_writer_journal SET export_id=20212, body=? WHERE correlation_id=?')
+      .run(JSON.stringify({ exportId: 20212, batchId: null, designId: null, exportTerminal: true,
+        claims: { start_export: { state } }, plan: { review: { shop: { id: 'fixture' } },
+          correlation: { productSku: 'prior', correlationId: 'prior' } } }), 'prior');
+    assert.ok(conflictingSingleExport(db, 'fixture', null, ['prior']));
+  }
   await assert.rejects(async () => f.register(), { code: 'EXPORT_GROUP_CAPACITY' });
   assert.equal(db.prepare('SELECT COUNT(*) n FROM mockupify_export_groups').get()!.n, 0);
   assert.deepEqual(f.posts, []);

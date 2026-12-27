@@ -89,12 +89,12 @@ export class Store {
   }
 
   // No automatic DDL. The release migration is separate from ordinary startup.
-  productionExportGroups() {
+  productionExportGroups(verifiedHolds?: () => readonly string[]) {
     if (this.readOnly || !groupInventory(this.db)) {
       throw new WorkerError('EXPORT_GROUP_SCHEMA_REQUIRED', 'Require the checked additive group schema.');
     }
     return new MockupifyExportGroupJournal(this.db, run => this.transaction(run),
-      (at, exporting) => this.takeMockupifyRequest(at, exporting), 'production');
+      (at, exporting) => this.takeMockupifyRequest(at, exporting), 'production', verifiedHolds);
   }
 
   simulatedExportGroups() {

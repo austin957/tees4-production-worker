@@ -70,9 +70,37 @@ export function exportGroupIdentity(plans: readonly SupervisedMockupifyPlan[]) {
   return mockupifyDigest(['export-group-v1', first.review.shop.id, first.source.artworkSku, exportGroupDigest(plans)]);
 }
 
+const historicalPins = new Map([
+  [20208, ['1f63e5bd0713fad62ce4454e56475bd2984918cc911ecea1e6ef8c849f35acf3', '89a33a7f7b388601ba53abb3b76f11394e08e63cd16f9a06b1c2288e43275a89']],
+  [20212, ['49ce668d39d405f3af154d8348948d73dece9dc31243553d266ffd77ef603c31', '2d90357dc9d484b0dd9f0f1b7037067ad690c1442b3a17a39df0987f75e8ecfb']],
+  [20216, ['fc5e6ae7ed2663987950b255c22e521d28e3ee93f151923f61a397fc56c247db', 'b18c5488d02caec5aebf5817ece87f8145613925de15fd659fbd2a1c2426bc2b']],
+]);
+
+export function conflictingSingleExport(db: DatabaseSync, shop: string, skip: string | null, historical: readonly string[]) {
+  const conflicts = db.prepare(`SELECT correlation_id,product_sku,batch_id,design_id,export_id,body FROM mockupify_writer_journal j WHERE correlation_id IS NOT ? AND
+    (EXISTS (SELECT 1 FROM json_each(j.body,'$.claims') c WHERE json_extract(c.value,'$.state') IS NULL OR
+      json_extract(c.value,'$.state') NOT IN ('acknowledged','recovered')) OR
+      ((export_id IS NOT NULL OR json_type(body,'$.claims.start_export') IS NOT NULL) AND
+        (json_extract(body,'$.exportTerminal') IS NOT 1 OR json_extract(body,'$.trackedCompletion.completedAt') IS NULL)))`).all(skip);
+  return conflicts.some(row => {
+    const id = String(row.correlation_id);
+    if (!historical.includes(id)) return true;
+    const journal = JSON.parse(String(row.body)) as MockupifyJournal;
+    const pair = historicalPins.get(journal.exportId ?? 0);
+    if (!pair || row.export_id !== journal.exportId || row.batch_id !== journal.batchId || row.design_id !== journal.designId ||
+        row.product_sku !== journal.plan.correlation.productSku || journal.plan.correlation.correlationId !== id || journal.plan.review.shop.id !== shop ||
+        !journal.exportTerminal || journal.publicationObserved || journal.directFinalization || journal.automaticSkuClaim ||
+        Object.values(journal.claims).some(c => c.state !== 'acknowledged') || mockupifyDigest(journal) !== pair[0]) return true;
+    const history = db.prepare('SELECT body FROM mockupify_writer_events WHERE correlation_id = ? ORDER BY sequence')
+      .all(id).map(e => JSON.parse(String(e.body)));
+    return mockupifyDigest(history) !== pair[1];
+  });
+}
+
 export class MockupifyExportGroupJournal {
   constructor(private readonly db: DatabaseSync, private readonly transaction: <T>(run: () => T) => T,
-    private readonly reserveRequest: (at: number, exporting: boolean) => number, readonly mode: SupervisedMockupifyPlan['mode'] = 'simulate') {}
+    private readonly reserveRequest: (at: number, exporting: boolean) => number, readonly mode: SupervisedMockupifyPlan['mode'] = 'simulate',
+    private readonly verifiedHolds?: () => readonly string[]) {}
 
   pending() {
     const row = this.db.prepare(`SELECT group_id FROM mockupify_export_group_children
@@ -171,11 +199,10 @@ export class MockupifyExportGroupJournal {
     const proof = verified6240(this.db);
     const skip = permits6240(proof, plan.review.shop.id, plan.productionRow?.standingPolicyDigest)
       ? quarantine6240.correlation : null;
-    if (this.db.prepare(`SELECT 1 FROM mockupify_writer_journal j WHERE correlation_id IS NOT ? AND
-      (EXISTS (SELECT 1 FROM json_each(j.body,'$.claims') c WHERE json_extract(c.value,'$.state') IS NULL OR
-        json_extract(c.value,'$.state') NOT IN ('acknowledged','recovered')) OR
-        ((export_id IS NOT NULL OR json_type(body,'$.claims.start_export') IS NOT NULL) AND
-          (json_extract(body,'$.exportTerminal') IS NOT 1 OR json_extract(body,'$.trackedCompletion.completedAt') IS NULL)))`).get(skip) ||
+    // Match only the reviewed immutable journal + event pairs. The fresh registry also verifies
+    // the paired Artwork dispatch proof. Never exempt a claim, incomplete export or different body.
+    const historical = this.mode === 'production' ? this.verifiedHolds?.() ?? [] : [];
+    if (conflictingSingleExport(this.db, plan.review.shop.id, skip, historical) ||
       this.db.prepare(`SELECT 1 FROM mockupify_export_group_children WHERE group_id <> ?
         AND json_extract(body,'$.journal.trackedCompletion.completedAt') IS NULL`).get(groupId)) {
       fail('EXPORT_GROUP_CAPACITY', 'Reconcile outstanding claims and complete every prior garment first.');

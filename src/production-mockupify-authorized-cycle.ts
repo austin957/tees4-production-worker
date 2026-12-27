@@ -300,7 +300,7 @@ export function assertCompletionOnlyExport(scope: CompletionOnlyExport, journal:
   }
 }
 
-export type PollScope = CompletionOnlyExport & { journalDigest: string; policyDigest: string };
+export type PollScope = CompletionOnlyExport & { groupId?: string; journalDigest: string; policyDigest: string };
 
 export function spreadsheetCompletionContext(spreadsheetFirst: boolean, validatedPoll: PollScope | undefined) {
   // Only the scheduled spreadsheet-first caller supplies a poll, after checking
@@ -377,7 +377,7 @@ export async function runScheduledPasses<T>(
     const result = await pass(scope, next => armed.push(next));
     const next = armed[0];
     if (!next || armed.length !== 1 || index >= 10) return result;
-    if (scope && (next.sku !== scope.sku || next.correlationId !== scope.correlationId ||
+    if (scope && (next.groupId !== scope.groupId || next.sku !== scope.sku || next.correlationId !== scope.correlationId ||
         next.exportId !== scope.exportId || next.policyDigest !== scope.policyDigest)) {
       throw new WorkerError('PHASE_C_COMPLETION_EXPORT_CHANGED', 'Stop polling a changed assignment.');
     }

@@ -1,5 +1,7 @@
+import { mockupifyDigest } from '../src/mockupify-writer-model.js';
+import { hoodiePlacement, matchesStandingTemplate } from '../src/production-template-evidence.js';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { readFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -62,9 +64,12 @@ test('reusable template evidence pins catalog and grant while rejecting explicit
   assert.equal(standing.expiresAt, Number.MAX_SAFE_INTEGER);
   read();
   assert.throws(() => readTemplateEvidence(path, later));
-  const priorEvidence = readTemplateEvidence(path, later, standing.creationWindow);
-  assert.doesNotThrow(() => assertTemplateEvidenceGrant(priorEvidence, standing, rule));
-  assert.throws(() => assertTemplateEvidenceGrant(priorEvidence, standing, { ...rule, metadataDigest: 'a'.repeat(64) }),
+  // A fixture grant cannot stand in for the reviewed 10681 baseline.
+  assert.throws(() => readTemplateEvidence(path, later, standing.creationWindow),
+    { code: 'PHASE_C_TEMPLATE_REVIEW_EXPIRED' });
+  assert.throws(() => assertTemplateEvidenceGrant(evidence, standing, rule),
+    { code: 'PHASE_C_TEMPLATE_EVIDENCE_INVALID' });
+  assert.throws(() => assertTemplateEvidenceGrant(evidence, standing, { ...rule, metadataDigest: 'a'.repeat(64) }),
     { code: 'PHASE_C_TEMPLATE_EVIDENCE_INVALID' });
   assert.doesNotThrow(() => verifyTemplateCatalog(evidence, omitted));
   assert.doesNotThrow(() => verifyTemplateCatalog(evidence, { ...omitted,
@@ -147,4 +152,18 @@ test('only the pinned 10681 missing detail becomes a row hold', () => {
     assert.equal(classifyReferenceFailure(10681, ref, error), error);
     assert.equal(isSkippableAdmissionIssue(error.code), false);
   }
+});
+
+test('standing hoodie approval pins every dashboard color, size count and placement', () => {
+  const rows = JSON.parse(readFileSync('docs/pr35-10681.json', 'utf8')) as number[][];
+  assert.equal(rows.length, 23);
+  assert.equal(new Set(rows.map(row => row[0])).size, 23);
+  assert.equal(rows.reduce((sum, row) => sum + row[3]!, 0), 179);
+  assert.equal(mockupifyDigest(rows), hoodiePlacement);
+  rows[0]![6] = -1;
+  assert.notEqual(mockupifyDigest(rows), hoodiePlacement);
+  const digest = '81bba3441f9962ac8af4cf7119f7dd3cc1b3e962f6746148679fbad0c5c8d9ee';
+  assert.ok(matchesStandingTemplate(10681, digest));
+  assert.ok(!matchesStandingTemplate(10682, digest));
+  assert.ok(!matchesStandingTemplate(10681, hoodiePlacement));
 });

@@ -544,7 +544,15 @@ export async function runSharedArtworkCycle(options: {
   const run = async () => {
     const lease = production ? production.lease : store.productionPipeline.acquire();
     try {
-      const journal = production ? store.productionExportGroups() : store.simulatedExportGroups();
+      const journal = production ? store.productionExportGroups(() => {
+        const current = options.readRegistry();
+        const { groups, ...ordinary } = current;
+        if (groups?.pending && groups.pending !== production.groupId) stop('EXPORT_GROUP_CAPACITY', 'Conflicting group.');
+        if (!standingQueueRoute(ordinary, policy.shopId, policy.digest).allowAdmission) {
+          stop('EXPORT_GROUP_CAPACITY', 'Another export owns the slot.');
+        }
+        return current.historicalSheetHolds ?? [];
+      }) : store.simulatedExportGroups();
       const guard = () => {
         store.productionPipeline.guard(lease);
         if (production) { assertCoordinatedGroup(); production.guard(); }
@@ -581,7 +589,8 @@ export async function runSharedArtworkCycle(options: {
             try {
               await worker.finish(group.id, child.journal.plan.correlation.productSku, writer, coordinated);
             } catch (error) {
-              // Only a local pre-write product mismatch can be isolated here.
+              // A missing image is transient. Retry this garment on the next observation.
+              if (error instanceof WorkerError && error.code === 'SHOPIFY_ARTWORK_PENDING') continue;
               if (!(error instanceof WorkerError) || error.code !== 'EXPORT_GROUP_SHOPIFY_MISMATCH') throw error;
               journal.updateChild({ ...fresh, issue: error.code }, { event: 'garment_held', at: clock() });
             }

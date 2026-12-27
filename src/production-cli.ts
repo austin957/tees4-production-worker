@@ -684,10 +684,7 @@ async function standingTemplateMetadata(live: TemplateReview,
     const evidence = readTemplateEvidence(rule.metadataEvidence, now, policy.creationWindow);
     assertTemplateEvidenceGrant(evidence, policy, rule);
     verifyTemplateCatalog(evidence, live);
-    if (policy.creationWindow && rule.id === 10681) {
-      admissionHold('PHASE_C_10681_BASELINE_REQUIRED', 'Require independently verified current print rectangles for all hoodie colors.');
-    }
-    if (evidence.schemaVersion === 1) await verifyTemplateReference(evidence, store, client);
+    if (evidence.schemaVersion === 1 && !(policy.creationWindow && rule.id === 10681)) await verifyTemplateReference(evidence, store, client);
     else verifyTemplateSupplierEvidence(evidence, colors);
     return { ...evidence, evidenceSource: evidence.dashboard.reference };
   }
@@ -751,6 +748,7 @@ async function prepareStandingRow(options: {
   readSource: ReturnType<typeof readConfiguredSource>; source: SupervisedSourceRow; policy: AdmissionPolicy;
   guard: () => void; verifyPilot: () => Promise<void>; skuEvidence?: Parameters<typeof verifyAutomaticSkuAuthority>[1];
   groupOnly?: boolean;
+  preview?: AdmissionPreview;
   recovery?: FestiveRecovery;
   probeOriginal?: ReturnType<typeof standingOriginalProbe>;
   queued?: { entry: QueuedSource; checkpoint: SheetQueueCheckpoint };
@@ -782,7 +780,7 @@ async function prepareStandingRow(options: {
     name => name === 'STANDING_ARTWORK_PRODUCTION' ? 0 :
       name === 'REGISTRATION_PHASE_C' ? 24 * 60_000 : name === 'SHOPIFY_PRODUCT_DETAILS' ? 15 * 60_000 : 180_000);
   const artwork = { ...standingArtworkOptions(values, env, journalPath, clock, dirname(workerPath)),
-    admissionPreview: new AdmissionPreview(), reportMissingOriginal: policy.continuous };
+    admissionPreview: options.preview ?? new AdmissionPreview(), reportMissingOriginal: policy.continuous };
   const variation = artwork.config.garmentVariations.get(source.garment ?? '');
   if (!variation) admissionHold('ARTWORK_GARMENT_MAPPING_REQUIRED', 'Configure the verified production artwork variation.');
   const verifyCatalog = standingCatalogReader(env, values['color-mappings'], policy, rule, store, clock);
@@ -1057,7 +1055,17 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
     if (execute) lock = store.productionPipeline.acquire();
     if (polling?.expected) {
       const prior = polling.expected;
-      if (!completionOnly || policyDigest !== prior.policyDigest || completionOnly.correlationId !== prior.correlationId ||
+      if (prior.groupId) {
+        const pending = store.productionExportGroups().pending();
+        if (!spreadsheetFirst || env.TEES4_SHARED_ARTWORK_EXPORT !== 'true' || !pending ||
+            pending.group.id !== prior.groupId || prior.groupId !== prior.correlationId ||
+            pending.children[0]?.journal.plan.correlation.productSku !== prior.sku ||
+            pending.group.terminal || pending.group.exportId !== prior.exportId ||
+            pending.group.claims.start_export?.state !== 'acknowledged' ||
+            mockupifyDigest(pending.group) !== prior.journalDigest || policyDigest !== prior.policyDigest) {
+          admissionHold('PHASE_C_COMPLETION_EXPORT_CHANGED', 'The grouped export changed between polls.');
+        }
+      } else if (!completionOnly || policyDigest !== prior.policyDigest || completionOnly.correlationId !== prior.correlationId ||
           completionOnly.exportId !== prior.exportId || completionOnly.sku !== prior.sku ||
           mockupifyDigest(completionOnly.read().journal) !== prior.journalDigest) {
         admissionHold('PHASE_C_COMPLETION_EXPORT_CHANGED', 'The acknowledged journal or policy changed between polls.');
@@ -1152,7 +1160,8 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
       }
       const catalog = new CandidateIdentityCatalog(queuePath + '.shopify-identity.sqlite');
       try {
-        const outcome = await scheduledGroup({
+        const preview = new AdmissionPreview();
+        const outcome = await scheduledGroup({ preview,
           store, lease: lock, env, policy: standing, clock, queuePath, margin: exportMarginMinutes,
           colors: requiredText(values['color-mappings'], 'Supplier evidence'), shopify, identity: { catalog, shopify },
           readSource, readRegistry: () => readStandingRegistry(standing.shopId), readPolicy: skuEvidence.readPolicy,
@@ -1160,7 +1169,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
           async prepareChild(entry) {
             const plan = await prepareStandingRow({ values, env, clock, queuePath, workerPath, journalPath,
               store, shopify, approved: readApprovedMockupifyConfig(), readSource, source: entry.row,
-              policy: standing, guard, verifyPilot: async () => guard(), skuEvidence, identityCatalog: catalog, groupOnly: true });
+              policy: standing, guard, verifyPilot: async () => guard(), skuEvidence, identityCatalog: catalog, groupOnly: true, preview });
             if ('plan' in plan) admissionHold('EXPORT_GROUP_SCOPE', 'Group children must remain unregistered.');
             return plan;
           },
@@ -1177,6 +1186,10 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
         });
         if (outcome) {
           const { group, children, before: prior } = outcome;
+          if (group.exportId && !group.terminal && group.claims.start_export?.state === 'acknowledged') {
+            polling?.arm({ sku: children[0]!.journal.plan.correlation.productSku, groupId: group.id,
+              correlationId: group.id, exportId: group.exportId, policyDigest, journalDigest: mockupifyDigest(group) });
+          }
           const before = new Map(prior?.children.map(c => [c.journal.plan.correlation.productSku, c.journal]));
           const after = new Map(children.map(c => [c.journal.plan.correlation.productSku, c.journal]));
           const results: ProductionCycleRow[] = [];
@@ -1523,7 +1536,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
           if (rule.metadataEvidence) {
             const evidence = readTemplateEvidence(rule.metadataEvidence, clock(), standing.creationWindow);
             assertTemplateEvidenceGrant(evidence, standing, rule);
-            if (evidence.schemaVersion === 2) verifyTemplateSupplierEvidence(evidence,
+            if (evidence.schemaVersion === 2 || standing.creationWindow && rule.id === 10681) verifyTemplateSupplierEvidence(evidence,
               readVerifiedSupplierColors(requiredText(values['color-mappings'], 'Verified supplier colors')));
           }
         } : undefined;
@@ -1836,7 +1849,7 @@ export async function runProductionCommand(command: string, positionals: string[
   }
   if (command === 'production-mockupify-template-evidence') {
     if (positionals.length !== 1) throw new WorkerError('CLI_USAGE', 'Supply the reviewed template-evidence JSON file.');
-    const evidence = readTemplateEvidence(positionals[0]!, clock());
+    const evidence = readTemplateEvidence(positionals[0]!, clock(), true);
     const path = resolve(requiredText(env.TEES4_DATABASE, 'Existing worker journal database'));
     const store = new Store(path, { existing: true, readOnly: true });
     try {
@@ -1846,16 +1859,15 @@ export async function runProductionCommand(command: string, positionals: string[
       if (shop.id !== evidence.shopId || shop.domain !== evidence.shopDomain) {
         admissionHold('MOCKUPIFY_WRONG_SHOP', 'Verify the exact connected Shopify shop for this template evidence.');
       }
-      verifyTemplateCatalog(evidence, await client.listProductsForExportReview(evidence.templateId, evidence.schemaVersion === 2));
-      if (evidence.templateId === 10681) admissionHold('PHASE_C_10681_BASELINE_REQUIRED', 'Verify current print placement for every hoodie color.');
-      if (evidence.schemaVersion === 1) await verifyTemplateReference(evidence, store, client);
+      verifyTemplateCatalog(evidence, await client.listProductsForExportReview(evidence.templateId, evidence.schemaVersion === 2 || evidence.templateId === 10681));
+      if (evidence.schemaVersion === 1 && evidence.templateId !== 10681) await verifyTemplateReference(evidence, store, client);
       else {
         await shopify.verifyExportPublicationAccess();
         verifyTemplateSupplierEvidence(evidence, readVerifiedSupplierColors(requiredText(values['color-mappings'], 'Verified supplier colors')));
       }
       return { mode: 'read_only', executionAuthorized: false, templateId: evidence.templateId,
         metadataDigest: evidence.digest, catalogDigest: evidence.catalogDigest,
-        ...(evidence.schemaVersion === 1 ? { reference: evidence.reference } : { dashboard: evidence.dashboard }) };
+        ...(evidence.schemaVersion === 1 && evidence.templateId !== 10681 ? { reference: evidence.reference } : { dashboard: evidence.dashboard }) };
     } finally { store.close(); }
   }
   if (command === 'production-mockupify-template-readiness') {
@@ -1982,8 +1994,8 @@ export async function runProductionCommand(command: string, positionals: string[
       const spreadsheetFirst = values.execute === true && values.admit === true && values.candidate === undefined &&
         values['festive-recovery'] === undefined && values['completion-only-export'] === undefined &&
         env.TEES4_SCHEDULED_PRODUCT_CYCLE === 'true' && env.TEES4_SPREADSHEET_FIRST_QUEUE === 'true';
-      const preparedRows = spreadsheetFirst && !scope ? await productionStage('QUEUE_SOURCE_READ', readConfiguredSource(values)) : undefined;
-      const inputs = scope ? { ...values, candidate: scope.sku, 'completion-only-export': String(scope.exportId) } : values;
+      const preparedRows = spreadsheetFirst && (!scope || scope.groupId) ? await productionStage('QUEUE_SOURCE_READ', readConfiguredSource(values)) : undefined;
+      const inputs = scope && !scope.groupId ? { ...values, candidate: scope.sku, 'completion-only-export': String(scope.exportId) } : values;
       const run = () => authorizedPhaseCCycle(inputs, path, workerPath, env, clock, preparedRows,
         spreadsheetFirst && arm && env.TEES4_PHASE_C_BOUNDED_PROGRESSION === 'true' ? { expected: scope, arm } : undefined);
       if (values.execute !== true) return run();

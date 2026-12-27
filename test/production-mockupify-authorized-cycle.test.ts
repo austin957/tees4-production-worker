@@ -779,3 +779,11 @@ test('continuous selection requires a new independent receipt and stops on repla
   }, () => clock), 10);
   assert.ok(isSkippableAdmissionIssue('ARTWORK_LEGACY_UNAVAILABLE'));
 });
+
+test('bounded polling rejects group substitution even when export and child match', async () => {
+  let now = Date.parse('2026-01-02T15:00:00Z');
+  await assert.rejects(runScheduledPasses(async (prior, arm) => {
+    arm({ sku: 'fixture', correlationId: 'parent', exportId: 1, policyDigest: 'policy',
+      groupId: prior ? 'other' : 'parent', journalDigest: 'journal' });
+  }, () => now, async ms => { now += ms; }, () => {}), { code: 'PHASE_C_COMPLETION_EXPORT_CHANGED' });
+});

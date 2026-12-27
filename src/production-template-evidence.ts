@@ -18,7 +18,9 @@ type Reader = ReturnType<typeof mockupifyReadOnly>;
 export type TemplateReview = Awaited<ReturnType<Reader['listProductsForExportReview']>>;
 
 // PR 35, decisions 8109719745 and 8110066219. Exact metadata includes the supplier and catalog digests.
+export const hoodiePlacement = '9a414697e9043985f0ff121fa73a2bd025ace987bd4d564424d321994699ec98';
 const standingMetadata = new Map([
+  [10681, '81bba3441f9962ac8af4cf7119f7dd3cc1b3e962f6746148679fbad0c5c8d9ee'],
   [10679, 'f0c111e6fc212f3dd56dc5b7387d747f3b916681c6f2ec6235802c2f660ef6b7'],
   [10680, 'fb6d1566d3656785c5197e21632db0e2c2084fa53fbfeca9de9d22159f52d9a2'],
   [10682, '5440543d2dc1d48d415b4ec34c282f9d23c87b6999fa4e13396794998cf7ef41'],
@@ -99,12 +101,19 @@ export function readTemplateEvidence(path: string, now: number, standingWindow =
       designId: integer(reference.designId, 'Reference design ID', 1, Number.MAX_SAFE_INTEGER),
       productGid: shopifyGid(reference.productGid, 'Product') },
   };
-  return { ...authorization, digest: mockupifyDigest(authorization) };
+  const digest = mockupifyDigest(authorization);
+  if (record.review.expiresAt <= now && !matchesStandingTemplate(record.templateId, digest)) {
+    throw new WorkerError('PHASE_C_TEMPLATE_REVIEW_EXPIRED', 'Require review for this changed or unknown template.');
+  }
+  return { ...authorization, digest };
 }
 
 export type TemplateEvidence = ReturnType<typeof readTemplateEvidence>;
 
 export function assertTemplateEvidenceGrant(evidence: TemplateEvidence, policy: AdmissionPolicy, rule: AdmissionPolicy['templates'][number]) {
+  if (policy.creationWindow && rule.id === 10681 && (rule.price !== '33.99' || !matchesStandingTemplate(rule.id, evidence.digest))) {
+    hold('Require the exact reviewed hoodie and retail price.');
+  }
   if (evidence.shopId !== policy.shopId || evidence.shopDomain !== policy.shopDomain ||
       (policy.creationWindow ? evidence.review.reviewedAt > policy.approvedAt :
         evidence.schemaVersion !== 1 || evidence.grantApprovedAt !== policy.approvedAt || evidence.review.expiresAt > policy.expiresAt) ||
@@ -122,8 +131,14 @@ export function templateSupplierMappingsDigest(templateId: number, colors: Verif
   return entries.length ? mockupifyDigest(entries) : null;
 }
 
-export function verifyTemplateSupplierEvidence(evidence: Extract<TemplateEvidence, { schemaVersion: 2 }>, colors?: VerifiedSupplierColors) {
-  if (!colors || templateSupplierMappingsDigest(evidence.templateId, colors) !== evidence.supplierColorMappingsDigest) {
+export function verifyTemplateSupplierEvidence(evidence: TemplateEvidence, colors?: VerifiedSupplierColors) {
+  // Dashboard and live catalog independently matched on Dec 27. Retain the original grant digest
+  // for journal compatibility. The reference on this schema-1 record is historical only.
+  const expected = evidence.schemaVersion === 2 ? evidence.supplierColorMappingsDigest :
+    evidence.templateId === 10681 && matchesStandingTemplate(10681, evidence.digest) &&
+    evidence.catalogDigest === '0d4b4831b539a62c49fbde3d2d8930a9c07662c4b72bc803d7dd3b1511e8b1ba'
+      ? '8508b8bdf4b74eb89b362b633f4b744a80236d0d31bf52376110463664afd98f' : undefined;
+  if (!colors || !expected || templateSupplierMappingsDigest(evidence.templateId, colors) !== expected) {
     hold('The template authorization must pin the exact separately approved supplier-color entries.');
   }
 }

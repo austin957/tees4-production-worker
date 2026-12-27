@@ -1,3 +1,4 @@
+import { isSkippableAdmissionIssue } from './production-mockupify-authorized-cycle.js';
 import { isDeepStrictEqual } from 'node:util';
 import { resolveStandingPhaseCColors } from './production-phase-c-artwork-evidence.js';
 import { assertCurrentMockupHandoff } from './production-mockupify-upload-policy.js';
@@ -6,7 +7,7 @@ import { WorkerError } from './model.js';
 import type { Store } from './store.js';
 import type { AdmissionPolicy } from './production-admission-policy.js';
 import { assertStandingAdmissionPlan } from './production-admission-policy.js';
-import { matchesStandingTemplate, readTemplateEvidence, assertTemplateEvidenceGrant, verifyTemplateCatalog, verifyTemplateSupplierEvidence, projectedTemplateTags } from './production-template-evidence.js';
+import { hoodiePlacement, matchesStandingTemplate, readTemplateEvidence, assertTemplateEvidenceGrant, verifyTemplateCatalog, verifyTemplateSupplierEvidence, projectedTemplateTags } from './production-template-evidence.js';
 import { readVerifiedSupplierColors, assertStandingColorScope } from './production-supplier-color-mapping.js';
 import { assertProductionRowPlan } from './stars-supervised.js';
 import { assertCoordinatedGroup } from './master-input-coordination.js';
@@ -41,6 +42,7 @@ type Grant = { version: 1; groupId: string; policyDigest: string; owner: string;
 
 // Austin's reviewed placementRowsDigest values from pr35-five-renewals.pending.json.
 const reviewed = new Map([
+  [10681, hoodiePlacement],
   [10679, '5ce053a693dde7047507f4fab0a261e1c6f7d73eeb1e5c801a1238d65befe8d4'],
   [10680, '33840c8c418437440cbe748590e03aac924f0b36064215be1268d39cc12e9690'],
   [10682, '5026be0324a998583c84df8c45a34651f47aaa7a5b8fe7cd68e29b8d56a53d32'],
@@ -72,6 +74,7 @@ export async function scheduledGroup(input: {
   queuePath: string; margin: number; colors: string; shopify: ShopifyReadonlyClient;
   identity: ScopedIdentityCatalog; guard(): void; readPolicy(): unknown; readRegistry(): ProductionRegistry;
   readSource(): Promise<SupervisedSourceRow[]>; artwork: Parameters<typeof standingArtwork>[2];
+  preview: AdmissionPreview;
   prepareChild(entry: QueuedSource): Promise<SupervisedMockupifyPlan>;
   verifyRoute(plan: SupervisedMockupifyPlan, group: ExportGroup, op: MockupifyOperation): number;
 }) {
@@ -80,7 +83,7 @@ export async function scheduledGroup(input: {
   const pending = registry.groups?.pending;
   if (!pending) {
     const route = standingQueueRoute(registry, policy.shopId, policy.digest);
-    if (registry.historicalSheetHolds?.length || !route.allowAdmission || route.actionable.some(j => !j.trackedCompletion?.completedAt)) return;
+    if (!route.allowAdmission || route.actionable.some(j => !j.trackedCompletion?.completedAt)) return;
   }
   if (env.TEES4_SHARED_ARTWORK_EXPORT !== 'true' || !Number.isSafeInteger(margin) || margin < 60 || !registry.groups) hold();
   const before = store.productionExportGroups().pending();
@@ -97,7 +100,13 @@ export async function scheduledGroup(input: {
       const leading = sharedArtworkCandidates(selection).find(rows => rows.includes(selection!.ordered[0]!));
       if (!leading || leading.some(entry => !reviewed.has(entry.templateId!))) return;
       assertExportWindow(clock(), margin);
-      for (const entry of leading) plans.push(await input.prepareChild(entry));
+      try {
+        for (const entry of leading) plans.push(await input.prepareChild(entry));
+      } catch (error) {
+        // No parent or child has been registered. Let ordinary admission classify row holds.
+        if (error instanceof WorkerError && isSkippableAdmissionIssue(error.code)) return;
+        throw error;
+      }
     } finally { queue.close(); }
     assertExportWindow(clock(), margin);
   }
@@ -117,7 +126,7 @@ export async function scheduledGroup(input: {
     if (!rule?.metadataEvidence) return hold();
     const evidence = readTemplateEvidence(rule.metadataEvidence, clock(), true);
     assertTemplateEvidenceGrant(evidence, policy, rule);
-    if (evidence.schemaVersion !== 2 || !matchesStandingTemplate(id, evidence.digest)) return hold();
+    if (!matchesStandingTemplate(id, evidence.digest)) return hold();
     const colors = readVerifiedSupplierColors(input.colors);
     verifyTemplateSupplierEvidence(evidence, colors);
     assertStandingColorScope(id, plan.catalogColors, plan.correlation.mockupifyColorIds);
@@ -148,7 +157,7 @@ export async function scheduledGroup(input: {
     assertSkuWindow(clock());
   };
   await authorizeWriter();
-  const assetOptions = { ...input.artwork, admissionPreview: new AdmissionPreview() };
+  const assetOptions = { ...input.artwork, admissionPreview: input.preview };
   const artwork = async (plan: SupervisedMockupifyPlan, tracked = false) => {
     guard();
     // Only the exact receipt-backed completion cell may differ after a crash.
