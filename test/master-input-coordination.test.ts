@@ -228,9 +228,8 @@ test('an uncertain release reports a failure without retrying, and protected tim
 
 import { syncShopifyBlockers } from '../src/pending-integrations.js';
 
-function blockerFixture(formula = true) {
+function blockerFixture(formula = true, sku = '1234567890-202LS') {
   const book = workbook();
-  const sku = '1234567890-202LS';
   const result = { sku, state: 'held', issue: 'SHOPIFY_TRANSIENT' };
   const header = ['Product SKU', 'Tees-4 Completed', '', 'Artwork SKU', '', '', '', '', '', 'Shopify Blocker'];
   const row = [sku, '', '', '1234567890', '', '', '', '', '', ''];
@@ -254,8 +253,8 @@ function blockerFixture(formula = true) {
       if (options.lose) throw Error('lost POST');
     },
   };
-  const run = (completed = false) => withMasterInputCoordination('worker', () =>
-    syncShopifyBlockers(sheet, [result], new Set(completed ? [sku] : []), () => {}), book.call);
+  const run = (completed = false, rowNumber = 2) => withMasterInputCoordination('worker', () =>
+    syncShopifyBlockers(sheet, [result], new Map(completed ? [[sku, { artworkSku: sku.split('-')[0]!, rowNumber }]] : []), () => {}), book.call);
   return { run, book, row, result, calls, options };
 }
 
@@ -310,4 +309,65 @@ test('lost release after verified blocker never replays the write', async () => 
   await assert.rejects(f.run(), { code: 'MASTER_INPUT_COORDINATION_RELEASE_UNKNOWN' });
   await f.run();
   assert.equal(f.calls.length, 1);
+});
+
+test('do not create ambiguous bare codes or overwrite manual codes', async () => {
+  const f = blockerFixture();
+  f.result.issue = 'UNKNOWN_PROVIDER_ISSUE';
+  await f.run();
+  f.row[9] = 'SHOPIFY_TRANSIENT';
+  f.row[1] = 'Yes';
+  await f.run(true);
+  assert.equal(f.calls.length, 0);
+});
+
+test('completed receipt cleans an owned blocker only on its bound row', async () => {
+  const f = blockerFixture();
+  f.result.issue = 'PHASE_C_TEMPLATE_REVIEW_EXPIRED';
+  await f.run();
+  f.row[1] = 'Yes';
+  await f.run(true, 8);
+  assert.equal(f.calls.length, 1);
+  await f.run(true);
+  await f.run(true);
+  assert.deepEqual(f.calls[1], [{ range: "'Master Input'!Q2", value: '' }]);
+  assert.equal(f.calls.length, 2);
+});
+
+test('6240 never receives a blocker write or cleanup', async () => {
+  const f = blockerFixture(false, '3596288524-320');
+  f.row[3] = '3596288524';
+  await f.run();
+  f.row[1] = 'Yes';
+  f.row[9] = 'Shopify temporarily unavailable (SHOPIFY_TRANSIENT)';
+  await f.run(true);
+  assert.equal(f.calls.length, 0);
+});
+
+import { blockerCompletionBindings, pendingIntegrationKey } from '../src/pending-integrations.js';
+import type { MockupifyJournal } from '../src/mockupify-writer-model.js';
+import { masterInput } from '../src/sheets.js';
+test('blocker cleanup requires one exact independently journaled receipt and honors poll scope', () => {
+  const policy = { digest: 'policy', shopId: 'shop' };
+  const assignment = { productSku: '1234567890-202LS', artworkSku: '1234567890', productId: 'gid://shopify/Product/12345',
+    shopId: policy.shopId, rowNumber: 18, spreadsheetId: masterInput.spreadsheetId };
+  const receipt = { key: pendingIntegrationKey(assignment), verificationDigest: 'a'.repeat(64),
+    firstVerifiedAt: 1, backlogVerifiedAt: 2, completedAt: 3 };
+  const event = { event: 'tracked_master_input_completion', ...receipt, productSku: assignment.productSku,
+    artworkSku: assignment.artworkSku, productGid: assignment.productId, sourceRow: 19 };
+  const journal = { plan: { correlation: { ...assignment, correlationId: 'fixture' }, productionRow: { standingPolicyDigest: policy.digest } },
+    skuHandoff: { assignment }, trackedCompletion: receipt, shopifyProductGid: assignment.productId } as unknown as MockupifyJournal;
+  const check = (rows = [journal], events = [event], scope?: Set<string>) =>
+    blockerCompletionBindings(rows, () => events, policy, scope, 4);
+  assert.equal(check().get(assignment.productSku)?.rowNumber, 19);
+  assert.equal(check([journal, journal]).size, 0);
+  assert.equal(check([journal], [event, event]).size, 0);
+  assert.equal(check([journal], [{ ...event, productGid: 'other' }]).size, 0);
+  assert.equal(check([journal], [event], new Set()).size, 0);
+  assert.equal(check([journal], []).size, 0);
+  receipt.completedAt = 1;
+  assert.equal(check([journal], [{ ...event, ...receipt }]).size, 0);
+  receipt.completedAt = 3;
+  receipt.key = 'wrong';
+  assert.equal(check([journal], [{ ...event, ...receipt }]).size, 0);
 });

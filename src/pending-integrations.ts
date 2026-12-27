@@ -1,3 +1,5 @@
+import type { MockupifyJournal } from './mockupify-writer-model.js';
+import { quarantine6240 } from './quarantine-6240.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { GoogleAuth } from 'google-auth-library';
 import { WorkerError } from './model.js';
@@ -232,6 +234,7 @@ const blockerLabels = new Map(Object.entries({
     MOCKUPIFY_HTTP_ERROR: 'Mockupify returned an HTTP error',
     SUPPLIER_COLOR_CODE_MAPPING_REQUIRED: 'Supplier color mapping is required',
     PHASE_C_UNSUPPORTED_GARMENT: 'Garment is outside the supported templates',
+    PHASE_C_TEMPLATE_REVIEW_EXPIRED: 'Template evidence has expired',
     SHOPIFY_TRANSIENT: 'Shopify temporarily unavailable',
     INVALID_INPUT: 'The worker rejected a required input',
 }));
@@ -239,17 +242,18 @@ const generatedBlockers = new Set([...blockerLabels].map(([code, label]) => labe
 
 export async function syncShopifyBlockers(sheet: Pick<TrackedCompletionSheet, 'get' | 'putCells'>,
   results: readonly { sku: string | null; state: string; issue: string | null }[],
-  completed: ReadonlySet<string>, guard: () => void) {
+  completed: ReadonlyMap<string, { artworkSku: string; rowNumber: number }>, guard: () => void) {
   const targets = new Map<string, string>();
   for (const { sku, state, issue } of results) {
-    if (!sku) continue;
+    if (!sku || sku === quarantine6240.sku) continue;
     targets.delete(sku);
     if (!['held', 'failed', 'created_needs_review', 'waiting_hextom'].includes(state) ||
         !issue || !/^[A-Z][A-Z0-9_]{1,95}$/.test(issue) || issue === 'PHASE_C_CYCLE_CANDIDATE_LIMIT') continue;
     const label = blockerLabels.get(issue);
-    targets.set(sku, label ? label + ' (' + issue + ')' : issue);
+    // Never create an unowned bare code. Unmapped issues remain in cycle diagnostics.
+    if (label) targets.set(sku, label + ' (' + issue + ')');
   }
-  for (const sku of completed) targets.set(sku, '');
+  for (const sku of completed.keys()) if (sku !== quarantine6240.sku) targets.set(sku, '');
   if (!targets.size) return 0;
   const range = "'Master Input'!H:Q";
   const fail = (): never => { throw new WorkerError('SHOPIFY_BLOCKER_WRITE_UNVERIFIED', 'Verify Shopify blocker identity and readback.'); };
@@ -273,6 +277,8 @@ export async function syncShopifyBlockers(sheet: Pick<TrackedCompletionSheet, 'g
       const row = displayed[index]!;
       const raw = entered[index];
       const artwork = row[3];
+      const binding = completed.get(sku);
+      if (binding && (binding.artworkSku !== artwork || binding.rowNumber !== index + 1)) return [];
       const agrees = (input: unknown, text: string) => String(input) === text ||
         (typeof input === 'string' && input.startsWith('='));
       if (!raw || row[0] !== sku || typeof artwork !== 'string' || !artwork ||
@@ -295,4 +301,41 @@ export async function syncShopifyBlockers(sheet: Pick<TrackedCompletionSheet, 'g
     if (!isDeepStrictEqual(expected, await inspect())) fail();
   });
   return cells.length;
+}
+
+// Reconcile only a unique durable completion and its actual physical readback row.
+export function blockerCompletionBindings(journals: readonly MockupifyJournal[],
+  history: (id: string) => readonly unknown[], policy: { digest: string; shopId: string },
+  permitted: ReadonlySet<string> | undefined, now: number) {
+  const bindings = new Map<string, { artworkSku: string; rowNumber: number }>();
+  const seen = new Set<string>();
+  for (const journal of journals) {
+    const source = journal.plan.correlation;
+    const sku = source.productSku;
+    if (sku === quarantine6240.sku || (permitted && !permitted.has(sku))) continue;
+    if (seen.has(sku)) { bindings.delete(sku); continue; }
+    seen.add(sku);
+    const binding = journal.skuHandoff?.assignment;
+    const receipt = journal.trackedCompletion;
+    if (!binding || !receipt || receipt.completedAt === undefined ||
+        journal.plan.productionRow?.standingPolicyDigest !== policy.digest ||
+        binding.shopId !== policy.shopId || binding.productId !== journal.shopifyProductGid ||
+        !/^gid:\/\/shopify\/Product\/[1-9]\d*$/u.test(binding.productId) ||
+        binding.spreadsheetId !== masterInput.spreadsheetId || source.spreadsheetId !== binding.spreadsheetId ||
+        binding.productSku !== sku || binding.artworkSku !== source.artworkSku ||
+        receipt.key !== pendingIntegrationKey(binding) || !/^[0-9a-f]{64}$/u.test(receipt.verificationDigest) ||
+        ![receipt.firstVerifiedAt, receipt.backlogVerifiedAt, receipt.completedAt].every(Number.isSafeInteger) ||
+        !(0 < receipt.firstVerifiedAt && receipt.firstVerifiedAt <= receipt.backlogVerifiedAt &&
+          receipt.backlogVerifiedAt <= receipt.completedAt && receipt.completedAt <= now)) continue;
+    const events = history(source.correlationId).filter((e): e is Record<string, unknown> =>
+      !!e && typeof e === 'object' && 'event' in e && e.event === 'tracked_master_input_completion');
+    const e = events[0];
+    if (!e || events.length !== 1 || e.productSku !== sku || e.artworkSku !== binding.artworkSku ||
+        e.productGid !== binding.productId || e.key !== receipt.key || e.completedAt !== receipt.completedAt ||
+        e.verificationDigest !== receipt.verificationDigest || e.firstVerifiedAt !== receipt.firstVerifiedAt ||
+        e.backlogVerifiedAt !== receipt.backlogVerifiedAt || typeof e.sourceRow !== 'number' ||
+        !Number.isSafeInteger(e.sourceRow) || e.sourceRow < 12) continue;
+    bindings.set(sku, { artworkSku: binding.artworkSku, rowNumber: e.sourceRow });
+  }
+  return bindings;
 }

@@ -12,7 +12,7 @@ import { assertTemplateEvidenceGrant, projectedTemplateTags, readTemplateEvidenc
   verifyTemplateReference, verifyTemplateSupplierEvidence } from './production-template-evidence.js';
 import type { TemplateReview } from './production-template-evidence.js';
 import { completeTrackedProduction } from './pipeline-sheet-completion.js';
-import { authenticatedTrackedCompletionSheet, syncShopifyBlockers } from './pending-integrations.js';
+import { authenticatedTrackedCompletionSheet, syncShopifyBlockers, blockerCompletionBindings } from './pending-integrations.js';
 import { withMasterInputCoordination } from './master-input-coordination.js';
 import { admissionHold, admissionTemplate, standingRowAdmission, assertStandingAdmissionPlan, parseAdmissionPolicy, reviewedTemplateMetadata } from './production-admission-policy.js';
 import { originalFromPlan, originalFromRun, standingArtwork, standingArtworkPriority, standingOriginalProbe } from './production-admission-artwork.js';
@@ -1742,8 +1742,14 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
     });
     if (lock && completionWriteEnabled && standing?.continuous && env.TEES4_SCHEDULED_PRODUCT_CYCLE === 'true') {
       try {
+        guard();
+        const scope = !selectedSku && !completionOnly && !recovery && scheduledCreation ? undefined :
+          new Set(verifiedCompletions.map(c => c.sku));
+        const blockerReceipts = blockerCompletionBindings(
+          readStandingRegistry(standing.shopId).exports.map(entry => entry.journal),
+          id => store.inspectMockupifyJournal(id).history, standing, scope, clock());
         const updated = await syncShopifyBlockers(authenticatedTrackedCompletionSheet(), results,
-          new Set(verifiedCompletions.map(c => c.sku)), guard);
+          blockerReceipts, guard);
         diagnostic({ event: 'shopify_blockers_synced', updated });
       } catch {
         diagnostic({ event: 'shopify_blockers_sync_failed', issue: 'SHOPIFY_BLOCKER_WRITE_UNVERIFIED' });
