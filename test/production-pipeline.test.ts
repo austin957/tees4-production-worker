@@ -403,3 +403,13 @@ test('tag position hint preserves the full handoff digest and all variant barrie
   f.product.variants[3]!.price = '0.01';
   assert.throws(() => read(['adjust']), { code: 'FINAL_SKU_PRODUCT_CHANGED' });
 });
+
+test('color-only targets preserve size variant identities without changing historical plans', () => {
+  const f = historicalPilotFixture(true);
+  f.product.tags = ['adjust'];
+  f.product.variants.forEach(v => { v.sku = '7578068523-213'; });
+  f.journal.plan.productionRow!.finalSkuPolicy = 'product-color-v1';
+  const { targets } = directSkuTargets(f.journal, f.product, f.start + 3000);
+  assert.equal(new Set(targets.map(t => t.variantId)).size, 28);
+  assert.ok(targets.filter(t => t.targetSku === '7578068523-213-Kelly Green').length > 1);
+});

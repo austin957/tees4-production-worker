@@ -317,7 +317,7 @@ test('export parsing distinguishes an empty array from malformed or unsupported 
   }
 });
 
-test('a missing historical reference reports the exact GET route and digest without body, token or retries', async () => {
+test('a missing historical reference reports the exact GET route and digest without body or token and retries only transient GETs', async () => {
   const hashes: string[] = [];
   for (const status of [404, 503, 403]) {
     let calls = 0;
@@ -325,7 +325,7 @@ test('a missing historical reference reports the exact GET route and digest with
       calls++;
       assert.equal(options?.method, 'GET');
       return new Response('sensitive provider response', { status });
-    });
+    }, async () => {});
     await assert.rejects(client.getExport(20216), error => {
       assert.ok(error instanceof MockupifyReadFailure);
       const report = error.diagnostic();
@@ -338,7 +338,7 @@ test('a missing historical reference reports the exact GET route and digest with
       assert.equal(error.retryable, status === 503);
       return true;
     });
-    assert.equal(calls, 1);
+    assert.equal(calls, status === 503 ? 4 : 1);
   }
   assert.equal(new Set(hashes).size, 1);
 });

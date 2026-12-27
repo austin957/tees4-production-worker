@@ -1,3 +1,4 @@
+import { canonicalSource, legacyReader } from './google-drive-artwork.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { artworkName, sourceArtworkName } from './artwork-classification.js';
@@ -150,4 +151,26 @@ export function standingSourcePin(options: {
           file.attributions.length !== 1 || file.attributions[0] !== credit))) return null;
   return { folderId, artworkSku, fileId: file.id, slot: 'original', version: file.version, revisionId: file.revisionId,
     sha256: source.sha256, approvedBy: authorization.approvedBy, evidence: authorization.evidence, ownerEmail: null } satisfies ApprovedArtworkLink;
+}
+
+export async function resolveOriginal(drive: ReturnType<typeof googleDriveArtwork>, folder: string,
+  artworkSku: string, rows: MasterInputArtworkRow[], files: DriveArtworkFile[], pin?: ApprovedArtworkLink) {
+  let result = locateArtworkOriginal(artworkSku, rows, files, pin);
+  const fallback = legacyReader(drive);
+  if (folder !== canonicalSource || !fallback || result.issue !== 'ARTWORK_ORIGINAL_NOT_FOUND' || result.candidates.length) return result;
+  await fallback(entries => {
+    result = locateArtworkOriginal(artworkSku, rows, entries, pin);
+    if (result.issue || !result.file || result.candidates.length !== 1 ||
+        !result.candidates[0]!.reasons.some(reason => ['NOTES_FILE_ID', 'NOTES_FILENAME',
+          'EXACT_ARTWORK_SKU_METADATA', 'EXACT_ARTWORK_SKU_TOKEN'].includes(reason) || result.file?.id === pin?.fileId)) {
+      result = { ...result, file: null, issue: result.issue ?? 'ARTWORK_SHEET_REFERENCE_CONFLICT' };
+      return null;
+    }
+    assertSheetReference(rows, result.file);
+    return result.file;
+  }).catch(error => {
+    if (error instanceof WorkerError && error.code.startsWith('ARTWORK_')) throw error;
+    throw new WorkerError('ARTWORK_LEGACY_UNAVAILABLE', 'Verify legacy root access, exact ancestry, revision and SHA-256.', true);
+  });
+  return result;
 }

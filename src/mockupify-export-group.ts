@@ -45,6 +45,7 @@ export interface GroupEvidence {
   readProduct(gid: string): Promise<ProductRead>;
   verifyPreflight(plans: readonly SupervisedMockupifyPlan[], operation: MockupifyOperation, group: ExportGroup): Promise<number | void>;
   verifyArtwork(plan: SupervisedMockupifyPlan, tracked?: boolean): Promise<void>;
+  readMedia?(gid: string): Promise<{ id: string; mediaContentType: string; status: string } | null>;
   assertSkuOwners(gid: string, expected: ReadonlyMap<string, string>): Promise<void>;
 }
 type SkuWriter = { mode: SupervisedMockupifyPlan['mode']; removeAdjustTag(gid: string): Promise<void>;
@@ -413,6 +414,7 @@ export class MockupifyExportGroupWorker {
       child = this.journal.updateChild({ ...child, journal: { ...j, skuHandoff: handoff } }, { event: 'sku_handoff', at: this.clock() });
     }
     const skuHandoff = child.journal.skuHandoff!;
+    const legacyOwnership = child.journal.plan.productionRow?.finalSkuPolicy !== 'product-color-v1';
     const expected = new Map(skuHandoff.variants.map(row => [`${sku}-${row.color}-${row.size}`, row.variantId]));
     if (expected.size !== skuHandoff.variants.length || new Set(expected.values()).size !== expected.size) {
       stop('EXPORT_GROUP_VARIANT_COLLISION', 'Require one distinct final SKU per Shopify variant.');
@@ -430,7 +432,7 @@ export class MockupifyExportGroupWorker {
       }
       return state;
     };
-    await this.evidence.assertSkuOwners(gid, expected);
+    if (legacyOwnership) await this.evidence.assertSkuOwners(gid, expected);
     let state = await verify();
     if (!child.journal.directFinalization) {
       guard();
@@ -451,7 +453,7 @@ export class MockupifyExportGroupWorker {
         stop('EXPORT_GROUP_SKU_CHANGED', 'A verified SKU result changed.');
       }
       await this.verifySources([plan]);
-      await this.evidence.assertSkuOwners(gid, expected);
+      if (legacyOwnership) await this.evidence.assertSkuOwners(gid, expected);
       state = await verify();
       if (state.tagPresent) stop('EXPORT_GROUP_ADJUST_UNCERTAIN', 'The Shopify adjust tag changed before the SKU write.');
       const pending = state.targets.filter(row => row.observedSku !== row.targetSku);
@@ -466,13 +468,23 @@ export class MockupifyExportGroupWorker {
     }
     state = await verify();
     if (!state.finished) stop('EXPORT_GROUP_SKU_UNVERIFIED', 'Require completed final SKU readback before updating any sheet.');
-    await this.evidence.assertSkuOwners(gid, expected);
+    if (legacyOwnership) await this.evidence.assertSkuOwners(gid, expected);
     child = current();
     const now = this.clock();
     if (child.journal.directFinalization?.verifiedAt === undefined) {
       child = this.journal.updateChild({ ...child, journal: { ...child.journal, directFinalization: {
         ...child.journal.directFinalization!, verifiedAt: now,
       } } }, { event: 'final_skus_verified', at: now });
+    }
+    if (!legacyOwnership && this.provider.mode === 'production') {
+      const media = await this.evidence.readMedia?.(gid);
+      if (media?.mediaContentType !== 'IMAGE' || media.status !== 'READY') {
+        stop('SHOPIFY_ARTWORK_PENDING', 'Await a ready image on this exact exported product.');
+      }
+      guard();
+      child = this.journal.updateChild(child, { event: 'export_product_media_ready', at: this.clock(),
+        gid, media, designId: group.designId, exportId: group.exportId, preparedSha256: plan.artwork.preparedSha256,
+        renderedArtworkBytesVerified: false });
     }
     const assignment = skuHandoff.assignment;
     const asset = plan.productionRow!.mockupAsset!;

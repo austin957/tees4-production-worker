@@ -31,8 +31,25 @@ export function assertQueueSource(expected: SupervisedSourceRow, current: Superv
 }
 
 
+// A terminal, independently linked product is a reservation, not another export in flight.
+// Unknown dispatches and incomplete writes still fence the writer.
+export function pendingIntegration(j: MockupifyJournal) {
+  const link = j.skuHandoff;
+  const proof = j.shopifyCreationVerification;
+  return !!link && !!proof && j.plan.productionRow?.finalSkuPolicy === 'product-color-v1' &&
+    j.plan.correlation.productSku !== quarantine6240.sku && j.exportTerminal &&
+    j.exportStatus === 'validated_for_binding_review' && j.claims.start_export?.state === 'acknowledged' &&
+    !j.publicationObserved && !j.creationQualityReview && !j.automaticSkuClaim &&
+    !j.trackedCompletion && (!j.directFinalization || !!j.directFinalization.verifiedAt) &&
+    j.exportId === link.exportId && proof.exportId === j.exportId && proof.productGid === j.shopifyProductGid &&
+    link.assignment.productId === j.shopifyProductGid && link.assignment.shopId === j.plan.review.shop.id &&
+    link.assignment.productSku === j.plan.correlation.productSku && link.assignment.artworkSku === j.plan.correlation.artworkSku &&
+    link.variants.length > 0 && new Set(link.variants.map(v => v.variantId)).size === link.variants.length &&
+    Object.values(j.claims).every(c => c.state === 'acknowledged' || c.state === 'recovered');
+}
+
 export function outstandingQueueExports(journals: MockupifyJournal[], historicalSheetHolds: readonly string[] = []) {
-  return journals.filter(journal => journal.trackedCompletion?.completedAt === undefined &&
+  return journals.filter(journal => !pendingIntegration(journal) && journal.trackedCompletion?.completedAt === undefined &&
     (!historicalSheetHolds.includes(journal.plan.correlation.correlationId) || !journal.exportTerminal ||
       Object.values(journal.claims).some(claim => claim.state === 'dispatching' || claim.state === 'uncertain')) &&
     (journal.claims.start_export !== undefined || journal.exportId !== null || journal.skuHandoff));

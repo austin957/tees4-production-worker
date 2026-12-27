@@ -296,7 +296,7 @@ export function mockupifyReadOnly(
       }
 
       await response.body?.cancel().catch(() => {});
-      if (response.status === 429) {
+      if ([408, 429, 500, 502, 503, 504].includes(response.status)) {
         const delay = mockupifyRetryDelay(response.headers.get('retry-after'), attempt);
         if (attempt + 1 < maxAttempts && delay <= maxRetryDelay) {
           await sleep(delay);

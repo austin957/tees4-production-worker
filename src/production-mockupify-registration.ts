@@ -86,7 +86,7 @@ export async function previewPhaseCRegistration(productSku: string, evidence: Pa
     productionRow: {
       registrationScope: standing ? standingRegistrationScope : phaseCRegistrationScope,
       ...(standing ? { standingPolicyDigest: standing.digest } : {}),
-      ...(standing?.continuous ? { continuousCreation: true as const } : {}),
+      ...(standing?.continuous ? { continuousCreation: true as const, finalSkuPolicy: 'product-color-v1' as const } : {}),
       phaseCPlanDigest: packet.planDigest,
       artworkApprovalDigest: mockupifyDigest({ originalRef, originalSha256, preparedSha256, mockupOnlyApproval }),
       exportEvidenceDigest: mockupifyDigest({ catalog: phaseC.catalogEvidenceDigest, shop: expectedShopify.shopId, discoveryRun: packet.discoveryRun }),

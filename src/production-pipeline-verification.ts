@@ -167,22 +167,24 @@ export function directSkuTargets(journal: MockupifyJournal, product: ProductRead
   }
   const actual = new Map(product.variants.map(variant => [variant.id, variant]));
   const assigned = new Set<string>();
+  const byColor = journal.plan.productionRow.finalSkuPolicy === 'product-color-v1';
   const expectedSkus = new Set<string>();
   const targets = variants.map(({ variantId, color, size, currentSku }) => {
     const variant = actual.get(shopifyGid(variantId, 'ProductVariant'));
-    const targetSku = `${assignment.productSku}-${color}-${size}`;
-    if (!variant || !color.trim() || !size.trim() || assigned.has(variantId) || expectedSkus.has(targetSku) ||
+    const targetSku = [assignment.productSku, color, ...(byColor ? [] : [size])].join('-');
+    const pair = byColor ? JSON.stringify([color, size]) : targetSku;
+    if (!variant || !color.trim() || !size.trim() || assigned.has(variantId) || expectedSkus.has(pair) ||
         variant.selectedOptions.length !== 2 ||
         !variant.selectedOptions.some(option => option.name === 'Color' && option.value === color) ||
         !variant.selectedOptions.some(option => option.name === 'Size' && option.value === size)) {
-      throw new WorkerError('FINAL_SKU_VARIANT_IDENTITY', 'Shopify variant IDs, options, and derived final SKUs must map one to one.');
+      throw new WorkerError('FINAL_SKU_VARIANT_IDENTITY', 'Shopify variant IDs, options, and color/size pairs must map one to one.');
     }
     if (variant.sku !== targetSku && variant.sku !== assignment.productSku &&
         (published || variant.sku !== currentSku)) {
       throw new WorkerError('FINAL_SKU_CONFLICT', 'A variant has an independent SKU change. Reconcile it before writing.');
     }
     assigned.add(variantId);
-    expectedSkus.add(targetSku);
+    expectedSkus.add(pair);
     return { variantId, targetSku, observedSku: variant.sku };
   });
   const initial = new Map(variants.map(variant => [variant.variantId, variant.currentSku]));

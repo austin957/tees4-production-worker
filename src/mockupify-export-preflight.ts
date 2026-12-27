@@ -45,6 +45,13 @@ export async function inspectMockupifyShopifyDuplicates(plan: SupervisedMockupif
   const match = indexProductionSources(new Map([[productSku, { rows }]]), new Set([productSku]));
   const identifiers = [productSku, ...(designId !== null ? [String(designId)] : [])];
   const inspect = (product: ProductRead) => {
+    if (plan.productionRow?.standingPolicyDigest && identityCatalog) {
+      const sibling = siblings?.get(product.id);
+      if (sibling && matchesVerifiedSiblingSnapshot(product, sibling)) return [];
+      // Recompute independently. SKU matches otherwise short-circuit title, handle and artwork evidence.
+      const neutral = { ...product, variants: product.variants.map(v => ({ ...v, sku: null })) };
+      return [...(match(neutral, false).get(productSku)?.reasons ?? [])].sort();
+    }
     const reasons = new Set(match(product, false).get(productSku)?.reasons);
     const directMatch = product.variants.some(variant => identifiers.some(id => variant.sku === id || variant.sku?.startsWith(id + '-')));
     const sibling = siblings?.get(product.id);

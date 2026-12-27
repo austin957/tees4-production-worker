@@ -48,7 +48,7 @@ export async function finalizeShopifySkus(store: Store, id: string, evidence: Ev
     }
     guard();
   };
-  const duplicateCheck = () => productionStage('SHOPIFY_FINAL_OWNERS', () =>
+  const duplicateCheck = () => state.journal.plan.productionRow?.finalSkuPolicy === 'product-color-v1' ? Promise.resolve() : productionStage('SHOPIFY_FINAL_OWNERS', () =>
     evidence.assertSkuOwners(productId, new Map(state.targets.map(row => [row.targetSku, row.variantId]))));
   const refresh = async () => {
     guard();

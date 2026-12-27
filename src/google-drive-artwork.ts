@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { guardUnattendedRequest } from './production-schedule.js';
 import { GoogleAuth } from 'google-auth-library';
 import { Readable } from 'node:stream';
@@ -8,7 +9,7 @@ import { WorkerError } from './model.js';
 export const driveArtworkScope = 'https://www.googleapis.com/auth/drive.readonly';
 export const maxArtworkBytes = 25_000_000;
 const folderMime = 'application/vnd.google-apps.folder';
-const fields = 'id,name,mimeType,parents,driveId,version,headRevisionId,size,trashed,createdTime,modifiedTime,owners(emailAddress,displayName),capabilities(canDownload),properties,appProperties,imageMediaMetadata(width,height)';
+const fields = 'id,name,mimeType,parents,driveId,version,headRevisionId,sha256Checksum,size,trashed,createdTime,modifiedTime,owners(emailAddress,displayName),capabilities(canDownload),properties,appProperties,imageMediaMetadata(width,height)';
 const origin = 'https://www.googleapis.com';
 const maxPages = 1000;
 
@@ -20,6 +21,7 @@ export interface DriveArtworkFile {
   parents: string[];
   driveId: string | null;
   version: string | null;
+  sha256Checksum?: string;
   revisionId: string | null;
   size: number | null;
   createdTime?: string | null;
@@ -70,6 +72,7 @@ function metadata(raw: unknown): DriveArtworkFile {
   const property = (key: string) => [...new Set(properties.flatMap(bag => bag[key] == null ? [] : [text(bag[key])]))].sort();
   return {
     id, name: text(value.name), mimeType: text(value.mimeType), parents: [...parents].sort(), driveId: sharedDriveId ?? null,
+    ...(typeof value.sha256Checksum === "string" ? { sha256Checksum: value.sha256Checksum } : {}),
     version: decimal(value.version), revisionId: nullableText(value.headRevisionId),
     size: size === null ? null : Number.isSafeInteger(Number(size)) ? Number(size) : invalid(),
     ...(value.createdTime === undefined ? {} : { createdTime: nullableText(value.createdTime) }),
@@ -173,9 +176,23 @@ export function googleDriveArtwork(authorized: readonly AuthorizedArtworkFolder[
     return scope;
   }
 
-  return {
+
+  const legacy = new Map<string, { file: DriveArtworkFile; path: string[] }>();
+  async function verifyLegacy(id: string) {
+    const entry = legacy.get(id)!;
+    for (const [index, parent] of entry.path.entries()) {
+      const dir = await get(parent);
+      if (dir.id !== parent || dir.mimeType !== folderMime || dir.driveId !== entry.file.driveId ||
+          (index && !isDeepStrictEqual(dir.parents, [entry.path[index - 1]]))) return invalid();
+    }
+    const current = await get(id);
+    if (!isDeepStrictEqual(entry.file, current)) return invalid();
+    return current;
+  }
+  const adapter = {
     async list(folderId: string, includeContainers = false): Promise<DriveArtworkFile[]> {
       const scope = folder(folderId);
+      if (folderId === canonicalSource) legacy.clear();
       checked.delete(folderId);
       seen.delete(folderId);
       return artworkDeadline(120_000, new WorkerError('DRIVE_ARTWORK_LIST_TIMEOUT',
@@ -221,6 +238,7 @@ export function googleDriveArtwork(authorized: readonly AuthorizedArtworkFolder[
     },
 
     async stat(folderId: string, id: string) {
+      if (folderId === canonicalSource && legacy.has(id)) return verifyLegacy(id);
       const scope = assertListed(folderId, id);
       const file = await get(id);
       assertChild(file, id, scope);
@@ -228,8 +246,11 @@ export function googleDriveArtwork(authorized: readonly AuthorizedArtworkFolder[
     },
 
     async download(folderId: string, file: DriveArtworkFile) {
-      const scope = assertListed(folderId, file.id);
-      assertChild(file, file.id, scope);
+
+      const fallback = folderId === canonicalSource && legacy.has(file.id);
+      if (fallback) {
+        if (!isDeepStrictEqual(file, await verifyLegacy(file.id))) return invalid();
+      } else assertChild(file, file.id, assertListed(folderId, file.id));
       if (!file.canDownload || file.size === null || file.size <= 0 || file.size > maxArtworkBytes) {
         throw new WorkerError('DRIVE_ARTWORK_DOWNLOAD_BLOCKED', 'The file must be downloadable with a known size within the inspection limit.');
       }
@@ -253,7 +274,14 @@ export function googleDriveArtwork(authorized: readonly AuthorizedArtworkFolder[
             parts.push(Buffer.isBuffer(part) ? part : Buffer.from(part));
           }
           if (length !== file.size) throw new WorkerError('DRIVE_ARTWORK_DOWNLOAD_INTERRUPTED', 'The artwork download ended early.', true);
-          return Buffer.concat(parts, length);
+          const bytes = Buffer.concat(parts, length);
+          if (fallback) {
+            if (createHash('sha256').update(bytes).digest('hex') !== file.sha256Checksum) return invalid();
+            await verifyLegacy(file.id);
+            console.error(JSON.stringify({ event: 'legacy_artwork_verified', root: legacySource, parent: file.parents[0],
+              id: file.id, version: file.version, revision: file.revisionId, sha256: file.sha256Checksum }));
+          }
+          return bytes;
         } catch (error) {
           if (error instanceof WorkerError) throw error;
           throw new WorkerError('DRIVE_ARTWORK_DOWNLOAD_INTERRUPTED', 'The artwork download was interrupted.', true);
@@ -264,7 +292,40 @@ export function googleDriveArtwork(authorized: readonly AuthorizedArtworkFolder[
       }), 2);
     },
   };
+  if (folders.has(canonicalSource)) legacyReaders.set(adapter, async choose => {
+    if (!checked.has(canonicalSource)) return invalid();
+    const root = await get(legacySource);
+    const pending = [[legacySource]];
+    const visited = new Set<string>([legacySource]);
+    const files: DriveArtworkFile[] = [];
+    const paths = new Map<string, string[]>();
+    for (const path of pending) {
+      const id = path.at(-1)!;
+      const reader = googleDriveArtwork([{ id, driveId: root.driveId }], read, downloadTimeoutMs);
+      for (const item of await reader.list(id, true)) {
+        if (visited.has(item.id)) return invalid();
+        visited.add(item.id);
+        if (item.mimeType === folderMime) pending.push([...path, item.id]);
+        else if (isDriveArtworkEntry(item)) {
+          files.push(item);
+          paths.set(item.id, path);
+        }
+      }
+    }
+    const file = choose(files);
+    if (!file) return;
+    if (!files.includes(file) || !file.revisionId || !file.version || !/^[a-f0-9]{64}$/.test(file.sha256Checksum ?? '') ||
+        seen.get(canonicalSource)?.has(file.id)) return invalid();
+    legacy.set(file.id, { file, path: paths.get(file.id)! });
+    await verifyLegacy(file.id);
+  });
+  return adapter;
 }
+
+export const canonicalSource = '1Dy_xUy5Q5Q9RZnqJyf2hCdG02bcXv8j_';
+const legacySource = '1F9EupLQSmsQX7MY6z8xtIcnSmPmL01eO';
+const legacyReaders = new WeakMap<object, (select: (files: DriveArtworkFile[]) => DriveArtworkFile | null) => Promise<void>>();
+export function legacyReader(drive: object) { return legacyReaders.get(drive); }
 
 export function isDriveArtworkEntry(file: DriveArtworkFile) {
   return file.mimeType !== folderMime && file.mimeType !== 'application/vnd.google-apps.shortcut';

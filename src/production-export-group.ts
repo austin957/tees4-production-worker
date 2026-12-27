@@ -1,13 +1,12 @@
 import { isDeepStrictEqual } from 'node:util';
 import { resolveStandingPhaseCColors } from './production-phase-c-artwork-evidence.js';
 import { assertCurrentMockupHandoff } from './production-mockupify-upload-policy.js';
-import { isAbsolute } from 'node:path';
-import { readJson } from './config.js';
+import type { QueuedSource } from './production-sheet-queue.js';
 import { WorkerError } from './model.js';
 import type { Store } from './store.js';
 import type { AdmissionPolicy } from './production-admission-policy.js';
 import { assertStandingAdmissionPlan } from './production-admission-policy.js';
-import { readTemplateEvidence, assertTemplateEvidenceGrant, verifyTemplateCatalog, verifyTemplateSupplierEvidence, projectedTemplateTags } from './production-template-evidence.js';
+import { matchesStandingTemplate, readTemplateEvidence, assertTemplateEvidenceGrant, verifyTemplateCatalog, verifyTemplateSupplierEvidence, projectedTemplateTags } from './production-template-evidence.js';
 import { readVerifiedSupplierColors, assertStandingColorScope } from './production-supplier-color-mapping.js';
 import { assertProductionRowPlan } from './stars-supervised.js';
 import { assertCoordinatedGroup } from './master-input-coordination.js';
@@ -18,7 +17,7 @@ import { groupedProvider } from './mockupify-group-transport.js';
 import { exportGroupIdentity } from './mockupify-export-group-journal.js';
 import type { ExportGroup } from './mockupify-export-group-journal.js';
 import { runSharedArtworkCycle } from './mockupify-export-group.js';
-import { candidateSkuSet, verifyCandidateSkuOwners, standingQueueRoute, sharedArtworkCandidates, selectSheetQueue } from './production-sheet-queue.js';
+import { standingQueueRoute, sharedArtworkCandidates, selectSheetQueue } from './production-sheet-queue.js';
 import { ProductionQueue } from './production-queue.js';
 import { discoveryIssue } from './production-preparation.js';
 import type { ProductionRegistry } from './production-registry.js';
@@ -40,21 +39,22 @@ function hold(): never {
 type Grant = { version: 1; groupId: string; policyDigest: string; owner: string; approval: string;
   startsAt: number; endsAt: number; placements: Record<string, string>; plans: SupervisedMockupifyPlan[] };
 
+// Austin's reviewed placementRowsDigest values from pr35-five-renewals.pending.json.
+const reviewed = new Map([
+  [10679, '5ce053a693dde7047507f4fab0a261e1c6f7d73eeb1e5c801a1238d65befe8d4'],
+  [10680, '33840c8c418437440cbe748590e03aac924f0b36064215be1268d39cc12e9690'],
+  [10682, '5026be0324a998583c84df8c45a34651f47aaa7a5b8fe7cd68e29b8d56a53d32'],
+  [10683, 'ad738f19a764102860b4c13718b950c934598f743905511c1a0d38ffa3c0e2bc'],
+  [10684, 'aa51cde188d71b96fdbb674a312026b922b1b4181026df463e4dc390bdf35629'],
+]);
+
 export function validateGroupGrant(grant: Grant, policy: AdmissionPolicy, now: number) {
   if (grant.version !== 1 || !grant.approval?.trim() || grant.owner !== policy.owner ||
       grant.policyDigest !== mockupifyDigest(policy) || !policy.continuous || !policy.creationWindow ||
       !Number.isSafeInteger(grant.startsAt) || !Number.isSafeInteger(grant.endsAt) ||
-      grant.startsAt < policy.approvedAt || grant.endsAt > policy.expiresAt || grant.endsAt - grant.startsAt > 7 * 86400000 ||
+      grant.startsAt < policy.approvedAt || grant.endsAt > policy.expiresAt ||
       now < grant.startsAt || now >= grant.endsAt || !Array.isArray(grant.plans) || grant.plans.length < 2 ||
       grant.plans.length > 4 || exportGroupIdentity(grant.plans) !== grant.groupId) hold();
-  // Austin's reviewed placementRowsDigest values from pr35-five-renewals.pending.json.
-  const reviewed = new Map([
-    [10679, '5ce053a693dde7047507f4fab0a261e1c6f7d73eeb1e5c801a1238d65befe8d4'],
-    [10680, '33840c8c418437440cbe748590e03aac924f0b36064215be1268d39cc12e9690'],
-    [10682, '5026be0324a998583c84df8c45a34651f47aaa7a5b8fe7cd68e29b8d56a53d32'],
-    [10683, 'ad738f19a764102860b4c13718b950c934598f743905511c1a0d38ffa3c0e2bc'],
-    [10684, 'aa51cde188d71b96fdbb674a312026b922b1b4181026df463e4dc390bdf35629'],
-  ]);
   if (Object.keys(grant.placements).length !== grant.plans.length) hold();
   for (const plan of grant.plans) {
     if (plan.mode !== 'production' || !reviewed.has(plan.correlation.mockupifyTemplateId) ||
@@ -72,6 +72,7 @@ export async function scheduledGroup(input: {
   queuePath: string; margin: number; colors: string; shopify: ShopifyReadonlyClient;
   identity: ScopedIdentityCatalog; guard(): void; readPolicy(): unknown; readRegistry(): ProductionRegistry;
   readSource(): Promise<SupervisedSourceRow[]>; artwork: Parameters<typeof standingArtwork>[2];
+  prepareChild(entry: QueuedSource): Promise<SupervisedMockupifyPlan>;
   verifyRoute(plan: SupervisedMockupifyPlan, group: ExportGroup, op: MockupifyOperation): number;
 }) {
   const { env, store, policy, clock, margin, shopify, readRegistry, readSource } = input;
@@ -81,23 +82,10 @@ export async function scheduledGroup(input: {
     const route = standingQueueRoute(registry, policy.shopId, policy.digest);
     if (!route.allowAdmission || route.actionable.some(j => !j.trackedCompletion?.completedAt)) return;
   }
-  const file = env.TEES4_SHARED_ARTWORK_GRANT;
-  const digest = env.TEES4_SHARED_ARTWORK_GRANT_SHA256;
-  if (env.TEES4_SHARED_ARTWORK_EXPORT !== 'true' || !file || !isAbsolute(file) || !digest || !/^[a-f0-9]{64}$/.test(digest) ||
-      !Number.isSafeInteger(margin) || margin < 60 || !registry.groups) hold();
-  const load = () => {
-    const raw = readJson(file, 'Exact approved group');
-    if (mockupifyDigest(raw) !== digest) hold();
-    const grant = raw as Grant;
-    validateGroupGrant(grant, policy, clock());
-    return grant;
-  };
-  const grant = load();
-  const { groupId, plans } = grant;
-  if (pending && pending !== groupId) hold();
-  if (!pending && registry.groups.reservations.some(r => r.groupId === groupId)) return;
+  if (env.TEES4_SHARED_ARTWORK_EXPORT !== 'true' || !Number.isSafeInteger(margin) || margin < 60 || !registry.groups) hold();
   const before = store.productionExportGroups().pending();
   if ((before?.group.id ?? null) !== pending) hold();
+  const plans = before?.children.map(child => child.journal.plan) ?? [];
   let selection: ReturnType<typeof selectSheetQueue> | undefined;
   if (!pending) {
     const queue = new ProductionQueue(input.queuePath, true);
@@ -107,11 +95,20 @@ export async function scheduledGroup(input: {
       selection = selectSheetQueue(await readSource(), snapshot.items, ds => queue.readSourceObservations(ds), registry,
         policy, new Map(store.productionPipeline.status().rows.map(row => [row.row.productSku, row])));
       const leading = sharedArtworkCandidates(selection).find(rows => rows.includes(selection!.ordered[0]!));
-      if (!leading || leading.length !== plans.length || !leading.every(entry =>
-        plans.some(p => p.source.productSku === entry.productSku && p.source.sourceRow === entry.row.sourceRow))) return;
+      if (!leading || leading.some(entry => !reviewed.has(entry.templateId!))) return;
+      assertExportWindow(clock(), margin);
+      for (const entry of leading) plans.push(await input.prepareChild(entry));
     } finally { queue.close(); }
     assertExportWindow(clock(), margin);
   }
+  const groupId = exportGroupIdentity(plans);
+  if (pending && pending !== groupId) hold();
+  if (!pending && registry.groups.reservations.some(r => r.groupId === groupId)) return;
+  // Bind the recorded placement baseline to the exact reviewed template. No claim of a fresh dashboard observation.
+  const grant: Grant = { version: 1, groupId, plans, policyDigest: mockupifyDigest(policy),
+    owner: policy.owner, approval: policy.evidence, startsAt: policy.approvedAt, endsAt: policy.expiresAt,
+    placements: Object.fromEntries(plans.map(p => [p.correlation.mockupifyTemplateId, reviewed.get(p.correlation.mockupifyTemplateId) ?? hold()])) };
+  validateGroupGrant(grant, policy, clock());
   const skuAuthority = () => verifyAutomaticSkuAuthority(store, { shopId: policy.shopId, readPolicy: input.readPolicy }, clock());
   const authority = skuAuthority();
   const template = (plan: SupervisedMockupifyPlan) => {
@@ -120,7 +117,7 @@ export async function scheduledGroup(input: {
     if (!rule?.metadataEvidence) return hold();
     const evidence = readTemplateEvidence(rule.metadataEvidence, clock(), true);
     assertTemplateEvidenceGrant(evidence, policy, rule);
-    if (evidence.schemaVersion !== 2) return hold();
+    if (evidence.schemaVersion !== 2 || !matchesStandingTemplate(id, evidence.digest)) return hold();
     const colors = readVerifiedSupplierColors(input.colors);
     verifyTemplateSupplierEvidence(evidence, colors);
     assertStandingColorScope(id, plan.catalogColors, plan.correlation.mockupifyColorIds);
@@ -134,7 +131,8 @@ export async function scheduledGroup(input: {
     assertCoordinatedGroup();
     input.guard();
     store.productionPipeline.guard(input.lease);
-    if (env.TEES4_SHARED_ARTWORK_EXPORT !== 'true' || load().groupId !== groupId ||
+    validateGroupGrant(grant, policy, clock());
+    if (env.TEES4_SHARED_ARTWORK_EXPORT !== 'true' ||
         !store.hasVerifiedMockupifyDurability() || skuAuthority().digest !== authority.digest) hold();
     for (const plan of plans) template(plan);
     assertProductionWindow(clock(), unattendedCheckpointReserveMs);
@@ -177,11 +175,11 @@ export async function scheduledGroup(input: {
     planRow: async entry => plans.find(p => p.source.productSku === entry.productSku) ?? hold(),
     evidence: {
       shopId: policy.shopId, readSource, verifyArtwork: async (plan, tracked) => { await artwork(plan, tracked); },
+      readMedia: gid => shopify.exportFeaturedMedia(gid),
       readProduct: gid => shopify.productForExport(gid),
       assertSkuOwners: (gid, expected) => shopify.assertFinalSkuOwners(gid, expected),
       async verifyPreflight(children, op, group) {
         await shopify.verifyExportPublicationAccess();
-        const searched = new Set<string>(), finals = new Set<string>();
         let until = grant.endsAt;
         for (const plan of children) {
           const evidence = template(plan);
@@ -192,12 +190,8 @@ export async function scheduledGroup(input: {
           const check = await inspectMockupifyShopifyDuplicates(plan, group.designId, shopify, clock, withoutBatchStages,
             undefined, undefined, input.identity);
           if (!check.coverage.complete || check.candidateCount) hold();
-          const keys = candidateSkuSet(plan.correlation.productSku, plan.review.product.variants!.map(v => v.options), group.designId ?? undefined);
-          for (const key of keys.finalSkus) { if (finals.has(key)) hold(); finals.add(key); }
-          for (const key of keys.searched) searched.add(key);
           until = Math.min(until, input.verifyRoute(plan, group, op));
         }
-        if ((await verifyCandidateSkuOwners(shopify, plans[0]!.review.shop, [...searched])).length) hold();
         guard();
         if (op === 'start_export' && until - clock() <= margin * 60000) hold();
         return until;

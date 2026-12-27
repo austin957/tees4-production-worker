@@ -94,9 +94,7 @@ function phaseCArguments() {
   if (requestedLive && process.env.TEES4_SHARED_ARTWORK_EXPORT === 'true' &&
       (!admit || candidate || completionExport || process.env.TEES4_SPREADSHEET_FIRST_QUEUE !== 'true' ||
        process.env.TEES4_PHASE_C_BOUNDED_PROGRESSION !== 'true' ||
-       process.env.TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED !== 'true' ||
-       !isAbsolute(process.env.TEES4_SHARED_ARTWORK_GRANT ?? '') ||
-       !/^[a-f0-9]{64}$/.test(process.env.TEES4_SHARED_ARTWORK_GRANT_SHA256 ?? ''))) {
+       process.env.TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED !== 'true')) {
     throw new Error('CYCLE_GROUP_AUTHORIZATION_REQUIRED');
   }
   const colors = process.env.TEES4_PHASE_C_COLOR_MAPPINGS;

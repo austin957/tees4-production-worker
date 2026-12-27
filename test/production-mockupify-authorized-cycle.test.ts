@@ -4,7 +4,7 @@ import { assignedSource } from '../src/production-pipeline-verification.js';
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 import test from 'node:test';
-import { scheduledTelemetry, spreadsheetCompletionContext, pendingPollScope, runScheduledPasses, assertScheduledPreparationWindow, isSkippableAdmissionIssue, orderStandingCandidates, advanceAuthorizedPhaseC, advanceBoundedPhaseCCreation, continuousBacklog, parseAuthorizedCyclePolicy, productionCycleMetrics, selectStandingJournal } from '../src/production-mockupify-authorized-cycle.js';
+import { drainVerifiedQueue, scheduledTelemetry, spreadsheetCompletionContext, pendingPollScope, runScheduledPasses, assertScheduledPreparationWindow, isSkippableAdmissionIssue, orderStandingCandidates, advanceAuthorizedPhaseC, advanceBoundedPhaseCCreation, continuousBacklog, parseAuthorizedCyclePolicy, productionCycleMetrics, selectStandingJournal } from '../src/production-mockupify-authorized-cycle.js';
 import { mockupifyDigest, mockupifyRequestDigest, phaseCRegistrationScope, standingRegistrationScope, unclaimedMockupifyJournal } from '../src/mockupify-writer-model.js';
 import type { MockupifyClaim, MockupifyJournal, MockupifyOperation, StarsProviderObservation, SupervisedMockupifyPlan } from '../src/mockupify-writer-model.js';
 import { WorkerError } from '../src/model.js';
@@ -762,4 +762,20 @@ test('retention rejects self-consistent substitute evidence and quarantine colli
     }
     assert.equal(journal.plan.correlation.productSku, sku);
   }
+});
+
+test('continuous selection requires a new independent receipt and stops on replay or cutoff', async () => {
+  const now = Date.parse('2026-12-26T15:00:00-06:00');
+  let n = 0;
+  assert.equal(await drainVerifiedQueue(done => {
+    done(String(Math.min(++n, 8)));
+    return Promise.resolve(n);
+  }, () => now), 9);
+  let clock = now;
+  assert.equal(await drainVerifiedQueue(done => {
+    done(String(++n));
+    clock = Date.parse('2026-12-26T16:15:00-06:00');
+    return Promise.resolve(n);
+  }, () => clock), 10);
+  assert.ok(isSkippableAdmissionIssue('ARTWORK_LEGACY_UNAVAILABLE'));
 });

@@ -18,7 +18,7 @@ import { mockupifyDigest } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
 import { checkArtworkLink, verifyLocalArtworkSource } from './production-artwork.js';
 import type { ApprovedArtworkLink, ArtworkConfig, ArtworkVariation } from './production-artwork-config.js';
-import { assertSheetReference, artworkSourceQuality, inspectSource, locateArtworkOriginal, standingSourcePin } from './production-artwork-intake.js';
+import { assertSheetReference, artworkSourceQuality, inspectSource, resolveOriginal, standingSourcePin } from './production-artwork-intake.js';
 import type { SourceInspection } from './production-artwork-intake.js';
 import { parseArtworkSourceNotes } from './production-artwork-source.js';
 import { assertProductionWindow, ProductionWriteDeferred } from './production-schedule.js';
@@ -362,7 +362,7 @@ export async function runAutomaticArtwork(options: {
         return mockupifyDigest(currentRows.filter(row => sharedArtworkSkus.includes(row.artworkSku ?? '')));
       };
       const assessSource = async () => {
-        const location = locateArtworkOriginal(artworkSku, siblings, await list(), pins[0] ?? stored?.pin);
+        const location = await resolveOriginal(drive, policy.sourceFolderId, artworkSku, siblings, await list(), pins[0] ?? stored?.pin);
         const source = location.file ? await inspect(location.file, tracedDrive) : null;
         const quality = artworkSourceQuality(source, variation);
         const unchanged = !location.file || !source?.sha256 || !location.file.version || !location.file.revisionId ||
@@ -467,7 +467,7 @@ export async function runAutomaticArtwork(options: {
             if (stored?.versionTransition && !isDeepStrictEqual(stored, journal.standingSourceApproval(policy.sourceFolderId, artworkSku))) {
               stop('ARTWORK_STANDING_VERSION_AUDIT_CONFLICT', 'The standing version transition changed before delivery.');
             }
-            const currentLocation = locateArtworkOriginal(artworkSku, siblings, await stage('DRIVE_ORIGINAL_FOLDER_RELIST', () => drive.list(policy.sourceFolderId)), pin);
+            const currentLocation = await resolveOriginal(drive, policy.sourceFolderId, artworkSku, siblings, await stage('DRIVE_ORIGINAL_FOLDER_RELIST', () => drive.list(policy.sourceFolderId)), pin);
             if (currentLocation.issue || (authorization?.policy !== 'master-input-authorized-v1' && !currentLocation.exactReference) ||
                 !isDeepStrictEqual(currentLocation.file, file) ||
                 sharedSourceHasConflict(file, current)) {

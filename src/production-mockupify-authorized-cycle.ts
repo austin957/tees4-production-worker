@@ -58,7 +58,7 @@ export function isSkippableAdmissionIssue(issue: string | null) {
 }
 
 const rowAdmissionHolds = new Set([
-  'ARTWORK_ORIGINAL_NOT_FOUND', 'PHASE_C_ARTWORK_RECEIPT_REQUIRED', 'ARTWORK_ORIGINAL_AMBIGUOUS',
+  'ARTWORK_LEGACY_UNAVAILABLE', 'PHASE_C_10681_BASELINE_REQUIRED', 'ARTWORK_ORIGINAL_NOT_FOUND', 'PHASE_C_ARTWORK_RECEIPT_REQUIRED', 'ARTWORK_ORIGINAL_AMBIGUOUS',
   'ARTWORK_SOURCE_APPROVAL_REQUIRED', 'ARTWORK_UPSCALE_APPROVAL_REQUIRED', 'ARTWORK_ATTRIBUTION_APPROVAL_REQUIRED',
   'ARTWORK_ATTRIBUTION_MISMATCH', 'ARTWORK_SHEET_REFERENCE_CONFLICT', 'ARTWORK_LOCAL_METADATA_CONFLICT',
   'ARTWORK_REVISION_CHANGED', 'ARTWORK_SOURCE_CHANGED_SINCE_DISCOVERY', 'ARTWORK_UNSUPPORTED_TYPE',
@@ -552,4 +552,17 @@ export async function advanceAuthorizedPhaseC(journal: MockupifyJournal, options
   }, png);
   if (result.claims[operation]?.state === 'uncertain') return report('held', 'PIPELINE_RECONCILE_REQUIRED');
   return { ...report('advanced'), operation };
+}
+
+// Reacquire both fences for each pass. Only new independent receipts permit another selection.
+export async function drainVerifiedQueue<T>(run: (completed: (gid: string) => void) => Promise<T>, clock: () => number) {
+  const start = clock();
+  const seen = new Set<string>();
+  for (;;) {
+    const before = seen.size;
+    const result = await run(id => seen.add(id));
+    const now = clock();
+    if (seen.size === before || now < start || !sameProductionWindow(start, now) ||
+        unattendedDeferredUntil(now) !== undefined) return result;
+  }
 }

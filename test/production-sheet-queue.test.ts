@@ -256,3 +256,17 @@ test('local cycle report separates outcomes from target issues, excludes interva
   assert.deepEqual(report.targetResults, { EXPORT_SAFETY_MARGIN: 1 });
   assert.deepEqual(report.stages.TEST, { count: 2, medianMs: 5 });
 });
+
+test('only terminal acknowledged linked color-policy handoffs can release export capacity', () => {
+  const j = { plan: { productionRow: { finalSkuPolicy: 'product-color-v1' }, correlation: { productSku: 'fixture', artworkSku: 'art' },
+    review: { shop: { id: 'shop' } } }, exportId: 100, exportTerminal: true, exportStatus: 'validated_for_binding_review',
+    claims: { start_export: { state: 'acknowledged' } }, shopifyProductGid: 'gid',
+    shopifyCreationVerification: { exportId: 100, productGid: 'gid' }, skuHandoff: { exportId: 100,
+      assignment: { productSku: 'fixture', artworkSku: 'art', productId: 'gid', shopId: 'shop' }, variants: [{ variantId: 'v' }] }
+  } as unknown as MockupifyJournal;
+  assert.deepEqual(outstandingQueueExports([j]), []);
+  for (const change of [{ exportTerminal: false }, { shopifyProductGid: 'wrong' }, { exportId: 99 },
+    { claims: { start_export: { state: 'uncertain' } } }, { publicationObserved: true }, { directFinalization: { claimedAt: 1 } }]) {
+    assert.equal(outstandingQueueExports([{ ...j, ...change } as MockupifyJournal]).length, 1);
+  }
+});

@@ -17,6 +17,19 @@ import { masterInput } from './sheets.js';
 type Reader = ReturnType<typeof mockupifyReadOnly>;
 export type TemplateReview = Awaited<ReturnType<Reader['listProductsForExportReview']>>;
 
+// PR 35, decisions 8109719745 and 8110066219. Exact metadata includes the supplier and catalog digests.
+const standingMetadata = new Map([
+  [10679, 'f0c111e6fc212f3dd56dc5b7387d747f3b916681c6f2ec6235802c2f660ef6b7'],
+  [10680, 'fb6d1566d3656785c5197e21632db0e2c2084fa53fbfeca9de9d22159f52d9a2'],
+  [10682, '5440543d2dc1d48d415b4ec34c282f9d23c87b6999fa4e13396794998cf7ef41'],
+  [10683, '8c36584860e3721cda1603945699a52e578c98bb3c1a1740559077e9f99ecb18'],
+  [10684, '731e838996a9902ba2184478584247719bd15ddfe8bd9e2c3d0ded5261250286'],
+]);
+
+export function matchesStandingTemplate(id: number, digest: string) {
+  return standingMetadata.get(id) === digest;
+}
+
 const week = 7 * 86_400_000;
 
 function hold(message: string): never {
@@ -41,10 +54,6 @@ export function readTemplateEvidence(path: string, now: number, standingWindow =
   const observedAt = integer(dashboard.observedAt, 'Template dashboard observation time', grantApprovedAt, now);
   const review = object(row.review, 'Template owner review');
   onlyKeys(review, ['by', 'evidence', 'reviewedAt', 'expiresAt'], 'Template owner review');
-  if (standingWindow && dashboardOnly && typeof review.expiresAt === 'number' &&
-      Number.isSafeInteger(review.expiresAt) && review.expiresAt <= now) {
-    throw new WorkerError('PHASE_C_TEMPLATE_REVIEW_EXPIRED', 'Require a current owner review for this template.');
-  }
   const reviewedAt = integer(review.reviewedAt, 'Template review time', observedAt, now);
   const shopDomain = requiredText(row.shopDomain, 'Shopify domain');
   const catalogDigest = requiredText(row.catalogDigest, 'Reviewed template catalog digest');
@@ -62,7 +71,7 @@ export function readTemplateEvidence(path: string, now: number, standingWindow =
     description: '', tags: [...row.tags as string[]].sort(), titleProjection: row.titleProjection, catalogDigest,
     dashboard: { observedAt, reference: requiredText(dashboard.reference, 'Dashboard evidence reference') },
     review: { by: requiredText(review.by, 'Reviewer'), evidence: requiredText(review.evidence, 'Owner approval reference'),
-      reviewedAt, expiresAt: integer(review.expiresAt, 'Template review expiry', standingWindow && !dashboardOnly ? reviewedAt + 1 : now + 1, observedAt + week) },
+      reviewedAt, expiresAt: integer(review.expiresAt, 'Template review expiry', standingWindow ? reviewedAt + 1 : now + 1, observedAt + week) },
   };
   if (dashboardOnly) {
     const retailPrice = requiredText(row.retailPrice, 'Owner-approved standing retail');
@@ -75,7 +84,11 @@ export function readTemplateEvidence(path: string, now: number, standingWindow =
     const authorization = { ...record, schemaVersion: 2 as const, retailPrice, supplierColorMappingsDigest,
       dashboard: { ...record.dashboard, verifiedBy: requiredText(dashboard.verifiedBy, 'Independent dashboard verifier'),
         livePublications: 0, stagedPublications: 0 } };
-    return { ...authorization, digest: mockupifyDigest(authorization) };
+    const digest = mockupifyDigest(authorization);
+    if (standingWindow && record.review.expiresAt <= now && !matchesStandingTemplate(record.templateId, digest)) {
+      throw new WorkerError('PHASE_C_TEMPLATE_REVIEW_EXPIRED', 'Require review for this changed or unknown template.');
+    }
+    return { ...authorization, digest };
   }
   const reference = object(row.reference, 'Independently verified export');
   onlyKeys(reference, ['productSku', 'exportId', 'batchId', 'designId', 'productGid'], 'Independently verified export');

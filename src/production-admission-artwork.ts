@@ -10,7 +10,7 @@ import { resolveMasterInputArtworkCredit } from './master-input-artwork-credit.j
 import { readArtworkUploadHandoffs } from './production-artwork-handoff.js';
 import { checkArtworkLink, readStableArtwork } from './production-artwork.js';
 import { parseArtworkSourceNotes } from './production-artwork-source.js';
-import { locateArtworkOriginal } from './production-artwork-intake.js';
+import { resolveOriginal } from './production-artwork-intake.js';
 import { type AdmissionPreview, prepareMockupifyPreview } from './production-mockupify-preview.js';
 import { standingMockupPreviewDecision, standingMockupPreviewPolicy } from './production-mockupify-standing-policy.js';
 import { assertProductionMockupPreview } from './production-mockupify-upload-policy.js';
@@ -92,7 +92,7 @@ export function standingOriginalProbe(options: StandingArtworkOptions) {
           (scope.standingSourceApproval && standing?.authorization === mockupifyDigest(scope.standingSourceApproval) ? standing.pin : undefined);
       } finally { journal.close(); }
     })();
-    const result = locateArtworkOriginal(artworkSku, rows.filter(candidate => candidate.artworkSku === artworkSku),
+    const result = await resolveOriginal(drive, scope.sourceFolderId, artworkSku, rows.filter(candidate => candidate.artworkSku === artworkSku),
       await (inventory ??= drive.list(scope.sourceFolderId)), pin);
     if (result.issue) admissionHold(result.issue, 'Review the original artwork finding from the authorized folder.');
   };
@@ -115,7 +115,9 @@ export async function standingArtwork(row: SupervisedSourceRow, original: Origin
   const rows = await options.readRows();
   const sourceDigest = assertArtworkRow(row, rows);
   const originals = await drive.list(scope.sourceFolderId);
-  if (!originals.some(entry => entry.id === original.fileId)) {
+  if (!originals.some(entry => entry.id === original.fileId) &&
+      (await resolveOriginal(drive, scope.sourceFolderId, artworkSku,
+        rows.filter(item => item.artworkSku === artworkSku), originals)).file?.id !== original.fileId) {
     admissionHold(options.reportMissingOriginal ? 'ARTWORK_ORIGINAL_NOT_FOUND' : 'DRIVE_ARTWORK_UNAUTHORIZED_FILE',
       'The pinned original is absent from the authorized Drive folder listing.');
   }
