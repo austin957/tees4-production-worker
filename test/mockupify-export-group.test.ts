@@ -483,8 +483,8 @@ test('an existing uncertain operation prevents a grouped provider request', asyn
   using db = new DatabaseSync(f.filename);
   db.prepare('INSERT INTO mockupify_writer_journal(correlation_id,product_sku,body) VALUES (?,?,?)')
     .run('prior', 'prior', JSON.stringify({ claims: { upload_design: { state: 'uncertain' } } }));
-  const id = (await f.register()).id;
-  await assert.rejects(f.worker.advance(id), { code: 'EXPORT_GROUP_CAPACITY' });
+  await assert.rejects(async () => f.register(), { code: 'EXPORT_GROUP_CAPACITY' });
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM mockupify_export_groups').get()!.n, 0);
   assert.deepEqual(f.posts, []);
 });
 
@@ -651,4 +651,13 @@ test('6240 identities cannot become a group parent or a child product', async t 
   assert.throws(() => f.journal.updateChild({ ...child, journal: { ...child.journal,
     shopifyProductGid: 'gid://shopify/Product/10537620439331' } }, {}), { code: 'QUARANTINED_UNSETTLED' });
   assert.equal(f.posts.length, 0);
+});
+
+test('a historical sheet hold cannot strand an automatically registered parent', async t => {
+  const f = await fixture(); t.after(() => f.close());
+  using db = new DatabaseSync(f.filename);
+  db.prepare('INSERT INTO mockupify_writer_journal(correlation_id,product_sku,body) VALUES (?,?,?)')
+    .run('prior', 'prior', JSON.stringify({ exportTerminal: true, claims: { start_export: { state: 'acknowledged' } } }));
+  await assert.rejects(async () => f.register(), { code: 'EXPORT_GROUP_CAPACITY' });
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM mockupify_export_groups').get()!.n, 0);
 });

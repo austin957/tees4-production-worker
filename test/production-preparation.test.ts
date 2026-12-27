@@ -1857,7 +1857,7 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
         assert.equal(await verifyDirectSkuCompletion(store, id, skuEvidence).then(v => v.verifiedVariants), sizes.length);
         assert.equal(outstandingQueueExports([store.getMockupifyJournal(id)]).length, 0);
         assert.deepEqual(writeRanges, ["'Master Input'!C" + completionRow, "'Master Input'!D" + completionRow]);
-        assert.deepEqual(skuWrites.sort(), sizes.map(size => source.productSku + '-Black-' + size).sort());
+        assert.deepEqual(skuWrites.sort(), sizes.map(() => source.productSku + '-Black'));
         assert.equal(backlog[1]?.[4], String(completionRow));
         assert.equal(backlog[1]?.[5], productGid);
         assert.equal(backlog[1]?.[7], 'Yes');
@@ -1907,7 +1907,7 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
           assert.ok(needsStandingVerification({ ...before, issues: ['OWNER_BINDING_REQUIRED'] }));
           assert.ok(!needsStandingVerification({ ...before, state: 'MANUAL_REVIEW' }));
           assert.ok(!needsStandingVerification({ ...before, potentialDuplicate: true }));
-          assert.deepEqual(before.candidates![0]!.reasons, ['PRODUCT_SKU_COLOR_SIZE', 'RECORDED_MOCKUPIFY_EXPORT']);
+          assert.deepEqual(before.candidates![0]!.reasons, ['PRODUCT_SKU_COLOR', 'RECORDED_MOCKUPIFY_EXPORT']);
           const negativeStart = performance.now();
           for (const fault of ['duplicate row', 'moved', 'changed', 'second product', 'shared product', 'shared row', 'missing', 'extra',
             'duplicate owner', 'owner changed', 'owner absent', 'scope', 'publication', 'stale', 'catalog changed', 'catalog error', 'missing historical',
@@ -2037,6 +2037,7 @@ test(`a new Master Input SKU admits under ${scenario} and never resends an inter
           assert.equal(store.getProductBinding(resolved.bindingId!).confirmation?.by, 'standing-export-verification');
           const replayed = target(await discoverProduction(queue, authorized, () => state.now));
           assert.equal(replayed.bindingId, resolved.bindingId);
+          assert.equal(replayed.state, 'COMPLETED');
           assert.equal(replayed.candidates?.[0]?.confidence, 'STANDING_APPROVED');
           assert.equal(store.listProductBindings().length, 1);
           assert.equal(api.posts.length, 3);

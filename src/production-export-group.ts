@@ -80,7 +80,7 @@ export async function scheduledGroup(input: {
   const pending = registry.groups?.pending;
   if (!pending) {
     const route = standingQueueRoute(registry, policy.shopId, policy.digest);
-    if (!route.allowAdmission || route.actionable.some(j => !j.trackedCompletion?.completedAt)) return;
+    if (registry.historicalSheetHolds?.length || !route.allowAdmission || route.actionable.some(j => !j.trackedCompletion?.completedAt)) return;
   }
   if (env.TEES4_SHARED_ARTWORK_EXPORT !== 'true' || !Number.isSafeInteger(margin) || margin < 60 || !registry.groups) hold();
   const before = store.productionExportGroups().pending();

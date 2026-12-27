@@ -183,7 +183,7 @@ export function needsStandingVerification(item: ProductionItem) {
   return item.state === 'AWAITING_BINDING' && !item.bindingId && !item.potentialDuplicate &&
     (item.issues.includes('STANDING_VERIFICATION_PENDING') || item.issues.includes('OWNER_BINDING_REQUIRED')) &&
     item.candidates?.length === 1 && candidate?.confidence === 'RECORDED_LINK' &&
-    candidate.reasons.includes('RECORDED_MOCKUPIFY_EXPORT') && candidate.reasons.includes('PRODUCT_SKU_COLOR_SIZE') &&
+    candidate.reasons.includes('RECORDED_MOCKUPIFY_EXPORT') && (candidate.reasons.includes('PRODUCT_SKU_COLOR_SIZE') || candidate.reasons.includes('PRODUCT_SKU_COLOR')) &&
     candidate.matchingVariants.length > 0 && candidate.matchingVariants.length === candidate.variantCount;
 }
 
@@ -218,16 +218,19 @@ async function verifyStandingBinding(evidence: Evidence, standing: NonNullable<E
   }
   const verified = await verifyDirectSkuCompletion(store, correlationId, { shopId, readSource: evidence.readSource,
     readExport, readPublicationProduct: gid => reader.productForExport(gid) });
-  const current = classifyBoundProduct({ product, approvedSnapshot: verified.product, base: sku,
+  const colorPolicy = journal.plan.productionRow?.finalSkuPolicy === 'product-color-v1';
+  const current = classifyBoundProduct({ colorPolicy, product, approvedSnapshot: verified.product, base: sku,
     completion: row.completion, liveSource: true, dispatches: [], designId: proof.provenance.designId });
-  const targets = new Map(product.variants.map(v => [v.sku!, v.id!]));
-  const owners = await reader.exactSkuOwners([...targets.keys()]);
+  const targets = new Map(product.variants.map(v => [v.id!, v.sku!]));
+  const readOwners = async () => (await reader.exactSkuOwners([...new Set(targets.values())]))
+    .filter(o => !colorPolicy || o.productId === productId);
+  const owners = await readOwners();
   const index = await evidence.shopify.catalog();
   // Never reuse this scan for another assignment or refresh the sidecar after provider drift.
   if (index.length !== products.size || new Set(index.map(p => p.id)).size !== products.size ||
       index.some(p => products.get(p.id)?.updatedAt !== p.updatedAt) ||
       !isDeepStrictEqual(await reader.productForExport(productId), verified.product) ||
-      !isDeepStrictEqual(await reader.exactSkuOwners([...targets.keys()]), owners) ||
+      !isDeepStrictEqual(await readOwners(), owners) ||
       !isDeepStrictEqual(await evidence.shopify.verifyShop(), identity) ||
       !isDeepStrictEqual(catalogShape(product), catalogShape(verified.product))) {
     throw new WorkerError('SHOPIFY_CATALOG_CHANGED', 'Refresh the catalog, shop and SKU ownership before binding.');
@@ -236,8 +239,8 @@ async function verifyStandingBinding(evidence: Evidence, standing: NonNullable<E
       verified.product.hasSalesChannelPublication !== false || verified.product.publishedAt !== null ||
       mockupifyDigest(verified.source) !== mockupifyDigest(row) ||
       current.finding.state !== 'COMPLETED' || current.variants.some(v => !expected.has(JSON.stringify([v.option1, v.option2]))) ||
-      owners.length !== targets.size || new Set(owners.map(o => o.sku)).size !== targets.size ||
-      owners.some(o => o.productId !== productId || targets.get(o.sku) !== o.variantId)) {
+      owners.length !== targets.size || new Set(owners.map(o => o.variantId)).size !== targets.size ||
+      owners.some(o => o.productId !== productId || targets.get(o.variantId) !== o.sku)) {
     throw new WorkerError('STANDING_BINDING_CHANGED', 'Reconcile the export identity before binding.');
   }
   const provenance = JSON.stringify({ ...proof.provenance, policy: policy.digest, source: mockupifyDigest([masterInput, [row]]),
@@ -305,6 +308,11 @@ async function classifyAssignments(options: {
       for (const id of exportGids(record)) hint(id, sku, ['RECORDED_MOCKUPIFY_EXPORT']);
     }
   }
+  const recordedVariants = new Map<string, { sku: string; productId: string }>();
+  for (const [sku, { journal }] of journalBySku) {
+    if (journal.plan.productionRow?.finalSkuPolicy !== 'product-color-v1' || !journal.skuHandoff) continue;
+    for (const v of journal.skuHandoff.variants) recordedVariants.set(v.variantId, { sku, productId: journal.skuHandoff.assignment.productId });
+  }
   const match = indexProductionSources(captured.latest, assignments);
   // Match each product once, then retain full variant details only for bindings
   // that need per-variant verification. Other observations need only match evidence.
@@ -322,8 +330,15 @@ async function classifyAssignments(options: {
   const reuse = projection ? { details: baseline?.details ?? new Map<string, string>(),
     excluded: new Set([...knownIds, ...before.map(v => v.productId)]) } : undefined;
   const products = await scanCatalog(evidence.shopify, shopId, [...knownIds], approvedIds, coverage, clock, product => ({
-    matches: match(product, hintsByProduct.has(product.id) || productBindings.has(product.id)),
-    product: approvedIds.has(product.id) || (standing && hintsByProduct.has(product.id)) ? product : { ...product, variants: [] } satisfies ProductRead,
+    matches: (() => {
+      const found = match(product, hintsByProduct.has(product.id) || productBindings.has(product.id));
+      for (const v of product.variants) {
+        const owner = v.id && recordedVariants.get(v.id);
+        if (owner && owner.productId !== product.id) found.set(owner.sku, { reasons: new Set(['VARIANT_ID_CONFLICT']), variants: new Set([v]) });
+      }
+      return found;
+    })(),
+    product: approvedIds.has(product.id) || hintsByProduct.has(product.id) ? product : { ...product, variants: [] } satisfies ProductRead,
     variantCount: product.variants.length,
     identity: evidence.identityCatalog ? projectCandidateIdentity(product) : undefined,
   }), stage, standing && !projection ? undefined : evidence.catalogCache, shop => { identity = shop; }, reuse);
@@ -375,6 +390,22 @@ async function classifyAssignments(options: {
       const reasons = [...match.reasons].sort();
       const observation = products.get(productId)?.snapshot;
       const snapshot = observation?.product;
+      const linked = journalBySku.get(sku)?.journal;
+      if (snapshot && linked?.plan.productionRow?.finalSkuPolicy === 'product-color-v1' &&
+          linked.shopifyProductGid === productId && reasons.includes('RECORDED_MOCKUPIFY_EXPORT')) {
+        const pairs = new Map(linked.skuHandoff?.variants.map(v => [v.variantId, v]));
+        const matching = snapshot.variants.filter(v => {
+          const pair = pairs.get(v.id!);
+          return pair && v.sku === sku + '-' + pair.color && v.selectedOptions.length === 2 &&
+            v.selectedOptions.some(o => o.name === 'Color' && o.value === pair.color) &&
+            v.selectedOptions.some(o => o.name === 'Size' && o.value === pair.size);
+        });
+        if (matching.length === pairs.size && new Set(matching.map(v => v.id)).size === pairs.size && pairs.size) {
+          reasons.push('PRODUCT_SKU_COLOR');
+          reasons.sort();
+          match.matchingVariants = matching;
+        }
+      }
       const product = snapshot && {
         title: snapshot.title, handle: snapshot.handle, vendor: snapshot.vendor, productType: snapshot.productType,
         status: snapshot.status, tags: snapshot.tags,
@@ -442,7 +473,7 @@ async function classifyAssignments(options: {
         if (!live) return finding('AWAITING_SOURCE', 'LIVE_SOURCE_REQUIRED_FOR_BINDING_OR_EXPORT');
         if (candidates.length) {
           if (record && !standing && !binding && journal?.directFinalization?.verifiedAt && journal.trackedCompletion?.completedAt &&
-              candidates[0]?.reasons.includes('RECORDED_MOCKUPIFY_EXPORT') && candidates[0].reasons.includes('PRODUCT_SKU_COLOR_SIZE') &&
+              candidates[0]?.reasons.includes('RECORDED_MOCKUPIFY_EXPORT') && candidates[0].reasons.includes(journal.plan.productionRow?.finalSkuPolicy ? 'PRODUCT_SKU_COLOR' : 'PRODUCT_SKU_COLOR_SIZE') &&
               candidates[0].matchingVariants.length === candidates[0].variantCount) {
             return finding('AWAITING_BINDING', 'STANDING_VERIFICATION_PENDING');
           }
@@ -465,7 +496,7 @@ async function classifyAssignments(options: {
           if (!(error instanceof WorkerError) || error.code !== 'MOCKUPIFY_PROVENANCE_REQUIRED') throw error;
         }
       }
-      const current = classifyBoundProduct({ product: observation.snapshot.product, approvedSnapshot: approved.shopifySnapshot, base: sku,
+      const current = classifyBoundProduct({ colorPolicy: !!designId && journal?.plan.productionRow?.finalSkuPolicy === 'product-color-v1' && !!journal.trackedCompletion?.completedAt, product: observation.snapshot.product, approvedSnapshot: approved.shopifySnapshot, base: sku,
         completion: row?.completion ?? null, liveSource: live, dispatches: dispatchesByProduct.get(approved.productId) ?? [], designId });
       detail.shopifyProductId = approved.productId;
       detail.shopifyVariantIds = current.variantIds;
@@ -497,7 +528,7 @@ async function classifyAssignments(options: {
           registry.historicalSheetHolds?.includes(journal.plan.correlation.correlationId) ||
           mockupifyDigest(journal.skuHandoff?.assignment ?? null) !== mockupifyDigest(assignment) ||
           candidates.length !== 1 || candidate.confidence !== 'RECORDED_LINK' ||
-          !candidate.reasons.includes('RECORDED_MOCKUPIFY_EXPORT') || !candidate.reasons.includes('PRODUCT_SKU_COLOR_SIZE') ||
+          !candidate.reasons.includes('RECORDED_MOCKUPIFY_EXPORT') || !candidate.reasons.includes(journal.plan.productionRow?.finalSkuPolicy ? 'PRODUCT_SKU_COLOR' : 'PRODUCT_SKU_COLOR_SIZE') ||
           candidate.matchingVariants.length !== product.variants.length || product.variants.length === 0) {
         result = finding('MANUAL_REVIEW', 'UNVERIFIED_EXPORT_IDENTITY');
       } else if (commit) {

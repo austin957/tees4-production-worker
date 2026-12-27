@@ -12,7 +12,7 @@ import { standingArtwork, standingArtworkPriority, standingOriginalProbe } from 
 import { isSkippableAdmissionIssue, orderStandingCandidates } from '../src/production-mockupify-authorized-cycle.js';
 import { standingVersionFingerprint } from '../src/artwork-standing-version.js';
 import { ArtworkUploadJournal } from '../src/artwork-upload-journal.js';
-import { googleDriveArtwork } from '../src/google-drive-artwork.js';
+import { canonicalSource, googleDriveArtwork } from '../src/google-drive-artwork.js';
 import type { DriveArtworkFile } from '../src/google-drive-artwork.js';
 import { destinationArtworkUpload, googleDriveArtworkWriter, verifyArtworkWriterAccess } from '../src/google-drive-artwork-upload.js';
 import type { ArtworkCreateWriter } from '../src/google-drive-artwork-upload.js';
@@ -110,6 +110,8 @@ function setup(path: string) {
     readQueue: (sku?: string) => runProductionCommand('production-artwork-source-queue', [], { 'artwork-sku': sku },
       { TEES4_ARTWORK_UPLOAD_JOURNAL: path }),
     downloads: () => downloads,
+    drySource: (reader: ReturnType<typeof googleDriveArtwork>) => runAutomaticArtwork({ config,
+      readRows: async () => rows, drive: reader, journal, readiness: () => ({ snapshot, registry }), clock: () => now }),
     run: (live = false, readRows = async () => rows, knownOutput?: Parameters<typeof runAutomaticArtwork>[0]['knownOutput'], progress?: ArtworkProgress, standingAdmission = false, groupDeadline?: number) => runAutomaticArtwork({ config, readRows, drive, journal,
       readiness: () => ({ snapshot, registry }), writer: live ? writer : undefined, knownOutput, progress, standingAdmission, groupDeadline, clock: () => now }),
     reconcileVersion(newVersion: string) {
@@ -953,4 +955,31 @@ test('scheduled upload saves a deferred backlog and resumes it without duplicate
   assert.deepEqual(f.sends, ['generated-1']);
   await f.run(true, undefined, undefined, undefined, false, time + 60_000);
   assert.deepEqual(f.sends, ['generated-1']);
+}));
+
+test('legacy-only source survives downstream verification and generation with physical ancestry intact', async () => fixture(async f => {
+  const legacy = '1F9EupLQSmsQX7MY6z8xtIcnSmPmL01eO';
+  const original = f.config.folders.find(d => d.id === 'originals')!;
+  original.id = canonicalSource;
+  f.config.automaticProduction!.sourceFolderId = canonicalSource;
+  f.config.approvedLinks.length = 0;
+  f.config.automaticProduction!.standingSourceApproval = {
+    policy: 'master-input-authorized-v1', effectiveAt: '2026-12-07T00:00:00.000Z',
+    approvedBy: 'Fixture', evidence: 'Fixture source authorization',
+  };
+  const entry = { id: 'fixture-original-id', name: 'Original Artwork.png', mimeType: 'image/png', parents: [legacy],
+    trashed: false, size: String(sourceBytes.length), sha256Checksum: digest(sourceBytes), capabilities: { canDownload: true },
+    version: '4', headRevisionId: 'fixture-revision', properties: { artworkSku: 'fixture-Art' },
+    owners: [{ emailAddress: 'fixture@example.invalid' }] };
+  const reader = googleDriveArtwork(f.config.folders, async (url, kind) => {
+    if (kind === 'stream') return Readable.from([sourceBytes]);
+    const id = url.pathname.split('/').at(-1)!;
+    if (id === entry.id) return entry;
+    if (id === 'files') return { files: url.searchParams.get('q')?.includes(legacy) ? [entry] : [] };
+    return { id, name: id, mimeType: 'application/vnd.google-apps.folder', trashed: false,
+      driveId: id === legacy ? null : original.driveId };
+  });
+  const result = await f.drySource(reader);
+  assert.partialDeepStrictEqual(result.results, [{ status: 'READY', sourceApproval: 'master-input-authorized-v1' }]);
+  assert.deepEqual(f.sends, []);
 }));

@@ -149,8 +149,10 @@ export function standingSourcePin(options: {
           file.artworkSkus.length !== 1 || file.artworkSkus[0] !== artworkSku ||
           file.artworkRoles.length !== 1 || file.artworkRoles[0] !== 'original' ||
           file.attributions.length !== 1 || file.attributions[0] !== credit))) return null;
+  const ownerEmail = file.driveId ? null : file.owners.length === 1 ? file.owners[0]!.email : null;
+  if (!file.driveId && !ownerEmail) return null;
   return { folderId, artworkSku, fileId: file.id, slot: 'original', version: file.version, revisionId: file.revisionId,
-    sha256: source.sha256, approvedBy: authorization.approvedBy, evidence: authorization.evidence, ownerEmail: null } satisfies ApprovedArtworkLink;
+    sha256: source.sha256, approvedBy: authorization.approvedBy, evidence: authorization.evidence, ownerEmail } satisfies ApprovedArtworkLink;
 }
 
 export async function resolveOriginal(drive: ReturnType<typeof googleDriveArtwork>, folder: string,

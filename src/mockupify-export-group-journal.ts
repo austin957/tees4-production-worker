@@ -143,6 +143,7 @@ export class MockupifyExportGroupJournal {
         const existing = this.read(id).group;
         return existing;
       }
+      this.assertCapacity(first, id);
       if (this.pending()) fail('EXPORT_GROUP_CAPACITY', 'Resume the existing group before registering another.');
       this.db.prepare('INSERT INTO mockupify_export_groups (id,revision,body) VALUES (?,0,?)').run(id, JSON.stringify(group));
       for (const plan of sorted) {
@@ -166,23 +167,26 @@ export class MockupifyExportGroupJournal {
       .map(child => JSON.parse(String(child.body)) as GroupChild) };
   }
 
+  private assertCapacity(plan: SupervisedMockupifyPlan, groupId: string) {
+    const proof = verified6240(this.db);
+    const skip = permits6240(proof, plan.review.shop.id, plan.productionRow?.standingPolicyDigest)
+      ? quarantine6240.correlation : null;
+    if (this.db.prepare(`SELECT 1 FROM mockupify_writer_journal j WHERE correlation_id IS NOT ? AND
+      (EXISTS (SELECT 1 FROM json_each(j.body,'$.claims') c WHERE json_extract(c.value,'$.state') IS NULL OR
+        json_extract(c.value,'$.state') NOT IN ('acknowledged','recovered')) OR
+        ((export_id IS NOT NULL OR json_type(body,'$.claims.start_export') IS NOT NULL) AND
+          (json_extract(body,'$.exportTerminal') IS NOT 1 OR json_extract(body,'$.trackedCompletion.completedAt') IS NULL)))`).get(skip) ||
+      this.db.prepare(`SELECT 1 FROM mockupify_export_group_children WHERE group_id <> ?
+        AND json_extract(body,'$.journal.trackedCompletion.completedAt') IS NULL`).get(groupId)) {
+      fail('EXPORT_GROUP_CAPACITY', 'Reconcile outstanding claims and complete every prior garment first.');
+    }
+  }
+
   claim(group: ExportGroup, claim: MockupifyClaim, guard: () => void) {
     return this.transaction(() => {
       const op = claim.request.operation;
       if (group.claims[op]) return fail('EXPORT_GROUP_ALREADY_CLAIMED', 'Reconcile the existing operation without replaying it.');
-      const proof = verified6240(this.db);
-      const { plan } = this.read(group.id).children[0]!.journal;
-      const skip = permits6240(proof, plan.review.shop.id, plan.productionRow?.standingPolicyDigest)
-        ? quarantine6240.correlation : null;
-      if (this.db.prepare(`SELECT 1 FROM mockupify_writer_journal j WHERE correlation_id IS NOT ? AND
-        (EXISTS (SELECT 1 FROM json_each(j.body,'$.claims') c WHERE json_extract(c.value,'$.state') IS NULL OR
-          json_extract(c.value,'$.state') NOT IN ('acknowledged','recovered')) OR
-          ((export_id IS NOT NULL OR json_type(body,'$.claims.start_export') IS NOT NULL) AND
-            (json_extract(body,'$.exportTerminal') IS NOT 1 OR json_extract(body,'$.trackedCompletion.completedAt') IS NULL)))`).get(skip) ||
-        this.db.prepare(`SELECT 1 FROM mockupify_export_group_children WHERE group_id <> ?
-          AND json_extract(body,'$.journal.trackedCompletion.completedAt') IS NULL`).get(group.id)) {
-        fail('EXPORT_GROUP_CAPACITY', 'Reconcile outstanding claims and complete every prior garment first.');
-      }
+      this.assertCapacity(this.read(group.id).children[0]!.journal.plan, group.id);
       guard();
       const budgetSequence = this.reserveRequest(claim.claimedAt, op === 'start_export');
       const recorded = { ...claim, budgetSequence };
