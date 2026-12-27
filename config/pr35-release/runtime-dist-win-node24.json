@@ -1,5 +1,5 @@
 {
-  "revision": "d4c95280aae508c8dc072526afe296ae2c80171c",
+  "revision": "d05b859a76e73586431ba4bdc091f0056d43acc3",
   "count": 203,
   "files": [
     {
@@ -116,7 +116,7 @@
     },
     {
       "file": "src/google-drive-artwork.js",
-      "sha256": "ea00cbad5cc06bfe2838704c19399b9dd329168ad48937b70bd59e17f338e384"
+      "sha256": "b57baf8168152315885402a7f407e25de75681cbe0a0f4c1cdb63fef6dc505c2"
     },
     {
       "file": "src/google-sheets.js",
@@ -160,11 +160,11 @@
     },
     {
       "file": "src/mockupify-export-group.js",
-      "sha256": "0751aa6892a7698538c8cfc23eca376ea17073bf638aece44fbb64e1b2e03009"
+      "sha256": "9d5b34757b77f7e35ad1845fb62b2433cca5540a0db301a9359dbad544909295"
     },
     {
       "file": "src/mockupify-export-preflight.js",
-      "sha256": "0a51ba4d847603448104a1b9507c6235df25398430045a7e433cb0a5a0054dae"
+      "sha256": "b53815f1fb04c323c70e70aa62c3d9b58152b97c18cc0deb6377528dad9058e8"
     },
     {
       "file": "src/mockupify-group-schema.js",
@@ -192,7 +192,7 @@
     },
     {
       "file": "src/mockupify-readonly.js",
-      "sha256": "77ad251ddec00c7aa09bf97c7811376d9dfe01321c21350aac8b3dd6f618289a"
+      "sha256": "eb3b34116e9d83598ecc43f6c37ec717b43af85a2a31710517ba47f577241765"
     },
     {
       "file": "src/mockupify-sku-replacement.js",
@@ -256,7 +256,7 @@
     },
     {
       "file": "src/production-admission-artwork.js",
-      "sha256": "5dcf242cd5dfe98a8d874f837d5d93e74d4dba6fe8b45f6a3b65dfbe5837e935"
+      "sha256": "5942baa8e233b3185a8cce273446f1b8c903a932365c6ae59cbd65fd02fbbb00"
     },
     {
       "file": "src/production-admission-policy.js",
@@ -264,7 +264,7 @@
     },
     {
       "file": "src/production-artwork-automatic.js",
-      "sha256": "19221a34f5cd2607a5c49c61d81e716527f3eac3c295f94d4c648032d08e2495"
+      "sha256": "c201895f796844229acdcea1733a077f0e5ca6da94a8e6c1b870a05283fd7b62"
     },
     {
       "file": "src/production-artwork-cli.js",
@@ -284,7 +284,7 @@
     },
     {
       "file": "src/production-artwork-intake.js",
-      "sha256": "cc8dc5193031b3b68b6f2c586258468b1626c86284562df30f9350d9fd4d6c85"
+      "sha256": "098cf2956fe205fdbf677fedb7a0e1b6e008e75c5adf47ff42b220fec5896a03"
     },
     {
       "file": "src/production-artwork-resize.js",
@@ -308,7 +308,7 @@
     },
     {
       "file": "src/production-cli.js",
-      "sha256": "fd11637b39b898d1816e821a1530cb0a0b561e668aacf206b7d4dc73f8106015"
+      "sha256": "008227773b8e3aa61d142793d6bcf97d58309fcdae1bc730b3414bce11117278"
     },
     {
       "file": "src/production-completion-source.js",
@@ -320,7 +320,7 @@
     },
     {
       "file": "src/production-export-group.js",
-      "sha256": "f1d600903d2ae27ab0e388bb3401761fdd3d20c4fdabbe60eff2838952d55eba"
+      "sha256": "44b25b9a25aa7f1198d2044b592fcfc0fc67bd5eb8f88ab7f85cfdd614d70ca2"
     },
     {
       "file": "src/production-festive-recovery.js",
@@ -332,7 +332,7 @@
     },
     {
       "file": "src/production-mockupify-authorized-cycle.js",
-      "sha256": "fec38d6e6990e8d40baf99787f151c5201e36cfd7ca1d64fe284fef85e14011b"
+      "sha256": "db11a7f299f33a2258aa5f887ef293690b9b65956d6ba5721189b5af1ab59bae"
     },
     {
       "file": "src/production-mockupify-catalog-enrichment.js",
@@ -352,7 +352,7 @@
     },
     {
       "file": "src/production-mockupify-registration.js",
-      "sha256": "49816d45d93580bffd1826ab15ebd43d3beda0a73020887a73bfb93c823ef40c"
+      "sha256": "6b6566728e1c0bdfa00a2d910811b3baf2f847b55cbb8ad8d88c728637b43117"
     },
     {
       "file": "src/production-mockupify-stage.js",
@@ -376,7 +376,7 @@
     },
     {
       "file": "src/production-pipeline-verification.js",
-      "sha256": "9ccb7c157acbf28c9e82f553dc00a8da9e0082a1aa48c6881a754ee04257356c"
+      "sha256": "b6ff058b82155f489eaefa3f03ad94222f28d0c7ac6811cbc8a1415f81e2690b"
     },
     {
       "file": "src/production-pipeline.js",
@@ -420,7 +420,7 @@
     },
     {
       "file": "src/production-sheet-queue.js",
-      "sha256": "b661894fcc9d24cd89743c62b8547a179478fcbb11ecaae9abd6d9afc43c77d9"
+      "sha256": "e90ff8069ef6f888fadd43edc1f5f2ce84dfcfd1005129e1081b9f2df6b34b1e"
     },
     {
       "file": "src/production-state.js",
@@ -432,7 +432,7 @@
     },
     {
       "file": "src/production-template-evidence.js",
-      "sha256": "15774c51dedd08c6cf5e5711d4f610b0672546910721a2561c80eba3f9b11516"
+      "sha256": "9ff05febb633bfccf7d6e359977504a5dd6f03c0b6a49fffa8ba2738b0401f67"
     },
     {
       "file": "src/production-template-readiness.js",
@@ -468,7 +468,7 @@
     },
     {
       "file": "src/shopify-direct-finalization.js",
-      "sha256": "3fde8f11ff2cba7139eb29a6983bad82026b231bc7a251dfc3fa25f5c955197d"
+      "sha256": "1eceeee5fd51ffc1c9684cab5a40380702df0bc64e29dd941e75a8413e8b08ea"
     },
     {
       "file": "src/shopify-hextom.js",
@@ -560,7 +560,7 @@
     },
     {
       "file": "test/artwork-network.test.js",
-      "sha256": "f021c906ea31b96b32877aaa0f84a2b10f213163e246fcc5f2a4943a2660db95"
+      "sha256": "72e16b057b33deb6a608fd9bf183992ca11369f4ab0f6679b753a5a94053e864"
     },
     {
       "file": "test/artwork-review.test.js",
@@ -624,7 +624,7 @@
     },
     {
       "file": "test/mockupify-readonly.test.js",
-      "sha256": "68a3bef554cdd29e7f00bae217d9fe6a20b454876596fbdd80047711e0738931"
+      "sha256": "e2f7d7f409fa7b3da658ab88d1f66c08f02ca49d4611c17b9a863c99868fd370"
     },
     {
       "file": "test/mockupify-sku-replacement.test.js",
@@ -692,7 +692,7 @@
     },
     {
       "file": "test/production-mockupify-authorized-cycle.test.js",
-      "sha256": "b278657c8af2dc6f481b941040a644ffd995f4dd49256a657d0fdfbf72babae1"
+      "sha256": "5efd4e6615279693cc1ff7ac285837645ac651af240853762a2fec5c0bc1b950"
     },
     {
       "file": "test/production-mockupify-batch-registration.test.js",
@@ -724,7 +724,7 @@
     },
     {
       "file": "test/production-pipeline.test.js",
-      "sha256": "4bd4a35ff120ce40a7691d89c786e6a01aea5da858607a0a2900d84df9dfad2e"
+      "sha256": "04e19a8b42e35d3da2610dae7e137598f1bfe88e12c8d0a53b8e0cf784ae4e9d"
     },
     {
       "file": "test/production-preparation.test.js",
@@ -740,7 +740,7 @@
     },
     {
       "file": "test/production-sheet-queue.test.js",
-      "sha256": "18040b113086fc1c1f1d979784cf444226bc4ca2d374e8ff9222952c1a9a917c"
+      "sha256": "fed7aab6d2b2f779967b44be90aa4a4112fb04cda3105419a1c038f5aed317b5"
     },
     {
       "file": "test/production-template-evidence.test.js",
