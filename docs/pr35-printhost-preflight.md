@@ -1,4 +1,4 @@
-## Current grouped candidate 46e2386a1869bdd9e4738fe04cf4fa765d7afb5c - NO-GO
+## Current held candidate d4c95280aae508c8dc072526afe296ae2c80171c - NO-GO
 
 See [workbook recovery hold](pr35-workbook-recovery.md) before any restart. Verify 203/203 Windows Node 24 files and separately review launcher changes. Leave all flags off. Read docs/shared-artwork-export.md first. Keep existing 6240 exception exact. Require current publication isolation, reviewed grants, installed file/task reconciliation and fresh host checks below. No production backup or migration has been performed.
 

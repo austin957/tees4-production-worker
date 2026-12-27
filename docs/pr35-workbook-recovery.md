@@ -6,7 +6,21 @@ The December 25 catalog transient preceded the blocker diagnostic. No raw POST r
 
 Candidate 46e2386a1869bdd9e4738fe04cf4fa765d7afb5c restores guarded single-product scheduled synchronization. Compare displayed H and K with entered values, require unique displayed product identity and stable physical row, protect Q formulas and manual notes. Only known Worker messages may be replaced or cleared on verified completion. Unknown bare codes require manual reconciliation. A failed or unverified dispatch retains coordination. No automatic recovery of a retained lock.
 
-## Restoration proposal for separate approval
+## Superseding runtime d4c95280aae508c8dc072526afe296ae2c80171c — production held
+
+This runtime supersedes 46e2386 on the fde05f6 release. It retains the evaluated H and K comparison, entered-cell protection and coordinated write fence. Unmapped issues stay in diagnostics. A known Worker message can be cleared on a later ordinary pass only with a unique matching completion receipt, history event and displayed product, artwork and row. Exact selection, recovery and polling do not sweep prior completions. Both synchronization paths exclude the 6240 SKU. Keep every installed byte and journal untouched until separate release approval.
+
+Use only the independently reviewed, separately accepted operator package pinned to the exact release HEAD, runtime and manifest. Never run the old 2297FA9E wrapper or reuse a prior readiness report. An Inspect pass is not backup, deployment, restart or canary authorization. Keep affiliate processing paused and Artwork disabled even after a separately approved Worker restart. The earlier joint restoration proposal below is superseded.
+
+### Five previously approved configurations
+
+Retain the [approved packet](pr35-owner-evidence.md) and [pending records](pr35-five-renewals.pending.json) unchanged. The five installed review records expired December 20. Do not transfer the installed standingFive override. Historical product observations cannot establish prospective control over a new export. The last documented [route assessment](pr35-readiness-dec25-grouped.md) found nine publication destinations and eleven apps with publication privileges. Scope alone does not prove that any app publishes. No evidence establishes an enforceable hold through review.
+
+Austin's remaining decision is whether to authorize establishing a time-bounded publication hold on the existing destination covering the connector, channel defaults, staff, scheduled actions and all publication-capable apps through review. If such control cannot be established, keep admission closed. Any alternative creation status or publication change requires separate review and authority. No configuration reapproval is requested.
+
+Before issuing executable evidence, independently attest the shop, route, hold controls, interval and zero live and staged publications. Bind each observation to its exact template, fresh catalog, supplier mappings, price and saved placements. Preserve the six exclusions. Require observation <= dated evidence review <= candidate grant approval <= validation time < expiry <= min(observation + seven days, grant expiry). Recompute metadata and policy digests, validate with the existing parser and grant checks and retain per-product verification. Keep 10681 isolated.
+
+## Historical restoration proposal (superseded)
 
 1. Keep the hold until reviewed corrected bytes are separately authorized, deployed and verified with reconciled launcher, current grants, rollback evidence and fresh host preflight. Never resume the defective installed build. Require clear coordination, no active leases or pending requests, no unexpected writers and unchanged schedules. Preserve existing flags, quarantine, claims and protected window. Do not start either writer during blackout.
 2. Compare exported task XML (raw UTF-8 SHA-256) to held Worker 4261fd4cf71004efe9b8ddcf16be79571ebab0b70965a490e25ccecad5e2bc4c and disabled Artwork 62c43e17d73614862415c27fda5dccd992826e528ae0bd6d04c31ece58807d4d. Verify affiliate property false and unchanged bound trigger. Stop on drift.
