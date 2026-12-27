@@ -13,7 +13,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$release = '860429952137454ab3f051afb256ba645f570c51'
+$release = 'e4db5c54a8c783b0e0068dfce374f15c30ec9745'
 $rollback = 'fd36bc787430ac356de261b524ac390668c1505a'
 $artworkRevision = '1d37c66c18774bdb58e640281462abbaf40eec1b'
 $repo = Split-Path -Parent $PSScriptRoot
