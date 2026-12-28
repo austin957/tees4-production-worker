@@ -1,3 +1,4 @@
+import { verifyPreparation } from './mockupify-preparation-worker.js';
 import { checkSchema } from './mockupify-durability.js';
 import { exportGroupSchema } from './mockupify-group-schema.js';
 export { exportGroupSchema } from './mockupify-group-schema.js';
@@ -33,6 +34,7 @@ export interface GroupChild {
   templateId: number;
   journal: MockupifyJournal;
   issue: string | null;
+  finishedArtwork?: { driveFileId: string; productionSha256: string; preparationDigest: string };
   tagClaimedAt?: number;
   skuDispatchAt?: number;
 }
@@ -128,7 +130,7 @@ export class MockupifyExportGroupJournal {
     const approvedTemplates = readApprovedMockupifyConfig().config.mappings;
     const colorIds = sorted.flatMap(p => p.correlation.mockupifyColorIds);
     if (!asset || asset.status !== 'MOCKUP_ASSET_METHOD_APPROVED' || !/^[a-f0-9]{64}$/.test(asset.mockupSha256) ||
-        !/^[a-f0-9]{64}$/.test(asset.productionSha256) || !Number.isSafeInteger(asset.bytes) || asset.bytes < 1 || asset.bytes > 1_500_000 ||
+        (!asset.preparation && !/^[a-f0-9]{64}$/.test(asset.productionSha256 ?? '')) || !Number.isSafeInteger(asset.bytes) || asset.bytes < 1 || asset.bytes > 1_500_000 ||
         !first.source.artworkSku || !first.review.designerAttribution.trim() ||
         new Set(targets.map(t => t.productSku)).size !== sorted.length || new Set(targets.map(t => t.templateId)).size !== sorted.length ||
         new Set(sorted.map(p => p.source.sourceRow)).size !== sorted.length || !colorIds.length || colorIds.length > 500 ||
@@ -137,6 +139,7 @@ export class MockupifyExportGroupJournal {
           const row = p.source;
           const expected = p.review.product.variants;
           const receipt = p.productionRow?.mockupAsset;
+          if (receipt?.preparation) verifyPreparation(p);
           const tags = [...new Set((row.tags ?? '').split(',').map(t => t.trim()).filter(t => t && t !== 'adjust'))];
           const description = row.description?.includes(p.review.designerAttribution) ? row.description :
             row.description + '\n\nDesigned by ' + p.review.designerAttribution;
@@ -268,6 +271,7 @@ export class MockupifyExportGroupJournal {
     const j = child.journal;
     const prior = this.read(child.groupId).children.find(c => c.templateId === child.templateId);
     if (!prior || prior.journal.trackedCompletion?.completedAt !== undefined ||
+        (prior.finishedArtwork && !isDeepStrictEqual(prior.finishedArtwork, child.finishedArtwork)) ||
         !isDeepStrictEqual(prior.journal.plan, j.plan)) fail('EXPORT_GROUP_CHILD_CHANGED', 'Preserve completed and registered assignments.');
     if (reserved6240(j)) fail('QUARANTINED_UNSETTLED', 'Reserved historical garment.');
     const sku = j.plan.correlation.productSku;

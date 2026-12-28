@@ -8,7 +8,7 @@ import { Readable } from 'node:stream';
 import { test } from 'node:test';
 import sharp from 'sharp';
 import type { ArtworkProgress } from '../src/artwork-progress.js';
-import { standingArtwork, standingArtworkPriority, standingOriginalProbe } from '../src/production-admission-artwork.js';
+import { admissionMockup, standingArtwork, standingArtworkPriority, standingOriginalProbe } from '../src/production-admission-artwork.js';
 import { isSkippableAdmissionIssue, orderStandingCandidates } from '../src/production-mockupify-authorized-cycle.js';
 import { standingVersionFingerprint } from '../src/artwork-standing-version.js';
 import { ArtworkUploadJournal } from '../src/artwork-upload-journal.js';
@@ -102,6 +102,10 @@ function setup(path: string) {
   const registry = { bindings: [], exports: [], dispatches: [] };
   return {
     rows, snapshot, config, files, writer, sends, drive,
+    async mockup(index = 0) {
+      const { notes: _notes, ledgerCredits: _credits, ...source } = rows[index]!;
+      return admissionMockup(source, { config, journalPath: path, drive, readRows: async () => rows, clock: () => now });
+    },
     probe: () => standingOriginalProbe({ config, journalPath: path, drive, readRows: async () => rows, clock: () => now }),
     reviews: () => journal.sourceReviews(null, 100),
     recordVisual: (decision: Parameters<ArtworkUploadJournal['recordVisualDecisions']>[0][number]) =>
@@ -981,5 +985,34 @@ test('legacy-only source survives downstream verification and generation with ph
   });
   const result = await f.drySource(reader);
   assert.partialDeepStrictEqual(result.results, [{ status: 'READY', sourceApproval: 'master-input-authorized-v1' }]);
+  assert.deepEqual(f.sends, []);
+}));
+
+test('admission reads the exact approved original before any print run and rechecks approval on reuse', async () => fixture(async f => {
+  const first = await f.mockup();
+  assert.equal(first.provenance.preparation?.status, 'SKIPPED_NOT_REQUIRED');
+  assert.deepEqual(first.png, sourceBytes);
+  assert.equal(first.provenance.productionDriveFileId, undefined);
+  f.reopen();
+  const sibling = await f.mockup(1);
+  assert.deepEqual(sibling.provenance.preparation, first.provenance.preparation);
+  assert.notEqual(sibling.sourceDigest, first.sourceDigest);
+  f.files.get('fixture-original-id')!.file.version = '5';
+  await assert.rejects(f.mockup(), { code: 'ARTWORK_APPROVED_REVISION_MISMATCH' });
+  f.files.get('fixture-original-id')!.file.version = '4';
+  f.config.approvedLinks.length = 0;
+  await assert.rejects(f.mockup(), { code: 'ARTWORK_SOURCE_APPROVAL_REQUIRED' });
+  assert.deepEqual(f.handoffs(), []);
+  assert.deepEqual(f.sends, []);
+}));
+
+test('an approved original never implies an upscale grant', async () => fixture(async f => {
+  const bytes = await sharp(sourceBytes).resize(3000).png().toBuffer();
+  const original = f.files.get('fixture-original-id')!;
+  original.bytes = bytes;
+  original.file.size = bytes.length;
+  f.config.approvedLinks[0]!.sha256 = digest(bytes);
+  await assert.rejects(f.mockup(), { code: 'ARTWORK_UPSCALE_APPROVAL_REQUIRED' });
+  assert.deepEqual(f.handoffs(), []);
   assert.deepEqual(f.sends, []);
 }));

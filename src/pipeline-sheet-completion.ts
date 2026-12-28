@@ -42,8 +42,8 @@ export async function completeTrackedProduction(store: CompletionStore, id: stri
   }
   const plan = journal.plan;
   const asset = plan.productionRow?.mockupAsset;
-  if (asset) assertCurrentMockupHandoff(plan, options.artworkJournal);
-  else if (!plan.stars?.artworkApprovalDigest) {
+  const finished = asset && assertCurrentMockupHandoff(plan, options.artworkJournal);
+  if (!finished && !plan.stars?.artworkApprovalDigest) {
     throw new WorkerError('MASTER_INPUT_ARTWORK_RECEIPT_REQUIRED', 'Require durable evidence of the production artwork before completion.');
   }
   const prior = journal.trackedCompletion;
@@ -54,7 +54,7 @@ export async function completeTrackedProduction(store: CompletionStore, id: stri
     artworkSku: assignment.artworkSku, productSku: assignment.productSku, title: plan.source.title ?? '',
     designer: plan.review.designerAttribution, sourceRow: assignment.rowNumber, productGid: assignment.productId,
     shopDomain: plan.review.shop.domain, correlationId: id, completedAt: prior?.firstVerifiedAt ?? clock(),
-    synchronizedAt: clock(), ...(asset ? { artworkDriveId: asset.driveFileId, artworkSha256: asset.productionSha256 } : {}),
+    synchronizedAt: clock(), ...(finished ? { artworkDriveId: finished.driveFileId, artworkSha256: finished.currentProductionSha256 } : {}),
   };
   const key = pendingIntegrationKey(record);
   if (prior && prior.key !== key) throw new WorkerError('PENDING_INTEGRATIONS_CONFLICT', 'The tracked relationship differs from the verified assignment.');
@@ -72,7 +72,12 @@ export async function completeTrackedProduction(store: CompletionStore, id: stri
   if (!verifiedFinalSkus(latest) || latest.digest !== first.digest || latest.assignment.rowNumber !== assignment.rowNumber) {
     throw new WorkerError('MASTER_INPUT_COMPLETION_CHANGED', 'Source or Shopify readback changed after saving the tracking record.');
   }
-  if (asset) assertCurrentMockupHandoff(plan, options.artworkJournal);
+  if (finished) {
+    const current = assertCurrentMockupHandoff(plan, options.artworkJournal);
+    if (current.driveFileId !== finished.driveFileId || current.currentProductionSha256 !== finished.currentProductionSha256) {
+      throw new WorkerError('MOCKUPIFY_HANDOFF_SUPERSEDED', 'Finished artwork changed during completion.');
+    }
+  }
   await productionStage('PENDING_REVERIFY', () => verifyPendingIntegration(record, sheet));
   const verifyBinding = options.readCurrentSource ? async () => {
     if (resolveRegisteredSheetSource(plan, await options.readCurrentSource!()).sourceRow !== record.sourceRow) {

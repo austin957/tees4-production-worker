@@ -1,3 +1,5 @@
+import sharp from 'sharp';
+import { prepareMockupifyAsset, reconciledPreparation } from '../src/mockupify-preparation-worker.js';
 import { conflictingSingleExport } from '../src/mockupify-export-group-journal.js';
 import { checkSchema } from '../src/mockupify-durability.js';
 import { groupInventory } from '../src/export-group-inventory.mjs';
@@ -66,7 +68,8 @@ async function plans(fullMatrix = false, youth = false) {
     });
 }
 
-async function fixture(path?: string, fullMatrix = false, youth = false) {
+async function fixture(path?: string, fullMatrix = false, youth = false, pngOverride?: Buffer) {
+  const upload = pngOverride ?? png;
   const targetPlans = await plans(fullMatrix, youth);
   const mode = 'simulate' as const;
   const dir = path ? undefined : mkdtempSync(join(tmpdir(), 'tees4-group-'));
@@ -111,7 +114,7 @@ async function fixture(path?: string, fullMatrix = false, youth = false) {
         return batch.id;
       }
       if (req.operation === 'upload_design') {
-        assert.deepEqual(bytes, png);
+        assert.deepEqual(bytes, upload);
         batch!.designsCount = 1;
         design = { id: 72, title: req.fields.title, batchId: req.fields.batch, batchName: batch!.name,
           designReference: req.fields.design_id, created: new Date(now).toISOString() };
@@ -179,9 +182,9 @@ async function fixture(path?: string, fullMatrix = false, youth = false) {
   let prepared = 0;
   const registry = { bindings: [], exports: [], dispatches: [] };
   const queue = () => selectSheetQueue(sources, [], () => new Map(), registry, policy, new Map(), undefined, true);
-  const register = () => worker.prepare(queue(), registry, async () => { prepared++; return png; },
+  const register = () => worker.prepare(queue(), registry, async () => { prepared++; return upload; },
     async (row, asset) => {
-      assert.equal(asset, png);
+      assert.equal(asset, upload);
       return targetPlans.find(p => p.source.productSku === row.productSku)!;
     });
   return { plans: targetPlans, get worker() { return worker; }, get store() { return store; }, get journal() { return journal; },
@@ -191,7 +194,7 @@ async function fixture(path?: string, fullMatrix = false, youth = false) {
     setNow(value: number) { now = value; }, loseExport() { responseLost = true; }, loseSku() { loseSkuResponse = true; }, restoreSkuResponse() { loseSkuResponse = false; },
     setSourceWriteBlocked(value: boolean) { rejectSourceWrite = value; },
     restart() { store.productionPipeline.release(lease); store.close(); store = new Store(filename, { existing: true }); lease = store.productionPipeline.acquire(); journal = store.simulatedExportGroups(); worker = makeWorker(); },
-    async stage() { const id = (await register()).id; await worker.advance(id); await worker.advance(id, png); return id; },
+    async stage() { const id = (await register()).id; await worker.advance(id); await worker.advance(id, upload); return id; },
     finishProvider(failIndex?: number) {
       detail!.status = 'finished';
       detail!.products.forEach((row, index) => { row.status = index === failIndex ? 'failed' : 'created'; });
@@ -669,4 +672,49 @@ test('a historical sheet hold cannot strand an automatically registered parent',
     .run('prior', 'prior', JSON.stringify({ exportTerminal: true, claims: { start_export: { state: 'acknowledged' } } }));
   await assert.rejects(async () => f.register(), { code: 'EXPORT_GROUP_CAPACITY' });
   assert.equal(db.prepare('SELECT COUNT(*) n FROM mockupify_export_groups').get()!.n, 0);
+});
+
+test('conditional group holds final artwork until reconciled, resumes without a second export and keeps per-garment outputs', async t => {
+  const original = await sharp({ create: { width: 2700, height: 100, channels: 4, background: '#00000000' } })
+    .withDensity(300).png().toBuffer();
+  const f = await fixture(undefined, false, false, original);
+  t.after(() => f.close());
+  const { receipt } = await prepareMockupifyAsset({ artworkSku: '000123', fileId: 'fixture', version: '1',
+    revisionId: 'r1', folderId: 'source', sha256: sha256(original) }, original, tmpdir(), () => initialTime, undefined, true);
+  for (const p of f.plans) {
+    p.artwork = { originalRef: 'drive:fixture@revision:r1', originalSha256: sha256(original), preparedSha256: sha256(original) };
+    p.correlation.preparedArtworkSha256 = receipt.outputSha256;
+    const asset = p.productionRow!.mockupAsset!;
+    delete asset.productionSha256;
+    delete asset.driveFileId;
+    Object.assign(asset, { preparation: receipt, mockupSha256: receipt.outputSha256, originalVersion: '1',
+      width: receipt.width, height: receipt.height, bytes: original.length });
+  }
+  const delivered: string[] = [];
+  f.evidence.finishArtwork = async () => { throw Error('output held'); };
+  const id = await f.stage();
+  await f.worker.advance(id);
+  await assert.rejects(f.worker.finish(id, '000123-202', f.writer, f.sheet), { code: 'EXPORT_GROUP_CHILD_UNVERIFIED' });
+  f.finishProvider();
+  await f.worker.observe(id);
+  await assert.rejects(f.worker.finish(id, '000123-202', f.writer, f.sheet), /output held/);
+  assert.equal(f.writes.length, 0);
+  f.restart();
+  f.evidence.finishArtwork = async journal => {
+    assert.ok(journal.exportTerminal && journal.skuHandoff && journal.shopifyProductGid);
+    assert.deepEqual(reconciledPreparation(journal), receipt);
+    assert.throws(() => reconciledPreparation({ ...journal, exportTerminal: false }));
+    assert.throws(() => reconciledPreparation({ ...journal, exportId: 12345 }));
+    assert.throws(() => reconciledPreparation({ ...journal, claims: {
+      start_export: { ...journal.claims.start_export!, state: 'uncertain' } } }));
+    assert.throws(() => reconciledPreparation({ ...journal, shopifyProductGid: 'gid://shopify/Product/99999' }));
+    const sku = journal.plan.correlation.productSku;
+    delivered.push(sku);
+    return { driveFileId: 'finished-' + sku, productionSha256: sha256(sku) };
+  };
+  for (const sku of ['000123-202','000123-235']) await f.worker.finish(id, sku, f.writer, f.sheet);
+  assert.deepEqual(delivered, ['000123-202','000123-235']);
+  assert.deepEqual(f.posts.map(p => p.operation), ['create_batch','upload_design','start_export']);
+  assert.deepEqual(f.sources.map(r => r.completion), ['Yes','Yes']);
+  assert.equal(f.journal.read(id).children.every(c => c.finishedArtwork?.productionSha256 === sha256(c.journal.plan.correlation.productSku)), true);
 });

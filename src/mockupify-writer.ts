@@ -653,7 +653,7 @@ export class SupervisedMockupifyWriter {
     await stage('REGISTRATION_LOCAL_EVIDENCE', () => {
       assertProductionRowPlan(plan, phaseC);
       assertProductionMockupPreview(plan, png);
-      assertCurrentMockupHandoff(plan, this.options.env.TEES4_ARTWORK_UPLOAD_JOURNAL);
+      if (!plan.productionRow?.mockupAsset?.preparation) assertCurrentMockupHandoff(plan, this.options.env.TEES4_ARTWORK_UPLOAD_JOURNAL);
       if (!this.options.store.hasVerifiedMockupifyDurability()) {
         stop('MOCKUPIFY_DURABLE_STORAGE_REQUIRED', 'Verify durable SQLite journal and backup recovery before production registration.');
       }
@@ -683,7 +683,8 @@ export class SupervisedMockupifyWriter {
     await stage('REGISTRATION_SOURCE_FINAL', () => this.verifyPlanSource(plan, phaseC ? this.options.readSource : undefined));
     return stage('REGISTRATION_JOURNAL_COMMIT', () => {
       if (standing) this.authorizeStandingPlan(plan);
-      assertCurrentMockupHandoff(plan, this.options.env.TEES4_ARTWORK_UPLOAD_JOURNAL);
+      if (plan.productionRow?.mockupAsset?.preparation) assertProductionMockupPreview(plan, png);
+      else assertCurrentMockupHandoff(plan, this.options.env.TEES4_ARTWORK_UPLOAD_JOURNAL);
       const now = this.clock();
       return this.options.store.registerMockupifyPlan(plan, phaseC ? now : undefined, { ...reviewed, at: now });
     });
@@ -880,7 +881,7 @@ export class SupervisedMockupifyWriter {
       await stage('UPLOAD_ARTWORK_BYTES', () => {
         if (plan.productionRow?.mockupAsset) {
           assertProductionMockupPreview(plan, bytes ?? Buffer.alloc(0));
-          assertCurrentMockupHandoff(plan, this.options.env.TEES4_ARTWORK_UPLOAD_JOURNAL);
+          if (!plan.productionRow.mockupAsset.preparation) assertCurrentMockupHandoff(plan, this.options.env.TEES4_ARTWORK_UPLOAD_JOURNAL);
         } else if (electricianUpload || starsObservation) {
           assertMockupifyPng(bytes ?? Buffer.alloc(0), plan.correlation.preparedArtworkSha256);
         } else {

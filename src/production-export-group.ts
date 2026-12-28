@@ -76,6 +76,7 @@ export async function scheduledGroup(input: {
   identity: ScopedIdentityCatalog; guard(): void; readPolicy(): unknown; readRegistry(): ProductionRegistry;
   readSource(): Promise<SupervisedSourceRow[]>; artwork: Parameters<typeof standingArtwork>[2];
   preview: AdmissionPreview;
+  finishArtwork: NonNullable<import('./mockupify-export-group.js').GroupEvidence['finishArtwork']>;
   prepareChild(entry: QueuedSource): Promise<SupervisedMockupifyPlan>;
   verifyRoute(plan: SupervisedMockupifyPlan, group: ExportGroup, op: MockupifyOperation): number;
 }) {
@@ -184,7 +185,7 @@ export async function scheduledGroup(input: {
       row.sourceRow === plan.source.sourceRow && row.productSku === plan.source.productSku &&
       row.completion === 'Yes' && plan.source.completion === null ? { ...row, completion: null } : row) } : assetOptions;
     const asset = await standingArtwork(plan.source, originalFromPlan(plan), options, plan, true);
-    assertCurrentMockupHandoff(plan, assetOptions.journalPath);
+    if (!plan.productionRow?.mockupAsset?.preparation) assertCurrentMockupHandoff(plan, assetOptions.journalPath);
     const receipt = plan.productionRow!.mockupAsset!;
     if (asset.preparedSha256 !== receipt.mockupSha256 || asset.provenance.productionDriveFileId !== receipt.driveFileId ||
         asset.provenance.productionSha256 !== receipt.productionSha256 || asset.variation !== receipt.variation) hold();
@@ -201,7 +202,7 @@ export async function scheduledGroup(input: {
     prepareOnce: () => artwork(plans[0]!), readPrepared: () => artwork(plans[0]!),
     planRow: async entry => plans.find(p => p.source.productSku === entry.productSku) ?? hold(),
     evidence: {
-      shopId: policy.shopId, readSource, verifyArtwork: async (plan, tracked) => { await artwork(plan, tracked); },
+      shopId: policy.shopId, readSource, finishArtwork: input.finishArtwork, verifyArtwork: async (plan, tracked) => { await artwork(plan, tracked); },
       readMedia: gid => shopify.exportFeaturedMedia(gid),
       readProduct: gid => shopify.productForExport(gid),
       assertSkuOwners: (gid, expected) => shopify.assertFinalSkuOwners(gid, expected),

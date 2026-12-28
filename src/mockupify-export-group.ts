@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { WorkerError } from './model.js';
 import { masterInput } from './sheets.js';
 import { mockupifyDigest, mockupifyInitialSku, mockupifyRequestDigest } from './mockupify-writer-model.js';
-import type { MockupifyClaim, MockupifyOperation, MockupifyPost, SupervisedMockupifyPlan, SupervisedSourceRow } from './mockupify-writer-model.js';
+import type { MockupifyJournal, MockupifyClaim, MockupifyOperation, MockupifyPost, SupervisedMockupifyPlan, SupervisedSourceRow } from './mockupify-writer-model.js';
 import type { GroupChild, ExportGroup, MockupifyExportGroupJournal } from './mockupify-export-group-journal.js';
 import type { mockupifyReadOnly } from './mockupify-readonly.js';
 import { readStableShopifyProduct } from './shopify-readonly.js';
@@ -45,6 +45,7 @@ export interface GroupEvidence {
   readProduct(gid: string): Promise<ProductRead>;
   verifyPreflight(plans: readonly SupervisedMockupifyPlan[], operation: MockupifyOperation, group: ExportGroup): Promise<number | void>;
   verifyArtwork(plan: SupervisedMockupifyPlan, tracked?: boolean): Promise<void>;
+  finishArtwork?(journal: MockupifyJournal, guard: () => void): Promise<{ driveFileId: string; productionSha256: string }>;
   readMedia?(gid: string): Promise<{ id: string; mediaContentType: string; status: string } | null>;
   assertSkuOwners(gid: string, expected: ReadonlyMap<string, string>): Promise<void>;
 }
@@ -434,6 +435,24 @@ export class MockupifyExportGroupWorker {
     };
     if (legacyOwnership) await this.evidence.assertSkuOwners(gid, expected);
     let state = await verify();
+    const preparation = plan.productionRow?.mockupAsset?.preparation;
+    if (preparation) {
+      // The terminal export, exact created child, live product and variant identity
+      // have all reconciled. No production resize is reachable during dispatch.
+      guard();
+      if (!this.evidence.finishArtwork) return stop('ARTWORK_RECONCILIATION_REQUIRED', 'Require final production artwork.');
+      const output = await this.evidence.finishArtwork(child.journal, guard);
+      const finishedArtwork = { ...output, preparationDigest: preparation.digest };
+      if (!output.driveFileId?.trim() || !/^[a-f0-9]{64}$/.test(output.productionSha256) ||
+          child.finishedArtwork && !isDeepStrictEqual(child.finishedArtwork, finishedArtwork)) {
+        stop('MOCKUPIFY_HANDOFF_SUPERSEDED', 'Require unchanged finished artwork on recovery.');
+      }
+      guard();
+      if (!child.finishedArtwork) child = this.journal.updateChild({ ...child, finishedArtwork },
+        { event: 'production_artwork_verified', ...finishedArtwork, at: this.clock() });
+      await this.verifySources([plan], !!child.journal.trackedCompletion);
+      state = await verify();
+    }
     if (!child.journal.directFinalization) {
       guard();
       child = this.journal.updateChild({ ...child, journal: { ...child.journal, directFinalization: {
@@ -487,7 +506,8 @@ export class MockupifyExportGroupWorker {
         renderedArtworkBytesVerified: false });
     }
     const assignment = skuHandoff.assignment;
-    const asset = plan.productionRow!.mockupAsset!;
+    const asset = child.finishedArtwork ?? plan.productionRow!.mockupAsset!;
+    if (!asset.driveFileId || !asset.productionSha256) stop('ARTWORK_RECONCILIATION_REQUIRED', 'Require final Drive proof.');
     const record: PendingIntegration = { artworkSku: assignment.artworkSku, productSku: sku, title: plan.source.title ?? '',
       designer: plan.review.designerAttribution, sourceRow: assignment.rowNumber, productGid: gid,
       shopDomain: plan.review.shop.domain, correlationId: plan.correlation.correlationId, completedAt: child.journal.trackedCompletion?.firstVerifiedAt ?? now,

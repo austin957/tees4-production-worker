@@ -10,7 +10,11 @@ import { resolveMasterInputArtworkCredit } from './master-input-artwork-credit.j
 import { readArtworkUploadHandoffs } from './production-artwork-handoff.js';
 import { checkArtworkLink, readStableArtwork } from './production-artwork.js';
 import { parseArtworkSourceNotes } from './production-artwork-source.js';
-import { resolveOriginal } from './production-artwork-intake.js';
+import { prepareMockupifyAsset, verifyPreparation } from './mockupify-preparation-worker.js';
+import { standingVersionFingerprint } from './artwork-standing-version.js';
+import { productionWidths } from './production-artwork-resize.js';
+import { inspectArtworkPng } from './artwork-png.js';
+import { inspectSource, standingSourcePin, resolveOriginal } from './production-artwork-intake.js';
 import { type AdmissionPreview, prepareMockupifyPreview } from './production-mockupify-preview.js';
 import { standingMockupPreviewDecision, standingMockupPreviewPolicy } from './production-mockupify-standing-policy.js';
 import { assertProductionMockupPreview } from './production-mockupify-upload-policy.js';
@@ -54,7 +58,7 @@ export function originalFromPlan(plan: SupervisedMockupifyPlan): OriginalArtwork
   return { fileId: reference[1]!, revisionId: reference[2]!, version, sha256: plan.artwork.originalSha256 };
 }
 
-type StandingArtworkOptions = {
+export type StandingArtworkOptions = {
   admissionPreview?: AdmissionPreview;
   config: ArtworkConfig; journalPath: string; drive: ReturnType<typeof googleDriveArtwork>;
   readRows: () => Promise<MasterInputArtworkRow[]>; clock: () => number; stagingDirectory?: string; reportMissingOriginal?: boolean;
@@ -95,11 +99,84 @@ export function standingOriginalProbe(options: StandingArtworkOptions) {
     const result = await resolveOriginal(drive, scope.sourceFolderId, artworkSku, rows.filter(candidate => candidate.artworkSku === artworkSku),
       await (inventory ??= drive.list(scope.sourceFolderId)), pin);
     if (result.issue) admissionHold(result.issue, 'Review the original artwork finding from the authorized folder.');
+    return result;
   };
+}
+
+// Resolve the original independently of any finished-artwork upload. Recheck authority
+// on every call, including cache hits and recovered operations.
+export async function admissionMockup(row: SupervisedSourceRow, options: StandingArtworkOptions,
+  existing?: SupervisedMockupifyPlan, readOnly = false): Promise<VerifiedStagedPhaseCArtwork> {
+  const { config, journalPath, drive, clock } = options;
+  const scope = config.automaticProduction;
+  const variation = config.garmentVariations.get(row.garment ?? '');
+  const artworkSku = row.artworkSku;
+  if (!scope?.namingApproval || !variation || !artworkSku) admissionHold('PHASE_C_ARTWORK_SOURCE_REQUIRED', 'Verify the original and variation.');
+  const rows = await options.readRows();
+  const sourceDigest = assertArtworkRow(row, rows);
+  const location = await standingOriginalProbe({ ...options, readRows: async () => rows })(row);
+  if (!location.file) admissionHold('ARTWORK_ORIGINAL_NOT_FOUND', 'Locate the approved original.');
+  const folderId = scope.sourceFolderId;
+  const file = await drive.stat(folderId, location.file.id);
+  const { version, revisionId } = file;
+  if (!version || !revisionId || file.version !== location.file.version || file.revisionId !== location.file.revisionId) {
+    admissionHold('ARTWORK_REVISION_CHANGED', 'Verify a stable Drive revision.');
+  }
+  const bytes = await readStableArtwork(drive, folderId, file);
+  const hash = sha256(bytes);
+  if (file.mimeType !== 'image/png') admissionHold('ARTWORK_UNSUPPORTED_TYPE', 'Require an approved PNG original.');
+  const image = inspectArtworkPng(bytes, { staticOnly: true });
+  if (file.reportedDimensions && (file.reportedDimensions.width !== image.width || file.reportedDimensions.height !== image.height)) {
+    admissionHold('ARTWORK_DIMENSION_CONFLICT', 'Reconcile the original image dimensions.');
+  }
+  const credit = resolveMasterInputArtworkCredit(artworkSku, rows, config.attributions, file.attributions);
+  if (credit.status !== 'verified' || !credit.attribution || existing && existing.review.designerAttribution !== credit.attribution.value) {
+    admissionHold('PHASE_C_ATTRIBUTION_REQUIRED', 'Require verified designer attribution.');
+  }
+  const designer = credit.attribution.value;
+  const links = config.approvedLinks.filter(p => p.artworkSku === artworkSku && p.slot === 'original');
+  const journal = new ArtworkUploadJournal(journalPath, true);
+  try {
+    const stored = journal.standingSourceApproval(folderId, artworkSku);
+    const standing = scope.standingSourceApproval;
+    const explicit = links[0] ?? journal.visualSourcePin(folderId, artworkSku);
+    let pin = explicit;
+    if (!pin && standing) {
+      const previous = journal.sourceFingerprint(folderId, artworkSku);
+      const source = await inspectSource({ ...drive, download: async () => bytes }, folderId, file);
+      const proposed = standingSourcePin({ authorization: standing, artworkSku, folderId, now: clock(), file,
+        source, exactReference: location.exactReference, credit: designer,
+        observedChange: !!previous && previous !== standingVersionFingerprint(file.id, version, revisionId, hash),
+        referencedByAnotherSku: config.approvedLinks.some(p => p.fileId === file.id && p.artworkSku !== artworkSku) ||
+          rows.some(other => other.artworkSku !== artworkSku && parseArtworkSourceNotes(other.notes).ids.includes(file.id)) });
+      if (proposed && (!stored || stored.authorization === mockupifyDigest(standing) &&
+          mockupifyDigest(stored.pin) === mockupifyDigest(proposed))) pin = proposed;
+    }
+    if (!pin || links.length > 1 || pin.fileId !== file.id || pin.folderId !== folderId ||
+        checkArtworkLink({ file, artworkSku, sha256: hash }, pin)) {
+      admissionHold('ARTWORK_SOURCE_APPROVAL_REQUIRED', 'Require an exact approved original before Mockupify preparation.');
+    }
+    // Read the existing grant without producing a print derivative. Do not
+    // reserve an export when the known final variation lacks upscale approval.
+    if (image.width < productionWidths[variation] &&
+        !explicit?.upscaleApproval?.variations.includes(variation) &&
+        !(explicit && journal.withVisualUpscale(explicit, variation).upscaleApproval?.variations.includes(variation))) {
+      admissionHold('ARTWORK_UPSCALE_APPROVAL_REQUIRED', 'Require exact variation approval before committing a provider operation.');
+    }
+  } finally { journal.close(); }
+  const expected = existing ? verifyPreparation(existing) : undefined;
+  const { receipt, png, path } = await prepareMockupifyAsset({ artworkSku, folderId, fileId: file.id,
+    version, revisionId, sha256: hash }, bytes, options.stagingDirectory ?? dirname(journalPath), clock, expected, readOnly);
+  return { scope: 'mockup_only', policy: standingMockupPreviewPolicy.policy, executionAuthorized: false,
+    sourceDigest, variation, preparedPath: path, png, realizedSource: { folderId, version, revisionId },
+    originalRef: 'drive:' + file.id + '@revision:' + revisionId, originalSha256: hash, preparedSha256: receipt.outputSha256,
+    provenance: { designId: 'drive:' + file.id, designer, originalDriveFileId: file.id, originalSha256: hash,
+      mockupifySha256: receipt.outputSha256, preparation: receipt } };
 }
 
 export async function standingArtwork(row: SupervisedSourceRow, original: OriginalArtworkPin, options: StandingArtworkOptions,
   existing?: SupervisedMockupifyPlan, dryRun = false): Promise<VerifiedStagedPhaseCArtwork> {
+  if (existing?.productionRow?.mockupAsset?.preparation) return admissionMockup(row, options, existing);
   const { config, drive, journalPath } = options;
   const scope = config.automaticProduction;
   const variation = config.garmentVariations.get(row.garment ?? '');
@@ -145,20 +222,7 @@ export async function standingArtwork(row: SupervisedSourceRow, original: Origin
   if (credit.status !== 'verified' || !credit.attribution || existing && credit.attribution.value !== existing.review.designerAttribution) {
     admissionHold('PHASE_C_ATTRIBUTION_REQUIRED', 'Verify an unchanged designer credit for the exact artwork.');
   }
-  const name = scope.filenameTemplate === '{ArtworkSKU}.png' ? artworkSku + '.png' : artworkSku + '-' + variation + '.png';
-  const production = (await drive.list(scope.destination.id, true)).filter(entry => entry.id === receipt.driveFileId ||
-    entry.name.toLowerCase() === name.toLowerCase());
-  if (production.length !== 1 || production[0]!.id !== receipt.driveFileId || production[0]!.name !== name ||
-      production[0]!.mimeType !== 'image/png' || production[0]!.size !== receipt.sizeBytes ||
-      production[0]!.artworkSkus.some(sku => sku !== artworkSku) ||
-      production[0]!.artworkRoles.some(role => role !== 'production') ||
-      production[0]!.artworkVariations.some(value => value !== variation)) {
-    admissionHold('MOCKUPIFY_HANDOFF_DESTINATION_CONFLICT', 'Locate the unique verified production PNG in the authorized folder.');
-  }
-  const bytes = await readStableArtwork(drive, scope.destination.id, production[0]!);
-  if (sha256(bytes) !== receipt.outputSha256) {
-    admissionHold('MOCKUPIFY_HANDOFF_CHECKSUM', 'The production PNG differs from the verified receipt.');
-  }
+  const bytes = await verifyFinishedArtwork(options, artworkSku, variation, receipt);
   const preview = options.admissionPreview ? await options.admissionPreview.prepare(bytes, options.clock) :
     await prepareMockupifyPreview(bytes, options.clock);
   const decision = standingMockupPreviewDecision({ status: preview.status, candidateSha256: preview.candidateSha256,
@@ -188,4 +252,28 @@ export async function standingArtwork(row: SupervisedSourceRow, original: Origin
     provenance: { designId: 'drive:' + original.fileId, designer: credit.attribution.value,
       productionDriveFileId: receipt.driveFileId, productionSha256: receipt.outputSha256, mockupifySha256: preview.candidateSha256,
       originalDriveFileId: original.fileId, originalSha256: original.sha256 } };
+}
+
+export async function verifyFinishedArtwork(options: StandingArtworkOptions, artworkSku: string, variation: string,
+  receipt: ReturnType<typeof readArtworkUploadHandoffs>[number]) {
+  const scope = options.config.automaticProduction;
+  if (!scope || receipt.artworkSku !== artworkSku || receipt.variation !== variation) {
+    admissionHold('MOCKUPIFY_HANDOFF_DESTINATION_CONFLICT', 'Require the same production artwork variation.');
+  }
+  const { drive } = options;
+  const name = scope.filenameTemplate === '{ArtworkSKU}.png' ? artworkSku + '.png' : artworkSku + '-' + variation + '.png';
+  const production = (await drive.list(scope.destination.id, true)).filter(entry => entry.id === receipt.driveFileId ||
+    entry.name.toLowerCase() === name.toLowerCase());
+  if (production.length !== 1 || production[0]!.id !== receipt.driveFileId || production[0]!.name !== name ||
+      production[0]!.mimeType !== 'image/png' || production[0]!.size !== receipt.sizeBytes ||
+      production[0]!.artworkSkus.some(sku => sku !== artworkSku) ||
+      production[0]!.artworkRoles.some(role => role !== 'production') ||
+      production[0]!.artworkVariations.some(value => value !== variation)) {
+    admissionHold('MOCKUPIFY_HANDOFF_DESTINATION_CONFLICT', 'Locate the unique verified production PNG in the authorized folder.');
+  }
+  const bytes = await readStableArtwork(drive, scope.destination.id, production[0]!);
+  if (sha256(bytes) !== receipt.outputSha256) {
+    admissionHold('MOCKUPIFY_HANDOFF_CHECKSUM', 'The production PNG differs from the verified receipt.');
+  }
+  return bytes;
 }

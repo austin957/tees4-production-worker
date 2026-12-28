@@ -268,7 +268,11 @@ export async function verifyStagedPhaseCArtwork(options: {
     provenance: reconciliation.proof, png,
   };
 }
-export type VerifiedStagedPhaseCArtwork = Omit<Awaited<ReturnType<typeof verifyStagedPhaseCArtwork>>, 'variation' | 'realizedSource' | 'preparedPath'> & {
+export type VerifiedStagedPhaseCArtwork = Omit<Awaited<ReturnType<typeof verifyStagedPhaseCArtwork>>, 'variation' | 'realizedSource' | 'preparedPath' | 'provenance'> & {
+  provenance: Omit<PhaseCArtworkReconciliation['proof'], 'productionDriveFileId' | 'productionSha256'> & {
+    productionDriveFileId?: string; productionSha256?: string;
+    preparation?: import('./mockupify-preparation-worker.js').PreparationReceipt;
+  };
   variation: PhaseCArtworkEvidence['variation'];
   preparedPath: string | null;
   realizedSource: { folderId: string; revisionId: string | null; version?: string };
