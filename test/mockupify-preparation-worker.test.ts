@@ -59,3 +59,16 @@ test('oversize PNG uses a separate verified derivative, cache corruption holds w
   writeFileSync(result.path, 'corrupt');
   await assert.rejects(prepareMockupifyAsset(pin, png, dir, clock));
 });
+
+import { readPreparationEntry } from '../src/mockupify-preparation-worker.js';
+import { isSkippableAdmissionIssue } from '../src/production-mockupify-authorized-cycle.js';
+
+test('locked or vanished derivative consumes an admission turn while storage failure remains fatal', () => {
+  for (const code of ['EBUSY', 'EPERM', 'EACCES', 'ENOENT', 'EIO']) {
+    const failure = Object.assign(new Error('fixture'), { code });
+    assert.throws(() => readPreparationEntry(() => { throw failure; }),
+      { code: code === 'EIO' ? code : 'MOCKUPIFY_PREPARATION_INVALID' });
+  }
+  assert.ok(isSkippableAdmissionIssue('ARTWORK_GARMENT_MAPPING_REQUIRED'));
+  assert.ok(isSkippableAdmissionIssue('MOCKUPIFY_PREPARATION_INVALID'));
+});

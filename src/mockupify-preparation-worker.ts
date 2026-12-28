@@ -96,6 +96,16 @@ export function reconciledPreparation(journal: MockupifyJournal) {
   return verifyPreparation(plan);
 }
 
+// Classify only entry-specific read errors. Storage failures and writes remain fatal.
+export function readPreparationEntry<T>(read: () => T): T {
+  try { return read(); }
+  catch (error) {
+    if (error instanceof SyntaxError || (error instanceof Error && 'code' in error &&
+        ['EACCES', 'EPERM', 'EBUSY', 'ENOENT', 'ENOTDIR', 'EISDIR', 'ELOOP'].includes(String(error.code)))) invalid();
+    throw error;
+  }
+}
+
 // Called only after current source approval, attribution and sheet identity checks.
 // The journal embeds this receipt. The cache is disposable and never grants authority.
 export async function prepareMockupifyAsset(source: Source, original: Buffer, directory: string, clock: () => number,
@@ -144,17 +154,16 @@ export async function prepareMockupifyAsset(source: Source, original: Buffer, di
       renameSync(temp, location);
     } finally { rmSync(temp, { recursive: true, force: true }); }
   }
-  if (!lstatSync(location).isDirectory()) invalid();
-  let receipt: PreparationReceipt;
-  try { receipt = JSON.parse(read(join(location, 'receipt.json')).toString('utf8')); }
-  catch { return invalid(); }
+  const receipt = readPreparationEntry<PreparationReceipt>(() => {
+    if (!lstatSync(location).isDirectory()) invalid();
+    return JSON.parse(read(join(location, 'receipt.json')).toString('utf8'));
+  });
   validate(receipt, source);
   if (receipt.sourceBytes !== original.length || receipt.width > image.width ||
       receipt.height !== Math.max(1, Math.round(image.height * receipt.width / image.width)) ||
       (expected && !isDeepStrictEqual(receipt, expected))) invalid();
   const path = receipt.status === 'SKIPPED_NOT_REQUIRED' ? null : join(location, source.profile + '-' + receipt.outputSha256 + '.png');
-  if (path && !existsSync(path)) invalid();
-  const png = path ? read(path) : original;
+  const png = path ? readPreparationEntry(() => read(path)) : original;
   validate(receipt, source, png);
   return { receipt, png, path };
 }

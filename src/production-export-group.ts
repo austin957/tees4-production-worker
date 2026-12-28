@@ -119,9 +119,13 @@ export async function scheduledGroup(input: {
       const leading = groups.find(rows => rows.includes(selection!.ordered[0]!));
       if (!leading || leading.some(entry => !reviewed.has(entry.templateId!))) return;
       assertExportWindow(clock(), margin);
-      const profile = preparationProfile(leading.map(e => input.artwork.config.garmentVariations.get(e.row.garment ?? '')));
-      for (const entry of leading) {
-        try { plans.push(await input.prepareChild(entry, profile)); }
+      const variations = leading.map(e => input.artwork.config.garmentVariations.get(e.row.garment ?? ''));
+      const missing = leading.find((_, index) => !variations[index]);
+      for (const entry of missing ? [missing] : leading) {
+        try {
+          if (missing) throw new WorkerError('ARTWORK_GARMENT_MAPPING_REQUIRED', 'Require a mapped variation for every group member.');
+          plans.push(await input.prepareChild(entry, preparationProfile(variations)));
+        }
         catch (error) {
           if (!(error instanceof WorkerError && isSkippableAdmissionIssue(error.code))) throw error;
           input.guard();
