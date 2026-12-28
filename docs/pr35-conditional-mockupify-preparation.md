@@ -1,6 +1,6 @@
 # PR #35 conditional Mockupify preparation
 
-Candidate runtime source `0c7e0cee151b5875622e2070f4f9ab32f490678f` includes the five installed fixes from `d3e55fb4a4d89b36d4ade083a610bae12acfd040`. This document does not authorize a deployment.
+Candidate runtime source `135e20848b051c2f5d60dc411d53be9f132aff8d` includes the five installed fixes from `d3e55fb4a4d89b36d4ade083a610bae12acfd040`. This document does not authorize a deployment.
 
 ## Execution order
 
@@ -19,9 +19,9 @@ A new row waits for a real, current discovery record. Resolve a moved assignment
 
 ## Release and rollback
 
-Local kit `coverage/release-conditional-0c7e0ce/` contains these SHA-256 pins.
+Local kit `coverage/release-conditional-135e208/` contains these SHA-256 pins.
 
-- candidate.zip `6fde39773b410dfcd71567d4b0a7a34ae223e49e8ae337e441470da85c999d1a`
+- candidate.zip `4a320a3eec2111612fa8d75e9f5e608b5274abf44146cb0e702ce9ef138dc37c`
 - rollback.zip `b53a2120a9db421634d6002aea54312d6f9185d60d7b1b732a2093eec5b92c49`
 - rollback.json `bc7a3d47bc02630c72d2703edad620d90bcfc8cd6150ce6732743aa229e559e5`
 
@@ -31,8 +31,8 @@ Use the verified ZIP inventories. The following build instructions are for repro
 
 ```powershell
 $manifest = (Resolve-Path 'config/pr35-release/runtime-conditional-win-node24.json').Path
-if ((Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash -ne '970BC9A0EC8364F53F4654CD01C12A51A2814F88D954B16CB00E56867BFEAD31') { throw 'Unexpected Windows manifest' }
-$check = node --disable-warning=ExperimentalWarning scripts/pr35-release-preflight.mjs manifest (Resolve-Path 'dist').Path $manifest 0c7e0cee151b5875622e2070f4f9ab32f490678f | ConvertFrom-Json
+if ((Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash -ne '640E65F9730213ECCCC6B6F298551C808A899B1CE4379C03ED4E6B7234DC54C7') { throw 'Unexpected Windows manifest' }
+$check = node --disable-warning=ExperimentalWarning scripts/pr35-release-preflight.mjs manifest (Resolve-Path 'dist').Path $manifest 135e20848b051c2f5d60dc411d53be9f132aff8d | ConvertFrom-Json
 if ($LASTEXITCODE -ne 0 -or $check.ok -ne $true -or $check.actualCount -ne 205) { throw 'Stop before staging' }
 ```
 
@@ -41,3 +41,15 @@ if ($LASTEXITCODE -ne 0 -or $check.ok -ne $true -or $check.actualCount -ne 205) 
 4. Stage the complete verified 205-file distribution in a private sibling directory on the same volume. Use a separately reviewed full-directory swap under the maintenance controls. The prior single-module swaps and old 203-file operator cannot install this candidate. Retain the original directory intact. Verify the installed inventory against the same manifest and confirm unchanged task XML, launcher, flags and held identities. No provisioning or forced execution.
 5. Observe the next natural run. Match original, preparation digest, parent batch/design/export, child GIDs, variants, finished Drive receipts, final color-inclusive SKUs and both spreadsheet readbacks. A missing or ambiguous acknowledgement requires reconciliation before any further dispatch.
 6. For rollback, quiesce under the same controls. If any new-format operation is pending, uncertain or partly completed, stop and reconcile on the compatible runtime. Never let an older runtime resume it. If safe and separately authorized, preserve the withdrawn candidate and restore the exact pre-swap directory on the same volume. Recheck every saved hash, ACL, launcher and task registration. Do not roll databases back, replay claims, remove receipts or re-enable other tasks.
+
+## Operator commands for 135e208
+
+Only after the manual gates above, use elevated interactive Windows PowerShell 5.1 as PRINTHOST\austi in session 1 at the existing checkout. Confirm the launcher, task XML, affiliate pause, settings, private staging ACL, original inventory, no active writers or workbook lock and no outstanding or ambiguous operation outside the exact 6240 quarantine. Require more than 180 seconds before the next Worker trigger and local Central time before 15:15 or at/after 22:00. If Restricted, require a separately authorized temporary CurrentUser RemoteSigned interval with Undefined restored in finally and effective Restricted verified. Never bypass policy. The local script requires these external checks and does not perform them all.
+
+```powershell
+$swap = (Resolve-Path 'coverage/release-conditional-135e208/Swap.ps1').Path
+if ((Get-FileHash -LiteralPath $swap).Hash -ne 'DCE65D80D2A48B66E303E9006A50D0FA5338C9B0F231146C27C0F94F0A1675EA') { throw 'Operator drift' }
+& $swap -Mode Install
+```
+
+Confirm with `Install-135e208`. Preserve `shopify-pilot-50d6363\dist.pre-135e208`. After approval for reversal and the rollback compatibility checks above, repeat both pin lines and use `& $swap -Mode Rollback` instead, confirming `Rollback-135e208`. Keep withdrawn files intact. Never retry on ambiguous directory state. Recheck all task XML, flags, launcher and inventories before releasing maintenance. No provider calls or scheduled task mutations are part of this swap.
