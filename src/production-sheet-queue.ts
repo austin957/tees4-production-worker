@@ -19,6 +19,36 @@ export function sourceFingerprint({ sourceRow: _location, ...source }: Supervise
   return mockupifyDigest([masterInput, source]);
 }
 
+// Only rebase the location of a real, unambiguous discovery record. Neither
+// a sheet-only candidate nor a title match supplies final-artwork readiness.
+export function discoveredArtworkItem(row: SupervisedSourceRow, items: ProductionItem[],
+  observations: ReadonlyMap<string, SupervisedSourceRow[]>) {
+  const matches = items.filter(item => item.productSku === row.productSku);
+  const item = matches[0];
+  const prior = item?.source && observations.get(item.source.digest);
+  if (matches.length !== 1 || !item?.source || !eligiblePipelineRow(item) ||
+      item.artworkSku !== row.artworkSku || row.sourceRow < 12 || row.completion !== null ||
+      prior?.length !== 1 || prior[0]!.sourceRow !== item.source.rowNumbers[0] ||
+      mockupifyDigest([masterInput, prior]) !== item.source.digest ||
+      sourceFingerprint(prior[0]!) !== sourceFingerprint(row)) return;
+  const digest = mockupifyDigest([masterInput, [row]]);
+  return { ...item, source: { ...item.source, digest, reference: 'master-input:' + digest, rowNumbers: [row.sourceRow] } };
+}
+
+import { discoveryIssue } from './production-preparation.js';
+import type { ProductionQueue } from './production-queue.js';
+
+export function artworkDiscoverySnapshot(queue: Pick<ProductionQueue, 'snapshot' | 'readSourceObservations'>,
+  row: SupervisedSourceRow, shopId: string, now: number) {
+  const snapshot = queue.snapshot();
+  const ids = snapshot.items.flatMap(i => i.productSku === row.productSku && i.source ? [i.source.digest] : []);
+  const item = discoveredArtworkItem(row, snapshot.items, queue.readSourceObservations(ids));
+  if (!item || snapshot.scan?.shopId !== shopId || discoveryIssue(snapshot, now)) {
+    throw new WorkerError('PREPARATION_PERIODIC_RECONCILIATION_REQUIRED', 'Require current discovery for the exact garment before dispatch or final artwork.');
+  }
+  return { ...snapshot, items: snapshot.items.map(i => i.id === item.id ? item : i) };
+}
+
 export function assertQueueSource(expected: SupervisedSourceRow, current: SupervisedSourceRow[]) {
   const matches = current.filter(row => row.productSku === expected.productSku);
   const row = matches[0];
@@ -139,7 +169,7 @@ export function selectSheetQueue(rows: SupervisedSourceRow[], items: ProductionI
     const known = itemsBySku.get(sku) ?? [];
     const item = known[0];
     const physicalConflict = duplicates.has(row.sourceRow);
-    const oldSource = item?.source && observations.get(item.source.digest);
+
     const entry: QueuedSource = {
       workbookId: masterInput.spreadsheetId, identity: mockupifyDigest([masterInput.spreadsheetId, sku, row.artworkSku, row.garment, templateId]),
       productSku: sku, row, fingerprint: sourceFingerprint(row), templateId, state: 'held', issue: null,
@@ -158,14 +188,14 @@ export function selectSheetQueue(rows: SupervisedSourceRow[], items: ProductionI
     }
     else if (known.length !== 1 || !item || !eligiblePipelineRow(item)) {
       entry.issue = item?.lastError ?? item?.issues[0] ?? 'PREPARATION_PERIODIC_RECONCILIATION_REQUIRED';
-    } else if (oldSource?.length !== 1 || mockupifyDigest([masterInput, oldSource]) !== item.source?.digest ||
-        sourceFingerprint(oldSource[0]!) !== entry.fingerprint) {
-      entry.issue = 'PREPARATION_PERIODIC_SOURCE_CHANGED';
     } else {
-      const digest = mockupifyDigest([masterInput, [row]]);
-      entry.state = 'candidate';
-      entry.maintenanceDigest = mockupifyDigest(item);
-      entry.item = { ...item, source: { ...item.source!, digest, reference: `master-input:${digest}`, rowNumbers: [row.sourceRow] } };
+      const discovered = discoveredArtworkItem(row, known, observations);
+      if (!discovered) entry.issue = 'PREPARATION_PERIODIC_SOURCE_CHANGED';
+      else {
+        entry.state = 'candidate';
+        entry.maintenanceDigest = mockupifyDigest(item);
+        entry.item = discovered;
+      }
     }
     entries.set(sku, entry);
   }

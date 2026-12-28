@@ -9,7 +9,7 @@ import { prepareMockupifyAsset } from '../src/mockupify-preparation-worker.js';
 import { sha256 } from '../src/mockupify-writer-model.js';
 
 const clock = () => Date.parse('2026-12-28T16:00:00Z');
-const source = (png: Buffer) => ({ artworkSku: 'fixture', folderId: 'folder', fileId: 'original',
+const source = (png: Buffer) => ({ profile: 'Adult-3300px300dpi', artworkSku: 'fixture', folderId: 'folder', fileId: 'original',
   version: '2', revisionId: 'rev', sha256: sha256(png) });
 
 test('compatible original passes byte-for-byte even above the derivative width, with no derived file', async t => {
@@ -51,6 +51,11 @@ test('oversize PNG uses a separate verified derivative, cache corruption holds w
   assert.notEqual(sha256(result.png), pin.sha256);
   const hit = await prepareMockupifyAsset(pin, png, dir, () => { throw Error('unexpected re-encode'); }, result.receipt);
   assert.deepEqual(hit, result);
+  const youth = { ...pin, profile: 'Youth-2700px300dpi' };
+  await assert.rejects(prepareMockupifyAsset(youth, png, dir, clock, result.receipt));
+  const second = await prepareMockupifyAsset(youth, png, dir, clock);
+  assert.notEqual(second.path, result.path);
+  assert.match(second.path!, /Youth-2700px300dpi-/);
   writeFileSync(result.path, 'corrupt');
   await assert.rejects(prepareMockupifyAsset(pin, png, dir, clock));
 });

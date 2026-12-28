@@ -270,3 +270,36 @@ test('only terminal acknowledged linked color-policy handoffs can release export
     assert.equal(outstandingQueueExports([{ ...j, ...change } as MockupifyJournal]).length, 1);
   }
 });
+
+import { artworkDiscoverySnapshot } from '../src/production-sheet-queue.js';
+import { orderGroupTurns } from '../src/production-export-group.js';
+import { isSkippableAdmissionIssue } from '../src/production-mockupify-authorized-cycle.js';
+
+test('new rows require real fresh discovery before dispatch and moved rows preserve the discovery evidence', () => {
+  const old = row(20);
+  const moved = { ...old, sourceRow: 44 };
+  const actual = item(old);
+  const items: ProductionItem[] = [];
+  const queue = { snapshot: () => ({ scan: { status: 'complete', shopId: 'shop', finishedAt: 1 }, coverage: { complete: true }, items }),
+    readSourceObservations: () => new Map([[actual.source!.digest, [old]]]) } as unknown as Parameters<typeof artworkDiscoverySnapshot>[0];
+  const view = (r = moved, now = 2) => artworkDiscoverySnapshot(queue, r, 'shop', now);
+  assert.equal(select([moved], []).ordered.length, 0);
+  assert.throws(() => view());
+  items.push(actual);
+  assert.deepEqual(view().items[0]!.source!.rowNumbers, [44]);
+  assert.deepEqual(actual.source!.rowNumbers, [20]);
+  assert.throws(() => view({ ...moved, title: 'unrelated' }));
+  assert.throws(() => view(moved, 100000000));
+  items.push(actual);
+  assert.throws(() => view());
+});
+
+test('invalid PNG and corrupt cache turn the whole group behind untouched FIFO peers only before registration', () => {
+  for (const code of ['ARTWORK_PNG_INVALID', 'MOCKUPIFY_PREPARATION_INVALID']) {
+    assert.ok(isSkippableAdmissionIssue(code));
+    const ordered = select([row(20), row(21), row(22), row(23)]).ordered;
+    orderGroupTurns(ordered, [ordered.slice(0, 2), ordered.slice(2)], new Map([['21-202', { at: 1 }]]));
+    assert.deepEqual(ordered.map(e => e.row.sourceRow), [22, 23, 20, 21]);
+  }
+  assert.equal(isSkippableAdmissionIssue('MOCKUPIFY_WRITE_UNCERTAIN'), false);
+});

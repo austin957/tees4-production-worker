@@ -679,7 +679,7 @@ test('conditional group holds final artwork until reconciled, resumes without a 
     .withDensity(300).png().toBuffer();
   const f = await fixture(undefined, false, false, original);
   t.after(() => f.close());
-  const { receipt } = await prepareMockupifyAsset({ artworkSku: '000123', fileId: 'fixture', version: '1',
+  const { receipt } = await prepareMockupifyAsset({ profile: 'Adult-3300px300dpi_Youth-2700px300dpi', artworkSku: '000123', fileId: 'fixture', version: '1',
     revisionId: 'r1', folderId: 'source', sha256: sha256(original) }, original, tmpdir(), () => initialTime, undefined, true);
   for (const p of f.plans) {
     p.artwork = { originalRef: 'drive:fixture@revision:r1', originalSha256: sha256(original), preparedSha256: sha256(original) };
@@ -700,6 +700,7 @@ test('conditional group holds final artwork until reconciled, resumes without a 
   await assert.rejects(f.worker.finish(id, '000123-202', f.writer, f.sheet), /output held/);
   assert.equal(f.writes.length, 0);
   f.restart();
+  f.sources[0]!.sourceRow = 83; // moved after provider reconciliation and restart
   f.evidence.finishArtwork = async journal => {
     assert.ok(journal.exportTerminal && journal.skuHandoff && journal.shopifyProductGid);
     assert.deepEqual(reconciledPreparation(journal), receipt);

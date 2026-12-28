@@ -10,7 +10,17 @@ import { prepareMockupifyPreview } from './production-mockupify-preview.js';
 import { standingMockupPreviewDecision, standingMockupPreviewPolicy } from './production-mockupify-standing-policy.js';
 import { assertProductionWindow } from './production-schedule.js';
 
-type Source = { artworkSku: string; folderId: string; fileId: string; version: string; revisionId: string; sha256: string };
+import { productionWidths } from './production-artwork-resize.js';
+
+export function preparationProfile(values: (string | undefined)[]) {
+  if (!values.length || values.some(v => !v || !Object.hasOwn(productionWidths, v))) invalid();
+  return [...new Set(values)].sort().map(v => v + '-' + productionWidths[v as keyof typeof productionWidths] + 'px300dpi').join('_');
+}
+function validProfile(profile: string) {
+  return typeof profile === 'string' && profile === preparationProfile(profile.split('_').map(v => v.split('-')[0]));
+}
+
+type Source = { profile: string; artworkSku: string; folderId: string; fileId: string; version: string; revisionId: string; sha256: string };
 const requirements = { format: 'image/png', static: true, maxBytes: mockupifyDesignPngMaxBytes };
 const method = standingMockupPreviewPolicy;
 const parameters = { method: method.policy, widths: method.widths, colors: method.colors, dither: method.dither,
@@ -54,6 +64,8 @@ export function verifyPreparation(plan: SupervisedMockupifyPlan, png?: Uint8Arra
   const r = asset?.preparation;
   if (!asset || !r || !plan.productionRow?.continuousCreation || !plan.productionRow.standingPolicyDigest ||
       asset.driveFileId !== undefined || asset.productionSha256 !== undefined ||
+      !r.source || !validProfile(r.source.profile) ||
+      !r.source.profile.split('_').includes(preparationProfile([plan.productionRow.variation])) ||
       r.source.artworkSku !== plan.source.artworkSku || r.source.artworkSku !== plan.correlation.artworkSku ||
       r.source.version !== asset.originalVersion || !r.source.version || !r.source.revisionId || !r.source.folderId || !r.source.fileId ||
       plan.artwork.originalRef !== 'drive:' + r.source.fileId + '@revision:' + r.source.revisionId ||
@@ -88,7 +100,7 @@ export function reconciledPreparation(journal: MockupifyJournal) {
 // The journal embeds this receipt. The cache is disposable and never grants authority.
 export async function prepareMockupifyAsset(source: Source, original: Buffer, directory: string, clock: () => number,
   expected?: PreparationReceipt, readOnly = false) {
-  if (!source.artworkSku || !source.fileId || !source.folderId || !source.version || !source.revisionId ||
+  if (!validProfile(source.profile) || !source.artworkSku || !source.fileId || !source.folderId || !source.version || !source.revisionId ||
       sha256(original) !== source.sha256) invalid();
   const image = inspectArtworkPng(original, { staticOnly: true });
   const inputKey = key(source);
@@ -127,7 +139,7 @@ export async function prepareMockupifyAsset(source: Source, original: Buffer, di
     mkdirSync(root, { recursive: true, mode: 0o700 });
     const temp = mkdtempSync(join(root, '.stage-'));
     try {
-      if (!skip) writeFileSync(join(temp, receipt.outputSha256 + '.png'), png, { flag: 'wx', mode: 0o600 });
+      if (!skip) writeFileSync(join(temp, source.profile + '-' + receipt.outputSha256 + '.png'), png, { flag: 'wx', mode: 0o600 });
       writeFileSync(join(temp, 'receipt.json'), JSON.stringify(receipt), { flag: 'wx', mode: 0o600 });
       renameSync(temp, location);
     } finally { rmSync(temp, { recursive: true, force: true }); }
@@ -140,7 +152,7 @@ export async function prepareMockupifyAsset(source: Source, original: Buffer, di
   if (receipt.sourceBytes !== original.length || receipt.width > image.width ||
       receipt.height !== Math.max(1, Math.round(image.height * receipt.width / image.width)) ||
       (expected && !isDeepStrictEqual(receipt, expected))) invalid();
-  const path = receipt.status === 'SKIPPED_NOT_REQUIRED' ? null : join(location, receipt.outputSha256 + '.png');
+  const path = receipt.status === 'SKIPPED_NOT_REQUIRED' ? null : join(location, source.profile + '-' + receipt.outputSha256 + '.png');
   if (path && !existsSync(path)) invalid();
   const png = path ? read(path) : original;
   validate(receipt, source, png);

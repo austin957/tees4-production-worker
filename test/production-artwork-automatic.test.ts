@@ -1016,3 +1016,13 @@ test('an approved original never implies an upscale grant', async () => fixture(
   assert.deepEqual(f.handoffs(), []);
   assert.deepEqual(f.sends, []);
 }));
+
+import { conditionalConfig } from '../src/production-admission-artwork.js';
+import { productionArtworkName as profiledName } from '../src/production-artwork-config.js';
+
+test('conditional delivery isolates Adult and Youth names without changing the standing config', async () => fixture(async f => {
+  const scope = conditionalConfig(f.config).automaticProduction!;
+  assert.equal(profiledName(scope, '123', 'Adult'), '123-Adult.png');
+  assert.equal(profiledName(scope, '123', 'Youth'), '123-Youth.png');
+  assert.equal(f.config.automaticProduction!.filenameTemplate, '{ArtworkSKU}.png');
+}));

@@ -167,18 +167,21 @@ export class MockupifyExportGroupWorker {
     assertProductionWindow(now, unattendedCheckpointReserveMs);
   }
 
-  private async verifySources(plans: readonly SupervisedMockupifyPlan[], allowCompletion = false) {
+  private async verifySources(plans: readonly SupervisedMockupifyPlan[], allowCompletion = false, reconcile = false) {
     const rows = await this.evidence.readSource();
     for (const plan of plans) {
       const sameSku = rows.filter(row => row.productSku === plan.source.productSku);
-      const row = sameSku[0];
-      if (!row || sameSku.length !== 1 || rows.filter(item => item.sourceRow === row.sourceRow).length !== 1 ||
+      const current = sameSku[0];
+      const row = current && reconcile && plan.productionRow?.mockupAsset?.preparation ?
+        { ...current, sourceRow: plan.source.sourceRow } : current;
+      if (!current || current.sourceRow < 12 || !row || sameSku.length !== 1 || rows.filter(item => item.sourceRow === current.sourceRow).length !== 1 ||
           (row.completion !== null && !(allowCompletion && row.completion === 'Yes')) ||
           !isDeepStrictEqual({ ...row, completion: null }, plan.source) ||
           mockupifyDigest([masterInput, [{ ...row, completion: null }]]) !== plan.sourceEvidence) {
         stop('EXPORT_GROUP_SOURCE_CHANGED', 'The exact approved Master Input assignment changed.');
       }
     }
+    return rows;
   }
 
   private async checkBatch(group: ExportGroup, designs: 0 | 1) {
@@ -392,7 +395,7 @@ export class MockupifyExportGroupWorker {
       stop('EXPORT_GROUP_LINKAGE', 'The authoritative garment export evidence changed.');
     }
     guard();
-    await this.verifySources([plan], !!child.journal.trackedCompletion);
+    await this.verifySources([plan], !!child.journal.trackedCompletion, true);
     await this.evidence.verifyArtwork(plan, !!child.journal.trackedCompletion);
     const read = async () => {
       const product = await readStableShopifyProduct({ product: key => this.evidence.readProduct(key) }, gid);
@@ -450,7 +453,7 @@ export class MockupifyExportGroupWorker {
       guard();
       if (!child.finishedArtwork) child = this.journal.updateChild({ ...child, finishedArtwork },
         { event: 'production_artwork_verified', ...finishedArtwork, at: this.clock() });
-      await this.verifySources([plan], !!child.journal.trackedCompletion);
+      await this.verifySources([plan], !!child.journal.trackedCompletion, true);
       state = await verify();
     }
     if (!child.journal.directFinalization) {
@@ -471,7 +474,7 @@ export class MockupifyExportGroupWorker {
       if (child.journal.directFinalization && !state.tagPresent && child.journal.directFinalization.verifiedAt) {
         stop('EXPORT_GROUP_SKU_CHANGED', 'A verified SKU result changed.');
       }
-      await this.verifySources([plan]);
+      await this.verifySources([plan], false, true);
       if (legacyOwnership) await this.evidence.assertSkuOwners(gid, expected);
       state = await verify();
       if (state.tagPresent) stop('EXPORT_GROUP_ADJUST_UNCERTAIN', 'The Shopify adjust tag changed before the SKU write.');
@@ -506,10 +509,12 @@ export class MockupifyExportGroupWorker {
         renderedArtworkBytesVerified: false });
     }
     const assignment = skuHandoff.assignment;
+    const locate = async (tracked: boolean) => (await this.verifySources([plan], tracked, true)).find(r => r.productSku === sku)!.sourceRow;
+    const sourceRow = await locate(!!child.journal.trackedCompletion);
     const asset = child.finishedArtwork ?? plan.productionRow!.mockupAsset!;
     if (!asset.driveFileId || !asset.productionSha256) stop('ARTWORK_RECONCILIATION_REQUIRED', 'Require final Drive proof.');
     const record: PendingIntegration = { artworkSku: assignment.artworkSku, productSku: sku, title: plan.source.title ?? '',
-      designer: plan.review.designerAttribution, sourceRow: assignment.rowNumber, productGid: gid,
+      designer: plan.review.designerAttribution, sourceRow, productGid: gid,
       shopDomain: plan.review.shop.domain, correlationId: plan.correlation.correlationId, completedAt: child.journal.trackedCompletion?.firstVerifiedAt ?? now,
       synchronizedAt: now, artworkDriveId: asset.driveFileId, artworkSha256: asset.productionSha256 };
     guard();
@@ -522,8 +527,11 @@ export class MockupifyExportGroupWorker {
       stop('EXPORT_GROUP_SKU_UNVERIFIED', 'The final SKU or tracking evidence changed.');
     }
     await verifyPendingIntegration(record, sheet);
-    await this.verifySources([plan], true);
-    await markTrackedMasterInput(record, sheet, guard, this.masterInputHeaderRow);
+    const binding = async () => {
+      if (await locate(true) !== sourceRow) stop('EXPORT_GROUP_SOURCE_CHANGED', 'Rebind before writing a moved assignment.');
+    };
+    await binding();
+    await markTrackedMasterInput(record, sheet, guard, this.masterInputHeaderRow, binding);
     return this.journal.updateChild({ ...child, journal: { ...child.journal, trackedCompletion: {
       ...trackedCompletion, completedAt: this.clock(),
     } } }, { event: 'tracked_master_input_completion', at: this.clock() });

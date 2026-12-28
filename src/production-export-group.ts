@@ -19,7 +19,9 @@ import { groupedProvider } from './mockupify-group-transport.js';
 import { exportGroupIdentity } from './mockupify-export-group-journal.js';
 import type { ExportGroup } from './mockupify-export-group-journal.js';
 import { runSharedArtworkCycle } from './mockupify-export-group.js';
-import { standingQueueRoute, sharedArtworkCandidates, selectSheetQueue } from './production-sheet-queue.js';
+import { completionMockup } from './production-admission-artwork.js';
+import { preparationProfile } from './mockupify-preparation-worker.js';
+import { artworkDiscoverySnapshot, standingQueueRoute, sharedArtworkCandidates, selectSheetQueue } from './production-sheet-queue.js';
 import { ProductionQueue } from './production-queue.js';
 import { discoveryIssue } from './production-preparation.js';
 import type { ProductionRegistry } from './production-registry.js';
@@ -70,6 +72,17 @@ export function validateGroupGrant(grant: Grant, policy: AdmissionPolicy, now: n
   }
 }
 
+export function orderGroupTurns(ordered: QueuedSource[], groups: QueuedSource[][],
+  attempts: ReadonlyMap<string, { at: number }>) {
+  // One turn per artwork. Preserve singleton priority and FIFO for equal timestamps.
+  const turns = new Map(ordered.map(e => [e, attempts.get(e.productSku)?.at ?? 0]));
+  for (const group of groups) {
+    const latest = Math.max(...group.map(e => turns.get(e)!));
+    for (const e of group) turns.set(e, latest);
+  }
+  ordered.sort((a, b) => turns.get(a)! - turns.get(b)!);
+}
+
 export async function scheduledGroup(input: {
   env: NodeJS.ProcessEnv; store: Store; lease: string; clock: () => number; policy: AdmissionPolicy;
   queuePath: string; margin: number; colors: string; shopify: ShopifyReadonlyClient;
@@ -77,7 +90,8 @@ export async function scheduledGroup(input: {
   readSource(): Promise<SupervisedSourceRow[]>; artwork: Parameters<typeof standingArtwork>[2];
   preview: AdmissionPreview;
   finishArtwork: NonNullable<import('./mockupify-export-group.js').GroupEvidence['finishArtwork']>;
-  prepareChild(entry: QueuedSource): Promise<SupervisedMockupifyPlan>;
+  deferGroup(group: QueuedSource[], issue: string): void;
+  prepareChild(entry: QueuedSource, profile: string): Promise<SupervisedMockupifyPlan>;
   verifyRoute(plan: SupervisedMockupifyPlan, group: ExportGroup, op: MockupifyOperation): number;
 }) {
   const { env, store, policy, clock, margin, shopify, readRegistry, readSource } = input;
@@ -101,18 +115,13 @@ export async function scheduledGroup(input: {
       selection = selectSheetQueue(await readSource(), snapshot.items, ds => queue.readSourceObservations(ds), registry,
         policy, attempts);
       const groups = sharedArtworkCandidates(selection);
-      // One turn per artwork. Preserve singleton priority and FIFO for equal timestamps.
-      const turns = new Map(selection.ordered.map(e => [e, attempts.get(e.productSku)?.at ?? 0]));
-      for (const group of groups) {
-        const latest = Math.max(...group.map(e => turns.get(e)!));
-        for (const e of group) turns.set(e, latest);
-      }
-      selection.ordered.sort((a, b) => turns.get(a)! - turns.get(b)!);
+      orderGroupTurns(selection.ordered, groups, attempts);
       const leading = groups.find(rows => rows.includes(selection!.ordered[0]!));
       if (!leading || leading.some(entry => !reviewed.has(entry.templateId!))) return;
       assertExportWindow(clock(), margin);
+      const profile = preparationProfile(leading.map(e => input.artwork.config.garmentVariations.get(e.row.garment ?? '')));
       for (const entry of leading) {
-        try { plans.push(await input.prepareChild(entry)); }
+        try { plans.push(await input.prepareChild(entry, profile)); }
         catch (error) {
           if (!(error instanceof WorkerError && isSkippableAdmissionIssue(error.code))) throw error;
           input.guard();
@@ -123,6 +132,7 @@ export async function scheduledGroup(input: {
           const issue = prior?.issue && !isSkippableAdmissionIssue(prior.issue) ? prior.issue : error.code;
           store.productionPipeline.record(input.lease, { productSku: entry.productSku, artworkSku: source.artworkSku,
             row: source.sourceRow, sourceDigest }, { discovered: sourceDigest }, issue, clock(), true);
+          input.deferGroup(leading, issue);
           return;
         }
       }
@@ -179,6 +189,11 @@ export async function scheduledGroup(input: {
   const assetOptions = { ...input.artwork, admissionPreview: input.preview };
   const artwork = async (plan: SupervisedMockupifyPlan, tracked = false) => {
     guard();
+    if (plan.productionRow?.mockupAsset?.preparation) {
+      const asset = await completionMockup(plan, assetOptions, tracked);
+      if (asset.variation !== plan.productionRow.variation) hold();
+      return asset.png;
+    }
     // Only the exact receipt-backed completion cell may differ after a crash.
     // standingArtwork still validates uniqueness and the entire pinned source digest.
     const options = tracked ? { ...assetOptions, readRows: async () => (await assetOptions.readRows()).map(row =>
@@ -210,6 +225,11 @@ export async function scheduledGroup(input: {
         await shopify.verifyExportPublicationAccess();
         let until = grant.endsAt;
         for (const plan of children) {
+          if (plan.productionRow?.mockupAsset?.preparation) {
+            const queue = new ProductionQueue(input.queuePath, true);
+            try { artworkDiscoverySnapshot(queue, plan.source, policy.shopId, clock()); }
+            finally { queue.close(); }
+          }
           const evidence = template(plan);
           const live = await reads.listProductsForExportReview(evidence.templateId, true);
           verifyTemplateCatalog(evidence, live);
