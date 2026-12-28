@@ -13,6 +13,7 @@ import { assertProductionRowPlan } from './stars-supervised.js';
 import { assertCoordinatedGroup } from './master-input-coordination.js';
 import { assertProductionWindow, assertSkuWindow, assertExportWindow, unattendedCheckpointReserveMs } from './production-schedule.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
+import { masterInput } from './sheets.js';
 import type { SupervisedMockupifyPlan, MockupifyOperation, SupervisedSourceRow } from './mockupify-writer-model.js';
 import { groupedProvider } from './mockupify-group-transport.js';
 import { exportGroupIdentity } from './mockupify-export-group-journal.js';
@@ -95,17 +96,34 @@ export async function scheduledGroup(input: {
     try {
       const snapshot = queue.snapshot();
       if (snapshot.scan?.shopId !== policy.shopId || discoveryIssue(snapshot, clock())) return;
+      const attempts = new Map(store.productionPipeline.status().rows.map(row => [row.row.productSku, row]));
       selection = selectSheetQueue(await readSource(), snapshot.items, ds => queue.readSourceObservations(ds), registry,
-        policy, new Map(store.productionPipeline.status().rows.map(row => [row.row.productSku, row])));
-      const leading = sharedArtworkCandidates(selection).find(rows => rows.includes(selection!.ordered[0]!));
+        policy, attempts);
+      const groups = sharedArtworkCandidates(selection);
+      // One turn per artwork. Preserve singleton priority and FIFO for equal timestamps.
+      const turns = new Map(selection.ordered.map(e => [e, attempts.get(e.productSku)?.at ?? 0]));
+      for (const group of groups) {
+        const latest = Math.max(...group.map(e => turns.get(e)!));
+        for (const e of group) turns.set(e, latest);
+      }
+      selection.ordered.sort((a, b) => turns.get(a)! - turns.get(b)!);
+      const leading = groups.find(rows => rows.includes(selection!.ordered[0]!));
       if (!leading || leading.some(entry => !reviewed.has(entry.templateId!))) return;
       assertExportWindow(clock(), margin);
-      try {
-        for (const entry of leading) plans.push(await input.prepareChild(entry));
-      } catch (error) {
-        // No parent or child has been registered. Let ordinary admission classify row holds.
-        if (error instanceof WorkerError && isSkippableAdmissionIssue(error.code)) return;
-        throw error;
+      for (const entry of leading) {
+        try { plans.push(await input.prepareChild(entry)); }
+        catch (error) {
+          if (!(error instanceof WorkerError && isSkippableAdmissionIssue(error.code))) throw error;
+          input.guard();
+          const source = entry.row;
+          const sourceDigest = mockupifyDigest([masterInput, [source]]);
+          const prior = attempts.get(entry.productSku);
+          if (!source.artworkSku || prior?.completionClaim || prior?.stages.completed) throw error;
+          const issue = prior?.issue && !isSkippableAdmissionIssue(prior.issue) ? prior.issue : error.code;
+          store.productionPipeline.record(input.lease, { productSku: entry.productSku, artworkSku: source.artworkSku,
+            row: source.sourceRow, sourceDigest }, { discovered: sourceDigest }, issue, clock(), true);
+          return;
+        }
       }
     } finally { queue.close(); }
     assertExportWindow(clock(), margin);

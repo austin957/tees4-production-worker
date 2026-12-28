@@ -158,7 +158,7 @@ const finalSkuOwnersQuery = `query Tees4FinalSkuOwners($search: String!, $after:
 }`;
 
 const changedVariantOwnersQuery = `query Tees4ChangedVariantOwners($search: String!, $after: String) {
-  productVariants(first: 100, query: $search, sortKey: UPDATED_AT, after: $after) {
+  productVariants(first: 100, query: $search, after: $after) {
     nodes { id updatedAt product { id } }
     pageInfo { hasNextPage endCursor }
   }

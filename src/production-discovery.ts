@@ -1,3 +1,5 @@
+import { MockupifyReadFailure } from './mockupify-readonly.js';
+import { diagnostic } from './process-diagnostics.js';
 import { excluded6240, quarantine6240 } from './quarantine-6240.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { pendingIntegrationKey } from './pending-integrations.js';
@@ -329,10 +331,12 @@ async function classifyAssignments(options: {
   // recorded export targets or any unsealed detail from the ordinary discovery cache.
   const reuse = projection ? { details: baseline?.details ?? new Map<string, string>(),
     excluded: new Set([...knownIds, ...before.map(v => v.productId)]) } : undefined;
+  let pilotSkuConflict = false;
   const products = await scanCatalog(evidence.shopify, shopId, [...knownIds], approvedIds, coverage, clock, product => ({
     matches: (() => {
       const found = match(product, hintsByProduct.has(product.id) || productBindings.has(product.id));
       for (const v of product.variants) {
+        if (/^8419620257-S105(?:-|$)/i.test(v.sku?.trim() ?? '')) pilotSkuConflict = true;
         const owner = v.id && recordedVariants.get(v.id);
         if (owner && owner.productId !== product.id) found.set(owner.sku, { reasons: new Set(['VARIANT_ID_CONFLICT']), variants: new Set([v]) });
       }
@@ -348,7 +352,7 @@ async function classifyAssignments(options: {
     throw new WorkerError('SHOPIFY_CANDIDATE_CHANGED', 'Variant changes or projection drift during incremental discovery.');
   }
   const complete = coverage.complete;
-  if (standing && (coverage.drift || coverage.knownProductsOutsideCatalog || !identity ||
+  if (standing && (coverage.drift || !identity ||
       identity.domain !== standing.policy.shopDomain || !identity.scopes.includes('read_publications') ||
       !identity.scopes.includes('read_products'))) {
     throw new WorkerError('SHOPIFY_CATALOG_CHANGED', 'Refresh a stable catalog before standing identity verification.');
@@ -364,6 +368,40 @@ async function classifyAssignments(options: {
       if (item.shopifyProductId !== productId && !productBindings.has(productId)) hint(productId, item.productSku, ['PRIOR_OBSERVATION']);
     }
   }
+  // A directly absent, reserved pilot remains in knownIds and in manual review.
+  // Keep the raw outside count. No other missing identity can use this exception.
+  const reservedPilotOnly = () => {
+    const sku = '8419620257-S105';
+    const gid = 'gid://shopify/Product/10467506880803';
+    const correlation = '6b7ffdea53cc1985343b375aabac5d5c421911de79c06f45c7159868ed643eea';
+    const observation = products.get(gid);
+    const binding = skuBindings.get(sku)?.[0];
+    const record = journalBySku.get(sku);
+    const recovery = dispatchesByProduct.get(gid);
+    return complete && !pilotSkuConflict && !coverage.issue && coverage.knownProductsOutsideCatalog === 1 &&
+      shopId === 'gid://shopify/Shop/76973965603' && knownIds.has(gid) &&
+      observation?.lastError === 'SHOPIFY_PRODUCT_NOT_FOUND' && observation.snapshot === null &&
+      !groups.has(sku) && ![...groups.values()].some(rows => rows.some(row => row.artworkSku === '8419620257')) &&
+      hintsBySku.get(sku)?.size === 1 && hintsBySku.get(sku)?.has(gid) && hintsByProduct.get(gid)?.size === 1 &&
+      binding?.id === '3e66387c-df11-4d88-ba05-cd498def29cb' && confirmed(binding) &&
+      binding.shopId === shopId && binding.productId === gid && binding.rowNumber === 9 &&
+      binding.artworkSku === '8419620257' && skuBindings.get(sku)?.length === 1 && productBindings.get(gid)?.length === 1 &&
+      registry.historicalSheetHolds?.includes(correlation) && record?.journal.plan.correlation.correlationId === correlation &&
+      record.journal.shopifyProductGid === gid && record.journal.exportId === 20208 &&
+      record.journal.batchId === 6135 && record.journal.designId === 70253 &&
+      !registry.exports.some(other => other !== record && (exportGids(other).includes(gid) ||
+        other.journal.plan.correlation.productSku === sku || other.journal.exportId === 20208)) &&
+      recovery?.length === 1 && recovery[0]?.settled && recovery[0].kind === 'recovery' &&
+      recovery[0].id === 'post_hextom_sku_recovery:v1:e000931a1c28243198e6a3a976863370af285b9658225e826df9ceecc83c0e3a';
+  };
+  if (standing && coverage.knownProductsOutsideCatalog && !reservedPilotOnly()) {
+    throw new WorkerError('SHOPIFY_CATALOG_CHANGED',
+      `Standing discovery blocked by known products outside the catalog (count=${coverage.knownProductsOutsideCatalog}).`);
+  }
+  // Only the already-verified absent pilot is outside the live index. Retain
+  // its observation for assignment review and compare every live id and timestamp.
+  const liveIndex = standing && coverage.knownProductsOutsideCatalog === 1
+    ? new Map([...products].filter(([id]) => id !== 'gid://shopify/Product/10467506880803')) : products;
   const unsettled = standing && (registry.dispatches.some(d => !d.settled) || registry.exports.some(({ journal: j }) =>
     !excluded6240(registry.quarantine, shopId, standing.policy.digest, j) &&
     (Object.values(j.claims).some(c => c.state === 'dispatching' || c.state === 'uncertain') ||
@@ -536,7 +574,7 @@ async function classifyAssignments(options: {
       } else {
         try {
           const { current, provenance } = await verifyStandingBinding(evidence, standing, record, assignment, row,
-            product, identity, products, clock);
+            product, identity, liveIndex, clock);
           const snapshot = structuredClone(product);
           commit = check => {
             standing.guard();
@@ -549,13 +587,30 @@ async function classifyAssignments(options: {
           };
         } catch (error) {
           // Only assignment-specific conflicts belong in the durable manual-review queue.
-          if (!(error instanceof WorkerError) || ![
-            'PHASE_C_POLICY_PLAN_MISMATCH', 'MOCKUPIFY_PROVENANCE_REQUIRED', 'MISSING_EXPECTED_VARIANTS',
-            'PIPELINE_EXPORT_UNVERIFIED', 'PIPELINE_SOURCE_CHANGED', 'SKU_HANDOFF_ASSIGNMENT_CONFLICT',
-            'FINAL_SKU_VARIANT_IDENTITY', 'FINAL_SKU_CONFLICT', 'FINAL_SKU_TAG_CONFLICT',
-            'FINAL_SKU_PRODUCT_CHANGED', 'STANDING_BINDING_CHANGED',
-          ].includes(error.code)) throw error;
-          result = finding('MANUAL_REVIEW', error.code);
+          if (error instanceof MockupifyReadFailure) {
+            diagnostic({ event: 'standing_export_read_failed', ...error.diagnostic(), sku,
+              correlationId: journal.plan.correlation.correlationId, batchId: journal.batchId,
+              designId: journal.designId, exportId: journal.exportId });
+          }
+          const missingHistoricalExport = error instanceof MockupifyReadFailure &&
+            error.status === 404 && error.endpoint === `/api/exports/${journal.exportId}/` &&
+            journal.exportTerminal === true && journal.exportStatus === 'validated_for_binding_review' &&
+            journal.exportId !== null && journal.skuHandoff?.exportId === journal.exportId &&
+            journal.shopifyProductGid === productId && !!journal.directFinalization?.digest &&
+            confirmedSheetReceipts(store, journal.plan.correlation.correlationId,
+              assignment, journal.directFinalization.digest, clock());
+          if (missingHistoricalExport) {
+            // Reserve the exact prior assignment. No binding, completion or new export.
+            result = finding('MANUAL_REVIEW', 'HISTORICAL_EXPORT_NOT_FOUND');
+          } else {
+            if (!(error instanceof WorkerError) || ![
+              'PHASE_C_POLICY_PLAN_MISMATCH', 'MOCKUPIFY_PROVENANCE_REQUIRED', 'MISSING_EXPECTED_VARIANTS',
+              'PIPELINE_EXPORT_UNVERIFIED', 'PIPELINE_SOURCE_CHANGED', 'SKU_HANDOFF_ASSIGNMENT_CONFLICT',
+              'FINAL_SKU_VARIANT_IDENTITY', 'FINAL_SKU_CONFLICT', 'FINAL_SKU_TAG_CONFLICT',
+              'FINAL_SKU_PRODUCT_CHANGED', 'STANDING_BINDING_CHANGED',
+            ].includes(error.code)) throw error;
+            result = finding('MANUAL_REVIEW', error.code);
+          }
         }
       }
     }

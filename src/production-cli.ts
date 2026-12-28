@@ -1432,6 +1432,24 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
             const candidates = selected.ordered.map(entry => entry.row);
             sheetRows = recoveredAttempts.size === attempts.size ? candidates :
               orderStandingCandidates(candidates, recoveredAttempts, artworkReady);
+            // Reconsider a reviewed, superseded hold once, after normal candidate
+            // filtering and checkpoint recovery. Never clear holds or select a journal.
+            if (boundedProgression && standing.continuous && !backlog?.deferred) {
+              const index = sheetRows.findIndex(row => {
+                if (!row.productSku) return false;
+                const prior = attempts.get(row.productSku);
+                const entry = sheetCandidates.get(row.productSku);
+                // PR 35 row 198. The prior attempt and checkpoint identify this
+                // incident only. Any new attempt retires the priority automatically.
+                return prior?.issue === 'PREPARATION_MOCKUPIFY_RECONCILIATION_REQUIRED' &&
+                  prior.at === 1798475455278 && entry?.state === 'candidate' &&
+                  entry.identity === 'f6434ffb05ce763bcd1fc0720e5c32f82ea599363d0f838e61bdf0c142bcc9c3' &&
+                  row.sourceRow === 198 && prior.row.sourceDigest === 'e6007772e541010564b52207c90ae96a3719c565ca1a4caa4713a7064d378c80' &&
+                  mockupifyDigest([masterInput, [row]]) === prior.row.sourceDigest &&
+                  checkpoint?.lastAttempt(entry, clock()) === 1798475455275;
+              });
+              if (index > 0) sheetRows.unshift(...sheetRows.splice(index, 1));
+            }
             diagnostic({ event: 'phase_c_sheet_queue', rows: sources.length, candidates: sheetRows.length, holds,
               sharedArtworkGroups: sharedArtworkCandidates(selected).length, elapsedMs: clock() - started });
           }
