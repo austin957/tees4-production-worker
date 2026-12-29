@@ -21,7 +21,7 @@ import { exportGroupSchema } from '../src/mockupify-export-group-journal.js';
 import { parseAdmissionPolicy } from '../src/production-admission-policy.js';
 import { selectSheetQueue } from '../src/production-sheet-queue.js';
 import { standingRegistrationScope } from '../src/mockupify-writer-model.js';
-import { runSharedArtworkCycle, groupedTemporarySkuOverlap, MockupifyExportGroupWorker } from '../src/mockupify-export-group.js';
+import { matchesGroupedDescription, runSharedArtworkCycle, groupedTemporarySkuOverlap, MockupifyExportGroupWorker } from '../src/mockupify-export-group.js';
 import type { GroupEvidence } from '../src/mockupify-export-group.js';
 import type { parseExportDetail } from '../src/mockupify-readonly.js';
 import type { ProductRead } from '../src/shopify-readonly.js';
@@ -718,4 +718,31 @@ test('conditional group holds final artwork until reconciled, resumes without a 
   assert.deepEqual(f.posts.map(p => p.operation), ['create_batch','upload_design','start_export']);
   assert.deepEqual(f.sources.map(r => r.completion), ['Yes','Yes']);
   assert.equal(f.journal.read(id).children.every(c => c.finishedArtwork?.productionSha256 === sha256(c.journal.plan.correlation.productSku)), true);
+});
+
+test('grouped Shopify leading space verifies only the same uploaded paragraph and designer', async () => {
+  const [child, sibling] = await plans(false, true);
+  const text = 'Winter lights.\n\nDesigned by Fixture Designer';
+  const plan = child!.review;
+  plan.designerAttribution = 'Fixture Designer';
+  plan.design.description = text;
+  plan.product.descriptionHtml = '<p>' + text + '</p>';
+  const live = ' ' + text;
+  assert.equal(matchesGroupedDescription(plan, live), true);
+  assert.equal(matchesGroupedDescription(plan, plan.product.descriptionHtml), true);
+  for (const wrong of [live.replace('Winter', 'Spring'), ' Winter lights.', live.replace('Designer', 'Other'),
+    ' ' + live, text, live + ' ', ' <p>' + text + '</p>', undefined]) {
+    assert.equal(matchesGroupedDescription(plan, wrong), false);
+  }
+  const other = sibling!.review;
+  other.designerAttribution = plan.designerAttribution;
+  other.design.description = text.replace('Winter', 'Summer');
+  other.product.descriptionHtml = '<p>' + other.design.description + '</p>';
+  assert.equal(matchesGroupedDescription(other, ' ' + other.design.description), true);
+  assert.equal(matchesGroupedDescription(plan, ' ' + other.design.description), false);
+  assert.equal(matchesGroupedDescription(other, live), false);
+  assert.equal(matchesGroupedDescription({ ...plan, designerAttribution: 'Other' }, live), false);
+  assert.equal(matchesGroupedDescription({ ...plan, product: other.product }, live), false);
+  assert.equal(matchesGroupedDescription({ ...plan, expectedInitialDescription: {
+    ...plan.expectedInitialDescription!, text: other.design.description } }, live), false);
 });

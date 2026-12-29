@@ -28,6 +28,23 @@ import { assertQueueSource, sharedArtworkCandidates, standingQueueRoute } from '
 import type { QueuedSource, selectSheetQueue } from './production-sheet-queue.js';
 import type { ProductionRegistry } from './production-registry.js';
 
+// Shopify can return the uploaded text with one leading space instead of the
+// planned paragraph. Never infer a description from a sibling or from a title.
+export function matchesGroupedDescription(review: SupervisedMockupifyPlan['review'], html: ProductRead['descriptionHtml']) {
+  if (review.expectedInitialDescription) {
+    return matchesInitialDescription(html ?? '', review.expectedInitialDescription.text);
+  }
+  const planned = review.product.descriptionHtml;
+  if (html === planned) return true;
+  const text = review.design.description;
+  const credit = review.designerAttribution;
+  if (!credit?.trim() || !text?.trim() || text !== text.trim() ||
+      !text.endsWith('\n\nDesigned by ' + credit) || html !== ' ' + text || text.includes('<')) return false;
+  const escaped = text.replace(/[&<>]/g, c => c === '&' ? '&amp;' : c === '<' ? '&lt;' : '&gt;');
+  return planned === '<p>' + escaped + '</p>' &&
+    matchesInitialDescription(planned, text) && matchesInitialDescription(html, text);
+}
+
 type Reads = Pick<ReturnType<typeof mockupifyReadOnly>, 'listBatches' | 'listDesigns' | 'listProducts' | 'listExports' | 'getExport'>;
 type Detail = Awaited<ReturnType<Reads['getExport']>>;
 export type GroupProvider = Reads & { mode: SupervisedMockupifyPlan['mode'];
@@ -407,8 +424,7 @@ export class MockupifyExportGroupWorker {
     if (!child.journal.skuHandoff) {
       const product = await read();
       const review = plan.review;
-      const description = review.expectedInitialDescription ?
-        matchesInitialDescription(product.descriptionHtml ?? '', review.expectedInitialDescription.text) : product.descriptionHtml === review.product.descriptionHtml;
+      const description = matchesGroupedDescription(review, product.descriptionHtml);
       const validWindow = (value: number) => !!review.publicationSafety && value >= review.publicationSafety.startsAt && value < review.publicationSafety.endsAt;
       if (!validWindow(group.claims.start_export!.claimedAt) || !validWindow(Date.parse(product.createdAt)) ||
           !checkProduct(product, gid, plan, group.designId!, detail.created, description)) {
