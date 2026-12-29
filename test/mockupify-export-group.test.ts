@@ -354,7 +354,7 @@ test('insufficient targets and protected windows block claims before any provide
 });
 
 
-test('coordinated Adult + Youth cycle prepares once and resumes the same 76-variant export', async t => {
+test('coordinated Adult + Youth cycle preserves formula read modes and resumes the same 76-variant export', async t => {
   const f = await fixture(undefined, true);
   t.after(() => f.close());
   f.release();
@@ -388,7 +388,27 @@ test('coordinated Adult + Youth cycle prepares once and resumes the same 76-vari
   assert.equal(groupedTemporarySkuOverlap(f.plans).count, 32);
   f.finishProvider();
   f.detail.products.reverse();
+  // Column H is a formula and K is numeric. Identity needs their displayed
+  // strings, but a completion formula displaying blank must never be overwritten.
+  const originalGet = f.sheet.get;
+  let protectedFormula = true;
+  f.sheet.get = async (range, render = 'FORMULA') => {
+    const rows = await originalGet(range, render);
+    if (!range.endsWith('!1:1') && render === 'FORMULA') {
+      rows[0]![0] = '=CONCATENATE(B2,"-202")';
+      rows[0]![1] = 123;
+      if (protectedFormula) rows[0]![2] = '=""';
+    }
+    return rows;
+  };
+  await assert.rejects(cycle(), { code: 'MASTER_INPUT_COMPLETION_CONFLICT' });
+  assert.equal(f.sources[0]!.completion, null);
+  assert.equal(f.writes.length, 1);
+  assert.equal(f.backlog.length, 2);
+  protectedFormula = false;
   const result = await cycle();
+  assert.equal(f.writes.length, 2);
+  assert.equal(f.backlog.length, 3);
   assert.ok(result.acquired);
   assert.equal(prepared, 1);
   assert.equal(result.value.group.id, started.value.group.id);

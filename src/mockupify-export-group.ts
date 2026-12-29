@@ -581,7 +581,7 @@ export async function runSharedArtworkCycle(options: {
     stop('EXPORT_GROUP_SCOPE', 'Require matching adapters and explicit group authorization.');
   }
   const coordinated: Sheet = {
-    mode: sheet.mode, get: range => sheet.get(range), readBacklog: () => sheet.readBacklog(),
+    mode: sheet.mode, get: (range, render) => sheet.get(range, render), readBacklog: () => sheet.readBacklog(),
     ensureBacklog: headers => trackCoordinatedWorkbookWrite(() => sheet.ensureBacklog(headers)),
     putCells: cells => trackCoordinatedWorkbookWrite(() => sheet.putCells(cells)),
     insertBacklog: (key, values) => trackCoordinatedWorkbookWrite(() => sheet.insertBacklog(key, values)),
