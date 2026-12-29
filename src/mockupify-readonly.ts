@@ -1,3 +1,4 @@
+import { accountFetch, sharedBudget } from './mockupify-account.js';
 import { createHash } from 'node:crypto';
 import { guardUnattendedRequest } from './production-schedule.js';
 import { WorkerError } from './model.js';
@@ -244,7 +245,7 @@ export function parseDesignEvidence(value: unknown) {
 export function completionReads(env: NodeJS.ProcessEnv, store: {
   reserveMockupifyRead(now: number): void;
   deferMockupifyRequests(until: number): void;
-}, clock: () => number, transport: typeof fetch = fetch) {
+}, clock: () => number, transport: typeof fetch = accountFetch, live = transport === accountFetch) {
   return mockupifyReadOnly(env, async (input, init) => {
     store.reserveMockupifyRead(clock());
     const response = await transport(input, init);
@@ -255,13 +256,14 @@ export function completionReads(env: NodeJS.ProcessEnv, store: {
       throw new WorkerError('MOCKUPIFY_RATE_LIMITED', 'Defer completion until the persisted Retry-After expires.', true);
     }
     return response;
-  });
+  }, undefined, live);
 }
 
 export function mockupifyReadOnly(
   env: NodeJS.ProcessEnv = process.env,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = accountFetch,
   sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)),
+  live = fetcher === accountFetch,
 ) {
   const key = env.TEES4_MOCKUPIFY_API_KEY;
   if (!key || !/^[\x21-\x7e]+$/.test(key)) {
@@ -296,7 +298,7 @@ export function mockupifyReadOnly(
       }
 
       await response.body?.cancel().catch(() => {});
-      if ([408, 429, 500, 502, 503, 504].includes(response.status)) {
+      if (!(live && response.status === 429) && [408, 429, 500, 502, 503, 504].includes(response.status)) {
         const delay = mockupifyRetryDelay(response.headers.get('retry-after'), attempt);
         if (attempt + 1 < maxAttempts && delay <= maxRetryDelay) {
           await sleep(delay);
@@ -310,15 +312,20 @@ export function mockupifyReadOnly(
   async function list<T>(path: ListPath, parse: (value: unknown) => T, batchId?: number): Promise<T[]> {
     const query = new URLSearchParams({ page_size: pageSize });
     if (batchId !== undefined) query.set('batch', String(requestedId(batchId)));
+    let expected: number | undefined;
     const results: T[] = [];
     for (let page = 1; page <= maxPages; page++) {
       if (page > 1) query.set('page', String(page));
       const raw = record(await read(path, query), 'pagination');
       const count = integer(raw.count, 'pagination.count', 0);
+      expected ??= count;
+      if (count !== expected) return malformed('pagination.count');
       const items = array(raw.results, 'pagination.results');
       for (const item of items) results.push(parse(item));
+      if (path === '/api/exports/' && raw.next === undefined) return malformed('pagination.next');
       if (raw.next === null || raw.next === undefined) {
         if (results.length !== count) return malformed('pagination.next');
+        if (path === '/api/exports/' && new Set(results.map(row => (row as { id: number }).id)).size !== count) return malformed('pagination.duplicate');
         return results;
       }
       if (items.length === 0) return malformed('pagination.results');
@@ -329,6 +336,8 @@ export function mockupifyReadOnly(
     throw new WorkerError('MOCKUPIFY_PAGE_LIMIT', 'Mockupify pagination exceeded the supported page limit.');
   }
 
+  const inventory = () => list('/api/exports/', value => parseExportSummary(record(value, 'export')));
+  let pending: ReturnType<typeof inventory> | undefined;
   return {
     listBatches: () => list('/api/batches/', parseBatch),
     listDesigns: (batchId?: number) => list('/api/designs/', parseDesign, batchId),
@@ -367,7 +376,8 @@ export function mockupifyReadOnly(
         description: listed.fields.includes('description') ? listed.description : declared.description,
         tags: listed.fields.includes('tags') ? listed.tags : declared.tags } };
     },
-    listExports: () => list('/api/exports/', value => parseExportSummary(record(value, 'export'))),
+    listExports: () => pending ??= (live ? sharedBudget.exclusive('inventory', inventory) : inventory())
+      .finally(() => { pending = undefined; }),
     async getExport(id: number) {
       const detail = parseExportDetail(await read(`/api/exports/${requestedId(id)}/`));
       if (detail.id !== id) return malformed('export.id');

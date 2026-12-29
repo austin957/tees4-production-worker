@@ -31,6 +31,7 @@ import type { ProductionRegistry } from './production-registry.js';
 type Reads = Pick<ReturnType<typeof mockupifyReadOnly>, 'listBatches' | 'listDesigns' | 'listProducts' | 'listExports' | 'getExport'>;
 type Detail = Awaited<ReturnType<Reads['getExport']>>;
 export type GroupProvider = Reads & { mode: SupervisedMockupifyPlan['mode'];
+  reserveDispatch?(): void;
   send(request: MockupifyPost, png: Uint8Array | undefined, dispatch: GroupDispatch): Promise<number>;
   verifyDesign(group: ExportGroup, plan: SupervisedMockupifyPlan): Promise<void>;
 };
@@ -271,6 +272,7 @@ export class MockupifyExportGroupWorker {
     const claim: MockupifyClaim = { request, requestDigest, claimedAt: this.clock(), designId: group.designId, state: 'dispatching',
       approval: { operation: op, digest: group.digest, by: this.policy.owner,
         evidence: this.policy.evidence, expiresAt: this.policy.expiresAt } };
+    this.provider.reserveDispatch?.();
     const dispatch = this.journal.claim(group, claim, guard);
     let remote: number;
     try {
@@ -606,6 +608,10 @@ export async function runSharedArtworkCycle(options: {
         }
         current = await worker.advance(group.id, asset);
       }
+      // An accepted ID is durable. The scheduled caller arms its first detail
+      // read after the cooldown, without a second observation in this pass.
+      if (production && group.exportId === null && current.exportId !== null &&
+          current.claims.start_export?.state === 'acknowledged') return journal.read(group.id);
       current = await worker.observe(group.id);
       if (current.terminal) {
         for (const child of journal.read(group.id).children) {

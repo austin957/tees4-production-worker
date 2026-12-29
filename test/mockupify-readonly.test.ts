@@ -360,3 +360,48 @@ test('completion polls meter each GET and persist Retry-After without a second H
   await assert.rejects(client.getExport(3), { code: 'MOCKUPIFY_RATE_LIMITED' });
   assert.equal(calls, 1);
 });
+
+test('one live inventory per simultaneous pair, fresh verification after settlement and targeted polling', async () => {
+  const requests: string[] = [];
+  const client = mockupifyReadOnly(env, async input => {
+    const url = new URL(String(input));
+    requests.push(url.pathname);
+    if (url.pathname.endsWith('/1/')) return Response.json(detail);
+    assert.equal(url.searchParams.get('page_size'), '500');
+    return url.searchParams.get('page') === '2' ? page([{ ...summary, id: 2 }], null, 2)
+      : page([summary], 'https://mockupify.io/api/exports/?page_size=500&page=2', 2);
+  });
+  const pair = await Promise.all([client.listExports(), client.listExports()]);
+  assert.deepEqual(pair.map(list => list.length), [2, 2]);
+  assert.equal(requests.length, 2);
+  await client.getExport(1);
+  assert.equal(requests[2], '/api/exports/1/');
+  await client.listExports();
+  assert.equal(requests.length, 5);
+  await assert.rejects(mockupifyReadOnly(env, async () => page([summary, summary])).listExports(), { code: 'MOCKUPIFY_INVALID_RESPONSE' });
+});
+
+test('shared rolling limit, cross-client Retry-After and mutually exclusive loops survive reopening', async t => {
+  const { AccountBudget } = await import('../src/mockupify-account.js');
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join((await import('node:os')).tmpdir(), 'account-'));
+  t.after(() => rmSync(dir, { recursive: true }));
+  let now = Date.now();
+  const client = () => new AccountBudget(join(dir, 'test.sqlite'), () => now);
+  const a = client();
+  const limited = { code: 'MOCKUPIFY_RATE_LIMITED' };
+  a.limited('757');
+  client().limited('2');
+  now += 756999;
+  assert.throws(() => client().reserve(), limited);
+  now++;
+  for (let n = 0; n < 900; n++) a.reserve();
+  assert.throws(() => client().reserve(), limited);
+  now += 3600001;
+  client().reserve();
+  await a.exclusive('scheduled-cycle', async () => {
+    await assert.rejects(client().exclusive('scheduled-cycle', async () => assert.fail()), limited);
+  });
+  await client().exclusive('scheduled-cycle', async () => {});
+});

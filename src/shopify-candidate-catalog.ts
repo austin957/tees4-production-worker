@@ -209,12 +209,21 @@ export async function scanCandidateIdentity<T>(catalog: CandidateIdentityCatalog
     }
   }, { signal, metrics }));
   const since = Math.max(0, snapshot.startedAt - versionOverlapMs);
-  const readChanges = () => stage('CANDIDATE_CATALOG_VARIANT_CHANGES', signal => shopify.changedVariantOwners(since, { signal, metrics }));
+  const readChanges = async () => {
+    try {
+      return await stage('CANDIDATE_CATALOG_VARIANT_CHANGES', signal => shopify.changedVariantOwners(since, { signal, metrics }));
+    } catch (error) {
+      // Discard the entire projection. Both callers require an uncached scan on undefined.
+      if (error instanceof WorkerError && error.code === 'SHOPIFY_PAGINATION') return;
+      throw error;
+    }
+  };
   if (skuPrefixes.some(prefix => !/^[A-Za-z0-9_-]+$/u.test(prefix))) return;
   const readSkuPrefixes = () => stage('CANDIDATE_CATALOG_SKU_PREFIXES', signal => shopify.variantSkuPrefixOwners(skuPrefixes, { signal, metrics }));
   const initial = await readIndex('CANDIDATE_CATALOG_INITIAL_INDEX');
   const versions = new Map(initial.map(product => [product.id, product.updatedAt]));
   const changes = await readChanges();
+  if (!changes) return;
   const skuOwners = await readSkuPrefixes();
   const ids = new Set([...snapshot.hits, ...journalProductIds,
     ...initial.filter(product => known.get(product.id) !== product.updatedAt).map(product => product.id),
@@ -240,6 +249,7 @@ export async function scanCandidateIdentity<T>(catalog: CandidateIdentityCatalog
   });
   const verified = await readIndex('CANDIDATE_CATALOG_FINAL_INDEX');
   const latestChanges = await readChanges();
+  if (!latestChanges) return;
   const latestSkuOwners = await readSkuPrefixes();
   const latestIdentity = await stage('CANDIDATE_CATALOG_SHOP', async (signal, report) => {
     const current = await shopify.verifyShop({ signal, metrics });

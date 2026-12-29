@@ -1,3 +1,4 @@
+import { WorkerError as PaginationError } from '../src/model.js';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -123,6 +124,15 @@ test('expired, disappeared, unstable, and partially paginated evidence cannot ap
   await assert.rejects(f.run(), { code: 'SHOPIFY_CANDIDATE_CHANGED' });
   f.reader.changedVariantOwners = async () => { throw Object.assign(new Error('partial page'), { code: 'SHOPIFY_PAGINATION' }); };
   await assert.rejects(f.run(), { code: 'SHOPIFY_PAGINATION' });
+  for (const stop of [1, 2]) {
+    let calls = 0;
+    f.reader.changedVariantOwners = async () => {
+      if (++calls === stop) throw new PaginationError('SHOPIFY_PAGINATION', 'Incomplete changes');
+      return [];
+    };
+    assert.equal(await f.run(), undefined);
+    assert.equal(calls, stop);
+  }
 });
 
 test('two independent batches include every projected candidate and reject truncation or same-version drift', async t => {

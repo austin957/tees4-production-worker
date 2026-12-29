@@ -1,3 +1,4 @@
+import { accountFetch, sharedBudget } from './mockupify-account.js';
 import { assertStandingColorScope } from './production-supplier-color-mapping.js';
 import { reserved6240 } from './quarantine-6240.mjs';
 import { completedArchive } from './completed-export-archive.js';
@@ -386,15 +387,15 @@ export class SupervisedMockupifyWriter {
     this.credential = env.TEES4_MOCKUPIFY_API_KEY ?? '';
     const transport: typeof fetch = (input, init) => {
       const url = new URL(String(input));
-      return this.transport(new URL(url.pathname + url.search, this.origin), init);
+      return (simulated ? this.transport : accountFetch)(new URL(url.pathname + url.search, this.origin), init);
     };
     this.reads = options.completionOnly && !options.store.readOnly ?
-      completionReads(env, options.store, this.clock, transport) : mockupifyReadOnly(env, async (input, init) => {
+      completionReads(env, options.store, this.clock, transport, !simulated) : mockupifyReadOnly(env, async (input, init) => {
         if (!options.store.readOnly) options.store.reserveMockupifyRead(this.clock());
         const response = await transport(input, init);
         if (response.status === 429 && !options.store.readOnly) this.recordRateLimit(response);
         return response;
-      }, options.sleep);
+      }, options.sleep, !simulated);
   }
 
   private recordRateLimit(response: Response) {
@@ -912,12 +913,7 @@ export class SupervisedMockupifyWriter {
       }
     } else if (operation === 'start_export') {
       await this.options.shopify.verifyExportPublicationAccess();
-      const exports = await this.reads.listExports();
-      if (exports.some(entry => entry.batch?.id === journal.batchId)) {
-        stop('MOCKUPIFY_RECONCILIATION_REQUIRED', 'An export already exists for the isolated batch.');
-      }
-      remoteActive = exports.filter(entry => entry.status === 'generating_images' || entry.status === 'exporting')
-        .map(entry => entry.id);
+      // FINAL_EXPORT_COLLISION below always runs after the Shopify scan, before the claim.
     }
 
     if (operation !== 'create_batch' && !electricianUpload) await this.confirmBatch(journal, operation === 'start_export' ? 1 : 0);
@@ -994,6 +990,7 @@ export class SupervisedMockupifyWriter {
     };
     const claimed = await stage('JOURNAL_CLAIM', () => {
       checkClaim();
+      if (this.mode !== 'simulate') sharedBudget.reserve();
       if (register) this.options.store.registerMockupifyPlan(plan, this.clock());
       return this.options.store.claimMockupifyOperation(journal, claim, remoteActive, checkClaim);
     });
@@ -1001,6 +998,7 @@ export class SupervisedMockupifyWriter {
     let exportAcknowledgment: ExportEvidence | undefined;
     try {
       await stage('DURABILITY_FINAL', checkDurability);
+      if (this.mode !== 'simulate') sharedBudget.checkCooldown();
       this.options.guardDispatch?.();
       if (plan.productionRow && this.mode === 'production') this.options.authorizeProductionRow!();
       if (plan.productionRow?.registrationScope === standingRegistrationScope) this.authorizeStandingPlan(plan);
@@ -1019,8 +1017,12 @@ export class SupervisedMockupifyWriter {
         const post = this.makePost(claim.request, bytes);
         if (starsObservation || (plan.electricianBatch && this.options.batchStage) || operation === 'start_export' && this.mode === 'production') post.signal = signal;
         guardUnattendedRequest();
+        if (this.mode !== 'simulate') sharedBudget.checkCooldown();
         const response = await this.transport(new URL(claim.request.path, this.origin), post);
-        if (response.status === 429) this.recordRateLimit(response);
+        if (response.status === 429) {
+          if (this.mode !== 'simulate') sharedBudget.limited(response.headers.get('retry-after'));
+          this.recordRateLimit(response);
+        }
         if (response.status !== (operation === 'start_export' ? 202 : 201)) {
           await response.body?.cancel();
           stop('MOCKUPIFY_POST_HTTP', `Mockupify returned HTTP ${response.status}. Reconcile the claim using reads.`);

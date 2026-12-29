@@ -636,7 +636,7 @@ test('bounded polling yields both locks, reconciles only the acknowledged ID and
     } finally { owned = false; }
   }, () => now, async ms => { assert.equal(owned, false); waits.push(ms); now += ms; }, () => {});
   assert.equal(result, 'complete');
-  assert.deepEqual(waits, [15_000, 30_000, 60_000]);
+  assert.deepEqual(waits, [60_000, 60_000, 60_000]);
   assert.deepEqual(calls, ['read', 'read', 'read', 'sku', 'sheets']);
 });
 
@@ -676,7 +676,7 @@ test('polling stops on ambiguous evidence, quarantine, rate limits, contention, 
         assert.ok(now - initialTime < 720_000);
         assert.ok(Math.max(...delays) <= 90_000);
         assert.deepEqual(delays.slice(-2), [60_000, 60_000]);
-        assert.equal(now - initialTime, 675_000);
+        assert.equal(now - initialTime, 600_000);
       } else assert.equal(passes, scenario === 'busy' ? 2 : 1);
     }
   }

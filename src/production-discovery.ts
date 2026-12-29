@@ -322,11 +322,15 @@ async function classifyAssignments(options: {
   let identity: ShopIdentity | undefined;
   let commit: ((check: () => void) => void) | undefined;
   const projection = evidence.identityCatalog;
-  const baseline = projection && evidence.catalogCache && evidence.shopify.changedVariantOwners
+  let baseline = projection && evidence.catalogCache && evidence.shopify.changedVariantOwners
     ? projection.snapshot(shopId, clock(), []) : undefined;
   const changes = () => (stage ?? withoutBatchStages)('CANDIDATE_CATALOG_VARIANT_CHANGES', signal =>
     evidence.shopify.changedVariantOwners!(Math.max(0, baseline!.startedAt - versionOverlapMs), { signal }));
-  const before = baseline ? await changes() : [];
+  const before = baseline ? await changes().catch((error: unknown) => {
+    if (!(error instanceof WorkerError && error.code === 'SHOPIFY_PAGINATION')) throw error;
+    baseline = undefined; // Empty reuse map forces authoritative details for every product.
+    return [];
+  }) : [];
   // A changed variant need not advance its parent timestamp. Never reuse known bindings,
   // recorded export targets or any unsealed detail from the ordinary discovery cache.
   const reuse = projection ? { details: baseline?.details ?? new Map<string, string>(),

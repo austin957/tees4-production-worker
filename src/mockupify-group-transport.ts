@@ -1,3 +1,4 @@
+import { accountFetch, sharedBudget } from './mockupify-account.js';
 import { isDeepStrictEqual } from 'node:util';
 import { WorkerError } from './model.js';
 import { encodeMockupifyDesignMultipart } from './mockupify-design-upload.js';
@@ -28,10 +29,11 @@ export function groupedProvider(store: Store, env: NodeJS.ProcessEnv, clock: () 
   };
   guard();
   const credential = env.TEES4_MOCKUPIFY_API_KEY;
-  const reads = completionReads(env, store, clock, transport);
+  const reads = completionReads(env, store, clock, transport === fetch ? accountFetch : transport);
   const journal = store.productionExportGroups();
   return {
     ...reads, mode: 'production',
+    reserveDispatch: () => { if (transport === fetch) sharedBudget.reserve(); },
     async verifyDesign(group, plan) {
       guard();
       const designs = await reads.listDesignEvidence(group.batchId!);
@@ -73,12 +75,14 @@ export function groupedProvider(store: Store, env: NodeJS.ProcessEnv, clock: () 
         assertProductionWindow(clock(), unattendedCheckpointReserveMs);
         if (op === 'start_export') assertExportWindow(clock(), margin);
       };
+      if (transport === fetch) sharedBudget.checkCooldown();
       journal.beginTransport(group, op, digest, boundary);
       boundary();
       // A single network attempt. Every failure after claiming requires reconciliation.
       const response = await transport('https://mockupify.io' + request.path,
         { method: 'POST', body, headers, redirect: 'error', signal: AbortSignal.timeout(30_000) });
       if (response.status === 429) {
+        if (transport === fetch) sharedBudget.limited(response.headers.get('retry-after'));
         const now = clock();
         store.deferMockupifyRequests(now + mockupifyRetryDelay(response.headers.get('retry-after'), 0, now));
       }

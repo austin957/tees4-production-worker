@@ -1,3 +1,4 @@
+import { sharedBudget } from './mockupify-account.js';
 import { reviewedPhaseCPlan } from './production-mockupify-supervised.js';
 import { scheduledGroup } from './production-export-group.js';
 import { completedArchive } from './completed-export-archive.js';
@@ -2123,7 +2124,7 @@ export async function runProductionCommand(command: string, positionals: string[
       const retryAt = unattendedDeferredUntil(clock());
       if (retryAt !== undefined) return { mode: 'unattended', summary: { deferred: 1 },
         results: [{ sku: null, state: 'deferred', issue: 'PRODUCTION_WINDOW', retryAt }] };
-      return runInUnattendedWindow(clock, () => drainVerifiedQueue(async completed => runScheduledPasses(async (scope, arm) => {
+      const scheduled = () => runInUnattendedWindow(clock, () => drainVerifiedQueue(async completed => runScheduledPasses(async (scope, arm) => {
         const pass = await cycle(scope, arm);
         if (env.TEES4_SCHEDULED_PRODUCT_CYCLE === 'true' && env.TEES4_SPREADSHEET_FIRST_QUEUE === 'true' &&
             values.execute === true && values.admit === true && values.candidate === undefined &&
@@ -2134,6 +2135,7 @@ export async function runProductionCommand(command: string, positionals: string[
         return accumulate(pass, clock());
       }, clock,
         ms => new Promise(resolve => setTimeout(resolve, ms)), diagnostic), clock));
+      return values.execute === true ? sharedBudget.exclusive('scheduled-cycle', scheduled) : scheduled();
     }
     return cycle();
   }

@@ -1,3 +1,4 @@
+import { accountFetch } from '../dist/src/mockupify-account.js';
 import { settlementDigest } from '../src/pr35-legacy-artwork-settlement.mjs';
 import { quarantine6240 as q } from '../src/quarantine-6240.mjs';
 import { createHash, randomUUID } from 'node:crypto';
@@ -39,13 +40,13 @@ async function readExports() {
   const pages = [];
   const reader = mockupifyReadOnly(process.env, async (url, options) => {
     assert(new URL(url).pathname === '/api/exports/' && options.method === 'GET', 'MOCKUPIFY_READ_SCOPE_CHANGED');
-    const response = await fetch(url, options);
+    const response = await accountFetch(url, options);
     if (response.ok) {
       const page = await response.clone().json();
       pages.push({ count: page.count, returned: page.results?.length, final: page.next === null });
     }
     return response;
-  });
+  }, undefined, true);
   const exports = await reader.listExports();
   const ids = new Set(exports.map(entry => entry.id));
   assert(pages.length > 0 && pages.at(-1).final && pages.every(page => page.count === exports.length) &&

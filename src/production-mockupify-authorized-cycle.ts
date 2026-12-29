@@ -384,9 +384,7 @@ export async function runScheduledPasses<T>(
         next.exportId !== scope.exportId || next.policyDigest !== scope.policyDigest)) {
       throw new WorkerError('PHASE_C_COMPLETION_EXPORT_CHANGED', 'Stop polling a changed assignment.');
     }
-    // First historical finished observations clustered around 10-11 minutes.
-    // Keep early probes and the same cap, tighten the final two intervals.
-    const delay = index >= 8 ? 60_000 : Math.min(90_000, 15_000 * 2 ** index);
+    const delay = 60_000;
     const before = clock();
     const allowed = (at: number) => sameProductionWindow(start, at) && at - start < 12 * 60_000 &&
       unattendedDeferredUntil(at) === undefined;
