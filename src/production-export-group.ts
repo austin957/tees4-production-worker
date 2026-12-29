@@ -83,6 +83,19 @@ export function orderGroupTurns(ordered: QueuedSource[], groups: QueuedSource[][
   ordered.sort((a, b) => turns.get(a)! - turns.get(b)!);
 }
 
+// Only before registration. A local hold consumes a turn for the whole family.
+// Never carry a partial child plan into a different artwork's claim.
+export async function prepareGroupTurn<T>(ordered: QueuedSource[], groups: QueuedSource[][],
+  prepare: (entries: QueuedSource[]) => Promise<T[] | undefined>) {
+  for (let turn = 0; turn < 3; turn++) {
+    const leading = groups.find(rows => rows.includes(ordered[0]!));
+    if (!leading || leading.some(entry => !reviewed.has(entry.templateId!))) return;
+    const prepared = await prepare(leading);
+    if (prepared) return prepared;
+    ordered.splice(0, ordered.length, ...ordered.filter(entry => !leading.includes(entry)));
+  }
+}
+
 export async function scheduledGroup(input: {
   env: NodeJS.ProcessEnv; store: Store; lease: string; clock: () => number; policy: AdmissionPolicy;
   queuePath: string; margin: number; colors: string; shopify: ShopifyReadonlyClient;
@@ -116,30 +129,34 @@ export async function scheduledGroup(input: {
         policy, attempts);
       const groups = sharedArtworkCandidates(selection);
       orderGroupTurns(selection.ordered, groups, attempts);
-      const leading = groups.find(rows => rows.includes(selection!.ordered[0]!));
-      if (!leading || leading.some(entry => !reviewed.has(entry.templateId!))) return;
-      assertExportWindow(clock(), margin);
-      const variations = leading.map(e => input.artwork.config.garmentVariations.get(e.row.garment ?? ''));
-      const missing = leading.find((_, index) => !variations[index]);
-      for (const entry of missing ? [missing] : leading) {
-        try {
-          if (missing) throw new WorkerError('ARTWORK_GARMENT_MAPPING_REQUIRED', 'Require a mapped variation for every group member.');
-          plans.push(await input.prepareChild(entry, preparationProfile(variations)));
+      const picked = await prepareGroupTurn(selection.ordered, groups, async leading => {
+        const prepared: SupervisedMockupifyPlan[] = [];
+        assertExportWindow(clock(), margin);
+        const variations = leading.map(e => input.artwork.config.garmentVariations.get(e.row.garment ?? ''));
+        const missing = leading.find((_, index) => !variations[index]);
+        for (const entry of missing ? [missing] : leading) {
+          try {
+            if (missing) throw new WorkerError('ARTWORK_GARMENT_MAPPING_REQUIRED', 'Require a mapped variation for every group member.');
+            prepared.push(await input.prepareChild(entry, preparationProfile(variations)));
+          }
+          catch (error) {
+            if (!(error instanceof WorkerError && isSkippableAdmissionIssue(error.code))) throw error;
+            input.guard();
+            const source = entry.row;
+            const sourceDigest = mockupifyDigest([masterInput, [source]]);
+            const prior = attempts.get(entry.productSku);
+            if (!source.artworkSku || prior?.completionClaim || prior?.stages.completed) throw error;
+            const issue = prior?.issue && !isSkippableAdmissionIssue(prior.issue) ? prior.issue : error.code;
+            store.productionPipeline.record(input.lease, { productSku: entry.productSku, artworkSku: source.artworkSku,
+              row: source.sourceRow, sourceDigest }, { discovered: sourceDigest }, issue, clock(), true);
+            input.deferGroup(leading, issue);
+            return undefined;
+          }
         }
-        catch (error) {
-          if (!(error instanceof WorkerError && isSkippableAdmissionIssue(error.code))) throw error;
-          input.guard();
-          const source = entry.row;
-          const sourceDigest = mockupifyDigest([masterInput, [source]]);
-          const prior = attempts.get(entry.productSku);
-          if (!source.artworkSku || prior?.completionClaim || prior?.stages.completed) throw error;
-          const issue = prior?.issue && !isSkippableAdmissionIssue(prior.issue) ? prior.issue : error.code;
-          store.productionPipeline.record(input.lease, { productSku: entry.productSku, artworkSku: source.artworkSku,
-            row: source.sourceRow, sourceDigest }, { discovered: sourceDigest }, issue, clock(), true);
-          input.deferGroup(leading, issue);
-          return;
-        }
-      }
+        return prepared;
+      });
+      if (!picked) return;
+      plans.push(...picked);
     } finally { queue.close(); }
     assertExportWindow(clock(), margin);
   }

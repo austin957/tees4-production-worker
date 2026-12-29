@@ -164,11 +164,37 @@ export async function admissionMockup(row: SupervisedSourceRow, options: Standin
     if (!pin && standing) {
       const previous = journal.sourceFingerprint(folderId, artworkSku);
       const source = await inspectSource({ ...drive, download: async () => bytes }, folderId, file);
+      // Mirror Production Artwork's sharedSourceHasConflict for Master Input only.
+      // A sibling can corroborate the original, never supply the current SKU's approval.
+      const linked = new Set<string>();
+      let conflict = false;
+      for (const other of rows) {
+        if (other.artworkSku === artworkSku || !parseArtworkSourceNotes(other.notes).ids.includes(file.id)) continue;
+        if (!other.artworkSku) conflict = true;
+        else linked.add(other.artworkSku);
+      }
+      if (linked.size) {
+        if (standing.policy !== 'master-input-authorized-v1') conflict = true;
+        for (const sku of [artworkSku, ...linked]) {
+          const credit = resolveMasterInputArtworkCredit(sku, rows, config.attributions, file.attributions);
+          const siblings = rows.filter(other => other.artworkSku === sku);
+          if (credit.status !== 'verified' || credit.attribution?.value !== designer ||
+              !siblings.length || siblings.some(other => {
+                const refs = parseArtworkSourceNotes(other.notes);
+                return refs.invalidReference || refs.ids.length !== 1 || refs.ids[0] !== file.id ||
+                  refs.filenames.length !== 1 || refs.filenames[0] !== file.name;
+              })) conflict = true;
+          const pins = config.approvedLinks.filter(link => link.artworkSku === sku && link.slot === 'original');
+          const peer = pins[0] ?? journal.visualSourcePin(folderId, sku) ?? journal.standingSourceApproval(folderId, sku)?.pin;
+          if (pins.length > 1 || peer && (peer.fileId !== file.id || peer.folderId !== folderId ||
+              checkArtworkLink({ file, artworkSku: sku, sha256: hash }, peer))) conflict = true;
+        }
+      }
       const proposed = standingSourcePin({ authorization: standing, artworkSku, folderId, now: clock(), file,
         source, exactReference: location.exactReference, credit: designer,
         observedChange: !!previous && previous !== standingVersionFingerprint(file.id, version, revisionId, hash),
-        referencedByAnotherSku: config.approvedLinks.some(p => p.fileId === file.id && p.artworkSku !== artworkSku) ||
-          rows.some(other => other.artworkSku !== artworkSku && parseArtworkSourceNotes(other.notes).ids.includes(file.id)) });
+        referencedByAnotherSku: conflict || config.approvedLinks.some(p => p.fileId === file.id &&
+          p.artworkSku !== artworkSku && (!linked.has(p.artworkSku) || p.folderId !== folderId || p.slot !== 'original')) });
       if (proposed && (!stored || stored.authorization === mockupifyDigest(standing) &&
           mockupifyDigest(stored.pin) === mockupifyDigest(proposed))) pin = proposed;
     }

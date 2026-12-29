@@ -1026,3 +1026,41 @@ test('conditional delivery isolates Adult and Youth names without changing the s
   assert.equal(profiledName(scope, '123', 'Youth'), '123-Youth.png');
   assert.equal(f.config.automaticProduction!.filenameTemplate, '{ArtworkSKU}.png');
 }));
+
+for (const index of [0, 1]) test('shared conditional admission preserves ' + (index ? 'Youth' : 'Adult') +
+  ' identity with a complete sibling family and reuses only its own receipt', async () => fixture(async f => {
+  configureSharedStanding(f);
+  f.rows.push({ ...f.rows[1 - index]!, productSku: 'fixture-sibling', sourceRow: 80 });
+  const result = await f.mockup(index);
+  const peer = await f.mockup(1 - index);
+  assert.equal(result.provenance.preparation?.status, 'SKIPPED_NOT_REQUIRED');
+  assert.equal(result.provenance.preparation?.source.artworkSku, f.rows[index]!.artworkSku);
+  assert.equal(result.originalRef, peer.originalRef);
+  assert.notEqual(result.provenance.preparation?.inputKey, peer.provenance.preparation?.inputKey);
+  assert.notEqual(result.variation, peer.variation);
+  f.reopen();
+  assert.deepEqual((await f.mockup(index)).provenance.preparation, result.provenance.preparation);
+  assert.deepEqual(f.sends, []);
+}));
+
+for (const fault of ['designer', 'filename', 'missing', 'different ID', 'revision', 'checksum', 'ambiguous']) {
+  test('shared conditional admission holds ' + fault + ' even after a cache hit', async () => fixture(async f => {
+    configureSharedStanding(f);
+    await f.mockup();
+    const extra = { ...f.rows[1]!, productSku: 'fixture-peer', sourceRow: 81 };
+    f.rows.push(extra);
+    const original = f.files.get('fixture-original-id')!;
+    if (fault === 'designer') f.config.attributions.find(a => a.artworkSku === extra.artworkSku)!.value = 'Other Designer';
+    if (fault === 'filename') extra.notes = extra.notes!.replace('Original Artwork.png', 'Other.png');
+    if (fault === 'missing') extra.notes = null;
+    if (fault === 'different ID') extra.notes = extra.notes!.replace('fixture-original-id', 'other-original-id');
+    if (fault === 'revision' || fault === 'checksum') f.config.approvedLinks.push({
+      artworkSku: extra.artworkSku!, slot: 'original', folderId: 'originals', fileId: original.file.id,
+      version: '4', revisionId: fault === 'revision' ? 'stale' : 'fixture-revision',
+      sha256: fault === 'checksum' ? '0'.repeat(64) : digest(sourceBytes),
+      approvedBy: 'Fixture owner', evidence: 'Fixture pin', ownerEmail: null });
+    if (fault === 'ambiguous') f.files.set('other-original-id', { ...original, file: { ...original.file, id: 'other-original-id' } });
+    await assert.rejects(f.mockup(), { code: fault === 'ambiguous' ? 'ARTWORK_ORIGINAL_AMBIGUOUS' : 'ARTWORK_SOURCE_APPROVAL_REQUIRED' });
+    assert.deepEqual(f.sends, []);
+  }));
+}

@@ -1489,7 +1489,11 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
               const lastAttempt = checkpoint.lastAttempt(entry, clock());
               if (lastAttempt !== undefined && !recoveredAttempts.has(entry.productSku)) recoveredAttempts.set(entry.productSku, { at: lastAttempt });
             }
-            const candidates = selected.ordered.filter(entry => !deferredGroup.has(entry.productSku)).map(entry => entry.row);
+            // A solo fallback may not peel a child off a compatible group.
+            const grouped = env.TEES4_SHARED_ARTWORK_EXPORT === 'true' ?
+              new Set(sharedArtworkCandidates(selected).flat()) : new Set<QueuedSource>();
+            const candidates = selected.ordered.filter(entry => !grouped.has(entry) &&
+              !deferredGroup.has(entry.productSku)).map(entry => entry.row);
             for (const [sku, issue] of deferredGroup) {
               evaluated.add(sku);
               results.push({ sku, state: 'held', issue });
@@ -1575,6 +1579,8 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
     for (const target of [...targets, ...finishTargets]) {
       const sku = target.productSku;
       const pendingSource = pendingSources.get(sku);
+      // Bound only new admission screening. Recovery and completion keep their slots.
+      if (pendingSource && boundedProgression && clock() >= invocationStarted + 10 * 60_000) advanceCreation = false;
       if (!shouldAdvanceTarget(!!pendingSource, advanceCreation, () => {
         if (execute && standing?.continuous) {
           standingQueueRoute(readStandingRegistry(standing.shopId), standing.shopId, standing.digest, sku);

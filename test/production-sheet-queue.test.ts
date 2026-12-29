@@ -272,7 +272,7 @@ test('only terminal acknowledged linked color-policy handoffs can release export
 });
 
 import { artworkDiscoverySnapshot } from '../src/production-sheet-queue.js';
-import { orderGroupTurns } from '../src/production-export-group.js';
+import { orderGroupTurns, prepareGroupTurn } from '../src/production-export-group.js';
 import { isSkippableAdmissionIssue } from '../src/production-mockupify-authorized-cycle.js';
 
 test('new rows require real fresh discovery before dispatch and moved rows preserve the discovery evidence', () => {
@@ -302,4 +302,26 @@ test('invalid PNG and corrupt cache turn the whole group behind untouched FIFO p
     assert.deepEqual(ordered.map(e => e.row.sourceRow), [22, 23, 20, 21]);
   }
   assert.equal(isSkippableAdmissionIssue('MOCKUPIFY_WRITE_UNCERTAIN'), false);
+});
+
+test('group turns discard held siblings, preserve FIFO and stop on provider deferral', async () => {
+  const entries = select(Array.from({ length: 8 }, (_, i) => row(20 + i))).ordered;
+  const groups = [0, 2, 4, 6].map(i => entries.slice(i, i + 2));
+  const ordered = [...entries];
+  const seen: number[] = [];
+  const picked = await prepareGroupTurn(ordered, groups, async group => {
+    seen.push(group[0]!.row.sourceRow);
+    return group === groups[1] ? group : undefined;
+  });
+  assert.deepEqual(seen, [20, 22]);
+  assert.deepEqual(picked, groups[1]);
+  assert.equal(ordered[0], entries[2]);
+  const deferred = [...entries];
+  await assert.rejects(prepareGroupTurn(deferred, groups, async () => { throw Error('MOCKUPIFY_RATE_LIMITED'); }), /RATE_LIMITED/);
+  assert.deepEqual(deferred, entries);
+  await prepareGroupTurn(deferred, groups, async () => undefined);
+  assert.deepEqual(deferred, groups[3]);
+  const singleton = [entries[7]!, ...entries.slice(0, 6)];
+  await prepareGroupTurn(singleton, groups.slice(0, 3), async () => assert.fail('skip FIFO'));
+  assert.equal(singleton.length, 7);
 });
