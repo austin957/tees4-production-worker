@@ -53,3 +53,28 @@ if ((Get-FileHash -LiteralPath $swap).Hash -ne 'DCE65D80D2A48B66E303E9006A50D0FA
 ```
 
 Confirm with `Install-135e208`. Preserve `shopify-pilot-50d6363\dist.pre-135e208`. After approval for reversal and the rollback compatibility checks above, repeat both pin lines and use `& $swap -Mode Rollback` instead, confirming `Rollback-135e208`. Keep withdrawn files intact. Never retry on ambiguous directory state. Recheck all task XML, flags, launcher and inventories before releasing maintenance. No provider calls or scheduled task mutations are part of this swap.
+
+## Shared-source correction following #8175556831
+
+```text
+Runtime 2ab9c6dfbf3a240d0d18ecff2f50e1288c910e20
+Local coverage/release-shared-2ab9c6d/ SHA-256
+candidate.zip 9D5C2B6A22F097B85874C4C4869E21E3F85852A074D7A3D457AC617BEE0780F2
+rollback.zip 4A320A3EEC2111612FA8D75E9F5E608B5274ABF44146CB0E702CE9EF138DC37C
+Swap.ps1 5FE518FD479FCA6E176E5E72ADC90717E2D7DB755AFFF835B68DD36DAB6AB941
+changes.json 24BDB746F4216346FE04F30154794A0D57C60BD9CAEC31CB509F0C53269CDA00
+rollback.json 1758AA963D54623E94AEE51934253A75E0FCAC491CFBE510157CC5ADD4720258
+config/pr35-release/runtime-shared-win-node24.json 6A7352092496E724156EBC6BD8C8A02E5B0B9B34F3572ABDE62A3673FB2A21BB
+```
+
+The separate replacement kit uses installed 135e208 as the 205-file predecessor. Only three application modules and their two test modules change. Conditional admission requires exact file ID and filename on every linked row, matching verified designer credit and compatible original pins. Sharing a file does not merge artwork SKUs. A pre-registration local hold discards partial plans. Up to three FIFO group turns may be screened per invocation, stopping at a singleton or provider deferral. Solo fallback excludes compatible groups and stops starting new candidates at the existing ten-minute budget. Uncertain writes and existing claims remain fenced.
+
+Use the same external maintenance gates above including fresh consistent backups, provider coverage, clear workbook, leases, private permissions, idle verified processes, affiliate hold and more than 180 seconds before the trigger. Keep both artwork workers unchanged. Require separate approval for this release and any temporary policy interval. Check the pins above in elevated interactive Windows PowerShell 5.1. Use only this kit for the correction.
+
+```powershell
+$swap = (Resolve-Path 'coverage/release-shared-2ab9c6d/Swap.ps1').Path
+if ((Get-FileHash -LiteralPath $swap).Hash -ne '5FE518FD479FCA6E176E5E72ADC90717E2D7DB755AFFF835B68DD36DAB6AB941') { throw 'Operator drift' }
+& $swap -Mode Install
+```
+
+Confirm with `Install-2ab9c6d`. Verify both 205-file inventories, unchanged launcher and tasks, continuity and restored policy. Preserve `dist.pre-2ab9c6d`. Only after separate rollback authorization, the same gates and reconciliation of any in-flight work, use the two pin lines above and `& $swap -Mode Rollback`, confirming `Rollback-2ab9c6d`. Preserve all journals and prior rollback directories. Observe natural execution only.
