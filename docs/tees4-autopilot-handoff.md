@@ -27,3 +27,19 @@ For activation, Austin must separately approve each of the following in the deve
 3. Check the disabled manual dispatch from the default branch using an eligible failed verification run. After Austin explicitly authorizes external inference, set TEES4_AUTOPILOT_ENABLED to true and verify the end-to-end proposal path on a controlled synthetic failure. Remove that variable or set it to false to stop future requests. No production settings or schedules are part of activation.
 
 Logs now cross the model boundary only as canonical diagnostic codes, bounded source locations and test failure markers. Arbitrary prose and test names are excluded even if they appear in apparently valid diagnostics. The tests cover stale/fork runs, credential-like text, hostile instructions, oversize responses, path traversal, sandbox failure and rejected review.
+
+## Zero-additional-spend validation path
+
+Keep TEES4_AUTOPILOT_ENABLED off and keep hosted inference credentials unset. The synthetic demonstration uses standard public-repository GitHub Actions, the existing interactive Codex session for diagnosis and patch generation, and the existing GitHub Codex PR review for independent review. No API call, subscription upgrade, identity export, credit purchase, private production data or provider access is part of the demonstration.
+
+| Stage | Existing capability | Hosted inference API needed? |
+| --- | --- | --- |
+| Detect and collect | GitHub Actions job/run metadata and bounded diagnostic projection | No |
+| Diagnose and propose | Signed-in interactive Codex reads the handoff and the bounded CI evidence. It supplies the plan after a person starts the task. | No for the assisted path. The staged unattended proposer explicitly calls the Responses API. |
+| Verify | Pinned Docker image, network-isolated candidate, baseline regression, tests, build and typecheck | No |
+| Independently review | A distinct existing GitHub Codex review on the exact PR commit holding the demonstration patch input, followed by linking it to the hosted patch digest | No for assisted PR review. The staged unattended reviewer explicitly calls the Responses API. |
+| Publish | GitHub Actions artifact, then a link on existing draft PR #35 after independent review | No |
+
+The hosted test runs an intentionally failing command inside a disposable fixture. It projects that real test output, then sends the plan authored by the existing Codex session through the actual isolation validator. An invalid candidate must fail without an artifact. A corrected candidate must reproduce the baseline regression and pass in isolation. The synthetic CI job uploads the patch and receipts under tees4-autopilot-zero-spend-demo. This is a hybrid demonstration with a human-started Codex handoff and an independent PR review. No claim of an unattended model invocation, automatic review approval, or live workflow_run activation is made. Source and deployment manifests are unaffected.
+
+Existing plan usage limits still apply. Run only within included usage and stop at a paywall or credit requirement. Do not move a user's Codex login or auth.json into Actions or enable an external integration as part of validation. There is no spending recommendation for the assisted workflow.

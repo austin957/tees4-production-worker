@@ -22,8 +22,27 @@ jobs:
           cache: npm
       - run: npm ci
       - run: node --test test/tees4-autopilot.test.mjs test/pr35-ci-artifact.test.mjs
-      - if: github.event.pull_request.number == 35
+      - name: Demonstrate the zero-spend AutoPilot handoff
+        if: >-
+          github.event.pull_request.number == 35 &&
+          github.event.pull_request.draft &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.head.ref == 'codex/spreadsheet-first-worker'
+        env:
+          AUTOPILOT_DEMO_OUTPUT: ${{ runner.temp }}/tees4-autopilot-zero-spend
         run: node --test test/tees4-autopilot-isolation.test.mjs
+      - name: Publish the synthetic patch and validation receipts
+        if: >-
+          github.event.pull_request.number == 35 &&
+          github.event.pull_request.draft &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.head.ref == 'codex/spreadsheet-first-worker'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tees4-autopilot-zero-spend-demo
+          path: ${{ runner.temp }}/tees4-autopilot-zero-spend
+          if-no-files-found: error
+          retention-days: 7
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
