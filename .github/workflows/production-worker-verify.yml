@@ -86,12 +86,25 @@ jobs:
           node --disable-warning=ExperimentalWarning --test test/pr35-release-preflight.test.mjs test/pr35-installed-evidence.test.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./test/pr35-release-preflight.ps1
+      - name: Test current maintenance shadow on Windows
+        run: node --disable-warning=ExperimentalWarning --test dist/test/product-maintenance.test.js
+      - name: Check out the exact approved release separately from the development build
+        if: github.event.pull_request.number == 35
+        uses: actions/checkout@v4
+        with:
+          ref: 4d897b0399e1ba1a0fdcc9664330ecb0fbcdb6a1
+          path: pinned-release
+          persist-credentials: false
       - name: Verify every compiled file against the reviewed cumulative PR 35 candidate
         if: github.event.pull_request.number == 35
         shell: powershell
         run: |
           $candidate = Join-Path $env:RUNNER_TEMP ('tees4-pr35-candidate-' + [guid]::NewGuid())
-          node node_modules/typescript/bin/tsc -p tsconfig.json --outDir $candidate
+          # Reproduce the established Windows line endings for literals in the pinned sources.
+          Copy-Item -LiteralPath src/.gitattributes -Destination pinned-release/src/.gitattributes
+          git -C pinned-release checkout-index --force --all
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node node_modules/typescript/bin/tsc -p pinned-release/tsconfig.json --outDir $candidate
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --disable-warning=ExperimentalWarning scripts/pr35-ci-artifact.mjs $candidate
           exit $LASTEXITCODE
