@@ -39,11 +39,11 @@ test('audited fixed prices apply to all 13 single-size rules and compare-at uses
   }
 });
 
-test('the fourteenth rule holds its two individual sizes without affecting 4X or unlisted sizes', () => {
+test('the fourteenth rule leaves individual sizes unchanged without affecting 4X or unlisted sizes', () => {
   const report = shadowProductMaintenance(snapshot('202ls', variant(1, '2X-Large'), variant(2, '3X-Large'),
     variant(3, '4X-Large'), variant(4, '5X-Large')));
   assert.deepEqual(report.variants.map(v => [v.hold, v.expected?.price]), [
-    ['SIZE_CONJUNCTION_UNVERIFIED', undefined], ['SIZE_CONJUNCTION_UNVERIFIED', undefined],
+    [null, '15.99'], [null, '15.99'],
     [null, '27.99'], [null, '15.99'],
   ]);
 });
@@ -119,8 +119,8 @@ test('existing Worker CLI runs the shadow on local data without Shopify credenti
 test('202ls never turns an individual 2X or 3X into the combined fixed price', () => {
   for (const size of ['2X-Large', '3X-Large']) {
     const result = shadowProductMaintenance(snapshot('202ls', variant(1, size)));
-    assert.equal(result.variants[0]?.hold, 'SIZE_CONJUNCTION_UNVERIFIED');
-    assert.equal(result.variants[0]?.expected, null);
+    assert.equal(result.variants[0]?.hold, null);
+    assert.equal(result.variants[0]?.expected?.price, '15.99');
   }
 });
 
@@ -175,7 +175,7 @@ test('Spangle replay survives price-only interruption, durable receipt replay an
     persistShadowReceipt(path, before);
     persistShadowReceipt(path, before);
     const saved = JSON.parse(readFileSync(path, 'utf8'));
-    assert.equal(saved.policyVersion, 'tees4-usd-v2');
+    assert.equal(saved.policyVersion, 'tees4-usd-v3');
     assert.equal(saved.variants[0].basis, '15.49');
     const interrupted = { ...input, variants: [{ ...input.variants[0], price: saved.variants[0].expected.price }] };
     const resumed = shadowProductMaintenance(interrupted);
@@ -195,7 +195,12 @@ test('Spangle replay survives price-only interruption, durable receipt replay an
 test('Spangle cannot override the 202ls conjunction even with approved bases', () => {
   const variants = ['2X-Large', '3X-Large'].map((size, i) => ({ ...variant(i + 1, size), approvedBasePrice: '17.99' }));
   const result = shadowProductMaintenance({ ...snapshot('202ls'), variants, spangle: true });
-  assert.deepEqual(result.variants.map(v => v.hold), Array(2).fill('SIZE_CONJUNCTION_UNVERIFIED'));
+  assert.deepEqual(result.variants.map(v => v.expected?.price), ['20.99', '20.99']);
+  variants[0]!.selectedOptions[0]!.value = '3X-Large';
+  const conflict = shadowProductMaintenance({ ...snapshot('202ls'), variants, spangle: true });
+  assert.equal(conflict.variants[0]?.hold, 'SIZE_CONJUNCTION_UNVERIFIED');
+  assert.equal(conflict.variants[0]?.expected, null);
+  assert.equal(conflict.variants[1]?.expected?.price, '20.99');
 });
 
 test('order readback converges with equal and unknown labels', () => {

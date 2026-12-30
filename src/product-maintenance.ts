@@ -4,7 +4,7 @@ import { object, onlyKeys, requiredText } from './config.js';
 import { WorkerError } from './model.js';
 import { shopifyGid } from './shopify-readonly.js';
 
-const policyVersion = 'tees4-usd-v2';
+const policyVersion = 'tees4-usd-v3';
 const sizePrices = [
   ['S105', '3X-Large', '23.99'],
   ['S105', '2X-Large', '21.99'],
@@ -93,10 +93,12 @@ export function shadowProductMaintenance(input: unknown) {
     // All predicates apply to the same variant. A single Size value cannot satisfy both.
     const rule = familyRules.find(([, selector]) => typeof selector === 'string'
       ? selector === size : selector.every(value => value === size));
-    const partial = familyRules.some(([, selector]) => typeof selector !== 'string'
-      && selector.some(value => value === size) && !selector.every(value => value === size));
+    // The historical receipt says "Variant matching all of". Siblings never combine.
+    // Both labels on different option axes of one variant require manual reconciliation.
+    const ambiguous = familyRules.some(([, selector]) => typeof selector !== 'string'
+      && selector.every(label => identity.selectedOptions.some(option => option.value === label)));
     const basis = rule?.[2] ?? identity.approvedBasePrice;
-    const hold = partial ? 'SIZE_CONJUNCTION_UNVERIFIED' :
+    const hold = ambiguous ? 'SIZE_CONJUNCTION_UNVERIFIED' :
       snapshot.spangle && basis === null ? 'APPROVED_BASE_REQUIRED' : null;
     // Only the immutable rule or approved base may receive the surcharge.
     const finalPrice = hold ? null : snapshot.spangle && basis !== null
