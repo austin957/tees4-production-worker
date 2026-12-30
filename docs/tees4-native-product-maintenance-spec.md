@@ -110,3 +110,17 @@ The current cleanup rule removes `adjust` when present. In the native system, tr
 This document is an implementation specification only. It does not authorize code deployment, Shopify writes, Hextom changes, marker assignment, schedule disablement, production flag changes, journal edits, or Hextom retirement. Keep PR #35 draft. Preserve Export 20304 and all its 60 final SKU assignments, both spreadsheet receipts and durable handoffs. Preserve existing artwork workers, Adult 11-inch / Youth 9-inch rules, grouping, spreadsheet-first, bounded progression, Artwork disabled, affiliate false, and batch 6240 quarantine.
 
 Build and review this as incremental additions to the existing repository. Do not change the cumulative production release pins or install package while the existing Hextom safety gate remains unresolved.
+
+
+## Owner clarification: Mockupify description is the base description
+
+Austin clarified the content ownership model:
+
+- The design description is entered in Mockupify as part of the artwork/design preparation flow. That Mockupify-provided description is the canonical base description and must be preserved.
+- Hextom does not create the core design description. Its description tasks append additional repetitive/regurgitated product-specific text relative to the particular garment/product.
+- The native TEES-4 replacement must therefore preserve the exact Mockupify-originated description and reproduce only the additional approved Hextom product-specific append content.
+- Do not regenerate, rewrite, summarize, replace, or “improve” the Mockupify description. Do not derive a new description from the product title.
+- Determine the exact Hextom append fragment and its product/garment selection mapping from authoritative saved task definitions or complete task receipts. The seven description rules identify garment families, but email snippets alone do not contain the full reliable HTML payload.
+- Compose the final description deterministically as: original Mockupify description + the exact approved Hextom append fragment for that product/garment, preserving the Hextom spacing and HTML behavior. Apply idempotently so retries never append the same fragment twice.
+- Store provenance separately for the base description (Mockupify source identity/hash) and appended fragment (Hextom rule/policy version/hash). Verify the final Shopify description by readback against that exact composition.
+- If the Mockupify base description is missing, changed unexpectedly, or cannot be matched to its source receipt, hold the product rather than reconstructing it.
