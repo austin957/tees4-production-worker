@@ -1,3 +1,4 @@
+import { persistShadowReceipt } from './maintenance-receipt.js';
 import { integer, object, readJson, requiredText } from './config.js';
 import { googleSheets, parseSheetPolicy, previewSheetArtwork, readMasterInputMatchRows, readMasterInputProductionRows, readMasterInputSkuRows } from './google-sheets.js';
 import { WorkerError } from './model.js';
@@ -16,7 +17,7 @@ import { previewShopifySkus } from './shopify-sku-preview.js';
 
 export const shopifyCommands = {
   'shopify-auth': {},
-  'shopify-maintenance-shadow': {},
+  'shopify-maintenance-shadow': { 'shadow-receipt': { type: 'string' } },
   'shopify-adjust': {},
   'shopify-match': {
     confirmations: { type: 'string' }, 'header-row': { type: 'string' }, 'sheet-fixture': { type: 'string' },
@@ -97,7 +98,11 @@ export async function runShopifyCommand(command: string, args: string[], values:
   const count = comparison ? fixture ? 3 : 4 : noArguments ? 0 : 1;
   if (command === 'shopify-adjust' ? args.length > 1 : args.length !== count) throw new WorkerError('CLI_USAGE', 'Wrong number of Shopify arguments. Run worker help for usage.');
   if (command === 'shopify-maintenance-shadow') {
-    return shadowProductMaintenance(readJson(args[0]!, 'maintenance snapshot'));
+    const report = shadowProductMaintenance(readJson(args[0]!, 'maintenance snapshot'));
+    if (values['shadow-receipt'] !== undefined) {
+      persistShadowReceipt(requiredText(values['shadow-receipt'], 'Shadow receipt'), report);
+    }
+    return report;
   }
   if (command === 'shopify-identify') return identifyShop(shopifyIdentifyConfig(process.env));
   if (command === 'shopify-auth') return new ShopifyReadonlyClient(shopifyExportReadConfig(process.env)).verifyShop();

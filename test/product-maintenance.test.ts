@@ -1,7 +1,8 @@
+import { persistShadowReceipt } from '../src/maintenance-receipt.js';
 import { compareDescription, descriptionShadow } from '../src/product-description.js';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -31,6 +32,9 @@ test('audited fixed prices apply to all 13 single-size rules and compare-at uses
   ] as const;
   for (const [garment, size, price, compareAtPrice] of cases) {
     const report = shadowProductMaintenance(snapshot(garment, variant(1, size)));
+    const eligible = shadowProductMaintenance({ ...snapshot(garment, variant(1, size, '99.99')), spangle: true });
+    const target = String(Number(price.split('.')[0]) + 3) + '.99';
+    assert.deepEqual(eligible.variants[0]?.expected, { price: target, compareAtPrice: maintenanceCompareAt(target) });
     assert.deepEqual(report.variants[0]?.expected, { price, compareAtPrice }, `${garment} ${size}`);
   }
 });
@@ -75,10 +79,12 @@ test('sorting preserves all variants, IDs, SKUs, other options and stable equal/
   assert.deepEqual(input, copy);
 });
 
-test('a Spangle hold suppresses both actual and compare-at targets, including fixed-price variants', () => {
+test('Spangle uses the fixed matrix even when a sibling lacks an approved base', () => {
   const input = { ...snapshot('202', variant(1, '2X-Large'), variant(2, 'Large')), spangle: true };
   const report = shadowProductMaintenance(input);
-  assert.deepEqual(report.variants.map(v => [v.hold, v.expected]), Array(2).fill(['SPANGLE_COMPOSITION_UNVERIFIED', null]));
+  assert.deepEqual(report.variants.map(v => [v.hold, v.expected]), [
+    [null, { price: '24.99', compareAtPrice: '29.99' }], ['APPROVED_BASE_REQUIRED', null],
+  ]);
   assert.deepEqual(report.expectedOrder, [variantId(2), variantId(1)]);
 });
 
@@ -155,5 +161,66 @@ test('all seven garment policies reject missing source or an unverified fragment
     const evidence = { source, currentHtml: 'abc', fragment: { html: '<!-- fixture -->', spacing: 'none' } };
     assert.throws(() => descriptionShadow(evidence, garment, shopId, productId), { code: 'DESCRIPTION_EVIDENCE' });
     assert.throws(() => descriptionShadow({ ...evidence, source: undefined }, garment, shopId, productId));
+  }
+});
+
+test('Spangle replay survives price-only interruption, durable receipt replay and changed readback', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'shadow-receipt-'));
+  try {
+    const path = join(directory, 'first.shadow.json');
+    const input = { ...snapshot('235'), spangle: true,
+      variants: [{ ...variant(1, 'Small', '15.49'), approvedBasePrice: '15.49' }] };
+    const before = shadowProductMaintenance(input);
+    assert.deepEqual(before.variants[0]?.expected, { price: '18.49', compareAtPrice: '21.99' });
+    persistShadowReceipt(path, before);
+    persistShadowReceipt(path, before);
+    const saved = JSON.parse(readFileSync(path, 'utf8'));
+    assert.equal(saved.policyVersion, 'tees4-usd-v2');
+    assert.equal(saved.variants[0].basis, '15.49');
+    const interrupted = { ...input, variants: [{ ...input.variants[0], price: saved.variants[0].expected.price }] };
+    const resumed = shadowProductMaintenance(interrupted);
+    assert.equal(resumed.variants[0]?.matched, false);
+    assert.deepEqual(resumed.variants[0]?.expected, before.variants[0]?.expected);
+    assert.throws(() => persistShadowReceipt(path, resumed), { code: 'SHADOW_RECEIPT_CONFLICT' });
+    assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), before);
+    const after = shadowProductMaintenance({ ...input, variants: [{ ...input.variants[0], ...saved.variants[0].expected }] });
+    assert.equal(after.variants[0]?.matched, true);
+    assert.deepEqual(after.variants[0]?.expected, before.variants[0]?.expected);
+    assert.equal(shadowProductMaintenance({ ...input, spangle: false }).variants[0]?.expected?.price, '15.49');
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('Spangle cannot override the 202ls conjunction even with approved bases', () => {
+  const variants = ['2X-Large', '3X-Large'].map((size, i) => ({ ...variant(i + 1, size), approvedBasePrice: '17.99' }));
+  const result = shadowProductMaintenance({ ...snapshot('202ls'), variants, spangle: true });
+  assert.deepEqual(result.variants.map(v => v.hold), Array(2).fill('SIZE_CONJUNCTION_UNVERIFIED'));
+});
+
+test('order readback converges with equal and unknown labels', () => {
+  const variants = ['other', 'S', 'XS', 'Small', 'custom'].map((size, i) => variant(i + 1, size));
+  const before = shadowProductMaintenance(snapshot('235', ...variants));
+  assert.equal(before.orderMatched, false);
+  const ordered = before.expectedOrder.map(id => variants.find(v => v.id === id)!);
+  assert.equal(shadowProductMaintenance(snapshot('235', ...ordered)).orderMatched, true);
+  assert.deepEqual(ordered.map(v => v.sku), ['sku-3', 'sku-2', 'sku-4', 'sku-1', 'sku-5']);
+});
+
+test('publication and tag diagnostics reject drift and never grant permission from an offline fixture', () => {
+  const input = snapshot('202', variant(1, 'Large'));
+  const connected = Array.from({ length: 7 }, (_, i) => 'gid://shopify/Publication/' + (i + 1));
+  const evidence = { shopId: input.shopId, productId: input.productId, exportId: '1', status: 'ACTIVE',
+    tags: ['adjust', 'other'], scopes: ['read_products', 'write_products', 'read_publications', 'write_publications'],
+    complete: true, destinations: connected.slice(0, 6), filters: connected.slice(3), connected, published: [], staged: [] };
+  const read = (changes: object) => shadowProductMaintenance({ ...input, lifecycle: { ...evidence, ...changes } }).lifecycle!;
+  assert.equal(read({}).publicationEnabled, false);
+  assert.equal(read({}).removeAdjust, false);
+  assert.deepEqual(read({}).holds, ['AUTHORITATIVE_MAPPING_AND_OWNERSHIP_REQUIRED']);
+  for (const changes of [{ exportId: '20304' }, { productId: '?' }, { tags: ['Adjust'] }, { scopes: [] },
+    { complete: false }, { destinations: Array(6).fill(connected[0]) }, { connected: [] },
+    { published: [connected[1]] }, { staged: [connected[2]] }]) {
+    assert.ok(read(changes).holds.length > 1);
+    assert.equal(read(changes).removeAdjust, false);
   }
 });

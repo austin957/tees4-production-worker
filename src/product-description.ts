@@ -31,7 +31,7 @@ export function compareDescription(base: string, current: string, html: string, 
 
 export function descriptionShadow(input: unknown, garment: string, shopId: string, productId: string) {
   const evidence = object(input, 'Description evidence');
-  onlyKeys(evidence, ['source', 'currentHtml', 'fragment'], 'Description evidence');
+  onlyKeys(evidence, ['source', 'currentHtml', 'fragment', 'verifiedPriorHtml'], 'Description evidence');
   const source = object(evidence.source, 'Mockupify source receipt');
   onlyKeys(source, ['shopId', 'productId', 'garment', 'designId', 'baseHtml', 'baseSha256'], 'Mockupify source receipt');
   const fragment = object(evidence.fragment, 'Hextom receipt');
@@ -51,10 +51,15 @@ export function descriptionShadow(input: unknown, garment: string, shopId: strin
     fragmentPolicy: 'hextom-2026-12-29', currentSha256: hash(current) };
   // Default spacing is unspecified. An exact existing readback can demonstrate the join,
   // but a bare base cannot establish which separator to use.
-  if (policy.spacing === 'default' && current === base) {
+  const prior = evidence.verifiedPriorHtml;
+  if (prior !== undefined && prior !== base + html &&
+      !(policy.spacing === 'default' && prior === base + ' ' + html)) {
+    throw new WorkerError('DESCRIPTION_JOIN_CONFLICT', 'Prior readback differs from the bound design and garment.');
+  }
+  if (policy.spacing === 'default' && current === base && prior === undefined) {
     return { ...provenance, state: 'SPACING_UNVERIFIED' };
   }
-  const separator = policy.spacing === 'default' && current === base + ' ' + html ? ' ' : '';
+  const separator = policy.spacing === 'default' && (prior ?? current) === base + ' ' + html ? ' ' : '';
   const { state, expectedSha256 } = compareDescription(base, current, html, separator);
   return { ...provenance, state, expectedSha256 };
 }

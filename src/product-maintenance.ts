@@ -1,9 +1,10 @@
+import { lifecycleShadow } from './maintenance-lifecycle.js';
 import { descriptionShadow } from './product-description.js';
 import { object, onlyKeys, requiredText } from './config.js';
 import { WorkerError } from './model.js';
 import { shopifyGid } from './shopify-readonly.js';
 
-const policyVersion = 'hextom-usd-v1';
+const policyVersion = 'tees4-usd-v2';
 const sizePrices = [
   ['S105', '3X-Large', '23.99'],
   ['S105', '2X-Large', '21.99'],
@@ -54,7 +55,7 @@ function readVariants(input: unknown, sizeOptionName: string) {
   const seen = new Set<string>();
   return input.map(raw => {
     const variant = object(raw, 'Maintenance variant');
-    onlyKeys(variant, ['id', 'sku', 'price', 'compareAtPrice', 'selectedOptions'], 'Maintenance variant');
+    onlyKeys(variant, ['id', 'sku', 'price', 'approvedBasePrice', 'compareAtPrice', 'selectedOptions'], 'Maintenance variant');
     const id = shopifyGid(variant.id, 'ProductVariant');
     if (seen.has(id) || (variant.sku !== null && typeof variant.sku !== 'string')) return invalidSnapshot();
     seen.add(id);
@@ -72,13 +73,14 @@ function readVariants(input: unknown, sizeOptionName: string) {
     const size = selectedOptions.find(option => option.name === sizeOptionName)?.value;
     const price = money(cents(variant.price));
     const compareAtPrice = variant.compareAtPrice === null ? null : money(cents(variant.compareAtPrice));
-    return { id, sku: variant.sku, selectedOptions, size, price, compareAtPrice };
+    const approvedBasePrice = variant.approvedBasePrice === undefined ? null : money(cents(variant.approvedBasePrice));
+    return { id, approvedBasePrice, sku: variant.sku, selectedOptions, size, price, compareAtPrice };
   });
 }
 
 export function shadowProductMaintenance(input: unknown) {
   const snapshot = object(input, 'Maintenance snapshot');
-  onlyKeys(snapshot, ['shopId', 'productId', 'garment', 'currency', 'sizeOptionName', 'spangle', 'variants', 'description'], 'Maintenance snapshot');
+  onlyKeys(snapshot, ['shopId', 'productId', 'garment', 'currency', 'sizeOptionName', 'spangle', 'variants', 'description', 'lifecycle'], 'Maintenance snapshot');
   const shopId = shopifyGid(snapshot.shopId, 'Shop');
   const productId = shopifyGid(snapshot.productId, 'Product');
   const garment = requiredText(snapshot.garment, 'Verified garment');
@@ -93,19 +95,26 @@ export function shadowProductMaintenance(input: unknown) {
       ? selector === size : selector.every(value => value === size));
     const partial = familyRules.some(([, selector]) => typeof selector !== 'string'
       && selector.some(value => value === size) && !selector.every(value => value === size));
-    const hold = snapshot.spangle ? 'SPANGLE_COMPOSITION_UNVERIFIED' :
-      partial ? 'SIZE_CONJUNCTION_UNVERIFIED' : null;
-    const finalPrice = hold ? null : rule?.[2] ?? price;
+    const basis = rule?.[2] ?? identity.approvedBasePrice;
+    const hold = partial ? 'SIZE_CONJUNCTION_UNVERIFIED' :
+      snapshot.spangle && basis === null ? 'APPROVED_BASE_REQUIRED' : null;
+    // Only the immutable rule or approved base may receive the surcharge.
+    const finalPrice = hold ? null : snapshot.spangle && basis !== null
+      ? money(cents(basis) + 300n) : rule?.[2] ?? price;
+    const expected = finalPrice === null ? null : { price: finalPrice, compareAtPrice: maintenanceCompareAt(finalPrice) };
     return {
       ...identity, size: size ?? null, hold,
       current: { price, compareAtPrice },
-      expected: finalPrice === null ? null : { price: finalPrice, compareAtPrice: maintenanceCompareAt(finalPrice) },
+      basis, expected,
+      matched: expected !== null && price === expected.price && compareAtPrice === expected.compareAtPrice,
     };
   });
   // Keep the input order on equal ranks, including for unrecognized or missing size values.
   const rank = (size: string | null) => sizeRanks.get(size ?? '') ?? orderedSizes.length;
   const sort = shadow.toSorted((a, b) => rank(a.size) - rank(b.size)).map(v => v.id);
-  return { mode: 'shadow-only', policyVersion, shopId, productId, variants: shadow,
+  return { mode: 'shadow-only', policyVersion, shopId, productId, garment, spangle: snapshot.spangle, variants: shadow,
+    orderMatched: sort.every((id, index) => id === shadow[index]!.id),
     ...(snapshot.description === undefined ? {} : { description: descriptionShadow(snapshot.description, garment, shopId, productId) }),
+    ...(snapshot.lifecycle === undefined ? {} : { lifecycle: lifecycleShadow(snapshot.lifecycle, shopId, productId) }),
     currentOrder: shadow.map(v => v.id), expectedOrder: sort };
 }

@@ -4,7 +4,7 @@ The Worker now supports offline pricing and ordering comparisons with `npm run w
 
 Supply independently verified shopId and productId GIDs, garment, currency (USD), sizeOptionName, spangle (boolean), and a complete variants array in original order. Each entry contains id, sku, price, compareAtPrice (nullable), and selectedOptions with name/value pairs. Use decimal strings. The report checks syntax and unique IDs. The caller supplies provenance and completeness.
 
-Policy `hextom-usd-v1` uses exact long-form size values for fixed pricing. Short size labels participate in sorting only. Equal ranks and unknowns retain their relative order. The 202ls conjunction cannot be satisfied by a single size value. Hold either affected size even when both occur on different variants. Spangle holds both price targets pending verified composition. For other variants compare-at is recomputed from the final price, rounding once to the nearest nonnegative .99.
+Policy `tees4-usd-v2` uses exact long-form size values for fixed pricing. Short size labels participate in sorting only. Equal ranks and unknowns retain their relative order. The 202ls conjunction cannot be satisfied by a single size value. Hold either affected size even when both occur on different variants. For eligible Spangle variants add USD 3.00 exactly once after fixed pricing. Without a fixed rule supply the independently approved immutable variant approvedBasePrice or hold both targets. For all resolved variants compare-at is recomputed from the final price, rounding once to the nearest nonnegative .99.
 
 ## Objective
 
@@ -20,7 +20,7 @@ The current task inventory in `docs/pr35-hextom-eligibility.md` identifies 26 ac
 |---|---:|---|
 | Product-specific description append | 7 | Append the existing approved HTML for the matching garment family; preserve spacing/HTML semantics exactly |
 | Size-specific fixed variant prices | 14 | Set price for selected size options by garment family |
-| Spangle surcharge | 1 | Increase all variant prices by USD 3 and round to nearest .99 |
+| Spangle surcharge | 1 | Add USD 3.00 once after fixed pricing |
 | Compare-at pricing | 1 | Set compare-at price to 120% of actual price, rounded to nearest .99 |
 | Variant ordering | 1 | XS, S, M, L, XL, 2XL, 3XL, 4XL, 5XL |
 | Publication | 1 | Publish to six intended channels, subject to existing product/channel availability filters |
@@ -56,7 +56,7 @@ The audited rules set these exact variant prices. Option matching must be exact 
 
 These are observed fixed-price rules, not a universal formula. Keep them as an explicit versioned policy table with product-family identity, exact option values, currency, and effective policy version. Do not infer prices for unlisted families or sizes. Preserve the unusual 202ls 2X/3X combined condition exactly until its intent is confirmed.
 
-The separate Spangle rule adds USD 3 to every variant price and rounds to nearest .99. Establish whether it composes with the size-specific price rules and in what order from authoritative task history/source data before implementing. Do not apply both blindly. A pricing decision must be calculated from the immutable approved base price and policy, not by repeatedly adding to the current Shopify price. Persist the policy version and per-variant before/after receipt so retries cannot compound surcharges.
+Austin approved the sequence in PR #35 comment 8236284475 for offline use. Compute from the matrix or independently verified immutable input. Never derive a surcharge basis from the current readback. USD 21.99 becomes USD 24.99 actual and USD 29.99 compare-at. The optional CLI argument `--shadow-receipt <new.shadow.json>` persists one immutable offline report with policy, identity, basis, current and target prices per variant. Identical retries verify the same file. Use a fresh filename for each changed readback. These reports cannot authorize a provider mutation or mark a journal operation complete.
 
 ### Compare-at price
 
@@ -105,7 +105,7 @@ The current cleanup rule removes `adjust` when present. In the native system, tr
 - Hextom task notification emails confirm representative price, compare-at, variant sort, publication and tag-cleanup actions. These emails are historical evidence, not a complete immutable provider export.
 - Hextom's read-only support request for schedule 299534 was sent to `help@hextom.com` on 2026-12-30. Await authoritative channel/filter IDs and a supported lossless editing/readback method. No response has been verified yet.
 - The product-specific description HTML fragments and exact source of truth still need to be extracted and mapped from the original approved task definitions / design plan. Do not reconstruct them from truncated email snippets.
-- Spangle surcharge composition with size-specific fixed prices requires confirmation.
+- Spangle policy is approved for offline comparisons only.
 - Exact six Shopify publication destination GIDs and the four saved schedule filter identities require authoritative read-only verification.
 - The paused Hextom SKU task stays paused and excluded. TEES-4 final SKU assignment remains sole owner.
 
@@ -133,6 +133,10 @@ Austin clarified the content ownership model:
 
 The optional `description` field in the maintenance snapshot accepts `source` (shopId, productId, garment, designId string, baseHtml and baseSha256), currentHtml and `fragment` (html and spacing). Supply a verified original Shopify HTML snapshot bound to the Mockupify design. The existing grouped exporter checks the design text and designer credit against the initial Shopify rendering. Use those original bytes, including any leading space, instead of rebuilding HTML from design text. The offline input requires independent source authentication. A matching digest alone cannot establish provenance.
 
-The Worker pins the seven decoded Hextom HTML payloads from the December 27–29 receipts. Preserve MIME CRLF and decode the HTML action once. The plain-text alternative collapses whitespace. S105, 320Y, 320 and 213 specify `none`. For 202, 202ls and 235 the receipt reports the default mode. Require a confirmed join before proposing any new append for these three. An exact existing composition is recognized without another append. Reports expose digests and state only. Source conflicts, altered fragments and duplicate copies stop comparison.
+The Worker pins the seven decoded Hextom HTML payloads from the December 27–29 receipts. Preserve MIME CRLF and decode the HTML action once. The plain-text alternative collapses whitespace. S105, 320Y, 320 and 213 specify `none`. For 202, 202ls and 235 the receipt reports the default mode. For those three supply an independently verified prior HTML readback for the same design and garment in description.verifiedPriorHtml to establish an exact empty or single-space join. A bare base remains held. An exact existing composition is recognized without another append. Reports expose digests and state only. Source conflicts, altered fragments and duplicate copies stop comparison.
 
-October 21 task receipts place the Spangle increase and multiple fixed-price tasks in the same minute. Aggregate counts cannot establish the sequence on a shared variant. Keep Spangle held pending variant-level history or a confirmed pricing rule.
+October 21 task receipts place the Spangle increase and multiple fixed-price tasks in the same minute. Aggregate counts cannot establish the sequence on a shared variant. The confirmed owner rule above governs offline calculations.
+
+## Offline publication and lifecycle checks
+
+Optional lifecycle evidence includes shopId, productId, exportId string, status, tags, scopes, complete, destinations, filters, connected, published and staged. Use publication GID arrays from independent Shopify reads. The shadow checks six distinct destinations, four distinct filters, connection coverage, absence of partial or staged publication, exact adjust, and product and publication read/write scopes. Export 20304 is protected. Supplied arrays cannot establish an authoritative mapping or ownership. Publication and tag removal stay disabled even when structural checks pass. Require actual verified app grants, exclusive ownership and durable operation readbacks before considering cutover.
