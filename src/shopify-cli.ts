@@ -11,10 +11,12 @@ import { auditShopifyProduction } from './shopify-production-audit.js';
 import { parseSheetFixture, parseVerifiedSource, reconcileShopifySource } from './shopify-reconciliation.js';
 import type { ReconciliationRequest, SheetEvidence } from './shopify-reconciliation.js';
 import { identifyShop, shopifyExportReadConfig, shopifyGid, shopifyIdentifyConfig, shopifyReadConfig, ShopifyReadonlyClient } from './shopify-readonly.js';
+import { shadowProductMaintenance } from './product-maintenance.js';
 import { previewShopifySkus } from './shopify-sku-preview.js';
 
 export const shopifyCommands = {
   'shopify-auth': {},
+  'shopify-maintenance-shadow': {},
   'shopify-adjust': {},
   'shopify-match': {
     confirmations: { type: 'string' }, 'header-row': { type: 'string' }, 'sheet-fixture': { type: 'string' },
@@ -94,6 +96,9 @@ export async function runShopifyCommand(command: string, args: string[], values:
   const noArguments = command === 'shopify-auth' || command === 'shopify-identify' || command === 'shopify-products' || command === 'shopify-match';
   const count = comparison ? fixture ? 3 : 4 : noArguments ? 0 : 1;
   if (command === 'shopify-adjust' ? args.length > 1 : args.length !== count) throw new WorkerError('CLI_USAGE', 'Wrong number of Shopify arguments. Run worker help for usage.');
+  if (command === 'shopify-maintenance-shadow') {
+    return shadowProductMaintenance(readJson(args[0]!, 'maintenance snapshot'));
+  }
   if (command === 'shopify-identify') return identifyShop(shopifyIdentifyConfig(process.env));
   if (command === 'shopify-auth') return new ShopifyReadonlyClient(shopifyExportReadConfig(process.env)).verifyShop();
   const config = shopifyReadConfig(process.env);

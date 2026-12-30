@@ -1,0 +1,126 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { maintenanceCompareAt, shadowProductMaintenance } from '../src/product-maintenance.js';
+
+const variantId = (id: number) => `gid://shopify/ProductVariant/${id}`;
+function variant(id: number, size: string, price = '15.99') {
+  return { id: variantId(id), sku: `sku-${id}`, price, compareAtPrice: null,
+    selectedOptions: [{ name: 'Color', value: 'Black' }, { name: 'Size', value: size }] };
+}
+
+function snapshot(garment: string, ...variants: ReturnType<typeof variant>[]) {
+  return { shopId: 'gid://shopify/Shop/1', productId: 'gid://shopify/Product/2', garment,
+    currency: 'USD', sizeOptionName: 'Size', spangle: false, variants };
+}
+
+test('audited fixed prices apply to all 13 single-size rules and compare-at uses the new price', () => {
+  const cases = [
+    ['S105', '3X-Large', '23.99', '28.99'], ['S105', '2X-Large', '21.99', '25.99'],
+    ['202ls', '4X-Large', '27.99', '33.99'],
+    ['320', '5X-Large', '45.99', '54.99'], ['320', '4X-Large', '41.99', '49.99'],
+    ['320', '3X-Large', '39.99', '47.99'], ['320', '2X-Large', '38.99', '46.99'],
+    ['213', '3X-Large', '23.99', '28.99'], ['213', '2X-Large', '21.99', '25.99'],
+    ['202', '5X-Large', '27.99', '33.99'], ['202', '4X-Large', '26.99', '31.99'],
+    ['202', '3X-Large', '23.99', '28.99'], ['202', '2X-Large', '21.99', '25.99'],
+  ] as const;
+  for (const [garment, size, price, compareAtPrice] of cases) {
+    const report = shadowProductMaintenance(snapshot(garment, variant(1, size)));
+    assert.deepEqual(report.variants[0]?.expected, { price, compareAtPrice }, `${garment} ${size}`);
+  }
+});
+
+test('the fourteenth rule holds its two individual sizes without affecting 4X or unlisted sizes', () => {
+  const report = shadowProductMaintenance(snapshot('202ls', variant(1, '2X-Large'), variant(2, '3X-Large'),
+    variant(3, '4X-Large'), variant(4, '5X-Large')));
+  assert.deepEqual(report.variants.map(v => [v.hold, v.expected?.price]), [
+    ['SIZE_CONJUNCTION_UNVERIFIED', undefined], ['SIZE_CONJUNCTION_UNVERIFIED', undefined],
+    [null, '27.99'], [null, '15.99'],
+  ]);
+});
+
+test('fixed prices require exact garment, selected size name, and option value', () => {
+  const wrongOption = { ...variant(4, '2X-Large'), selectedOptions: [{ name: 'Colour', value: '2X-Large' }] };
+  const report = shadowProductMaintenance(snapshot('202', variant(1, '2XL'), variant(2, '2x-Large'),
+    variant(3, '2X-Large '), wrongOption));
+  assert.deepEqual(report.variants.map(v => v.expected?.price), Array(4).fill('15.99'));
+  for (const garment of ['202LS', '2020', 's105', '320Y', '235']) {
+    assert.equal(shadowProductMaintenance(snapshot(garment, variant(1, '2X-Large'))).variants[0]?.expected?.price, '15.99');
+  }
+});
+
+test('compare-at rounds decimal boundaries without binary drift and is deterministic', () => {
+  for (const [actual, expected] of [
+    ['0', '0.99'], ['1.24', '0.99'], ['1.25', '1.99'], ['1.26', '1.99'],
+    ['15.99', '18.99'], ['20', '23.99'], ['10000000000000000000', '11999999999999999999.99'],
+  ] as const) assert.equal(maintenanceCompareAt(actual), expected);
+  for (const invalid of ['-1', '1e2', '1.999', '1\n', 'NaN', '']) {
+    assert.throws(() => maintenanceCompareAt(invalid), { code: 'INVALID_MAINTENANCE_PRICE' });
+  }
+});
+
+test('sorting preserves all variants, IDs, SKUs, other options and stable equal/unknown order', () => {
+  const sizes = ['Unknown', '5XL', '2X-Large', 'X-Small', 'Medium', 'S', '4X-Large', 'L', 'X-Large', '3XL', '2XL', 'Other'];
+  const input = snapshot('202', ...sizes.map((size, index) => variant(index + 1, size)));
+  const copy = structuredClone(input);
+  const report = shadowProductMaintenance(input);
+  assert.deepEqual(report.expectedOrder, [4, 6, 5, 8, 9, 3, 11, 10, 7, 2, 1, 12].map(variantId));
+  assert.deepEqual(report.variants.map(v => [v.id, v.sku, v.selectedOptions]),
+    copy.variants.map(v => [v.id, v.sku, v.selectedOptions]));
+  assert.deepEqual(input, copy);
+});
+
+test('a Spangle hold suppresses both actual and compare-at targets, including fixed-price variants', () => {
+  const input = { ...snapshot('202', variant(1, '2X-Large'), variant(2, 'Large')), spangle: true };
+  const report = shadowProductMaintenance(input);
+  assert.deepEqual(report.variants.map(v => [v.hold, v.expected]), Array(2).fill(['SPANGLE_COMPOSITION_UNVERIFIED', null]));
+  assert.deepEqual(report.expectedOrder, [variantId(2), variantId(1)]);
+});
+
+test('invalid identity, confusing option labels and unsupported currency fail closed', () => {
+  assert.throws(() => shadowProductMaintenance({ ...snapshot('202', variant(1, 'Large')), currency: 'CAD' }),
+    { code: 'INVALID_MAINTENANCE_SNAPSHOT' });
+  assert.throws(() => shadowProductMaintenance({ ...snapshot('202', variant(1, 'Large')), productId: '2' }),
+    { code: 'INVALID_SHOPIFY_ID' });
+  assert.throws(() => shadowProductMaintenance(snapshot('202', variant(1, 'Large'), variant(1, '2X-Large'))),
+    { code: 'INVALID_MAINTENANCE_SNAPSHOT' });
+  const item = variant(1, 'Large');
+  item.selectedOptions.push({ name: 'Size', value: '2X-Large' });
+  assert.throws(() => shadowProductMaintenance(snapshot('202', item)), { code: 'INVALID_MAINTENANCE_SNAPSHOT' });
+});
+
+test('existing Worker CLI runs the shadow on local data without Shopify credentials', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'tees4-maintenance-'));
+  try {
+    const fixture = join(directory, 'snapshot.json');
+    const input = snapshot('202', variant(1, '2X-Large'));
+    writeFileSync(fixture, JSON.stringify(input));
+    const output = execFileSync(process.execPath, [
+      '--disable-warning=ExperimentalWarning', fileURLToPath(new URL('../src/cli.js', import.meta.url)),
+      'shopify-maintenance-shadow', fixture,
+    ], { cwd: directory, env: {}, encoding: 'utf8' });
+    assert.deepEqual(JSON.parse(output), shadowProductMaintenance(input));
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('202ls never turns an individual 2X or 3X into the combined fixed price', () => {
+  for (const size of ['2X-Large', '3X-Large']) {
+    const result = shadowProductMaintenance(snapshot('202ls', variant(1, size)));
+    assert.equal(result.variants[0]?.hold, 'SIZE_CONJUNCTION_UNVERIFIED');
+    assert.equal(result.variants[0]?.expected, null);
+  }
+});
+
+test('compare-at recomputes from actual price and repeated snapshots converge', () => {
+  const input = { ...snapshot('235'), variants: [{ ...variant(1, 'Medium', '20'), compareAtPrice: '29.99' }] };
+  const first = shadowProductMaintenance(input).variants[0]!;
+  assert.deepEqual(first.expected, { price: '20.00', compareAtPrice: '23.99' });
+  const settled = shadowProductMaintenance({ ...input, variants: [{ ...input.variants[0], ...first.expected }] });
+  assert.deepEqual(settled.variants[0]?.current, settled.variants[0]?.expected);
+});

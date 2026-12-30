@@ -1,6 +1,10 @@
 # TEES-4 native replacement for Hextom Bulk Product Edit
 
-Status: proposed engineering specification; no production code or Shopify data has been changed.
+The Worker now supports offline pricing and ordering comparisons with `npm run worker -- shopify-maintenance-shadow <snapshot.json>`. The command reads one local file and returns current and expected prices and variant ID order. It opens no journal or provider connection. All maintenance writes remain disabled.
+
+Supply independently verified shopId and productId GIDs, garment, currency (USD), sizeOptionName, spangle (boolean), and a complete variants array in original order. Each entry contains id, sku, price, compareAtPrice (nullable), and selectedOptions with name/value pairs. Use decimal strings. The report checks syntax and unique IDs. The caller supplies provenance and completeness.
+
+Policy `hextom-usd-v1` uses exact long-form size values for fixed pricing. Short size labels participate in sorting only. Equal ranks and unknowns retain their relative order. The 202ls conjunction cannot be satisfied by a single size value. Hold either affected size even when both occur on different variants. Spangle holds both price targets pending verified composition. For other variants compare-at is recomputed from the final price, rounding once to the nearest nonnegative .99.
 
 ## Objective
 
