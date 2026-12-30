@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import {spawnSync, execFileSync} from 'node:child_process';
+import {execFileSync} from 'node:child_process';
 import {copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import test from 'node:test';
 import {digest, projectLog} from '../scripts/tees4-autopilot.mjs';
+import {runSyntheticBaseline} from './fixtures/autopilot-synthetic-detection.mjs';
 
 test('hosted bridge detects and verifies the interactive Codex synthetic correction without API credentials', () => {
   const folder = mkdtempSync(join(tmpdir(), 'tees4-autopilot-hosted-'));
@@ -29,10 +30,14 @@ test('hosted bridge detects and verifies the interactive Codex synthetic correct
     git('-c', 'core.autocrlf=false', 'add', '.');
     git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Synthetic baseline');
     const head = git('rev-parse', 'HEAD').trim();
-    const detected = spawnSync(process.execPath, ['--test', '--test-reporter=tap', 'test/detection.test.mjs'],
-      {cwd: repo, encoding: 'utf8', timeout: 20_000});
+    const detected = runSyntheticBaseline(repo);
+    assert.equal(detected.error, undefined);
+    assert.equal(detected.signal, null);
     assert.equal(detected.status, 1);
-    assert.match(detected.stdout, /# fail 1\b/);
+    assert.match(detected.stdout, /^# tests 1$/m);
+    assert.match(detected.stdout, /^# pass 0$/m);
+    assert.match(detected.stdout, /^# fail 1$/m);
+    assert.match(detected.stdout, /^# skipped 0$/m);
     const diagnostic = projectLog(detected.stdout);
     assert.ok(diagnostic.excerpts.includes('not ok 1'));
     writeFileSync(join(bridge, 'evidence.json'), JSON.stringify({eligible: true, id: 101, attempt: 1, head,
@@ -69,7 +74,7 @@ test('hosted bridge detects and verifies the interactive Codex synthetic correct
       writeFileSync(join(output, 'demo-evidence.json'), JSON.stringify({
         scope: 'synthetic only; no failed live CI handoff or model API call',
         proposalOrigin: 'interactive Codex, supplied as a committed fixture',
-        failedTestExit: detected.status, diagnostics: diagnostic.excerpts,
+        failedTestExit: detected.status, failedTests: 1, diagnostics: diagnostic.excerpts,
         rejectedCandidateProducedArtifact: false,
         patchSha256: receipt.patchSha256,
         review: 'Independent review is recorded separately on existing draft PR #35.',
