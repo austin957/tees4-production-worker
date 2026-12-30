@@ -21,6 +21,9 @@ jobs:
           node-version: '24'
           cache: npm
       - run: npm ci
+      - run: node --test test/tees4-autopilot.test.mjs
+      - if: github.event.pull_request.number == 35
+        run: node --test test/tees4-autopilot-isolation.test.mjs
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
