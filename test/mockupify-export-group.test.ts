@@ -766,3 +766,86 @@ test('grouped Shopify leading space verifies only the same uploaded paragraph an
   assert.equal(matchesGroupedDescription({ ...plan, expectedInitialDescription: {
     ...plan.expectedInitialDescription!, text: other.design.description } }, live), false);
 });
+
+test('scheduled group rehearses native maintenance and recovers lost publication acknowledgement', async t => {
+  const f = await fixture(undefined, true);
+  t.after(() => f.close());
+  const destinations = Array.from({length: 6}, (_, i) => 'gid://shopify/Publication/' + (i + 1));
+  const applied: string[] = [];
+  const bases = f.products.map(p => p.descriptionHtml);
+  for (const product of f.products) Object.assign(product, { publicationIds: [] });
+  f.evidence.rehearsal = {
+    policy: gid => ({ garment: gid === productIds[0] ? '202' : '235', spangle: gid === productIds[0],
+      fragment: '<!-- fixture -->', separator: ' ', destinations }),
+    apply: async (step, target) => {
+      const product = f.products.find(p => p.id === target.id)!;
+      assert.ok(product.tags.includes('adjust'));
+      assert.ok(product.variants.every(v => v.sku?.startsWith('000123-')));
+      Object.assign(product, target);
+      applied.push(step);
+      if (applied.length === 2) throw Error('lost publication acknowledgement');
+    },
+  };
+  f.release();
+  let prepared = 0;
+  let owner: object | undefined;
+  const cycle = () => runSharedArtworkCycle({
+    store: f.store, policy: f.policy, clock: () => f.now, provider: f.provider, evidence: f.evidence,
+    writer: f.writer, sheet: f.sheet, readRegistry: () => f.registry, select: f.queue,
+    prepareOnce: async rows => { assert.ok(owner); assert.equal(rows.length, 2); prepared++; return png; },
+    planRow: async (row, asset) => {
+      assert.equal(asset, png);
+      return f.plans.find(plan => plan.source.productSku === row.productSku)!;
+    },
+    readPrepared: async () => assert.fail('No second upload'),
+    coordinate: async <T>(_endpoint: string, body: object) => {
+      const request = (body as { requests: Record<string, { developerMetadata?: object }>[] }).requests[0]!;
+      if (request.createDeveloperMetadata) {
+        assert.equal(owner, undefined);
+        owner = request.createDeveloperMetadata.developerMetadata!;
+        return { replies: [{ createDeveloperMetadata: { developerMetadata: owner } }] } as T;
+      }
+      assert.ok(owner);
+      const released = owner;
+      owner = undefined;
+      return { replies: [{ deleteDeveloperMetadata: { deletedDeveloperMetadata: [released] } }] } as T;
+    },
+  });
+  const started = await cycle();
+  assert.ok(started.acquired && !started.value.group.terminal);
+  assert.equal(owner, undefined);
+  assert.equal(groupedTemporarySkuOverlap(f.plans).count, 32);
+  f.finishProvider();
+  f.detail.products.reverse();
+  await assert.rejects(cycle(), /lost publication acknowledgement/);
+  assert.equal(owner, undefined);
+  assert.equal(f.backlog.length, 1);
+  assert.ok(f.products[0]!.tags.includes('adjust'));
+  assert.equal(f.journal.read(started.value.group.id).children[0]?.maintenance?.receipts[2]?.verifiedAt, undefined);
+  f.restart();
+  f.release();
+  const result = await cycle();
+  assert.ok(result.acquired);
+  assert.equal(prepared, 1);
+  assert.deepEqual(applied, ['content', 'publication', 'content', 'publication']);
+  assert.equal(f.posts.filter(p => p.operation === 'start_export').length, 1);
+  assert.equal(f.writes.length, 2);
+  assert.equal(f.products.flatMap(p => p.variants).length, 76);
+  for (const [i, product] of f.products.entries()) {
+    assert.equal(product.descriptionHtml, bases[i] + ' <!-- fixture -->');
+    assert.deepEqual(product.tags, ['test', 'audit']);
+    assert.deepEqual(Reflect.get(product, 'publicationIds'), destinations);
+    assert.equal(product.variants[0]?.selectedOptions[1]?.value, 'X-Small');
+    assert.equal(product.variants[0]?.price, i === 0 ? '22.99' : '17.99');
+    assert.ok(product.variants.every(v => v.sku === [f.plans[i]!.source.productSku, ...v.selectedOptions.map(o => o.value)].join('-')));
+    assert.ok(f.backlog.some(row => row[5] === product.id && row[7] === 'Yes'));
+    assert.equal(f.sources[i]!.completion, 'Yes');
+    const receipts: {verifiedAt?: number}[] | undefined = result.value.children[i]?.maintenance?.receipts;
+    assert.equal(receipts?.length, 4);
+    assert.ok(receipts?.every(r => r.verifiedAt !== undefined));
+  }
+  const large = f.products[0]!.variants.find(v => v.selectedOptions[1]!.value === '2X-Large')!;
+  assert.equal(large.price, '24.99');
+  assert.equal(Reflect.get(large, 'compareAtPrice'), '29.99');
+  assert.equal(f.journal.pending(), undefined);
+});

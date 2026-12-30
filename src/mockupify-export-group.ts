@@ -1,3 +1,4 @@
+import { maintenanceDigest, maintenanceTargets, type MaintenanceRead, type MaintenanceRehearsal } from './group-maintenance.js';
 import { assertStandingColorScope } from './production-supplier-color-mapping.js';
 import { assertCoordinatedGroup, trackCoordinatedWorkbookWrite, withMasterInputCoordination } from './master-input-coordination.js';
 import type { Store } from './store.js';
@@ -58,6 +59,7 @@ export interface GroupDispatch {
   guard: () => void;
 }
 export interface GroupEvidence {
+  rehearsal?: MaintenanceRehearsal;
   shopId: string;
   readSource(): Promise<SupervisedSourceRow[]>;
   readProduct(gid: string): Promise<ProductRead>;
@@ -442,9 +444,25 @@ export class MockupifyExportGroupWorker {
       stop('EXPORT_GROUP_VARIANT_COLLISION', 'Require one distinct final SKU per Shopify variant.');
     }
     const current = () => this.journal.read(id).children.find(c => c.templateId === child!.templateId)!;
+    const rehearsal = this.evidence.rehearsal;
+    if ((rehearsal || child.maintenance) && (!rehearsal || this.journal.mode !== 'simulate' ||
+        this.provider.mode !== 'simulate' || group.exportId === 20304 || child.tagClaimedAt || child.skuDispatchAt)) {
+      stop('MAINTENANCE_SCOPE', 'Native maintenance requires an isolated simulated group.');
+    }
     const verify = async () => {
       const latest = current();
       const product = await read();
+      if (latest.maintenance && rehearsal) {
+        const { initial, receipts, policyDigest } = latest.maintenance;
+        const state = directSkuTargets(latest.journal, initial);
+        const plan = maintenanceTargets(this.evidence.shopId, sku, initial, rehearsal, state.targets);
+        const final = receipts.length === 4 && receipts.every(r => r.verifiedAt !== undefined);
+        if (plan.policyDigest !== policyDigest || latest.journal.directFinalization?.digest !== state.digest ||
+            (final && maintenanceDigest(product) !== maintenanceDigest(plan.stages.cleanup))) {
+          stop('MAINTENANCE_DRIFT', 'Reconcile changed policy or product before completion.');
+        }
+        return { ...state, finished: final };
+      }
       if (product.publishedAt !== null || product.hasSalesChannelPublication !== false) {
         stop('EXPORT_GROUP_PUBLICATION_CHANGED', 'Require fresh proof that the garment is unpublished.');
       }
@@ -480,30 +498,69 @@ export class MockupifyExportGroupWorker {
         digest: state.digest, claimedAt: this.clock(), publishedAt: null,
       } } }, { event: 'final_skus_claimed', at: this.clock() });
     }
-    if (state.tagPresent) {
-      if (child.tagClaimedAt !== undefined) stop('EXPORT_GROUP_ADJUST_UNCERTAIN', 'Reconcile the prior tag change.');
-      guard();
-      child = this.journal.updateChild({ ...child, tagClaimedAt: this.clock() }, { event: 'adjust_removal_claimed', gid });
-      await writer.removeAdjustTag(gid);
-      state = await verify();
-      if (state.tagPresent) stop('EXPORT_GROUP_ADJUST_UNCERTAIN', 'Reconcile the current Shopify tag before writing SKUs.');
-    }
-    if (!state.finished) {
-      if (child.journal.directFinalization && !state.tagPresent && child.journal.directFinalization.verifiedAt) {
-        stop('EXPORT_GROUP_SKU_CHANGED', 'A verified SKU result changed.');
+    if (rehearsal) {
+      const initial = child.maintenance?.initial ?? await read() as MaintenanceRead;
+      const baseline = directSkuTargets(child.journal, initial);
+      const { stages, policyDigest } = maintenanceTargets(this.evidence.shopId, sku, initial, rehearsal, baseline.targets);
+      const checkpoint = child.maintenance ?? { initial, policyDigest, receipts: [] };
+      let prior: ProductRead = initial;
+      for (const [index, step] of (['sku', 'content', 'publication', 'cleanup'] as const).entries()) {
+        const target = stages[step];
+        const digest = maintenanceDigest(target);
+        const receipt = checkpoint.receipts[index];
+        if (receipt && (receipt.step !== step || receipt.digest !== digest)) {
+          stop('MAINTENANCE_DRIFT', 'The maintenance receipt changed.');
+        }
+        if (receipt?.verifiedAt === undefined) {
+          await this.verifySources([plan], false, true);
+          if (!receipt) {
+            if (maintenanceDigest(await read()) !== maintenanceDigest(prior)) {
+              stop('MAINTENANCE_DRIFT', 'Unexpected pre-dispatch product.');
+            }
+            guard();
+            checkpoint.receipts.push({ step, digest, claimedAt: this.clock() });
+            child = this.journal.updateChild({ ...child, maintenance: checkpoint }, { event: 'maintenance_claim', step, digest });
+            guard();
+            if (step === 'sku') {
+              await writer.updateSkus(skuBulkUpdateRequest(gid, baseline.targets.filter(v => v.observedSku !== v.targetSku)));
+            } else if (step === 'cleanup') await writer.removeAdjustTag(gid);
+            else await rehearsal.apply(step, structuredClone(target));
+          }
+          if (maintenanceDigest(await read()) !== digest) {
+            stop('MAINTENANCE_UNCERTAIN', 'Reconcile the claimed stage without resending.');
+          }
+          guard();
+          checkpoint.receipts[index]!.verifiedAt = this.clock();
+          child = this.journal.updateChild({ ...child, maintenance: checkpoint }, { event: 'maintenance_verified', step, digest });
+        }
+        prior = target;
       }
-      await this.verifySources([plan], false, true);
-      if (legacyOwnership) await this.evidence.assertSkuOwners(gid, expected);
-      state = await verify();
-      if (state.tagPresent) stop('EXPORT_GROUP_ADJUST_UNCERTAIN', 'The Shopify adjust tag changed before the SKU write.');
-      const pending = state.targets.filter(row => row.observedSku !== row.targetSku);
-      if (pending.length) {
-        if (child.skuDispatchAt !== undefined) stop('EXPORT_GROUP_SKU_UNCERTAIN', 'Reconcile the earlier SKU request before proceeding.');
+    } else {
+      if (state.tagPresent) {
+        if (child.tagClaimedAt !== undefined) stop('EXPORT_GROUP_ADJUST_UNCERTAIN', 'Reconcile the prior tag change.');
         guard();
-        const request = skuBulkUpdateRequest(gid, pending);
-        child = this.journal.updateChild({ ...child, skuDispatchAt: this.clock() },
-          { event: 'sku_dispatch_claimed', gid, requestDigest: mockupifyDigest(request) });
-        await writer.updateSkus(request);
+        child = this.journal.updateChild({ ...child, tagClaimedAt: this.clock() }, { event: 'adjust_removal_claimed', gid });
+        await writer.removeAdjustTag(gid);
+        state = await verify();
+        if (state.tagPresent) stop('EXPORT_GROUP_ADJUST_UNCERTAIN', 'Reconcile the current Shopify tag before writing SKUs.');
+      }
+      if (!state.finished) {
+        if (child.journal.directFinalization && !state.tagPresent && child.journal.directFinalization.verifiedAt) {
+          stop('EXPORT_GROUP_SKU_CHANGED', 'A verified SKU result changed.');
+        }
+        await this.verifySources([plan], false, true);
+        if (legacyOwnership) await this.evidence.assertSkuOwners(gid, expected);
+        state = await verify();
+        if (state.tagPresent) stop('EXPORT_GROUP_ADJUST_UNCERTAIN', 'The Shopify adjust tag changed before the SKU write.');
+        const pending = state.targets.filter(row => row.observedSku !== row.targetSku);
+        if (pending.length) {
+          if (child.skuDispatchAt !== undefined) stop('EXPORT_GROUP_SKU_UNCERTAIN', 'Reconcile the earlier SKU request before proceeding.');
+          guard();
+          const request = skuBulkUpdateRequest(gid, pending);
+          child = this.journal.updateChild({ ...child, skuDispatchAt: this.clock() },
+            { event: 'sku_dispatch_claimed', gid, requestDigest: mockupifyDigest(request) });
+          await writer.updateSkus(request);
+        }
       }
     }
     state = await verify();
@@ -576,6 +633,7 @@ export async function runSharedArtworkCycle(options: {
   const { store, policy, provider, evidence, writer, sheet, clock } = options;
   const production = options.production;
   const mode = production ? 'production' : 'simulate';
+  if (production && evidence.rehearsal) stop('MAINTENANCE_SCOPE', 'Rehearsal requires simulation.');
   if ((!production && typeof options.coordinate !== 'function') || [provider, writer, sheet].some(adapter => adapter.mode !== mode) ||
       (production && (production.env.TEES4_SHARED_ARTWORK_EXPORT !== 'true' || !/^[a-f0-9]{64}$/.test(production.groupId)))) {
     stop('EXPORT_GROUP_SCOPE', 'Require matching adapters and explicit group authorization.');
@@ -641,6 +699,11 @@ export async function runSharedArtworkCycle(options: {
             } catch (error) {
               // A missing image is transient. Retry this garment on the next observation.
               if (error instanceof WorkerError && error.code === 'SHOPIFY_ARTWORK_PENDING') continue;
+              if (!production && evidence.rehearsal && error instanceof WorkerError && error.code === 'MAINTENANCE_POLICY_HOLD') {
+                const held = journal.read(group.id).children.find(c => c.templateId === fresh.templateId)!;
+                journal.updateChild({ ...held, issue: error.code }, { event: 'maintenance_policy_hold', at: clock() });
+                continue;
+              }
               if (!(error instanceof WorkerError) || error.code !== 'EXPORT_GROUP_SHOPIFY_MISMATCH') throw error;
               journal.updateChild({ ...fresh, issue: error.code }, { event: 'garment_held', at: clock() });
             }

@@ -30,6 +30,7 @@ export interface ExportGroup {
 }
 
 export interface GroupChild {
+  maintenance?: import('./group-maintenance.js').MaintenanceCheckpoint;
   groupId: string;
   templateId: number;
   journal: MockupifyJournal;
