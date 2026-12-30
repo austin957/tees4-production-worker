@@ -1,0 +1,112 @@
+# TEES-4 native replacement for Hextom Bulk Product Edit
+
+Status: proposed engineering specification; no production code or Shopify data has been changed.
+
+## Objective
+
+Move the audited Hextom product-maintenance behavior into the existing TEES-4 Production Worker so that one coordinated system owns product descriptions, size pricing, compare-at pricing, variant ordering, publication, and lifecycle tags. Do not create a second worker or a parallel scheduler. Integrate these capabilities into the existing product lifecycle, identity checks, durable journals, retry policy, and completion verification.
+
+The current 26 active Hextom rules are the behavior inventory. The separate paused SKU-modification task is explicitly excluded: TEES-4 already owns final variant SKU assignment and Hextom must not compete with it.
+
+## Audited Hextom behavior
+
+The current task inventory in `docs/pr35-hextom-eligibility.md` identifies 26 active daily rules:
+
+| Capability | Rule count | Existing behavior |
+|---|---:|---|
+| Product-specific description append | 7 | Append the existing approved HTML for the matching garment family; preserve spacing/HTML semantics exactly |
+| Size-specific fixed variant prices | 14 | Set price for selected size options by garment family |
+| Spangle surcharge | 1 | Increase all variant prices by USD 3 and round to nearest .99 |
+| Compare-at pricing | 1 | Set compare-at price to 120% of actual price, rounded to nearest .99 |
+| Variant ordering | 1 | XS, S, M, L, XL, 2XL, 3XL, 4XL, 5XL |
+| Publication | 1 | Publish to six intended channels, subject to existing product/channel availability filters |
+| Lifecycle tag cleanup | 1 | Remove `adjust` when the matching workflow is complete |
+| **Total active rules** | **26** | |
+ 
+### Description rules (7)
+
+The seven description tasks correspond to garment tags S105, 320Y, 320, 202ls, 235, 202 and 213. The existing task definitions append HTML, not replace the entire description. S105 runs at the earlier schedule; the other six run later. Some definitions explicitly specify no added spaces. Preserve exact approved HTML bytes, append/prepend semantics, whitespace, and designer/product-specific content.
+
+The native replacement must not hard-code one generic description for all products. Resolve the correct approved description fragment from the product's authoritative design/garment plan, keyed by stable product/design identity and garment profile. Preserve any product-specific copy already approved for that design. Apply idempotently: a repeated run must detect the exact fragment/receipt and never append duplicate HTML. If source copy is missing, ambiguous, or conflicts with current Shopify content, hold for review; never invent text.
+
+### Size-specific prices (14)
+
+The audited rules set these exact variant prices. Option matching must be exact and case-safe; do not use substring matching.
+
+| Garment family | Variant option | Price (USD) |
+|---|---|---:|
+| S105 | 3X-Large | 23.99 |
+| S105 | 2X-Large | 21.99 |
+| 202ls | 4X-Large | 27.99 |
+| 202ls | 2X-Large AND 3X-Large in one original all-conditions rule | 24.99 |
+| 320 | 5X-Large | 45.99 |
+| 320 | 4X-Large | 41.99 |
+| 320 | 3X-Large | 39.99 |
+| 320 | 2X-Large | 38.99 |
+| 213 | 3X-Large | 23.99 |
+| 213 | 2X-Large | 21.99 |
+| 202 | 5X-Large | 27.99 |
+| 202 | 4X-Large | 26.99 |
+| 202 | 3X-Large | 23.99 |
+| 202 | 2X-Large | 21.99 |
+
+These are observed fixed-price rules, not a universal formula. Keep them as an explicit versioned policy table with product-family identity, exact option values, currency, and effective policy version. Do not infer prices for unlisted families or sizes. Preserve the unusual 202ls 2X/3X combined condition exactly until its intent is confirmed.
+
+The separate Spangle rule adds USD 3 to every variant price and rounds to nearest .99. Establish whether it composes with the size-specific price rules and in what order from authoritative task history/source data before implementing. Do not apply both blindly. A pricing decision must be calculated from the immutable approved base price and policy, not by repeatedly adding to the current Shopify price. Persist the policy version and per-variant before/after receipt so retries cannot compound surcharges.
+
+### Compare-at price
+
+The current rule sets compare-at to 120% of actual price, rounded to nearest .99. Define and test one deterministic decimal/currency rounding function (no binary floating-point drift). Decide and encode behavior when compare-at is already greater than or equal to actual, or when actual price changes. Preserve Shopify currency precision. Store the computed value and policy version in the durable operation receipt.
+
+### Variant sorting
+
+The current desired order is XS, S, M, L, XL, 2XL, 3XL, 4XL, 5XL. Implement as a deterministic option-order policy. Preserve variant IDs and SKUs; change only position/order. Unknown option values must be retained after known values in stable original order or held according to an explicitly approved rule. Never delete/recreate variants.
+
+### Publication
+
+The active task intends six destinations: Online Store, Facebook & Instagram, Shop, Faire: Sell Wholesale, Inbox, and Google & YouTube. Its original selection predicates include active status, `adjust`, and channel-availability exclusions. The saved schedule 299534 has four distinct publication filter identities and six distinct destination identities, but Hextom's editor rendered repeated generic “Shopify GraphiQL App” labels. Do not infer channel IDs from names or save the lossy editor state.
+
+For the native Worker, resolve each destination from Shopify's authoritative publication/channel records by stable GID, verify channel is connected and eligible, and publish only to the exact approved destination set. Fail closed on missing/unknown channel, changed channel identity, unpublished product guard, or incomplete publication readback. Publication is an external write and needs its own durable claim, idempotency/reconciliation, and read-after-write verification. Do not publish the two products from Export 20304; they are explicitly Active and unpublished by design.
+
+### Lifecycle tag cleanup
+
+The current cleanup rule removes `adjust` when present. In the native system, treat `adjust` as a temporary request marker, not as proof of ownership or permission. Consume it only after all applicable description, pricing, variant order, and publication operations have completed and their receipts/readbacks are durable. Preserve all unrelated tags. Never restore `adjust` on completed products. Do not use the proposed Hextom legacy marker for Worker-owned products.
+
+## Required native architecture
+
+1. **Single owner and lifecycle:** extend the existing Production Worker; no parallel scheduler and no second writer. Integrate after Shopify product creation/identity verification and before the final completion receipt, while respecting the existing spreadsheet-first and completion-only fences.
+2. **Authoritative policy inputs:** product-specific description fragments, garment family, price matrix, surcharge eligibility, compare-at formula, variant order, and publication destination IDs must come from versioned approved configuration / immutable design plan. Do not infer from product title or arbitrary tags.
+3. **Durable per-product/per-variant operations:** add append-only operation intents and receipts keyed by shop GID, product GID, variant GID (where relevant), operation type, and policy version. Claim before external writes; recover uncertain outcomes by readback; never blindly replay an uncertain write.
+4. **Idempotency:** calculate target state from immutable approved inputs, compare with authoritative Shopify state, and write only when different. Repeated runs must not duplicate description fragments, compound surcharges, reorder unpredictably, or toggle publication.
+5. **Shared coordination:** use the existing workbook lock/leases and worker journals. Do not add a competing lock or bypass Artwork/affiliate coordination.
+6. **Read-after-write:** verify description content, every affected variant price/compare-at, full variant ordering, exact publication destination set, and tag state before declaring maintenance complete.
+7. **Failure handling:** bounded retries only for safe transient reads; uncertain mutations go to reconciliation. Missing policy, ambiguous identity, rate limits, incomplete pagination, channel drift, or source conflicts hold the product without marking completion.
+8. **Observability:** record per-product operation IDs, policy version, before/after hashes, affected variant IDs, publication IDs, attempt count, timestamps, result, and recovery state. Never log credentials or customer data.
+9. **Feature flags:** each native behavior must initially be disabled independently (description, price, compare-at, sort, publication, tag cleanup). Do not arm them or retire Hextom schedules until each capability is proven and separately authorized.
+10. **Cutover:** run read-only shadow comparisons first; then synthetic/disposable tests; then a separately authorized narrowly scoped canary on an explicitly selected eligible product; verify all readbacks; only then request authorization to disable the matching Hextom rule. Do not disable Hextom or change products as part of this specification.
+
+## Test matrix required before cutover
+
+- Description: all seven garment fragments; exact whitespace; product-specific copy; repeated invocation; missing fragment; existing duplicate fragment; designer attribution; HTML normalization; concurrent retry.
+- Pricing: all 14 exact rows; every unlisted size/family; exact option matching; currency rounding; Spangle composition/order; retries do not compound; actual price changed between attempts; compare-at recomputation.
+- Variant ordering: all nine known sizes; unknown sizes; duplicate option labels; stable order; variant IDs/SKUs unchanged.
+- Publication: six exact channel GIDs; disconnected channel; missing channel; partial publish; already-published destination; existing publication on a non-target channel; no publication for Export 20304 products; full readback and pagination.
+- Tags: remove only `adjust` after all receipts; preserve every other tag; uppercase `Adjust` case semantics; missing tag; incomplete operation prevents removal.
+- Recovery: process interruption before/after each provider write; timeout with uncertain result; repeated task invocation; concurrent Worker/Artwork/affiliate lock contention; Shopify throttling; incomplete catalog.
+- Safety: completed Worker product never receives legacy marker; Hextom cannot match Worker products during coexistence; no duplicate export/product/variant; no journal rewrite.
+
+## Evidence and unresolved decisions
+
+- The 26 active rule inventory and details are documented in `docs/pr35-hextom-eligibility.md`.
+- Hextom task notification emails confirm representative price, compare-at, variant sort, publication and tag-cleanup actions. These emails are historical evidence, not a complete immutable provider export.
+- Hextom's read-only support request for schedule 299534 was sent to `help@hextom.com` on 2026-12-30. Await authoritative channel/filter IDs and a supported lossless editing/readback method. No response has been verified yet.
+- The product-specific description HTML fragments and exact source of truth still need to be extracted and mapped from the original approved task definitions / design plan. Do not reconstruct them from truncated email snippets.
+- Spangle surcharge composition with size-specific fixed prices requires confirmation.
+- Exact six Shopify publication destination GIDs and the four saved schedule filter identities require authoritative read-only verification.
+- The paused Hextom SKU task stays paused and excluded. TEES-4 final SKU assignment remains sole owner.
+
+## Change-control boundaries
+
+This document is an implementation specification only. It does not authorize code deployment, Shopify writes, Hextom changes, marker assignment, schedule disablement, production flag changes, journal edits, or Hextom retirement. Keep PR #35 draft. Preserve Export 20304 and all its 60 final SKU assignments, both spreadsheet receipts and durable handoffs. Preserve existing artwork workers, Adult 11-inch / Youth 9-inch rules, grouping, spreadsheet-first, bounded progression, Artwork disabled, affiliate false, and batch 6240 quarantine.
+
+Build and review this as incremental additions to the existing repository. Do not change the cumulative production release pins or install package while the existing Hextom safety gate remains unresolved.
