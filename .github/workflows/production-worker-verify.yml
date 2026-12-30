@@ -21,7 +21,7 @@ jobs:
           node-version: '24'
           cache: npm
       - run: npm ci
-      - run: node --test test/tees4-autopilot.test.mjs
+      - run: node --test test/tees4-autopilot.test.mjs test/pr35-ci-artifact.test.mjs
       - if: github.event.pull_request.number == 35
         run: node --test test/tees4-autopilot-isolation.test.mjs
       - run: npm run typecheck
@@ -67,10 +67,12 @@ jobs:
           node --disable-warning=ExperimentalWarning --test test/pr35-release-preflight.test.mjs test/pr35-installed-evidence.test.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./test/pr35-release-preflight.ps1
-      - name: Verify every staged PR 35 compiled file
+      - name: Verify every compiled file against the reviewed cumulative PR 35 candidate
         if: github.event.pull_request.number == 35
         shell: powershell
         run: |
-          $evidence = node --disable-warning=ExperimentalWarning scripts/pr35-release-preflight.mjs manifest "$env:GITHUB_WORKSPACE/dist" "$env:GITHUB_WORKSPACE/config/pr35-release/runtime-shared-win-node24.json" 2ab9c6dfbf3a240d0d18ecff2f50e1288c910e20 | ConvertFrom-Json
-          $evidence | ConvertTo-Json -Depth 5
-          if ($LASTEXITCODE -ne 0 -or $evidence.ok -ne $true -or $evidence.actualCount -ne 205) { throw 'The compiled PR 35 file inventory differs from its release manifest.' }
+          $candidate = Join-Path $env:RUNNER_TEMP ('tees4-pr35-candidate-' + [guid]::NewGuid())
+          node node_modules/typescript/bin/tsc -p tsconfig.json --outDir $candidate
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --disable-warning=ExperimentalWarning scripts/pr35-ci-artifact.mjs $candidate
+          exit $LASTEXITCODE

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
-import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -29,12 +29,20 @@ test('hosted bridge isolates a regression, checks the baseline, and produces a b
     const head = git('rev-parse', 'HEAD').trim();
     writeFileSync(join(bridge, 'evidence.json'), JSON.stringify({eligible: true, id: 101, attempt: 1, head,
       context: [{path: 'src/example.ts', text: source}]}));
-    writeFileSync(join(bridge, 'plan.json'), JSON.stringify({rootCause: 'Fixture off by one',
+    const plan = {rootCause: 'Fixture off by one',
       edits: [{path: 'src/example.ts', text: fixed}, {path: 'test/autopilot-regression-example.test.mjs', text:
-        'import test from "node:test";\nimport assert from "node:assert/strict";\nimport {addOne} from "../src/example.ts";\n' +
-        'test("add one",()=> assert.equal(addOne(4), 5));\n'}]}));
+        'import test from "node:test";\nimport assert from "node:assert/strict";\nimport {readdirSync} from "node:fs";\nimport {addOne} from "../src/example.ts";\n' +
+        'test("add one",()=>{ assert.equal(process.env.TEES4_TEST_CREDENTIAL,undefined);' +
+        'assert.deepEqual(readdirSync("/sys/class/net"),["lo"]);assert.equal(addOne(4),5); });\n'}]};
     const script = fileURLToPath(new URL('../scripts/tees4-autopilot-validate.mjs', import.meta.url));
-    execFileSync(process.execPath, [script, repo], {cwd: folder, stdio: 'inherit', timeout: 180_000});
+    const options = {cwd: folder, timeout: 180_000, env: {...process.env, TEES4_TEST_CREDENTIAL: 'synthetic-value'}};
+    const planPath = join(bridge, 'plan.json');
+    writeFileSync(planPath, JSON.stringify({...plan, edits: [{...plan.edits[0], text: source.replace('+ 2', '+ 3')}, plan.edits[1]]}));
+    assert.throws(() => execFileSync(process.execPath, [script, repo], {...options, stdio: 'pipe'}),
+      error => error.status === 1 && String(error.stderr).includes('Isolated validation failed'));
+    assert.equal(existsSync(join(folder, 'verified')), false, 'failed candidate has no publishable artifact');
+    writeFileSync(planPath, JSON.stringify(plan));
+    execFileSync(process.execPath, [script, repo], {...options, stdio: 'inherit'});
     const receipt = JSON.parse(readFileSync(join(folder, 'verified/receipt.json')));
     assert.equal(receipt.head, head);
     assert.equal(receipt.baseline, 'focused regression failed');
