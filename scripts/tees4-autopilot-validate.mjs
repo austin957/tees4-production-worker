@@ -71,6 +71,7 @@ try {
   assert(container(deps, null, ['npm', 'ci', '--ignore-scripts', '--no-audit', '--no-fund',
     '--registry=https://registry.npmjs.org'], true).status === 0, 'Dependency materialization failed.');
   const nodeModules = join(deps, 'node_modules');
+  mkdirSync(nodeModules, {recursive: true});
   function work(name, edits) {
     const folder = join(root, name);
     mkdirSync(folder);
@@ -88,7 +89,7 @@ try {
     const result = container(baseline, nodeModules, ['node', '--test', '--test-reporter=tap', ...tests], false);
     assert(result.status === 1 && /^# fail [1-9]/m.test(result.stdout), 'Regression did not fail against the original code.');
   } else {
-    assert(baselineBuild.status === 2 && /error TS[0-9]+:/.test(baselineBuild.stdout), 'Baseline failed for an unproven reason.');
+    assert(baselineBuild.status === 2 && /error TS[0-9]+:/.test(baselineBuild.stdout), 'Baseline failed for an unproven reason (exit ' + baselineBuild.status + ').');
   }
   // A separate writable tree leaves the baseline and the trusted checkout outside the validator container.
   const candidate = work('candidate', plan.edits);
