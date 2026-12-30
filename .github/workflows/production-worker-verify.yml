@@ -102,9 +102,9 @@ jobs:
           $candidate = Join-Path $env:RUNNER_TEMP ('tees4-pr35-candidate-' + [guid]::NewGuid())
           # Reproduce the established Windows line endings for literals in the pinned sources.
           Copy-Item -LiteralPath src/.gitattributes -Destination pinned-release/src/.gitattributes
-          git -C pinned-release checkout-index --force --all
+          git -C pinned-release checkout-index --prefix=../release-build/ --all
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node node_modules/typescript/bin/tsc -p pinned-release/tsconfig.json --outDir $candidate
+          node node_modules/typescript/bin/tsc -p release-build/tsconfig.json --outDir $candidate
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --disable-warning=ExperimentalWarning scripts/pr35-ci-artifact.mjs $candidate
           exit $LASTEXITCODE

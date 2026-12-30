@@ -1,3 +1,4 @@
+import { descriptionShadow } from './product-description.js';
 import { object, onlyKeys, requiredText } from './config.js';
 import { WorkerError } from './model.js';
 import { shopifyGid } from './shopify-readonly.js';
@@ -77,7 +78,7 @@ function readVariants(input: unknown, sizeOptionName: string) {
 
 export function shadowProductMaintenance(input: unknown) {
   const snapshot = object(input, 'Maintenance snapshot');
-  onlyKeys(snapshot, ['shopId', 'productId', 'garment', 'currency', 'sizeOptionName', 'spangle', 'variants'], 'Maintenance snapshot');
+  onlyKeys(snapshot, ['shopId', 'productId', 'garment', 'currency', 'sizeOptionName', 'spangle', 'variants', 'description'], 'Maintenance snapshot');
   const shopId = shopifyGid(snapshot.shopId, 'Shop');
   const productId = shopifyGid(snapshot.productId, 'Product');
   const garment = requiredText(snapshot.garment, 'Verified garment');
@@ -105,5 +106,6 @@ export function shadowProductMaintenance(input: unknown) {
   const rank = (size: string | null) => sizeRanks.get(size ?? '') ?? orderedSizes.length;
   const sort = shadow.toSorted((a, b) => rank(a.size) - rank(b.size)).map(v => v.id);
   return { mode: 'shadow-only', policyVersion, shopId, productId, variants: shadow,
+    ...(snapshot.description === undefined ? {} : { description: descriptionShadow(snapshot.description, garment, shopId, productId) }),
     currentOrder: shadow.map(v => v.id), expectedOrder: sort };
 }

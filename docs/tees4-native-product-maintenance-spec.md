@@ -128,3 +128,11 @@ Austin clarified the content ownership model:
 - Compose the final description deterministically as: original Mockupify description + the exact approved Hextom append fragment for that product/garment, preserving the Hextom spacing and HTML behavior. Apply idempotently so retries never append the same fragment twice.
 - Store provenance separately for the base description (Mockupify source identity/hash) and appended fragment (Hextom rule/policy version/hash). Verify the final Shopify description by readback against that exact composition.
 - If the Mockupify base description is missing, changed unexpectedly, or cannot be matched to its source receipt, hold the product rather than reconstructing it.
+
+## Offline description comparison
+
+The optional `description` field in the maintenance snapshot accepts `source` (shopId, productId, garment, designId string, baseHtml and baseSha256), currentHtml and `fragment` (html and spacing). Supply a verified original Shopify HTML snapshot bound to the Mockupify design. The existing grouped exporter checks the design text and designer credit against the initial Shopify rendering. Use those original bytes, including any leading space, instead of rebuilding HTML from design text. The offline input requires independent source authentication. A matching digest alone cannot establish provenance.
+
+The Worker pins the seven decoded Hextom HTML payloads from the December 27–29 receipts. Preserve MIME CRLF and decode the HTML action once. The plain-text alternative collapses whitespace. S105, 320Y, 320 and 213 specify `none`. For 202, 202ls and 235 the receipt reports the default mode. Require a confirmed join before proposing any new append for these three. An exact existing composition is recognized without another append. Reports expose digests and state only. Source conflicts, altered fragments and duplicate copies stop comparison.
+
+October 21 task receipts place the Spangle increase and multiple fixed-price tasks in the same minute. Aggregate counts cannot establish the sequence on a shared variant. Keep Spangle held pending variant-level history or a confirmed pricing rule.

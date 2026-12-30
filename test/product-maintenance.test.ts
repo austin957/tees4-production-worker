@@ -1,3 +1,4 @@
+import { compareDescription, descriptionShadow } from '../src/product-description.js';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -123,4 +124,36 @@ test('compare-at recomputes from actual price and repeated snapshots converge', 
   assert.deepEqual(first.expected, { price: '20.00', compareAtPrice: '23.99' });
   const settled = shadowProductMaintenance({ ...input, variants: [{ ...input.variants[0], ...first.expected }] });
   assert.deepEqual(settled.variants[0]?.current, settled.variants[0]?.expected);
+});
+
+
+
+test('exact append preserves source, attribution, fragment whitespace and remains idempotent', () => {
+  const base = ' \r\n<p>設計 &amp; ©</p>\n\nDesigned by A  ';
+  const fragment = '\r\n<!-- fixture -->\t ';
+  for (const separator of ['', ' '] as const) {
+    const first = compareDescription(base, base, fragment, separator);
+    assert.equal(first.expected, base + separator + fragment);
+    assert.equal(first.state, 'append');
+    const replay = compareDescription(base, first.expected, fragment, separator);
+    assert.equal(replay.state, 'matched');
+    assert.equal(first.expectedSha256, replay.expectedSha256);
+    for (const changed of [base.trim(), first.expected + fragment, first.expected.trim(), '']) {
+      assert.throws(() => compareDescription(base, changed, fragment, separator), { code: 'DESCRIPTION_READBACK_CONFLICT' });
+    }
+  }
+  for (const [source, html] of [['', fragment], ['  ', fragment], [base, ''], [base + fragment, fragment]] as const) {
+    assert.throws(() => compareDescription(source, source, html, ''), { code: 'DESCRIPTION_SOURCE_CONFLICT' });
+  }
+});
+
+test('all seven garment policies reject missing source or an unverified fragment', () => {
+  for (const garment of ['S105', '320Y', '320', '202ls', '235', '202', '213']) {
+    const { shopId, productId } = snapshot(garment);
+    const source = { shopId, productId, garment, designId: '1', baseHtml: 'abc',
+      baseSha256: 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad' };
+    const evidence = { source, currentHtml: 'abc', fragment: { html: '<!-- fixture -->', spacing: 'none' } };
+    assert.throws(() => descriptionShadow(evidence, garment, shopId, productId), { code: 'DESCRIPTION_EVIDENCE' });
+    assert.throws(() => descriptionShadow({ ...evidence, source: undefined }, garment, shopId, productId));
+  }
 });
