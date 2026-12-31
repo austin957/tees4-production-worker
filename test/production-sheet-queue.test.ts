@@ -333,3 +333,18 @@ test('reviewed families precede singles and unreviewed groups without losing chi
   orderGroupTurns(rows, groups, new Map([[rows[4]!.productSku, { at: 1 }]]));
   assert.deepEqual(rows.map(e => e.row.sourceRow), [25, 26, 23, 24, 20, 21, 22]);
 });
+
+test('a missing sibling supplier code ranks the entire group behind mapped groups without dropping it', () => {
+  const rows = select(Array.from({ length: 6 }, (_, i) => row(20 + i))).ordered;
+  const groups = [0, 2, 4].map(i => rows.slice(i, i + 2));
+  for (const e of rows) e.row.rawColors = '01';
+  rows[1]!.row.rawColors = '01, 57';
+  rows[4]!.row.rawColors = 'Red, Blue';
+  const mappings = new Set(rows.map(e => e.templateId + ':01'));
+  const attempts = new Map([[rows[3]!.productSku, { at: 1 }]]);
+  orderGroupTurns(rows, groups, attempts, mappings);
+  assert.deepEqual(rows.map(e => e.row.sourceRow), [24, 25, 22, 23, 20, 21]);
+  mappings.add(groups[0]![1]!.templateId + ':57');
+  orderGroupTurns(rows, groups, attempts, mappings);
+  assert.deepEqual(rows.map(e => e.row.sourceRow), [24, 25, 20, 21, 22, 23]);
+});

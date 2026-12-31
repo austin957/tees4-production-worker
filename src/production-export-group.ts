@@ -10,7 +10,7 @@ import type { Store } from './store.js';
 import type { AdmissionPolicy } from './production-admission-policy.js';
 import { assertStandingAdmissionPlan } from './production-admission-policy.js';
 import { hoodiePlacement, matchesStandingTemplate, readTemplateEvidence, assertTemplateEvidenceGrant, verifyTemplateCatalog, verifyTemplateSupplierEvidence, projectedTemplateTags } from './production-template-evidence.js';
-import { readVerifiedSupplierColors, assertStandingColorScope } from './production-supplier-color-mapping.js';
+import { readVerifiedSupplierColors, assertStandingColorScope, supplierColorKey } from './production-supplier-color-mapping.js';
 import { assertProductionRowPlan } from './stars-supervised.js';
 import { assertCoordinatedGroup } from './master-input-coordination.js';
 import { assertProductionWindow, assertSkuWindow, assertExportWindow, unattendedCheckpointReserveMs } from './production-schedule.js';
@@ -75,16 +75,25 @@ export function validateGroupGrant(grant: Grant, policy: AdmissionPolicy, now: n
 }
 
 export function orderGroupTurns(ordered: QueuedSource[], groups: QueuedSource[][],
-  attempts: ReadonlyMap<string, { at: number }>) {
+  attempts: ReadonlyMap<string, { at: number }>, mappings?: { has(key: string): boolean }) {
   // Prefer complete reviewed families. Within each tier rotate by the latest child attempt.
   const preferred = new Set(groups.filter(group => group.length >= 2 &&
     group.every(entry => reviewed.has(entry.templateId!))).flat());
   const turns = new Map(ordered.map(e => [e, attempts.get(e.productSku)?.at ?? 0]));
+  const missingColor = new Set<QueuedSource>();
   for (const group of groups) {
+    // Rank the whole family before spending a turn on its first child. Admission still
+    // verifies every live template, name, code and price before registration.
+    if (mappings && preferred.has(group[0]!) && group.some(entry => {
+      const codes = entry.row.rawColors?.split(',').map(value => value.trim()) ?? [];
+      return codes.some(code => /^\d+$/u.test(code)) &&
+        codes.some(code => !/^\d{2}$/u.test(code) || !mappings.has(supplierColorKey(entry.templateId!, code)));
+    })) for (const entry of group) missingColor.add(entry);
     const latest = Math.max(...group.map(e => turns.get(e)!));
     for (const e of group) turns.set(e, latest);
   }
   ordered.sort((a, b) => Number(preferred.has(b)) - Number(preferred.has(a)) ||
+    Number(missingColor.has(a)) - Number(missingColor.has(b)) ||
     turns.get(a)! - turns.get(b)!);
 }
 
@@ -133,7 +142,7 @@ export async function scheduledGroup(input: {
       selection = selectSheetQueue(await readSource(), snapshot.items, ds => queue.readSourceObservations(ds), registry,
         policy, attempts);
       const groups = sharedArtworkCandidates(selection);
-      orderGroupTurns(selection.ordered, groups, attempts);
+      orderGroupTurns(selection.ordered, groups, attempts, readVerifiedSupplierColors(input.colors));
       const picked = await prepareGroupTurn(selection.ordered, groups, async leading => {
         const prepared: SupervisedMockupifyPlan[] = [];
         assertExportWindow(clock(), margin);
