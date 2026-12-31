@@ -178,6 +178,7 @@ export function selectSheetQueue(rows: SupervisedSourceRow[], items: ProductionI
     if (sku === quarantine6240.sku) entry.issue = 'QUARANTINED_UNSETTLED';
     else if (matches.length !== 1 || physicalConflict) entry.issue = 'PREPARATION_DUPLICATE_SOURCE_SKU';
     else if (row.completion === 'Yes' || journal?.trackedCompletion?.completedAt !== undefined) entry.state = 'complete';
+    else if (registry.groups?.quarantined?.some(q => q.artwork === row.artworkSku)) entry.issue = 'QUARANTINED_UNSETTLED';
     else if (registry.groups?.reservations.some(r => r.sku === sku || r.row === row.sourceRow)) entry.issue = 'EXPORT_GROUP_RESERVED';
     else if (journal) entry.state = 'journal';
     else if (rule.issue) entry.issue = rule.issue;

@@ -894,3 +894,70 @@ test('upload uncertainty preserves bounded HTTP evidence across restart without 
     assert.ok(!String(row.body).includes('secret'));
   }
 });
+
+for (const status of [413, 422, 429, 503, null]) {
+  test('durable upload isolation respects capacity and reservations for HTTP ' + status, async t => {
+    const f = await fixture(undefined, false, true);
+    t.after(() => f.close());
+    const plans = structuredClone(f.plans);
+    for (const plan of plans) {
+      plan.mode = 'production';
+      plan.artwork.originalRef = 'drive:fixture@revision:v1';
+      plan.productionRow!.mockupAsset!.originalVersion = '1';
+    }
+    const j = f.store.productionExportGroups();
+    const parent = j.register(plans, f.policy, initialTime);
+    const guard = () => {};
+    const dispatch = (group: typeof parent, request: MockupifyPost) => {
+      const requestDigest = mockupifyRequestDigest(request);
+      const claimed = j.claim(group, { request, requestDigest, designId: null, claimedAt: initialTime, state: 'dispatching',
+        approval: { operation: request.operation, by: 'fixture', evidence: 'fixture', digest: parent.digest, expiresAt: initialTime + 7200000 } }, guard);
+      j.beginTransport(claimed, request.operation, requestDigest, guard);
+      return claimed;
+    };
+    const created = dispatch(parent, { operation: 'create_batch', path: '/api/batches/', json: { name: parent.batchName } });
+    const ready = j.updateGroup({ ...created, batchId: 71, claims: {
+      create_batch: { ...created.claims.create_batch!, state: 'acknowledged' } } },
+      { event: 'acknowledged', operation: 'create_batch', remote: 71, at: initialTime });
+    const upload = dispatch(ready, { operation: 'upload_design', path: '/api/designs/',
+      fields: { ...plans[0]!.review.design, batch: 71, design_id: parent.designReference },
+      file: { name: 'review.png', type: 'image/png', sha256: assetHash } });
+    const claim = upload.claims.upload_design!;
+    const held = j.updateGroup({ ...upload, claims: { ...upload.claims, upload_design: { ...claim, state: 'uncertain' } } },
+      { event: 'uncertain', operation: 'upload_design', at: initialTime, diagnostic: {
+        requestDigest: claim.requestDigest, phase: status ? 'response' : 'sending', timeout: !status, status } });
+    f.restart();
+    const restored = f.store.productionExportGroups();
+    using db = new DatabaseSync(f.filename);
+    const inventory = groupInventory(db)!;
+    assert.equal(inventory.reservations.length, 2);
+    assert.deepEqual(restored.read(parent.id).group, held);
+    if (status !== 413 && status !== 422) {
+      assert.equal(restored.pending()?.group.id, parent.id);
+      assert.equal(inventory.uncertain, 1);
+      return;
+    }
+    assert.equal(restored.pending(), undefined);
+    assert.equal(inventory.quarantined.length, 1);
+    assert.equal(inventory.quarantined[0]!.batch, 71);
+    assert.throws(() => restored.register(plans, f.policy, initialTime), { code: 'QUARANTINED_UNSETTLED' });
+    assert.throws(() => restored.updateGroup(held, {}), { code: 'QUARANTINED_UNSETTLED' });
+    const other = structuredClone(plans);
+    for (const p of other) {
+      const sku = p.source.productSku!.replace('000123-', '000456-');
+      Object.assign(p.source, { sourceRow: p.source.sourceRow + 40, productSku: sku, artworkSku: '000456' });
+      Object.assign(p.correlation, mockupifyCorrelation(masterInput.spreadsheetId, sku),
+        { sourceRow: p.source.sourceRow, productSku: sku, artworkSku: '000456' });
+      p.sourceEvidence = mockupifyDigest([masterInput, [p.source]]);
+      p.artwork.originalRef = 'drive:other@revision:v1';
+      p.artwork.originalSha256 = 'b'.repeat(64);
+      p.productionRow!.mockupAsset!.driveFileId = 'fixture-other';
+    }
+    const next = restored.register(other, f.policy, initialTime);
+    assert.equal(restored.pending()?.group.id, next.id);
+    assert.equal(groupInventory(db)!.reservations.length, 4);
+    assert.deepEqual(restored.read(parent.id).group, held);
+    db.prepare("UPDATE mockupify_export_group_events SET body=json_set(body,'$.at',0) WHERE sequence=1").run();
+    assert.throws(() => groupInventory(db), /QUARANTINE_DRIFT/);
+  });
+}

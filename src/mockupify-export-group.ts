@@ -113,6 +113,7 @@ export class MockupifyExportGroupWorker {
     private readonly guardAuthority: () => void, private readonly masterInputHeaderRow = 1) {}
 
   private authorize(id: string, writing = true) {
+    this.journal.assertActive(id);
     const state = this.journal.read(id);
     const plans = state.children.map(child => child.journal.plan);
     if (this.provider.mode !== this.journal.mode || plans.length < 2 || this.policy.shopId !== this.evidence.shopId ||

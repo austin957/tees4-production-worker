@@ -2,7 +2,7 @@ import { verifyPreparation } from './mockupify-preparation-worker.js';
 import { checkSchema } from './mockupify-durability.js';
 import { exportGroupSchema } from './mockupify-group-schema.js';
 export { exportGroupSchema } from './mockupify-group-schema.js';
-import { groupInventory } from './export-group-inventory.mjs';
+import { groupInventory, sealUploadRejection } from './export-group-inventory.mjs';
 import { originalFromPlan } from './production-admission-artwork.js';
 import type { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
@@ -106,9 +106,14 @@ export class MockupifyExportGroupJournal {
     private readonly verifiedHolds?: () => readonly string[]) {}
 
   pending() {
-    const row = this.db.prepare(`SELECT group_id FROM mockupify_export_group_children
-      WHERE json_extract(body, '$.journal.trackedCompletion.completedAt') IS NULL LIMIT 1`).get();
-    return row ? this.read(String(row.group_id)) : undefined;
+    const id = groupInventory(this.db)?.pending;
+    return id ? this.read(String(id)) : undefined;
+  }
+
+  assertActive(id: string) {
+    if (groupInventory(this.db)?.quarantined.some(q => q.id === id)) {
+      fail('QUARANTINED_UNSETTLED', 'Preserve the isolated design claim and every reservation.');
+    }
   }
 
   register(plans: readonly SupervisedMockupifyPlan[], policy: AdmissionPolicy, now: number) {
@@ -172,6 +177,7 @@ export class MockupifyExportGroupJournal {
       batchId: null, designId: null, exportId: null, claims: {}, terminal: false, revision: 0 };
     return this.transaction(() => {
       if (this.db.prepare('SELECT 1 FROM mockupify_export_groups WHERE id = ?').get(id)) {
+        this.assertActive(id);
         const existing = this.read(id).group;
         return existing;
       }
@@ -206,9 +212,10 @@ export class MockupifyExportGroupJournal {
     // Match only the reviewed immutable journal + event pairs. The fresh registry also verifies
     // the paired Artwork dispatch proof. Never exempt a claim, incomplete export or different body.
     const historical = this.mode === 'production' ? this.verifiedHolds?.() ?? [] : [];
-    if (conflictingSingleExport(this.db, plan.review.shop.id, skip, historical) ||
-      this.db.prepare(`SELECT 1 FROM mockupify_export_group_children WHERE group_id <> ?
-        AND json_extract(body,'$.journal.trackedCompletion.completedAt') IS NULL`).get(groupId)) {
+    const inventory = groupInventory(this.db);
+    if (!inventory || inventory.quarantined.some(q => q.id === groupId || !q.artwork || q.artwork === plan.source.artworkSku) ||
+        conflictingSingleExport(this.db, plan.review.shop.id, skip, historical) ||
+        (inventory.pending && inventory.pending !== groupId)) {
       fail('EXPORT_GROUP_CAPACITY', 'Reconcile outstanding claims and complete every prior garment first.');
     }
   }
@@ -240,6 +247,7 @@ export class MockupifyExportGroupJournal {
   }
 
   private saveGroup(group: ExportGroup, event: object) {
+    this.assertActive(group.id);
     if (reserved6240(group)) fail('QUARANTINED_UNSETTLED', 'Reserved historical provider identity.');
     const next = { ...group, revision: group.revision + 1 };
     const result = this.db.prepare(`UPDATE mockupify_export_groups SET batch_id=?,design_id=?,export_id=?,revision=?,body=?
@@ -248,7 +256,10 @@ export class MockupifyExportGroupJournal {
       .run(group.batchId, group.designId, group.exportId, next.revision, JSON.stringify(next), group.id, group.revision,
         group.batchId, group.designId, group.exportId, Number(group.terminal));
     if (result.changes !== 1) fail('EXPORT_GROUP_CHANGED', 'Reload the durable group before continuing.');
-    this.event(group.id, null, event);
+    const detail = event as { event?: string; operation?: string; diagnostic?: { phase: string; status: number; timeout: boolean } };
+    const local = this.mode === 'production' && detail.event === 'uncertain' && detail.operation === 'upload_design' &&
+      detail.diagnostic?.phase === 'response' && !detail.diagnostic.timeout && [413, 422].includes(detail.diagnostic.status);
+    this.event(group.id, null, local ? sealUploadRejection(this.db, group.id, event) : event);
     return next;
   }
 
@@ -269,6 +280,7 @@ export class MockupifyExportGroupJournal {
   }
 
   private saveChild(child: GroupChild, event: object) {
+    this.assertActive(child.groupId);
     const j = child.journal;
     const prior = this.read(child.groupId).children.find(c => c.templateId === child.templateId);
     if (!prior || prior.journal.trackedCompletion?.completedAt !== undefined ||

@@ -111,9 +111,11 @@ function inspectDatabase(db, name, settledDispatches = []) {
   if (applicationIds[kind] !== undefined) requireThat(applicationId === applicationIds[kind] &&
     userVersion === (kind === 'workerQueue' ? 3 : 1), name + ': SQLITE_DATABASE_IDENTITY');
   const blockers = {};
+  let isolatedGroups;
   if (kind === 'worker') {
     const groups = groupInventory(db);
     if (groups) {
+      isolatedGroups = groups.quarantined;
       blockers.incompleteGroupChildren = groups.incomplete;
       blockers.uncertainGroupClaims = groups.uncertain;
     }
@@ -166,7 +168,7 @@ function inspectDatabase(db, name, settledDispatches = []) {
   const quarantine = name === 'worker' ? verified6240(db) : undefined;
   const ok = Object.entries(blockers).every(([key, value]) =>
     value === (key === 'unsettledMockupify' && quarantine ? 1 : 0));
-  return { applicationId, userVersion, tables, blockers, integrity: 'ok', ok, ...(quarantine ? { quarantine } : {}) };
+  return { applicationId, userVersion, tables, blockers, integrity: 'ok', ok, ...(isolatedGroups?.length ? { isolatedGroups } : {}), ...(quarantine ? { quarantine } : {}) };
 }
 
 function readOnlyDatabase(path) {
