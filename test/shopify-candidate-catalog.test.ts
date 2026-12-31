@@ -155,3 +155,25 @@ test('two independent batches include every projected candidate and reject trunc
     } else await assert.rejects(f.run(), { code: 'SHOPIFY_CANDIDATE_CHANGED' });
   }
 });
+
+test('incremental verification reads only changed owners across bounded pages and rejects second-pass drift', async t => {
+  const f = fixture(t, Array.from({ length: 150 }, (_, i) => product(i + 1)));
+  for (const p of f.state.products.slice(0, 61)) p.updatedAt = new Date(start + 500).toISOString();
+  const pages: number[] = [];
+  const reader = { ...f.reader, async *catalogDetails(ids: string[]) {
+    pages.push(ids.length);
+    for (const id of ids) {
+      const snapshot = structuredClone(f.state.products.find(p => p.id === id)!);
+      if (pages.length === 8) snapshot.variants[0]!.sku = 'changed';
+      yield { id, snapshot };
+    }
+  } };
+  const catalog = new CandidateIdentityCatalog(f.path);
+
+  const run = () => scanCandidateIdentity(catalog, reader, shop.id, keys, () => f.state.now, withoutBatchStages, relevant);
+  try {
+    assert.equal((await run())?.products.size, 61);
+    assert.deepEqual(pages, [60, 1, 60, 1]);
+    await assert.rejects(run(), { code: 'SHOPIFY_CANDIDATE_CHANGED' });
+  } finally { catalog.close(); }
+});

@@ -325,3 +325,11 @@ test('group turns discard held siblings, preserve FIFO and stop on provider defe
   await prepareGroupTurn(singleton, groups.slice(0, 3), async () => assert.fail('skip FIFO'));
   assert.equal(singleton.length, 7);
 });
+
+test('reviewed families precede singles and unreviewed groups without losing child rotation', () => {
+  const rows = select(Array.from({ length: 7 }, (_, i) => row(20 + i))).ordered;
+  const groups = [1, 3, 5].map(i => rows.slice(i, i + 2));
+  groups[0]![0]!.templateId = 999999;
+  orderGroupTurns(rows, groups, new Map([[rows[4]!.productSku, { at: 1 }]]));
+  assert.deepEqual(rows.map(e => e.row.sourceRow), [25, 26, 23, 24, 20, 21, 22]);
+});

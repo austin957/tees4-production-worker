@@ -76,13 +76,16 @@ export function validateGroupGrant(grant: Grant, policy: AdmissionPolicy, now: n
 
 export function orderGroupTurns(ordered: QueuedSource[], groups: QueuedSource[][],
   attempts: ReadonlyMap<string, { at: number }>) {
-  // One turn per artwork. Preserve singleton priority and FIFO for equal timestamps.
+  // Prefer complete reviewed families. Within each tier rotate by the latest child attempt.
+  const preferred = new Set(groups.filter(group => group.length >= 2 &&
+    group.every(entry => reviewed.has(entry.templateId!))).flat());
   const turns = new Map(ordered.map(e => [e, attempts.get(e.productSku)?.at ?? 0]));
   for (const group of groups) {
     const latest = Math.max(...group.map(e => turns.get(e)!));
     for (const e of group) turns.set(e, latest);
   }
-  ordered.sort((a, b) => turns.get(a)! - turns.get(b)!);
+  ordered.sort((a, b) => Number(preferred.has(b)) - Number(preferred.has(a)) ||
+    turns.get(a)! - turns.get(b)!);
 }
 
 // Only before registration. A local hold consumes a turn for the whole family.

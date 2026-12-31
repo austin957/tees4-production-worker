@@ -13,7 +13,8 @@ import type { CatalogProduct, ProductRead, ShopifyReadContext, ShopifyReadonlyCl
 const applicationId = 0x54344349;
 export const candidateCatalogMaxAgeMs = 24 * 60 * 60_000;
 export const versionOverlapMs = 2_000;
-const maxProductReads = 60;
+const detailBatchSize = 60;
+const maxProductReads = 4 * detailBatchSize;
 const key = (...parts: string[]) => JSON.stringify(parts);
 const normalizedSet = (values: string[]) => JSON.stringify([...new Set(values.map(normalize).filter(Boolean))].sort());
 
@@ -173,11 +174,16 @@ async function stableBatch(reader: CandidateCatalogReader, ids: string[], contex
   if (!batch || ids.length < 2) return;
   const read = async () => {
     const rows = new Map<string, ProductRead>();
-    for await (const { id, snapshot, issue } of batch.call(reader, ids, context)) {
-      if (issue || !snapshot || id !== ids[rows.size] || snapshot.id !== id) {
-        throw new WorkerError('SHOPIFY_CANDIDATE_CHANGED', 'Require exact candidate detail batch membership.');
+    for (let offset = 0; offset < ids.length; offset += detailBatchSize) {
+      context.signal?.throwIfAborted();
+      const part = ids.slice(offset, offset + detailBatchSize);
+      for await (const { id, snapshot, issue } of batch.call(reader, part, context)) {
+        if (issue || !snapshot || id !== part[rows.size - offset] || snapshot.id !== id) {
+          throw new WorkerError('SHOPIFY_CANDIDATE_CHANGED', 'Require exact candidate detail batch membership.');
+        }
+        rows.set(id, snapshot);
       }
-      rows.set(id, snapshot);
+      if (rows.size !== offset + part.length) throw new WorkerError('SHOPIFY_CANDIDATE_CHANGED', 'Incomplete candidate detail batch.');
     }
     if (rows.size !== ids.length) throw new WorkerError('SHOPIFY_CANDIDATE_CHANGED', 'Incomplete candidate detail batch.');
     return rows;
@@ -229,7 +235,7 @@ export async function scanCandidateIdentity<T>(catalog: CandidateIdentityCatalog
     ...initial.filter(product => known.get(product.id) !== product.updatedAt).map(product => product.id),
     ...changes.map(change => change.productId), ...skuOwners.map(owner => owner.productId)]);
   // A disappeared projected hit or journal binding remains ambiguous until a full reconciliation.
-  if ([...ids].some(id => !versions.has(id)) || ids.size > maxProductReads) return;
+  if ([...ids].some(id => !versions.has(id)) || ids.size > (shopify.catalogDetails ? maxProductReads : detailBatchSize)) return;
   const products = new Map<string, ReadProduct<T>>();
   await stage('CANDIDATE_CATALOG_AUTHORITATIVE_DETAILS', async (signal, report) => {
     const prior = metrics.requests;
