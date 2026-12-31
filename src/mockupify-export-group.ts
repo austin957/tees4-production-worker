@@ -1,4 +1,4 @@
-import { maintenanceDigest, maintenanceTargets, type MaintenanceRead, type MaintenanceRehearsal } from './group-maintenance.js';
+import { maintenanceDigest, maintenanceTargets, nativeSteps, rehearsalSteps, type NativeMaintenance, type MaintenanceRead, type MaintenanceRehearsal } from './group-maintenance.js';
 import { assertStandingColorScope } from './production-supplier-color-mapping.js';
 import { assertCoordinatedGroup, trackCoordinatedWorkbookWrite, withMasterInputCoordination } from './master-input-coordination.js';
 import type { Store } from './store.js';
@@ -60,6 +60,7 @@ export interface GroupDispatch {
 }
 export interface GroupEvidence {
   rehearsal?: MaintenanceRehearsal;
+  native?: NativeMaintenance;
   shopId: string;
   readSource(): Promise<SupervisedSourceRow[]>;
   readProduct(gid: string): Promise<ProductRead>;
@@ -445,18 +446,30 @@ export class MockupifyExportGroupWorker {
     }
     const current = () => this.journal.read(id).children.find(c => c.templateId === child!.templateId)!;
     const rehearsal = this.evidence.rehearsal;
-    if ((rehearsal || child.maintenance) && (!rehearsal || this.journal.mode !== 'simulate' ||
-        this.provider.mode !== 'simulate' || group.exportId === 20304 || child.tagClaimedAt || child.skuDispatchAt)) {
-      stop('MAINTENANCE_SCOPE', 'Native maintenance requires an isolated simulated group.');
+    const native = this.evidence.native;
+    const maintenance = native ?? rehearsal;
+    const steps = native ? nativeSteps : rehearsalSteps;
+    if ((native && (rehearsal || this.journal.mode !== 'production' || this.provider.mode !== 'production')) ||
+        (rehearsal && (this.journal.mode !== 'simulate' || this.provider.mode !== 'simulate')) ||
+        (child.maintenance && !maintenance) || (maintenance && (group.exportId === 20304 ||
+          child.tagClaimedAt !== undefined || child.skuDispatchAt !== undefined ||
+          (!child.maintenance && child.journal.trackedCompletion)))) {
+      stop('MAINTENANCE_SCOPE', 'Require the original maintenance authority and a new eligible export.');
     }
+    native?.requireNewExport(group.claims.start_export?.claimedAt ?? NaN);
+    const policyFor = (initial: MaintenanceRead) => native ? native.policy(initial, sku) : rehearsal!.policy(gid);
     const verify = async () => {
       const latest = current();
       const product = await read();
-      if (latest.maintenance && rehearsal) {
+      if (latest.maintenance && maintenance) {
         const { initial, receipts, policyDigest } = latest.maintenance;
         const state = directSkuTargets(latest.journal, initial);
-        const plan = maintenanceTargets(this.evidence.shopId, sku, initial, rehearsal, state.targets);
-        const final = receipts.length === 4 && receipts.every(r => r.verifiedAt !== undefined);
+        const plan = maintenanceTargets(this.evidence.shopId, sku, initial, policyFor(initial), state.targets);
+        const final = receipts.length === steps.length && receipts.every(r => r.verifiedAt !== undefined);
+        if (receipts.length > steps.length || receipts.some((r, i) => r.step !== steps[i] ||
+            r.digest !== maintenanceDigest(plan.stages[r.step]) || (i < receipts.length - 1 && r.verifiedAt === undefined))) {
+          stop('MAINTENANCE_DRIFT', 'Invalid maintenance stage sequence.');
+        }
         if (plan.policyDigest !== policyDigest || latest.journal.directFinalization?.digest !== state.digest ||
             (final && maintenanceDigest(product) !== maintenanceDigest(plan.stages.cleanup))) {
           stop('MAINTENANCE_DRIFT', 'Reconcile changed policy or product before completion.');
@@ -498,13 +511,13 @@ export class MockupifyExportGroupWorker {
         digest: state.digest, claimedAt: this.clock(), publishedAt: null,
       } } }, { event: 'final_skus_claimed', at: this.clock() });
     }
-    if (rehearsal) {
+    if (maintenance) {
       const initial = child.maintenance?.initial ?? await read() as MaintenanceRead;
       const baseline = directSkuTargets(child.journal, initial);
-      const { stages, policyDigest } = maintenanceTargets(this.evidence.shopId, sku, initial, rehearsal, baseline.targets);
+      const { stages, policyDigest } = maintenanceTargets(this.evidence.shopId, sku, initial, policyFor(initial), baseline.targets);
       const checkpoint = child.maintenance ?? { initial, policyDigest, receipts: [] };
       let prior: ProductRead = initial;
-      for (const [index, step] of (['sku', 'content', 'publication', 'cleanup'] as const).entries()) {
+      for (const [index, step] of steps.entries()) {
         const target = stages[step];
         const digest = maintenanceDigest(target);
         const receipt = checkpoint.receipts[index];
@@ -514,6 +527,12 @@ export class MockupifyExportGroupWorker {
         if (receipt?.verifiedAt === undefined) {
           await this.verifySources([plan], false, true);
           if (!receipt) {
+            if (native && step === 'publication') {
+              const media = await this.evidence.readMedia?.(gid);
+              if (media?.mediaContentType !== 'IMAGE' || media.status !== 'READY') {
+                stop('SHOPIFY_ARTWORK_PENDING', 'Verify the featured image before publishing.');
+              }
+            }
             if (maintenanceDigest(await read()) !== maintenanceDigest(prior)) {
               stop('MAINTENANCE_DRIFT', 'Unexpected pre-dispatch product.');
             }
@@ -521,10 +540,16 @@ export class MockupifyExportGroupWorker {
             checkpoint.receipts.push({ step, digest, claimedAt: this.clock() });
             child = this.journal.updateChild({ ...child, maintenance: checkpoint }, { event: 'maintenance_claim', step, digest });
             guard();
-            if (step === 'sku') {
+            if (maintenanceDigest(prior) === digest) {
+              // Already at the exact target. The independent read below is still mandatory.
+            } else if (step === 'sku') {
               await writer.updateSkus(skuBulkUpdateRequest(gid, baseline.targets.filter(v => v.observedSku !== v.targetSku)));
             } else if (step === 'cleanup') await writer.removeAdjustTag(gid);
-            else await rehearsal.apply(step, structuredClone(target));
+            else if (native && step !== 'content') {
+              await native.apply(step, structuredClone(target));
+            } else if (rehearsal && (step === 'content' || step === 'publication')) {
+              await rehearsal.apply(step, structuredClone(target));
+            } else stop('MAINTENANCE_SCOPE', 'Unexpected maintenance stage.');
           }
           if (maintenanceDigest(await read()) !== digest) {
             stop('MAINTENANCE_UNCERTAIN', 'Reconcile the claimed stage without resending.');
@@ -633,7 +658,7 @@ export async function runSharedArtworkCycle(options: {
   const { store, policy, provider, evidence, writer, sheet, clock } = options;
   const production = options.production;
   const mode = production ? 'production' : 'simulate';
-  if (production && evidence.rehearsal) stop('MAINTENANCE_SCOPE', 'Rehearsal requires simulation.');
+  if ((production && evidence.rehearsal) || (!production && evidence.native)) stop('MAINTENANCE_SCOPE', 'Rehearsal requires simulation.');
   if ((!production && typeof options.coordinate !== 'function') || [provider, writer, sheet].some(adapter => adapter.mode !== mode) ||
       (production && (production.env.TEES4_SHARED_ARTWORK_EXPORT !== 'true' || !/^[a-f0-9]{64}$/.test(production.groupId)))) {
     stop('EXPORT_GROUP_SCOPE', 'Require matching adapters and explicit group authorization.');
@@ -699,7 +724,7 @@ export async function runSharedArtworkCycle(options: {
             } catch (error) {
               // A missing image is transient. Retry this garment on the next observation.
               if (error instanceof WorkerError && error.code === 'SHOPIFY_ARTWORK_PENDING') continue;
-              if (!production && evidence.rehearsal && error instanceof WorkerError && error.code === 'MAINTENANCE_POLICY_HOLD') {
+              if ((evidence.rehearsal || evidence.native) && error instanceof WorkerError && error.code === 'MAINTENANCE_POLICY_HOLD') {
                 const held = journal.read(group.id).children.find(c => c.templateId === fresh.templateId)!;
                 journal.updateChild({ ...held, issue: error.code }, { event: 'maintenance_policy_hold', at: clock() });
                 continue;

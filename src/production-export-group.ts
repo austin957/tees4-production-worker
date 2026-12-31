@@ -1,3 +1,5 @@
+import { maintenanceCutover, nativeShopify } from './shopify-native-maintenance.js';
+import { hasMaintenanceScopes } from './shopify-readonly.js';
 import { isSkippableAdmissionIssue } from './production-mockupify-authorized-cycle.js';
 import { isDeepStrictEqual } from 'node:util';
 import { resolveStandingPhaseCColors } from './production-phase-c-artwork-evidence.js';
@@ -170,6 +172,7 @@ export async function scheduledGroup(input: {
   validateGroupGrant(grant, policy, clock());
   const skuAuthority = () => verifyAutomaticSkuAuthority(store, { shopId: policy.shopId, readPolicy: input.readPolicy }, clock());
   const authority = skuAuthority();
+  const cutover = maintenanceCutover(env, authority.installationId, clock);
   const template = (plan: SupervisedMockupifyPlan) => {
     const id = plan.correlation.mockupifyTemplateId;
     const rule = policy.templates.find(t => t.id === id);
@@ -191,6 +194,7 @@ export async function scheduledGroup(input: {
     input.guard();
     store.productionPipeline.guard(input.lease);
     validateGroupGrant(grant, policy, clock());
+    cutover?.verify();
     if (env.TEES4_SHARED_ARTWORK_EXPORT !== 'true' ||
         !store.hasVerifiedMockupifyDurability() || skuAuthority().digest !== authority.digest) hold();
     for (const plan of plans) template(plan);
@@ -232,6 +236,8 @@ export async function scheduledGroup(input: {
   const readerShop = await shopify.verifyShop();
   if (readerShop.id !== policy.shopId || readerShop.domain !== policy.shopDomain ||
       !readerShop.scopes.includes('read_publications') || !readerShop.scopes.includes('read_products')) hold();
+  if (cutover && !hasMaintenanceScopes(readerShop.scopes)) hold();
+  const native = cutover ? nativeShopify(env, authority.installationId, guard, clock) : undefined;
   const result = await runSharedArtworkCycle({
     store, policy, production: { env, lease: input.lease, groupId, guard }, provider, clock, readRegistry,
     select: () => selection ?? hold(),
@@ -240,7 +246,11 @@ export async function scheduledGroup(input: {
     evidence: {
       shopId: policy.shopId, readSource, finishArtwork: input.finishArtwork, verifyArtwork: async (plan, tracked) => { await artwork(plan, tracked); },
       readMedia: gid => shopify.exportFeaturedMedia(gid),
-      readProduct: gid => shopify.productForExport(gid),
+      ...(native && cutover ? { native: { requireNewExport: cutover.requireNewExport, policy: cutover.policy, apply: native.apply } } : {}),
+      readProduct: async gid => {
+        const product = await shopify.productForExport(gid);
+        return native ? native.read(product) : product;
+      },
       assertSkuOwners: (gid, expected) => shopify.assertFinalSkuOwners(gid, expected),
       async verifyPreflight(children, op, group) {
         await shopify.verifyExportPublicationAccess();

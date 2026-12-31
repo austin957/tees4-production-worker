@@ -65,3 +65,15 @@ export function descriptionShadow(input: unknown, garment: string, shopId: strin
   const { state, expectedSha256 } = compareDescription(base, current, html, separator);
   return { ...provenance, state, expectedSha256 };
 }
+
+export function verifiedFragment(garment: string, input: unknown, base: string) {
+  const policy = fragments.get(garment);
+  const fragment = object(input, 'Approved garment fragment');
+  if (!policy || typeof fragment.html !== 'string' || hash(fragment.html) !== policy.digest ||
+      fragment.spacing !== policy.spacing || !base.trim() || base.includes(fragment.html) ||
+      (policy.spacing === 'default' && (/[<>]/.test(base) || /\s$/.test(base)))) {
+    throw new WorkerError('MAINTENANCE_POLICY_HOLD', 'Verify original description, fragment and spacing.');
+  }
+  const separator: '' | ' ' = policy.spacing === 'none' ? '' : ' ';
+  return { fragment: fragment.html, separator };
+}

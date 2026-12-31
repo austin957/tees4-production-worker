@@ -87,7 +87,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./test/pr35-release-preflight.ps1
       - name: Test current maintenance shadow on Windows
-        run: node --disable-warning=ExperimentalWarning --test dist/test/product-maintenance.test.js
+        run: node --disable-warning=ExperimentalWarning --test dist/test/product-maintenance.test.js dist/test/shopify-native-maintenance.test.js
       - name: Check out the exact approved release separately from the development build
         if: github.event.pull_request.number == 35
         uses: actions/checkout@v4

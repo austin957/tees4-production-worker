@@ -5,7 +5,14 @@ import { shadowProductMaintenance } from './product-maintenance.js';
 import type { ProductRead } from './shopify-readonly.js';
 
 export type MaintenanceRead = ProductRead & { publicationIds: string[] };
-export type MaintenanceStep = 'sku' | 'content' | 'publication' | 'cleanup';
+export const nativeSteps = ['sku', 'description', 'prices', 'order', 'publication', 'cleanup'] as const;
+export const rehearsalSteps = ['sku', 'content', 'publication', 'cleanup'] as const;
+export type MaintenanceStep = typeof nativeSteps[number] | 'content';
+export interface NativeMaintenance {
+  requireNewExport(claimedAt: number): void;
+  policy(initial: MaintenanceRead, productSku: string): ReturnType<MaintenanceRehearsal['policy']>;
+  apply(step: 'description' | 'prices' | 'order' | 'publication', target: MaintenanceRead): Promise<void>;
+}
 export interface MaintenanceCheckpoint {
   initial: MaintenanceRead;
   policyDigest: string;
@@ -19,12 +26,12 @@ export interface MaintenanceRehearsal {
 }
 
 export function maintenanceDigest({ updatedAt: _timestamp, ...product }: ProductRead) {
-  return mockupifyDigest(product);
+  return mockupifyDigest({ ...product, publishedAt: product.hasSalesChannelPublication ? true : product.publishedAt });
 }
 
-export function maintenanceTargets(shopId: string, productSku: string, initial: MaintenanceRead, adapter: MaintenanceRehearsal,
+export function maintenanceTargets(shopId: string, productSku: string, initial: MaintenanceRead, policy: ReturnType<MaintenanceRehearsal['policy']>,
   targets: { variantId: string; targetSku: string }[]) {
-  const policy = adapter.policy(initial.id);
+
   if (!productSku.endsWith('-' + policy.garment) ||
       !initial.descriptionHtml || !initial.tags.includes('adjust') || initial.tags.includes('master') ||
       initial.publicationIds?.length !== 0 || initial.hasSalesChannelPublication !== false || initial.publishedAt !== null ||
@@ -38,15 +45,17 @@ export function maintenanceTargets(shopId: string, productSku: string, initial: 
   const skus = new Map(targets.map(v => [v.variantId, v.targetSku]));
   const sku = { ...initial, variants: initial.variants.map(v => ({ ...v, sku: skus.get(v.id!)! })) };
   const byId = new Map(sku.variants.map(v => [v.id, v]));
-  const prices = new Map(report.variants.map(v => [v.id, v.expected]));
+  const pricesById = new Map(report.variants.map(v => [v.id, v.expected]));
   const content = { ...sku, descriptionHtml: compareDescription(initial.descriptionHtml, initial.descriptionHtml,
     policy.fragment, policy.separator).expected, variants: report.expectedOrder.map(id => {
-      const price = prices.get(id);
+      const price = pricesById.get(id);
       if (!price || !skus.has(id)) throw new WorkerError('MAINTENANCE_POLICY_HOLD', 'Unresolved size or pricing evidence.');
       return { ...byId.get(id)!, ...price };
     }) };
   const publication = { ...content, publicationIds: [...policy.destinations], hasSalesChannelPublication: true };
   const cleanup = { ...publication, tags: publication.tags.filter(tag => tag !== 'adjust') };
-  const stages = { sku, content, publication, cleanup };
+  const description = { ...sku, descriptionHtml: content.descriptionHtml };
+  const prices = { ...description, variants: sku.variants.map(v => ({ ...v, ...pricesById.get(v.id!)! })) };
+  const stages = { sku, description, prices, order: content, content, publication, cleanup };
   return { stages, policyDigest: mockupifyDigest([shopId, report.policyVersion, policy, stages]) };
 }
