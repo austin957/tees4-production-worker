@@ -40,7 +40,7 @@ export function groupedProvider(store: Store, env: NodeJS.ProcessEnv, clock: () 
       if (designs.length !== 1 || !group.designId || !group.batchId) hold();
       assertDesign(designs[0]!, designPlan(plan, group), group.batchId, group.designId);
     },
-    async send(request, png, { group, plans, guard: check }) {
+    async send(request, png, { group, plans, guard: check, observeHttp }) {
       const op = request.operation;
       const authorized = (previous: 'create_batch' | 'upload_design') =>
         ['acknowledged', 'recovered'].includes(group.claims[previous]?.state ?? '');
@@ -79,15 +79,19 @@ export function groupedProvider(store: Store, env: NodeJS.ProcessEnv, clock: () 
       journal.beginTransport(group, op, digest, boundary);
       boundary();
       // A single network attempt. Every failure after claiming requires reconciliation.
+      observeHttp?.('sending');
       const response = await transport('https://mockupify.io' + request.path,
         { method: 'POST', body, headers, redirect: 'error', signal: AbortSignal.timeout(30_000) });
+      observeHttp?.('response', response);
       if (response.status === 429) {
         if (transport === fetch) sharedBudget.limited(response.headers.get('retry-after'));
         const now = clock();
         store.deferMockupifyRequests(now + mockupifyRetryDelay(response.headers.get('retry-after'), 0, now));
       }
       if (response.status !== (op === 'start_export' ? 202 : 201)) hold();
+      observeHttp?.('decoding');
       const value: unknown = await response.json();
+      observeHttp?.('validating');
       if (op === 'create_batch') {
         const batch = parseBatch(value);
         if (batch.name !== group.batchName || batch.designsCount !== 0) hold();

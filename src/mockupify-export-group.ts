@@ -55,6 +55,8 @@ export type GroupProvider = Reads & { mode: SupervisedMockupifyPlan['mode'];
   verifyDesign(group: ExportGroup, plan: SupervisedMockupifyPlan): Promise<void>;
 };
 export interface GroupDispatch {
+  // Only bounded transport metadata. Never persist payloads, headers or exception text.
+  observeHttp?(phase: 'sending' | 'response' | 'decoding' | 'validating', response?: Response): void;
   group: ExportGroup;
   plans: readonly SupervisedMockupifyPlan[];
   guard: () => void;
@@ -297,15 +299,28 @@ export class MockupifyExportGroupWorker {
     this.provider.reserveDispatch?.();
     const dispatch = this.journal.claim(group, claim, guard);
     let remote: number;
+    let phase = 'before_transport';
+    let status: number | null = null;
+    let requestId: string | null = null;
     try {
       guard();
       remote = await this.provider.send(request, op === 'upload_design' ? png : undefined, {
         group: dispatch, plans, guard,
+        observeHttp(step, response) {
+          phase = step;
+          if (!response) return;
+          status = response.status;
+          const id = response.headers.get('x-request-id');
+          if (id && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(id)) requestId = id;
+        },
       });
       if (!Number.isSafeInteger(remote) || remote <= 0) stop('EXPORT_GROUP_ACK_INVALID', 'The response did not identify a provider record.');
-    } catch {
+    } catch (error) {
+      const at = this.clock();
+      const diagnostic = { phase, status, requestId, requestDigest, elapsedMs: at - claim.claimedAt,
+        timeout: error instanceof Error && error.name === 'TimeoutError' };
       this.journal.updateGroup({ ...dispatch, claims: { ...dispatch.claims, [op]: { ...dispatch.claims[op]!, state: 'uncertain' } } },
-        { event: 'uncertain', operation: op, at: this.clock() });
+        { event: 'uncertain', operation: op, at, diagnostic });
       return stop('EXPORT_GROUP_UNCERTAIN', 'Verify the existing provider claim before continuing.');
     }
     return this.acknowledge(dispatch, op, remote, 'acknowledged');

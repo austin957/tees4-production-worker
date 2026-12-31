@@ -860,3 +860,37 @@ test('scheduled group may prepare assets but cannot claim an export with unresol
   assert.equal(group.claims.start_export, undefined);
   assert.equal(group.exportId, null);
 });
+
+test('upload uncertainty preserves bounded HTTP evidence across restart without a second POST', async t => {
+  for (const status of [null, 400, 429, 503, 201]) {
+    const f = await fixture();
+    t.after(() => f.close());
+    const id = (await f.register()).id;
+    await f.worker.advance(id);
+    let sent = 0;
+    const uuid = '10000000-0000-0000-0000-000000000001';
+    f.provider.send = async (_, __, dispatch) => {
+      sent++;
+      dispatch.observeHttp!('sending');
+      if (!status) throw new DOMException('secret', 'TimeoutError');
+      dispatch.observeHttp!('response', new Response('secret', { status, headers: {
+        'x-request-id': status === 400 ? uuid : 'secret', 'set-cookie': 'secret' } }));
+      if (status === 201) dispatch.observeHttp!('decoding');
+      throw Error('secret');
+    };
+    await assert.rejects(f.worker.advance(id, png), { code: 'EXPORT_GROUP_UNCERTAIN' });
+    f.restart();
+    await assert.rejects(f.worker.advance(id, png), { code: 'EXPORT_GROUP_UNCERTAIN' });
+    assert.equal(sent, 1);
+    using db = new DatabaseSync(f.filename, { readOnly: true });
+    const row = db.prepare('SELECT body FROM mockupify_export_group_events WHERE group_id=? ORDER BY sequence DESC LIMIT 1').get(id)!;
+    const event = JSON.parse(String(row.body));
+    assert.equal(event.event, 'uncertain');
+    assert.equal(event.diagnostic.status, status);
+    assert.equal(event.diagnostic.timeout, !status);
+    assert.equal(event.diagnostic.phase, !status ? 'sending' : status === 201 ? 'decoding' : 'response');
+    assert.equal(event.diagnostic.requestId, status === 400 ? uuid : null);
+    assert.equal(event.diagnostic.requestDigest, f.journal.read(id).group.claims.upload_design!.requestDigest);
+    assert.ok(!String(row.body).includes('secret'));
+  }
+});
