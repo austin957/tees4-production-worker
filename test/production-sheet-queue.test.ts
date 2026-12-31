@@ -348,3 +348,20 @@ test('a missing sibling supplier code ranks the entire group behind mapped group
   orderGroupTurns(rows, groups, attempts, mappings);
   assert.deepEqual(rows.map(e => e.row.sourceRow), [24, 25, 20, 21, 22, 23]);
 });
+
+test('a journal title match on one sibling ranks the family behind independent groups without authorizing it', async () => {
+  const rows = select(Array.from({ length: 6 }, (_, i) => row(20 + i))).ordered;
+  const groups = [0, 2, 4].map(i => rows.slice(i, i + 2));
+  rows[1]!.row.title = 'Jolly Jingle Bow';
+  const attempts = new Map([[rows[2]!.productSku, { at: 2 }], [rows[4]!.productSku, { at: 1 }]]);
+  orderGroupTurns(rows, groups, attempts, undefined, new Set(['Jolly Jingle Bow']));
+  assert.deepEqual(rows.map(e => e.row.sourceRow), [24, 25, 22, 23, 20, 21]);
+  const visited: number[] = [];
+  await assert.rejects(prepareGroupTurn(rows, groups, async group => {
+    visited.push(group[0]!.row.sourceRow);
+    if (group === groups[0]) throw new Error('PREPARATION_MOCKUPIFY_RECONCILIATION_REQUIRED');
+    return undefined;
+  }), /PREPARATION_MOCKUPIFY_RECONCILIATION_REQUIRED/);
+  assert.deepEqual(visited, [24, 22, 20]);
+  assert.equal(isSkippableAdmissionIssue('PREPARATION_MOCKUPIFY_RECONCILIATION_REQUIRED'), false);
+});

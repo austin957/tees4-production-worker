@@ -75,11 +75,15 @@ export function validateGroupGrant(grant: Grant, policy: AdmissionPolicy, now: n
 }
 
 export function orderGroupTurns(ordered: QueuedSource[], groups: QueuedSource[][],
-  attempts: ReadonlyMap<string, { at: number }>, mappings?: { has(key: string): boolean }) {
+  attempts: ReadonlyMap<string, { at: number }>, mappings?: { has(key: string): boolean },
+  priorTitles: ReadonlySet<string> = new Set()) {
   // Prefer complete reviewed families. Within each tier rotate by the latest child attempt.
   const preferred = new Set(groups.filter(group => group.length >= 2 &&
     group.every(entry => reviewed.has(entry.templateId!))).flat());
   const turns = new Map(ordered.map(e => [e, attempts.get(e.productSku)?.at ?? 0]));
+  // A title collision may stop preparation before an attempt is recorded. Rank only;
+  // every group still needs full provider reconciliation before admission.
+  const titleRisk = new Set(groups.filter(g => g.some(e => e.row.title && priorTitles.has(e.row.title))).flat());
   const missingColor = new Set<QueuedSource>();
   for (const group of groups) {
     // Rank the whole family before spending a turn on its first child. Admission still
@@ -94,6 +98,7 @@ export function orderGroupTurns(ordered: QueuedSource[], groups: QueuedSource[][
   }
   ordered.sort((a, b) => Number(preferred.has(b)) - Number(preferred.has(a)) ||
     Number(missingColor.has(a)) - Number(missingColor.has(b)) ||
+    Number(titleRisk.has(a)) - Number(titleRisk.has(b)) ||
     turns.get(a)! - turns.get(b)!);
 }
 
@@ -142,7 +147,8 @@ export async function scheduledGroup(input: {
       selection = selectSheetQueue(await readSource(), snapshot.items, ds => queue.readSourceObservations(ds), registry,
         policy, attempts);
       const groups = sharedArtworkCandidates(selection);
-      orderGroupTurns(selection.ordered, groups, attempts, readVerifiedSupplierColors(input.colors));
+      orderGroupTurns(selection.ordered, groups, attempts, readVerifiedSupplierColors(input.colors),
+        new Set(registry.exports.flatMap(({ journal }) => journal.designId && journal.plan.source.title ? [journal.plan.source.title] : [])));
       const picked = await prepareGroupTurn(selection.ordered, groups, async leading => {
         const prepared: SupervisedMockupifyPlan[] = [];
         assertExportWindow(clock(), margin);
