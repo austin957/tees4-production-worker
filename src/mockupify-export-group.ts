@@ -475,7 +475,7 @@ export class MockupifyExportGroupWorker {
       stop('MAINTENANCE_SCOPE', 'Require the original maintenance authority and a new eligible export.');
     }
     native?.requireNewExport(group.claims.start_export?.claimedAt ?? NaN);
-    const policyFor = (initial: MaintenanceRead) => native ? native.policy(initial, sku) : rehearsal!.policy(gid);
+    const policyFor = (initial: MaintenanceRead) => native ? native.policy(initial, sku, child!.templateId, plan.review.product.tags) : rehearsal!.policy(gid);
     const verify = async () => {
       const latest = current();
       const product = await read();

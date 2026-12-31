@@ -194,6 +194,19 @@ function verifyContinuation(grant: Record<string, unknown>, pending: PendingGrou
   return claim.claimedAt;
 }
 
+// Template 10682 emits lowercase 320y. Keep the SKU, policy and live tags unchanged.
+export function verifiedMaintenanceFamily(sku: string, tags: readonly string[], template: number, reviewed: readonly string[]) {
+  const garment = maintenanceGarment(sku);
+  const families = ['S105', '320Y', '320', '202ls', '235', '202', '213'];
+  const familyTags = (values: readonly string[]) =>
+    values.filter(t => families.some(f => f.toLowerCase() === t.toLowerCase()));
+  const actual = familyTags(tags);
+  if (!families.includes(garment) || actual.length !== 1) hold();
+  if (actual[0] !== garment && !(garment === '320Y' && template === 10682 &&
+      actual[0] === '320y' && isDeepStrictEqual(familyTags(reviewed), ['320y']))) hold();
+  return garment;
+}
+
 export function maintenanceCutover(env: NodeJS.ProcessEnv, installation: string, clock: () => number, pending?: PendingGroup) {
   const path = env.TEES4_NATIVE_CUTOVER_FILE;
   const pin = env.TEES4_NATIVE_CUTOVER_SHA256;
@@ -221,13 +234,10 @@ export function maintenanceCutover(env: NodeJS.ProcessEnv, installation: string,
     completionOnly,
     verify,
     requireNewExport(claimedAt: number) { verify(claimedAt); },
-    policy(initial: MaintenanceRead, productSku: string) {
+    policy(initial: MaintenanceRead, productSku: string, template: number, reviewed: readonly string[]) {
       const directory = verify();
-      const garment = maintenanceGarment(productSku);
-      const families = ['S105', '320Y', '320', '202ls', '235', '202', '213'];
-      if (!families.includes(garment) || !initial.tags.includes(garment) ||
-          initial.tags.filter(t => families.includes(t)).length !== 1 ||
-          initial.tags.some(t => ['master', 'tees4-hextom-legacy-v1'].includes(t.toLowerCase()) ||
+      const garment = verifiedMaintenanceFamily(productSku, initial.tags, template, reviewed);
+      if (initial.tags.some(t => ['master', 'tees4-hextom-legacy-v1'].includes(t.toLowerCase()) ||
             (t.toLowerCase() === 'spangle' && t !== 'spangle'))) hold();
       const evidence = readJson(join(directory, 'description-' + garment + '.json'), 'Garment HTML');
       return { garment, spangle: initial.tags.includes('spangle'), destinations: [...destinations],

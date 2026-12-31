@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { destinations, maintenanceReadback, maintenanceCutover, nativeRequest, nativeShopify, workerShop } from '../src/shopify-native-maintenance.js';
+import { verifiedMaintenanceFamily, destinations, maintenanceReadback, maintenanceCutover, nativeRequest, nativeShopify, workerShop } from '../src/shopify-native-maintenance.js';
 import { mockupifyDigest } from '../src/mockupify-writer-model.js';
 import { maintenanceDigest, orderedReadback, maintenanceGarment, type MaintenanceRead } from '../src/group-maintenance.js';
 
@@ -161,4 +161,24 @@ test('20307 continuation cannot authorize another admission or an unbound grant'
     const cfg = { ...env, TEES4_NATIVE_CUTOVER_FILE:path, TEES4_NATIVE_CUTOVER_SHA256:mockupifyDigest(grant) };
     assert.throws(()=>maintenanceCutover(cfg,installation,()=>start), /exclusive ownership/);
   }
+});
+
+test('20307 template 10682 binds only the exact reviewed 320y tag to the 320Y policy', () => {
+  const tags = Object.freeze(['320y','adjust','hoodie','youth']);
+  const valid = (live: readonly string[], template = 10682, reviewed: readonly string[] = tags, sku = '3829642962-320Y') =>
+    verifiedMaintenanceFamily(sku, live, template, reviewed);
+  assert.equal(valid(tags), '320Y');
+  assert.equal(valid([...tags]), '320Y');
+  assert.equal(valid(['320Y']), '320Y');
+  assert.equal(tags[0], '320y');
+  for (const extra of ['320Y','320y','320','235','202LS']) {
+    assert.throws(() => valid([...tags, extra]));
+    assert.throws(() => valid(tags, 10682, [...tags, extra]));
+  }
+  assert.throws(() => valid(tags, 10680));
+  assert.throws(() => valid(tags, 10682, ['320Y']));
+  assert.throws(() => valid(tags, 10682, []));
+  assert.throws(() => valid(tags, 10682, tags, '3829642962-320y'));
+  assert.throws(() => valid(tags, 10682, tags, '3829642962-320'));
+  assert.throws(() => valid(['s105'], 10682, ['s105'], '3829642962-S105'));
 });

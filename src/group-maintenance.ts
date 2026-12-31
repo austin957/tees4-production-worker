@@ -15,7 +15,7 @@ export const rehearsalSteps = ['sku', 'content', 'publication', 'cleanup'] as co
 export type MaintenanceStep = typeof nativeSteps[number] | 'content';
 export interface NativeMaintenance {
   requireNewExport(claimedAt: number): void;
-  policy(initial: MaintenanceRead, productSku: string): ReturnType<MaintenanceRehearsal['policy']>;
+  policy(initial: MaintenanceRead, productSku: string, template: number, reviewed: readonly string[]): ReturnType<MaintenanceRehearsal['policy']>;
   apply(step: 'description' | 'prices' | 'order' | 'publication', target: MaintenanceRead): Promise<void>;
 }
 export interface MaintenanceCheckpoint {
