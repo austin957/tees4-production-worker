@@ -34,6 +34,25 @@ export function maintenanceDigest({ updatedAt: _timestamp, ...product }: Product
   return mockupifyDigest({ ...product, publishedAt: product.hasSalesChannelPublication ? true : product.publishedAt });
 }
 
+// Shopify derives Size values in first occurrence order after bulk reorder.
+// Keep the immutable dispatch plan (and its receipt hashes) separate from readback.
+export function orderedReadback<T extends ProductRead>(target: T): T {
+  const sizes = target.options.filter(o => o.name === 'Size');
+  const size = sizes[0];
+  const values = new Set<string>();
+  for (const variant of target.variants) {
+    const selected = variant.selectedOptions.filter(o => o.name === 'Size');
+    if (selected.length !== 1 || !size?.values.includes(selected[0]!.value)) {
+      throw new WorkerError('MAINTENANCE_DRIFT', 'Ambiguous Size membership.');
+    }
+    values.add(selected[0]!.value);
+  }
+  if (sizes.length !== 1 || !size || values.size !== size.values.length) {
+    throw new WorkerError('MAINTENANCE_DRIFT', 'Incomplete Size membership.');
+  }
+  return { ...target, options: target.options.map(o => o === size ? { ...o, values: [...values] } : o) };
+}
+
 export function maintenanceTargets(shopId: string, productSku: string, initial: MaintenanceRead, policy: ReturnType<MaintenanceRehearsal['policy']>,
   targets: { variantId: string; targetSku: string }[]) {
 

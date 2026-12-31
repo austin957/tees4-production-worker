@@ -1,5 +1,5 @@
 import { requireExclusiveProductWrite } from './production-schedule.js';
-import { maintenanceDigest, maintenanceTargets, nativeSteps, rehearsalSteps, type NativeMaintenance, type MaintenanceRead, type MaintenanceRehearsal } from './group-maintenance.js';
+import { orderedReadback, maintenanceDigest, maintenanceTargets, nativeSteps, rehearsalSteps, type NativeMaintenance, type MaintenanceRead, type MaintenanceRehearsal } from './group-maintenance.js';
 import { assertStandingColorScope } from './production-supplier-color-mapping.js';
 import { assertCoordinatedGroup, trackCoordinatedWorkbookWrite, withMasterInputCoordination } from './master-input-coordination.js';
 import type { Store } from './store.js';
@@ -489,7 +489,7 @@ export class MockupifyExportGroupWorker {
           stop('MAINTENANCE_DRIFT', 'Invalid maintenance stage sequence.');
         }
         if (plan.policyDigest !== policyDigest || latest.journal.directFinalization?.digest !== state.digest ||
-            (final && maintenanceDigest(product) !== maintenanceDigest(plan.stages.cleanup))) {
+            (final && maintenanceDigest(product) !== maintenanceDigest(native ? orderedReadback(plan.stages.cleanup) : plan.stages.cleanup))) {
           stop('MAINTENANCE_DRIFT', 'Reconcile changed policy or product before completion.');
         }
         return { ...state, finished: final };
@@ -540,6 +540,8 @@ export class MockupifyExportGroupWorker {
       for (const [index, step] of steps.entries()) {
         const target = stages[step];
         const digest = maintenanceDigest(target);
+        const expected = native && (step === 'order' || step === 'publication' || step === 'cleanup')
+          ? orderedReadback(target) : target;
         const receipt = checkpoint.receipts[index];
         if (receipt && (receipt.step !== step || receipt.digest !== digest)) {
           stop('MAINTENANCE_DRIFT', 'The maintenance receipt changed.');
@@ -560,7 +562,7 @@ export class MockupifyExportGroupWorker {
             checkpoint.receipts.push({ step, digest, claimedAt: this.clock() });
             child = this.journal.updateChild({ ...child, maintenance: checkpoint }, { event: 'maintenance_claim', step, digest });
             guard();
-            if (maintenanceDigest(prior) === digest) {
+            if (maintenanceDigest(prior) === maintenanceDigest(expected)) {
               // Already at the exact target. The independent read below is still mandatory.
             } else if (step === 'sku') {
               await writer.updateSkus(skuBulkUpdateRequest(gid, baseline.targets.filter(v => v.observedSku !== v.targetSku)));
@@ -571,14 +573,14 @@ export class MockupifyExportGroupWorker {
               await rehearsal.apply(step, structuredClone(target));
             } else stop('MAINTENANCE_SCOPE', 'Unexpected maintenance stage.');
           }
-          if (maintenanceDigest(await read()) !== digest) {
+          if (maintenanceDigest(await read()) !== maintenanceDigest(expected)) {
             stop('MAINTENANCE_UNCERTAIN', 'Reconcile the claimed stage without resending.');
           }
           guard();
           checkpoint.receipts[index]!.verifiedAt = this.clock();
           child = this.journal.updateChild({ ...child, maintenance: checkpoint }, { event: 'maintenance_verified', step, digest });
         }
-        prior = target;
+        prior = expected;
       }
     } else {
       if (state.tagPresent) {

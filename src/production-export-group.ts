@@ -129,13 +129,17 @@ export async function scheduledGroup(input: {
   const { env, store, policy, clock, margin, shopify, readRegistry, readSource } = input;
   const registry = readRegistry();
   const pending = registry.groups?.pending;
+  const before = store.productionExportGroups().pending();
+  if ((before?.group.id ?? null) !== pending) hold();
+  const skuAuthority = () => verifyAutomaticSkuAuthority(store, { shopId: policy.shopId, readPolicy: input.readPolicy }, clock());
+  const authority = skuAuthority();
+  const cutover = maintenanceCutover(env, authority.installationId, clock, before);
+
   if (!pending) {
     const route = standingQueueRoute(registry, policy.shopId, policy.digest);
     if (!route.allowAdmission || route.actionable.some(j => !j.trackedCompletion?.completedAt)) return;
   }
   if (env.TEES4_SHARED_ARTWORK_EXPORT !== 'true' || !Number.isSafeInteger(margin) || margin < 60 || !registry.groups) hold();
-  const before = store.productionExportGroups().pending();
-  if ((before?.group.id ?? null) !== pending) hold();
   const plans = before?.children.map(child => child.journal.plan) ?? [];
   let selection: ReturnType<typeof selectSheetQueue> | undefined;
   if (!pending) {
@@ -188,9 +192,6 @@ export async function scheduledGroup(input: {
     owner: policy.owner, approval: policy.evidence, startsAt: policy.approvedAt, endsAt: policy.expiresAt,
     placements: Object.fromEntries(plans.map(p => [p.correlation.mockupifyTemplateId, reviewed.get(p.correlation.mockupifyTemplateId) ?? hold()])) };
   validateGroupGrant(grant, policy, clock());
-  const skuAuthority = () => verifyAutomaticSkuAuthority(store, { shopId: policy.shopId, readPolicy: input.readPolicy }, clock());
-  const authority = skuAuthority();
-  const cutover = maintenanceCutover(env, authority.installationId, clock);
   const template = (plan: SupervisedMockupifyPlan) => {
     const id = plan.correlation.mockupifyTemplateId;
     const rule = policy.templates.find(t => t.id === id);
@@ -271,6 +272,7 @@ export async function scheduledGroup(input: {
       },
       assertSkuOwners: (gid, expected) => shopify.assertFinalSkuOwners(gid, expected),
       async verifyPreflight(children, op, group) {
+        if (cutover?.completionOnly) hold();
         await shopify.verifyExportPublicationAccess();
         let until = grant.endsAt;
         for (const plan of children) {

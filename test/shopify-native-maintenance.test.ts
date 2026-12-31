@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { destinations, maintenanceReadback, maintenanceCutover, nativeRequest, nativeShopify, workerShop } from '../src/shopify-native-maintenance.js';
 import { mockupifyDigest } from '../src/mockupify-writer-model.js';
-import { maintenanceGarment, type MaintenanceRead } from '../src/group-maintenance.js';
+import { maintenanceDigest, orderedReadback, maintenanceGarment, type MaintenanceRead } from '../src/group-maintenance.js';
 
 test('template 10683 maps only the exact long sleeve suffix to its distinct maintenance tag', () => {
   assert.equal(maintenanceGarment('1851303686-202LS'), '202ls');
@@ -103,4 +103,62 @@ test('cutover defaults off and rechecks exclusive ownership, expiry and pinned b
   assert.throws(()=>maintenanceCutover(config,installation,()=>now+60000));
   writeFileSync(path,JSON.stringify({...grant,hextomPaused:false}));
   assert.throws(()=>gate.verify());
+});
+
+test('20307 reconciles Shopify Size order without changing the dispatch or accepting drift', () => {
+  const colors = ['Black','Heather Grey','Heather Graphite','White','Vintage White'];
+  const sizes = ['Small','Medium','Large','X-Small','X-Large'];
+  const order = [3,0,1,2,4];
+  const planned = { ...product, id: 'gid://shopify/Product/10581247033635',
+    options: [{ id:'gid://shopify/ProductOption/13409103839523', name:'Color', position:1, values:colors },
+      { id:'gid://shopify/ProductOption/13409103872291', name:'Size', position:2, values:sizes }],
+    variants: order.flatMap(s => colors.map((color,i) => ({
+      id:'gid://shopify/ProductVariant/' + (56680475492643 + 32768*(5*i+s)),
+      price:'17.99', compareAtPrice:'21.99', sku:'3829642962-235-'+color,
+      selectedOptions:[{name:'Color',value:color},{name:'Size',value:sizes[s]!}]
+    }))) };
+  const claim = maintenanceDigest(planned);
+  const observed = structuredClone(planned);
+  observed.options[1]!.values = ['X-Small','Small','Medium','Large','X-Large'];
+  for (const retry of [planned, structuredClone(planned)]) {
+    assert.equal(maintenanceDigest(orderedReadback(retry)), maintenanceDigest(observed));
+    assert.equal(maintenanceDigest(retry), claim);
+  }
+  for (const drift of [
+    (p: typeof observed) => p.variants.reverse(),
+    (p: typeof observed) => p.variants[0]!.id += '1',
+    (p: typeof observed) => p.variants[0]!.sku += '-2',
+    (p: typeof observed) => p.variants[0]!.price = '18.99',
+    (p: typeof observed) => p.variants[0]!.compareAtPrice = '22.99',
+    (p: typeof observed) => p.variants[0]!.selectedOptions[1]!.value = 'Medium',
+    (p: typeof observed) => p.options[1]!.values.reverse(),
+    (p: typeof observed) => p.options[0]!.values.reverse(),
+    (p: typeof observed) => p.options[1]!.values.pop(),
+    (p: typeof observed) => p.options[1]!.id += '1'
+  ]) {
+    const changed = structuredClone(observed);
+    drift(changed);
+    assert.notEqual(maintenanceDigest(orderedReadback(planned)), maintenanceDigest(changed));
+  }
+  const another = structuredClone(planned);
+  another.options[1]!.values.push('unknown');
+  assert.throws(() => orderedReadback(another));
+  another.variants.push({ ...another.variants[0]!, id:'gid://shopify/ProductVariant/1',
+    selectedOptions:[{name:'Color',value:'Black'},{name:'Size',value:'unknown'}] });
+  assert.deepEqual(orderedReadback(another).options[1]!.values,[...observed.options[1]!.values,'unknown']);
+});
+
+test('20307 continuation cannot authorize another admission or an unbound grant', t => {
+  const dir = mkdtempSync(join(tmpdir(),'recovery-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const path = join(dir,'grant.json');
+  const start = 1798747000000;
+  for (const recoverExport of [20307,20308,null]) {
+    const grant = { shopId:workerShop, installation, version:1, owner:'TEES4', hextomPaused:true,
+      outstandingJobs:0, destinations, approval:'fixture', startsAt:start, endsAt:start+60000,
+      fragments:dir, originalFile:path, recoverExport };
+    writeFileSync(path,JSON.stringify(grant));
+    const cfg = { ...env, TEES4_NATIVE_CUTOVER_FILE:path, TEES4_NATIVE_CUTOVER_SHA256:mockupifyDigest(grant) };
+    assert.throws(()=>maintenanceCutover(cfg,installation,()=>start), /exclusive ownership/);
+  }
 });

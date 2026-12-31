@@ -152,26 +152,73 @@ export function nativeShopify(env: NodeJS.ProcessEnv, installation: string, guar
 
 // The owner-approved cutover record is separate from ordinary SKU and export grants.
 // A missing, expired, replaced or nonexclusive grant cannot authorize a dispatch.
-export function maintenanceCutover(env: NodeJS.ProcessEnv, installation: string, clock: () => number) {
+import type { ExportGroup, GroupChild } from './mockupify-export-group-journal.js';
+
+type PendingGroup = { group: ExportGroup; children: readonly GroupChild[] };
+
+// A new time-bounded grant can finish only this already acknowledged export.
+// The original grant proves provenance only. It never authorizes a new call.
+function verifyContinuation(grant: Record<string, unknown>, pending: PendingGroup | undefined) {
+  if (grant.recoverExport === undefined) return;
+  if (grant.recoverExport !== 20307 || !pending || typeof grant.originalFile !== 'string' ||
+      typeof grant.startsAt !== 'number' || typeof grant.endsAt !== 'number' ||
+      grant.startsAt <= 1798740670914 || grant.endsAt - grant.startsAt > 7200000) hold();
+  const original = object(readJson(grant.originalFile, 'Prior trial'), 'Prior trial');
+  const { group, children } = pending;
+  const claim = group.claims.start_export;
+  if (mockupifyDigest(original) !== 'a0828aa1471fc4eefa6ce02a1f6fc38cc255ab0193ca130ab4833098b558029e' ||
+      original.installation !== grant.installation || original.fragments !== grant.fragments ||
+      group.id !== '3bb5f574d34d0997da71d29b67a83d8aff50536c61499978592425b4885b39e8' ||
+      group.batchId !== 6269 || group.designId !== 70583 || group.exportId !== 20307 ||
+      !group.terminal || children.length !== 2 || claim?.state !== 'acknowledged' ||
+      mockupifyDigest(claim) !== '5a352244893d222815ac60203c3199ae38824cbd19b86a20e33120f90c1b466e' ||
+      typeof original.startsAt !== 'number' || typeof original.endsAt !== 'number' ||
+      claim.claimedAt < original.startsAt || claim.claimedAt >= original.endsAt) hold();
+  for (const [template, sku, product] of [[10680,'3829642962-235','10581247033635'],
+    [10682,'3829642962-320Y','10581247099171']] as const) {
+    const child = children.find(c => c.templateId === template);
+    if (!child || child.groupId !== group.id || child.journal.plan.source.productSku !== sku ||
+        child.journal.shopifyProductGid !== 'gid://shopify/Product/' + product ||
+        !child.journal.exportTerminal || child.journal.exportId !== 20307 ||
+        child.journal.batchId !== 6269 || child.journal.designId !== 70583) hold();
+    if (template === 10680) {
+      const checkpoint = child.maintenance;
+      if (!checkpoint) hold();
+      // Only the fourth receipt can gain verifiedAt during reconciliation.
+      const prefix = checkpoint.receipts.slice(0, 4).map((r, i) => i === 3 ?
+        { step: r.step, claimedAt: r.claimedAt, digest: r.digest } : r);
+      if (mockupifyDigest({ ...checkpoint, receipts: prefix }) !==
+          'dc063f56b4ce78841798fc606af8b5269ab403e52562af7b199482272bd428cf') hold();
+    }
+  }
+  return claim.claimedAt;
+}
+
+export function maintenanceCutover(env: NodeJS.ProcessEnv, installation: string, clock: () => number, pending?: PendingGroup) {
   const path = env.TEES4_NATIVE_CUTOVER_FILE;
   const pin = env.TEES4_NATIVE_CUTOVER_SHA256;
   if (!path && !pin) return undefined;
   if (!path || !pin || !/^[a-f0-9]{64}$/.test(pin)) return hold();
+  let completionOnly = false;
   function verify(claimedAt?: number) {
     const grant = object(readJson(path!, 'Native cutover'), 'Native cutover');
     const now = clock();
+    const continuation = verifyContinuation(grant, pending);
     if (mockupifyDigest(grant) !== pin || grant.shopId !== workerShop || grant.installation !== installation ||
         grant.version !== 1 || grant.owner !== 'TEES4' || grant.hextomPaused !== true ||
         grant.outstandingJobs !== 0 || !isDeepStrictEqual(grant.destinations, destinations) ||
         typeof grant.approval !== 'string' || !grant.approval.trim() ||
         typeof grant.startsAt !== 'number' || typeof grant.endsAt !== 'number' ||
-        (claimedAt !== undefined && (!Number.isSafeInteger(claimedAt) || claimedAt < grant.startsAt || claimedAt > now)) ||
+        (claimedAt !== undefined && (!Number.isSafeInteger(claimedAt) || claimedAt > now ||
+          (continuation === undefined ? claimedAt < grant.startsAt : claimedAt !== continuation))) ||
         now < grant.startsAt || now + mutationTimeoutMs >= grant.endsAt ||
         typeof grant.fragments !== 'string' || !grant.fragments) hold();
+    completionOnly = continuation !== undefined;
     return grant.fragments;
   }
   verify();
   return {
+    completionOnly,
     verify,
     requireNewExport(claimedAt: number) { verify(claimedAt); },
     policy(initial: MaintenanceRead, productSku: string) {
