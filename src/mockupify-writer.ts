@@ -1,3 +1,4 @@
+import { requireExclusiveProductWrite } from './production-schedule.js';
 import { accountFetch, sharedBudget } from './mockupify-account.js';
 import { assertStandingColorScope } from './production-supplier-color-mapping.js';
 import { reserved6240 } from './quarantine-6240.mjs';
@@ -828,6 +829,7 @@ export class SupervisedMockupifyWriter {
       assertElectricianPilotReviewOnly(journal.plan.source.productSku);
       assertElectricianPilotReviewOnly(journal.plan.correlation.productSku);
     }
+    if (this.mode === 'production' && operation === 'start_export' && !journal.claims[operation]) requireExclusiveProductWrite(this.clock(), 'start_export', false);
     if (journal.claims[operation]) stop('MOCKUPIFY_ALREADY_CLAIMED', 'This operation already has a durable claim. Reconcile it using reads.');
     const preview = previewMockupifyOperation(journal, operation, pilot, starsObservation, this.options.exportMarginMinutes);
     const reviewedApproval = structuredClone(approval);

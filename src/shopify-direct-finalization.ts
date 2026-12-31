@@ -1,3 +1,4 @@
+import { requireExclusiveProductWrite } from './production-schedule.js';
 import { productionStage } from './process-diagnostics.js';
 import { isDeepStrictEqual } from 'node:util';
 import { WorkerError } from './model.js';
@@ -56,6 +57,7 @@ export async function finalizeShopifySkus(store: Store, id: string, evidence: Ev
     if (latest.digest !== digest || !isDeepStrictEqual(latest.source, state.source)) {
       throw new WorkerError('FINAL_SKU_READBACK_CHANGED', 'The product or Master Input source changed during finalization.');
     }
+    if (latest.tagPresent) requireExclusiveProductWrite(clock(), 'adjust', false);
     state = latest;
   };
   if (state.journal.directFinalization && state.journal.directFinalization.digest !== digest) {
@@ -64,6 +66,7 @@ export async function finalizeShopifySkus(store: Store, id: string, evidence: Ev
   if (state.journal.directFinalization?.verifiedAt !== undefined && !state.finished) {
     throw new WorkerError('FINAL_SKU_READBACK_CHANGED', 'A previously verified SKU or adjust tag changed after finalization.');
   }
+  if (state.tagPresent) requireExclusiveProductWrite(clock(), 'adjust', false);
   if (!state.journal.directFinalization) {
     await duplicateCheck();
     await refresh();

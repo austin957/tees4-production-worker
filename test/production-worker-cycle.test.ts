@@ -216,3 +216,26 @@ test('phase C records normal, application, and abrupt child exits outside the na
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test('live Phase C supervisor reaches an isolated child during former protected hours', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'worker-hours-'));
+  try {
+    const prefix = join(directory, 'fixture');
+    const preload = 'data:text/javascript,' + encodeURIComponent(`
+      import { basename } from 'node:path';
+      import { writeSync } from 'node:fs';
+      Date.now = () => Date.parse('2026-12-31T02:55:00Z');
+      if (basename(process.argv[1] ?? '') === 'cli.js') {
+        writeSync(1, JSON.stringify({ scheduled: process.env.TEES4_SCHEDULED_PRODUCT_CYCLE }));
+        process.exit(0);
+      }`);
+    const run = cycle(['--phase-c','--execute'], {
+      NODE_OPTIONS: '--import=' + preload, TEES4_CYCLE_LOG_PREFIX: prefix,
+      TEES4_PHASE_C_POLICY_FILE: resolve('fixture-policy.json'), TEES4_PHASE_C_GENERAL_ADMISSION:'true',
+      TEES4_PIPELINE_UNATTENDED_ENABLED:'true', TEES4_MOCKUPIFY_EXPORT_MARGIN_MINUTES:'60',
+      TEES4_PHASE_C_COLOR_MAPPINGS:resolve('fixture-colors.json'), TEES4_PRODUCTION_ARTWORK_CONFIG:resolve('fixture-config.json')
+    });
+    assert.equal(run.status,0,run.stderr);
+    assert.deepEqual(JSON.parse(readFileSync(prefix + '.stdout.json','utf8')), {scheduled:'true'});
+  } finally {rmSync(directory,{recursive:true,force:true});}
+});

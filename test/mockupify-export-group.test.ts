@@ -849,3 +849,14 @@ test('scheduled group rehearses native maintenance and recovers lost publication
   assert.equal(Reflect.get(large, 'compareAtPrice'), '29.99');
   assert.equal(f.journal.pending(), undefined);
 });
+
+test('scheduled group may prepare assets but cannot claim an export with unresolved Hextom ownership', async t => {
+  const { runProductCycle } = await import('../src/production-schedule.js');
+  const f = await fixture();
+  t.after(() => f.close());
+  const id = await runProductCycle(() => f.stage());
+  await assert.rejects(runProductCycle(() => f.worker.advance(id)), {code:'HEXTOM_PRODUCT_CONFLICT'});
+  const group = f.journal.read(id).group;
+  assert.equal(group.claims.start_export, undefined);
+  assert.equal(group.exportId, null);
+});

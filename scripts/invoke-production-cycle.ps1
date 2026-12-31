@@ -21,7 +21,7 @@ try {
     . (Join-Path $PSScriptRoot 'production-task-triggers.ps1')
     . (Join-Path $PSScriptRoot 'production-native-process.ps1')
     if ($VerifyReadiness -and ($Execute -or -not $PhaseC -or -not $ActivationFile)) { throw "CYCLE_READINESS_ARGUMENTS" }
-    if (-not $VerifyReadiness -and -not (Test-Tees4UnattendedWindow)) {
+    if (-not ($Execute -and $PhaseC) -and -not $VerifyReadiness -and -not (Test-Tees4UnattendedWindow)) {
         ("[{0}] CYCLE_SKIPPED PRODUCTION_WINDOW workerStarted=false" -f $Started.ToString("o")) |
             Out-File -FilePath $Log -Append
         exit 0

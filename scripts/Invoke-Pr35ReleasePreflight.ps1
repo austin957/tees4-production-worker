@@ -257,7 +257,6 @@ try {
     $candidate = Assert-IsolatedDirectory $CandidateRoot
     $rollbackCopy = Assert-IsolatedDirectory $RollbackRoot
     . (Join-Path $PSScriptRoot 'production-task-triggers.ps1')
-    Assert-ReleaseGate (Test-Tees4UnattendedWindow) 'PROTECTED_OPERATING_WINDOW'
     . (Join-Path $PSScriptRoot 'production-worker-idle.ps1')
     Invoke-ReleaseCheck 'tasks' {
         $tasks = @(Read-ReleaseTasks)
@@ -278,7 +277,6 @@ try {
         $script:shopId = (Get-Content -Raw -LiteralPath $script:cfg.policyFile | ConvertFrom-Json).shopId
         Assert-ReleaseGate ($script:shopId -match '^gid://shopify/Shop/[1-9][0-9]*$') 'APPROVED_SHOP_ID_REQUIRED'
         Assert-ReleaseGate ($script:cfg.exportMarginMinutes -eq 60 -and $script:cfg.masterInputCompletionWriteEnabled -eq $true) 'APPROVED_MARGIN_OR_COMPLETION_CHANGED'
-        Assert-ReleaseGate (Test-Tees4UnattendedWindow) 'PROTECTED_OPERATING_WINDOW'
         foreach ($scope in @('Process','User','Machine')) {
             foreach ($flag in @('TEES4_SPREADSHEET_FIRST_QUEUE','TEES4_PHASE_C_BOUNDED_PROGRESSION','TEES4_SHARED_ARTWORK_EXPORT')) {
                 $setting = [Environment]::GetEnvironmentVariable($flag, $scope)
@@ -341,7 +339,6 @@ try {
 
     if ($CreateBackups -and @($report.checks.Keys | Where-Object { !$report.checks[$_].ok }).Count -eq 0) {
         Invoke-ReleaseCheck 'backupsAndRestore' {
-            Assert-ReleaseGate (Test-Tees4UnattendedWindow) 'PROTECTED_OPERATING_WINDOW'
             $before = @(Read-ReleaseTasks)
             Assert-UnchangedTasks $report.checks.tasks.result.items $before
             Assert-ReleaseGate (@($before | Where-Object { $_.name -notlike '*Dry Run' -and [DateTime]$_.nextRun -lt (Get-Date).AddSeconds(90) }).Count -eq 0) 'ORDINARY_TASK_IMMINENT'
@@ -355,7 +352,7 @@ try {
                 -ArtworkWorker $script:files['artworkWorker'] -AfterRestore {
                     Assert-UnchangedTasks $before @(Read-ReleaseTasks)
                     Assert-ReleaseGate (@(Read-ReleaseProcesses | Where-Object { !$_.ok }).Count -eq 0) 'PRODUCTION_PROCESS_OR_UNREVIEWED_IDENTITY'
-                    Assert-ReleaseGate ((Invoke-ReleaseNode @('workbook',$script:credentials)).state -ceq 'clear' -and (Test-Tees4UnattendedWindow)) 'BACKUP_FENCE_OR_WINDOW_CHANGED'
+                    Assert-ReleaseGate ((Invoke-ReleaseNode @('workbook',$script:credentials)).state -ceq 'clear') 'BACKUP_FENCE_CHANGED'
                     $null = Invoke-ReleaseNode @('provider',$ProviderEvidence,$script:shopId,$ProviderEvidenceSha256,'--require-6240')
                 }
         }

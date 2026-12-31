@@ -1,3 +1,4 @@
+import { requireExclusiveProductWrite } from './production-schedule.js';
 import { maintenanceDigest, maintenanceTargets, nativeSteps, rehearsalSteps, type NativeMaintenance, type MaintenanceRead, type MaintenanceRehearsal } from './group-maintenance.js';
 import { assertStandingColorScope } from './production-supplier-color-mapping.js';
 import { assertCoordinatedGroup, trackCoordinatedWorkbookWrite, withMasterInputCoordination } from './master-input-coordination.js';
@@ -245,6 +246,7 @@ export class MockupifyExportGroupWorker {
     const plans = children.map(child => child.journal.plan);
     const op = group.batchId === null ? 'create_batch' : group.designId === null ? 'upload_design' : 'start_export';
     if (group.claims[op]) return this.recover(group, op);
+    if (op === 'start_export') requireExclusiveProductWrite(this.clock(), 'start_export', !!this.evidence.native);
     this.protect(id, op === 'start_export');
     const plan = plans[0]!;
     let request: MockupifyPost;
@@ -487,6 +489,7 @@ export class MockupifyExportGroupWorker {
     };
     if (legacyOwnership) await this.evidence.assertSkuOwners(gid, expected);
     let state = await verify();
+
     const preparation = plan.productionRow?.mockupAsset?.preparation;
     if (preparation) {
       // The terminal export, exact created child, live product and variant identity
@@ -505,6 +508,7 @@ export class MockupifyExportGroupWorker {
       await this.verifySources([plan], !!child.journal.trackedCompletion, true);
       state = await verify();
     }
+    if (state.tagPresent) requireExclusiveProductWrite(this.clock(), 'adjust', !!native);
     if (!child.journal.directFinalization) {
       guard();
       child = this.journal.updateChild({ ...child, journal: { ...child.journal, directFinalization: {
@@ -562,6 +566,7 @@ export class MockupifyExportGroupWorker {
       }
     } else {
       if (state.tagPresent) {
+        requireExclusiveProductWrite(this.clock(), 'adjust', false);
         if (child.tagClaimedAt !== undefined) stop('EXPORT_GROUP_ADJUST_UNCERTAIN', 'Reconcile the prior tag change.');
         guard();
         child = this.journal.updateChild({ ...child, tagClaimedAt: this.clock() }, { event: 'adjust_removal_claimed', gid });
@@ -698,6 +703,12 @@ export async function runSharedArtworkCycle(options: {
       const group = journal.pending()?.group ?? await worker.prepare(options.select(), options.readRegistry(),
         async rows => asset = await options.prepareOnce(rows), options.planRow, production?.groupId);
       if (production && group.id !== production.groupId) stop('EXPORT_GROUP_SCOPE', 'The registered parent differs from the approved group.');
+      const collisions = new Set<number>();
+      function snapshot() {
+        const data = journal.read(group.id);
+        return { ...data, children: data.children.map(c => collisions.has(c.templateId) && !c.issue ?
+          { ...c, issue: 'HEXTOM_PRODUCT_CONFLICT' } : c) };
+      }
       let current = group;
       // Never enter a second dispatch after an uncertain response. Each step
       // commits independently and restarts from the same parent identity.
@@ -705,7 +716,13 @@ export async function runSharedArtworkCycle(options: {
         if (current.batchId !== null && current.designId === null && !current.claims.upload_design && !asset) {
           asset = await options.readPrepared(journal.read(group.id).children[0]!.journal.plan.artwork.preparedSha256);
         }
-        current = await worker.advance(group.id, asset);
+        try {
+          current = await worker.advance(group.id, asset);
+        } catch (error) {
+          if (!(error instanceof WorkerError) || error.code !== 'HEXTOM_PRODUCT_CONFLICT') throw error;
+          for (const child of journal.read(group.id).children) collisions.add(child.templateId);
+          return snapshot();
+        }
       }
       // An accepted ID is durable. The scheduled caller arms its first detail
       // read after the cooldown, without a second observation in this pass.
@@ -722,6 +739,10 @@ export async function runSharedArtworkCycle(options: {
             try {
               await worker.finish(group.id, child.journal.plan.correlation.productSku, writer, coordinated);
             } catch (error) {
+              if (error instanceof WorkerError && error.code === 'HEXTOM_PRODUCT_CONFLICT') {
+                collisions.add(child.templateId);
+                continue;
+              }
               // A missing image is transient. Retry this garment on the next observation.
               if (error instanceof WorkerError && error.code === 'SHOPIFY_ARTWORK_PENDING') continue;
               if ((evidence.rehearsal || evidence.native) && error instanceof WorkerError && error.code === 'MAINTENANCE_POLICY_HOLD') {
@@ -735,7 +756,7 @@ export async function runSharedArtworkCycle(options: {
           }
         }
       }
-      return journal.read(group.id);
+      return snapshot();
     } finally {
       if (!production) store.productionPipeline.release(lease);
     }

@@ -99,7 +99,7 @@ import { discoveryIssue, preparationEligibility, preparationDetailLimit, prepara
 import { fileIdentity, ProductionQueue } from './production-queue.js';
 import { readProductionRegistry } from './production-registry.js';
 import { assertExportWindow, assertProductionWindow, ProductionWriteDeferred, protectedUntil, skuWriteDeferredUntil,
-  guardUnattendedRequest, runInUnattendedWindow, unattendedDeferredUntil } from './production-schedule.js';
+  guardUnattendedRequest, runProductCycle, runInUnattendedWindow, unattendedDeferredUntil } from './production-schedule.js';
 import { ShopifyReadonlyClient, shopifyReadConfig } from './shopify-readonly.js';
 
 const stagedPhaseCOptions = {
@@ -1268,7 +1268,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
               results.push({ sku, state: 'completed', issue: null, shopifyVerified: true, productGid: gid,
                 productUrl: 'https://' + standing.shopDomain + '/admin/products/' + gid.split('/').at(-1),
                 verificationDigest: receipt.verificationDigest });
-            } else results.push({ sku, state: issue ? 'held' : 'pending', issue: issue ?? 'EXPORT_AND_SHOPIFY_READBACK_PENDING' });
+            } else results.push({ sku, state: issue === 'HEXTOM_PRODUCT_CONFLICT' ? 'deferred' : issue ? 'held' : 'pending', issue: issue ?? 'EXPORT_AND_SHOPIFY_READBACK_PENDING' });
           }
           const metrics = productionCycleMetrics(new Set(after.keys()), results, before, after);
           metrics.exportsAcknowledged = Number(!!group.exportId && !prior?.group.exportId);
@@ -2121,7 +2121,8 @@ export async function runProductionCommand(command: string, positionals: string[
         results: [{ sku: null, state: 'deferred', issue: 'MASTER_INPUT_BUSY', holder: result.holder, heldSince: result.heldSince }] };
     };
     if (env.TEES4_SCHEDULED_PRODUCT_CYCLE === 'true' || values.execute === true && values.admit === true && values['festive-recovery'] === undefined) {
-      const retryAt = unattendedDeferredUntil(clock());
+      const productWorker = env.TEES4_SCHEDULED_PRODUCT_CYCLE === 'true' && values.execute === true;
+      const retryAt = productWorker ? undefined : unattendedDeferredUntil(clock());
       if (retryAt !== undefined) return { mode: 'unattended', summary: { deferred: 1 },
         results: [{ sku: null, state: 'deferred', issue: 'PRODUCTION_WINDOW', retryAt }] };
       const scheduled = () => runInUnattendedWindow(clock, () => drainVerifiedQueue(async completed => runScheduledPasses(async (scope, arm) => {
@@ -2135,7 +2136,8 @@ export async function runProductionCommand(command: string, positionals: string[
         return accumulate(pass, clock());
       }, clock,
         ms => new Promise(resolve => setTimeout(resolve, ms)), diagnostic), clock));
-      return values.execute === true ? sharedBudget.exclusive('scheduled-cycle', scheduled) : scheduled();
+      const invoke = () => values.execute === true ? sharedBudget.exclusive('scheduled-cycle', scheduled) : scheduled();
+      return productWorker ? runProductCycle(invoke) : invoke();
     }
     return cycle();
   }

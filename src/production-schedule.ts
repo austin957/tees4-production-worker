@@ -1,6 +1,19 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { WorkerError } from './model.js';
 
+// Scope this to the product Worker. Independently installed Artwork and supervised
+// workflows keep their own authorization boundaries.
+const productCycle = new AsyncLocalStorage<boolean>();
+export function runProductCycle<T>(work: () => T): T {
+  return productCycle.run(true, work);
+}
+export function requireExclusiveProductWrite(now: number, operation: 'start_export' | 'adjust', exclusive: boolean) {
+  if (productCycle.getStore() && !exclusive) {
+    throw new ProductionWriteDeferred('HEXTOM_PRODUCT_CONFLICT',
+      'Require exclusive ownership before ' + operation + ' on an adjust-eligible product.', now + 60_000);
+  }
+}
+
 const minuteMs = 60_000;
 const protectedStart = 16 * 60 + 15;
 const protectedEnd = 22 * 60;
@@ -27,6 +40,7 @@ function centralAfternoon(year: number, month: number, day: number, minuteOfDay:
 }
 
 export function protectedUntil(now: number): number | undefined {
+  if (productCycle.getStore()) return undefined;
   const { minuteOfDay } = centralParts(now);
   if (minuteOfDay < protectedStart || minuteOfDay >= protectedEnd) return undefined;
   return Math.floor(now / minuteMs) * minuteMs + (protectedEnd - minuteOfDay) * minuteMs;
@@ -44,6 +58,10 @@ function nextBoundary(now: number, minute: number) {
 }
 
 function writeDeferredUntil(now: number, reserveMs: number): number | undefined {
+  if (productCycle.getStore()) {
+    if (!Number.isSafeInteger(now) || !Number.isFinite(reserveMs) || reserveMs < 0) throw new WorkerError("INVALID_WORKER_CLOCK", "Invalid operation timing.");
+    return undefined;
+  }
   return protectedUntil(now) ??
     (nextBoundary(now, protectedStart) - now <= reserveMs ? nextBoundary(now, protectedEnd) : undefined);
 }
@@ -70,7 +88,7 @@ export function assertSkuWindow(now: number): void {
 export function sameProductionWindow(start: number, end: number): boolean {
   return Number.isSafeInteger(start) && Number.isSafeInteger(end) && start <= end &&
     protectedUntil(start) === undefined && protectedUntil(end) === undefined &&
-    end < nextBoundary(start, protectedStart);
+    (productCycle.getStore() || end < nextBoundary(start, protectedStart));
 }
 
 export function exportVerificationMargin(configured: number | undefined, minimumMinutes: number | undefined) {
@@ -94,6 +112,10 @@ export function assertExportWindow(now: number, marginMinutes: number | undefine
     throw new ProductionWriteDeferred(
       'EXPORT_MARGIN_REQUIRED', 'Configure TEES4_MOCKUPIFY_EXPORT_MARGIN_MINUTES before starting a new export.', now + minuteMs,
     );
+  }
+  if (productCycle.getStore()) {
+    if (!Number.isSafeInteger(now) || marginMinutes < 60) throw new WorkerError("EXPORT_MARGIN_REQUIRED", "Require a valid clock and at least 60 minutes.");
+    return;
   }
   const cutoff = nextBoundary(now, protectedStart);
   if (marginMinutes >= (cutoff - now) / minuteMs) {

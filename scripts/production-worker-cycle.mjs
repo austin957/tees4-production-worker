@@ -125,7 +125,7 @@ async function run(args) {
     process.stdout.write(JSON.stringify({ mode: 'preview', script, argv }) + '\n');
     return;
   }
-  const retryAt = unattendedDeferredUntil(Date.now());
+  const retryAt = phaseC && requestedLive ? undefined : unattendedDeferredUntil(Date.now());
   if (retryAt !== undefined) {
     const deferred = { state: 'deferred', issue: 'PRODUCTION_WINDOW', retryAt, workerStarted: false };
     if (logPrefix) appendFileSync(logPrefix + '.stdout.json', JSON.stringify(deferred) + '\n');
