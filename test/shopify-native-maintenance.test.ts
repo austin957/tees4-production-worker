@@ -5,7 +5,14 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { destinations, maintenanceReadback, maintenanceCutover, nativeRequest, nativeShopify, workerShop } from '../src/shopify-native-maintenance.js';
 import { mockupifyDigest } from '../src/mockupify-writer-model.js';
-import type { MaintenanceRead } from '../src/group-maintenance.js';
+import { maintenanceGarment, type MaintenanceRead } from '../src/group-maintenance.js';
+
+test('template 10683 maps only the exact long sleeve suffix to its distinct maintenance tag', () => {
+  assert.equal(maintenanceGarment('1851303686-202LS'), '202ls');
+  for (const family of ['202ls', '202', '202Ls', '202LS ', '320Y', '320y', 'S105', '235', '213']) {
+    assert.equal(maintenanceGarment('1851303686-' + family), family);
+  }
+});
 
 const installation = 'gid://shopify/AppInstallation/1';
 const now = Date.parse('2026-12-30T16:00:00Z');

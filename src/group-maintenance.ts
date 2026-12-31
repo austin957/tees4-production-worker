@@ -5,6 +5,11 @@ import { shadowProductMaintenance } from './product-maintenance.js';
 import type { ProductRead } from './shopify-readonly.js';
 
 export type MaintenanceRead = ProductRead & { publicationIds: string[] };
+// Template 10683 uses the 202ls tag while Master Input stores the 202LS SKU suffix.
+export function maintenanceGarment(productSku: string) {
+  const suffix = productSku.split('-').at(-1)!;
+  return suffix === '202LS' ? '202ls' : suffix;
+}
 export const nativeSteps = ['sku', 'description', 'prices', 'order', 'publication', 'cleanup'] as const;
 export const rehearsalSteps = ['sku', 'content', 'publication', 'cleanup'] as const;
 export type MaintenanceStep = typeof nativeSteps[number] | 'content';
@@ -32,7 +37,7 @@ export function maintenanceDigest({ updatedAt: _timestamp, ...product }: Product
 export function maintenanceTargets(shopId: string, productSku: string, initial: MaintenanceRead, policy: ReturnType<MaintenanceRehearsal['policy']>,
   targets: { variantId: string; targetSku: string }[]) {
 
-  if (!productSku.endsWith('-' + policy.garment) ||
+  if (!productSku.includes('-') || maintenanceGarment(productSku) !== policy.garment ||
       !initial.descriptionHtml || !initial.tags.includes('adjust') || initial.tags.includes('master') ||
       initial.publicationIds?.length !== 0 || initial.hasSalesChannelPublication !== false || initial.publishedAt !== null ||
       policy.destinations.length !== 6 || new Set(policy.destinations).size !== 6 ||

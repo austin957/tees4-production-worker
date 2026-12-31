@@ -156,15 +156,30 @@ export function standingSourcePin(options: {
 }
 
 export async function resolveOriginal(drive: ReturnType<typeof googleDriveArtwork>, folder: string,
-  artworkSku: string, rows: MasterInputArtworkRow[], files: DriveArtworkFile[], pin?: ApprovedArtworkLink) {
+  artworkSku: string, rows: MasterInputArtworkRow[], files: DriveArtworkFile[], pin?: ApprovedArtworkLink,
+  workerLedgerRows?: readonly MasterInputArtworkRow[]) {
   let result = locateArtworkOriginal(artworkSku, rows, files, pin);
   const fallback = legacyReader(drive);
   if (folder !== canonicalSource || !fallback || result.issue !== 'ARTWORK_ORIGINAL_NOT_FOUND' || result.candidates.length) return result;
   await fallback(entries => {
     result = locateArtworkOriginal(artworkSku, rows, entries, pin);
+    // Worker admission only. The legacy reader still verifies ancestry, revision and downloaded bytes.
+    const file = result.file;
+    const sha = file?.sha256Checksum;
+    const identity = 'harmony:sha256:' + sha;
+    const ledgerMatch = !pin && workerLedgerRows && file && sha && /^[a-f0-9]{64}$/.test(sha) &&
+      file.mimeType === 'image/png' && result.candidates[0]?.reasons.includes('EXACT_SOURCE_ARTWORK_NAME') &&
+      rows.length > 0 && rows.every(row => row.artworkSku === artworkSku && row.sheetArtworkName &&
+        artworkName(row.sheetArtworkName) === artworkName(file.name) && row.ledgerCredits?.length &&
+        row.ledgerCredits.every(c => c.artworkId === identity)) &&
+      !workerLedgerRows.some(other => other.artworkSku !== artworkSku &&
+        (other.ledgerCredits?.some(c => c.artworkId === identity) ||
+          parseArtworkSourceNotes(other.notes).ids.includes(file.id))) &&
+      !files.some(f => f.sha256Checksum === sha) &&
+      !entries.some(f => f.id !== file.id && f.sha256Checksum === sha);
     if (result.issue || !result.file || result.candidates.length !== 1 ||
-        !result.candidates[0]!.reasons.some(reason => ['NOTES_FILE_ID', 'NOTES_FILENAME',
-          'EXACT_ARTWORK_SKU_METADATA', 'EXACT_ARTWORK_SKU_TOKEN'].includes(reason) || result.file?.id === pin?.fileId)) {
+        (!ledgerMatch && !result.candidates[0]!.reasons.some(reason => ['NOTES_FILE_ID', 'NOTES_FILENAME',
+          'EXACT_ARTWORK_SKU_METADATA', 'EXACT_ARTWORK_SKU_TOKEN'].includes(reason) || result.file?.id === pin?.fileId))) {
       result = { ...result, file: null, issue: result.issue ?? 'ARTWORK_SHEET_REFERENCE_CONFLICT' };
       return null;
     }

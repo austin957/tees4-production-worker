@@ -98,7 +98,8 @@ export function standingOriginalProbe(options: StandingArtworkOptions) {
       } finally { journal.close(); }
     })();
     const result = await resolveOriginal(drive, scope.sourceFolderId, artworkSku, rows.filter(candidate => candidate.artworkSku === artworkSku),
-      await (inventory ??= drive.list(scope.sourceFolderId)), pin);
+      await (inventory ??= drive.list(scope.sourceFolderId)), pin,
+      scope.standingSourceApproval?.policy === 'master-input-authorized-v1' ? rows : undefined);
     if (result.issue) admissionHold(result.issue, 'Review the original artwork finding from the authorized folder.');
     return result;
   };

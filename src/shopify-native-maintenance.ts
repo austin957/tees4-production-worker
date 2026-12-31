@@ -8,7 +8,7 @@ import type { ProductRead } from './shopify-readonly.js';
 import { assertSkuWindow, guardUnattendedRequest } from './production-schedule.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
 import { mutationTimeoutMs } from './shopify-sku-write-adapter.js';
-import type { MaintenanceRead } from './group-maintenance.js';
+import { maintenanceGarment, type MaintenanceRead } from './group-maintenance.js';
 
 export const workerShop = 'gid://shopify/Shop/76973965603';
 const channels = [
@@ -176,7 +176,7 @@ export function maintenanceCutover(env: NodeJS.ProcessEnv, installation: string,
     requireNewExport(claimedAt: number) { verify(claimedAt); },
     policy(initial: MaintenanceRead, productSku: string) {
       const directory = verify();
-      const garment = productSku.split('-').at(-1)!;
+      const garment = maintenanceGarment(productSku);
       const families = ['S105', '320Y', '320', '202ls', '235', '202', '213'];
       if (!families.includes(garment) || !initial.tags.includes(garment) ||
           initial.tags.filter(t => families.includes(t)).length !== 1 ||
