@@ -20,8 +20,12 @@ const maxGraphqlWaitMs = 90_000;
 const productScope = 'read_products';
 const publicationScope = 'read_publications';
 const productWriteScope = 'write_products';
-const allowedReadScopes = new Set([productScope, publicationScope, productWriteScope]);
-const exportScopeMessage = 'Use a dedicated Shopify app installation with exactly read_products and read_publications, optionally with write_products.';
+const publicationWriteScope = 'write_publications';
+const allowedReadScopes = new Set([productScope, publicationScope, productWriteScope, publicationWriteScope]);
+export function hasMaintenanceScopes(scopes: readonly string[]) {
+  return scopes.length === allowedReadScopes.size && [...allowedReadScopes].every(scope => scopes.includes(scope));
+}
+const exportScopeMessage = 'Use a dedicated Shopify app installation with exactly read_products and read_publications, optionally with write_products or both maintenance write scopes.';
 
 interface ShopifyConnectionConfig {
   domain: string;
@@ -487,9 +491,10 @@ class ShopifyReadTransport {
     const requiresPublicationScope = this.config.exportPublicationReads || scopes.includes(productWriteScope);
     if (!scopes.includes(productScope) || new Set(scopes).size !== scopes.length ||
       scopes.some(scope => !allowedReadScopes.has(scope)) ||
+      (scopes.includes(publicationWriteScope) && !hasMaintenanceScopes(scopes)) ||
       (requiresPublicationScope && !scopes.includes(publicationScope))) {
       throw new WorkerError('SHOPIFY_PERMISSION', this.config.exportPublicationReads ? exportScopeMessage :
-        'Use a dedicated Shopify app installation with exactly read_products alone or read_products and read_publications, with write_products allowed only alongside both read scopes.');
+        'Use a dedicated Shopify app installation with exactly read_products alone or read_products and read_publications, with write_products allowed alongside both read scopes and write_publications only alongside all three.');
     }
     const id = shopifyGid(shop.id, 'Shop');
     return { id, domain: this.config.domain, apiVersion: this.config.version, scopes };
