@@ -15,6 +15,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { WorkerError } from '../src/model.js';
 import { test } from 'node:test';
 import { Store } from '../src/store.js';
 import { masterInput } from '../src/sheets.js';
@@ -205,6 +206,116 @@ async function fixture(path?: string, fullMatrix = false, youth = false, pngOver
       if (failIndex !== undefined) detail!.errors = [{ designId: 72, productId: detail!.products[failIndex]!.product.id, at: detail!.created }];
     } };
 }
+
+function learningEvents(filename: string) {
+  using db = new DatabaseSync(filename, { readOnly: true });
+  return db.prepare(`SELECT sequence, product_sku, body FROM mockupify_export_group_events
+    WHERE json_extract(body,'$.event')='production_recovery_v1' ORDER BY sequence`).all()
+    .map(row => ({ ...JSON.parse(String(row.body)), sequence: row.sequence, sku: row.product_sku }));
+}
+
+for (const code of ['ARTWORK_DESTINATION_CHECKSUM', 'NATIVE_MAINTENANCE_HOLD',
+  'EXPORT_GROUP_SHOPIFY_UNSTABLE', 'MOCKUPIFY_CONNECTION_FAILED']) {
+  test(`known recovery survives repeated ${code} and restart without export replay`, async t => {
+    const f = await fixture(); t.after(() => f.close());
+    const id = await f.stage();
+    const original = await f.worker.advance(id);
+    f.finishProvider();
+    const sku = f.plans[0]!.correlation.productSku;
+    const parent = code === 'MOCKUPIFY_CONNECTION_FAILED';
+    if (!parent) await f.worker.observe(id);
+    const fail = async (): Promise<never> => { throw new WorkerError(code, 'private diagnostic'); };
+    const read = f.provider.getExport;
+    const verify = f.evidence.verifyArtwork;
+    const product = f.evidence.readProduct;
+    if (parent) f.provider.getExport = fail;
+    else if (code === 'ARTWORK_DESTINATION_CHECKSUM') f.evidence.verifyArtwork = fail;
+    else f.evidence.readProduct = fail;
+    const run = () => parent ? f.worker.observe(id) : f.worker.finish(id, sku, f.writer, f.sheet);
+    for (let i = 0; i < 2; i++) {
+      await assert.rejects(run(), { code });
+      assert.equal(f.writes.length, 0);
+      f.restart();
+    }
+    f.provider.getExport = read;
+    f.evidence.verifyArtwork = verify;
+    f.evidence.readProduct = product;
+    await run();
+    await f.worker.finish(id, sku, f.writer, f.sheet);
+    const events = learningEvents(f.filename);
+    assert.deepEqual(events.map(e => e.state), ['blocked', 'attempt', 'blocked', 'attempt', 'verified']);
+    events.forEach((e, i) => {
+      assert.equal(e.previous, events[i - 1]?.sequence ?? null);
+      assert.equal(e.code, code);
+      assert.equal(e.exportId, 301);
+      assert.equal(e.sku, parent ? null : sku);
+      assert.equal(e.requestDigest, original.claims.start_export!.requestDigest);
+    });
+    assert.ok(!JSON.stringify(events).includes('private diagnostic'));
+    assert.deepEqual(f.journal.read(id).group.claims, original.claims);
+    assert.deepEqual(f.posts.map(p => p.operation), ['create_batch', 'upload_design', 'start_export']);
+    assert.equal(f.writes.length, 1);
+    assert.equal(f.backlog.length, 2);
+    assert.equal(f.sources[0]!.completion, 'Yes');
+    assert.equal(f.sources[1]!.completion, null);
+  });
+}
+
+test('terminal export with a failed garment never qualifies as verified recovery', async t => {
+  const f = await fixture(); t.after(() => f.close());
+  const id = await f.stage();
+  await f.worker.advance(id);
+  const read = f.provider.getExport;
+  f.provider.getExport = async () => { throw new WorkerError('MOCKUPIFY_CONNECTION_FAILED', 'offline'); };
+  await assert.rejects(f.worker.observe(id), { code: 'MOCKUPIFY_CONNECTION_FAILED' });
+  f.provider.getExport = read;
+  f.finishProvider(1);
+  await f.worker.observe(id);
+  assert.deepEqual(learningEvents(f.filename).map(e => e.state), ['blocked', 'attempt', 'held']);
+  assert.equal(f.writes.length, 0);
+});
+
+test('recovery outcome and terminal export commit atomically', async t => {
+  const f = await fixture(); t.after(() => f.close());
+  const id = await f.stage();
+  await f.worker.advance(id);
+  const read = f.provider.getExport;
+  f.provider.getExport = async () => { throw new WorkerError('MOCKUPIFY_CONNECTION_FAILED', 'offline'); };
+  await assert.rejects(f.worker.observe(id), { code: 'MOCKUPIFY_CONNECTION_FAILED' });
+  f.provider.getExport = read;
+  f.finishProvider();
+  using db = new DatabaseSync(f.filename);
+  db.exec(`CREATE TRIGGER interrupt_outcome BEFORE INSERT ON mockupify_export_group_events
+    WHEN json_extract(NEW.body,'$.state')='verified' BEGIN SELECT RAISE(ABORT,'interrupted'); END`);
+  await assert.rejects(f.worker.observe(id), /interrupted/);
+  assert.equal(f.journal.read(id).group.terminal, false);
+  assert.equal(learningEvents(f.filename).some(e => e.state === 'verified'), false);
+  db.exec('DROP TRIGGER interrupt_outcome');
+  f.restart();
+  assert.equal((await f.worker.observe(id)).terminal, true);
+  assert.equal(f.posts.length, 3);
+});
+
+test('unknown errors and expired leases cannot become learned authorizations', async t => {
+  const f = await fixture(); t.after(() => f.close());
+  const id = await f.stage();
+  await f.worker.advance(id);
+  f.finishProvider();
+  const failure = new WorkerError('UNREVIEWED_ERROR', 'NATIVE_MAINTENANCE_HOLD');
+  f.provider.getExport = async () => { throw failure; };
+  await assert.rejects(f.worker.observe(id), error => error === failure);
+  assert.deepEqual(learningEvents(f.filename), []);
+  f.provider.getExport = async () => { throw new WorkerError('MOCKUPIFY_CONNECTION_FAILED', 'private'); };
+  await assert.rejects(f.worker.observe(id), { code: 'MOCKUPIFY_CONNECTION_FAILED' });
+  f.provider.getExport = async () => { throw failure; };
+  await assert.rejects(f.worker.observe(id), error => error === failure);
+  assert.deepEqual(learningEvents(f.filename).map(e => e.state), ['blocked', 'attempt', 'stopped']);
+  f.release();
+  await assert.rejects(f.worker.observe(id));
+  assert.equal(learningEvents(f.filename).length, 3);
+  assert.equal(f.posts.length, 3);
+  assert.equal(f.writes.length, 0);
+});
 
 test('one shared export produces distinct products, prices, SKUs and independent Sheets records', async t => {
   const f = await fixture(); t.after(() => f.close());

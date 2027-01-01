@@ -391,6 +391,11 @@ export class MockupifyExportGroupWorker {
     this.guardAuthority();
     if (group.exportId === null) stop('EXPORT_GROUP_EXPORT_REQUIRED', 'Recover the shared export ID first.');
     if (group.terminal && !children.some(c => c.issue === 'EXPORT_GROUP_CHILD_MISSING')) return group;
+    return this.journal.reconcileKnown(group, null, this.clock, this.guardAuthority,
+      settle => this.observeExport(group, children, settle));
+  }
+
+  private async observeExport(group: ExportGroup, children: GroupChild[], settle?: (verified: boolean) => void) {
     const detail = await this.exportDetail(group, children);
     if (detail.status !== 'finished' && detail.status !== 'failed') {
       if (group.terminal) stop('EXPORT_GROUP_LINKAGE', 'A terminal export cannot become pending.');
@@ -414,16 +419,26 @@ export class MockupifyExportGroupWorker {
           exportTerminal: true, exportStatus: 'held' as const, shopifyProductGid: gid, observedProductGids: gid ? [gid] : [],
           claims: { start_export: group.claims.start_export! } } };
     });
-    return this.journal.saveObserved({ ...group, terminal: true }, observed, { event: 'export_terminal', detail, at: this.clock() });
+    return this.journal.saveObserved({ ...group, terminal: true }, observed, { event: 'export_terminal', detail, at: this.clock() },
+      () => settle?.(detail.status === 'finished' && this.journal.read(group.id).children.every(c =>
+        !c.issue && !!c.journal.shopifyProductGid)));
   }
 
   async finish(id: string, sku: string, writer: SkuWriter, sheet: Sheet) {
     const { group, children } = this.authorize(id);
-    let child = children.find(item => item.journal.plan.correlation.productSku === sku);
+    const child = children.find(item => item.journal.plan.correlation.productSku === sku);
     if (!child || !group.terminal || child.issue || !child.journal.shopifyProductGid || writer.mode !== this.journal.mode || sheet.mode !== this.journal.mode) {
       return stop('EXPORT_GROUP_CHILD_UNVERIFIED', 'Require a verified group member and authorized downstream adapters.');
     }
     if (child.journal.trackedCompletion?.completedAt !== undefined) return child;
+    return this.journal.reconcileKnown(group, sku, this.clock, this.guardAuthority,
+      settle => this.finishVerified(group, children, child, writer, sheet, settle));
+  }
+
+  private async finishVerified(group: ExportGroup, children: GroupChild[], child: GroupChild, writer: SkuWriter, sheet: Sheet,
+    settle?: (verified: boolean) => void) {
+    const id = group.id;
+    const sku = child.journal.plan.correlation.productSku;
     const plan = child.journal.plan;
     const guard = () => this.protect(id);
     const gid = child.journal.shopifyProductGid!;
@@ -657,7 +672,7 @@ export class MockupifyExportGroupWorker {
     await markTrackedMasterInput(record, sheet, guard, this.masterInputHeaderRow, binding);
     return this.journal.updateChild({ ...child, journal: { ...child.journal, trackedCompletion: {
       ...trackedCompletion, completedAt: this.clock(),
-    } } }, { event: 'tracked_master_input_completion', at: this.clock() });
+    } } }, { event: 'tracked_master_input_completion', at: this.clock() }, () => settle?.(!!trackedCompletion.verificationDigest));
   }
 }
 

@@ -100,6 +100,14 @@ export function conflictingSingleExport(db: DatabaseSync, shop: string, skip: st
   });
 }
 
+// Closed vocabulary. These are checkpoint procedures, never dispatch permissions.
+export const recoveryProcedures = {
+  ARTWORK_DESTINATION_CHECKSUM: 'verify-reserved-artwork',
+  NATIVE_MAINTENANCE_HOLD: 'recheck-grant-and-maintenance',
+  EXPORT_GROUP_SHOPIFY_UNSTABLE: 'require-stable-product',
+  MOCKUPIFY_CONNECTION_FAILED: 'reconcile-export-detail',
+} as const;
+
 export class MockupifyExportGroupJournal {
   constructor(private readonly db: DatabaseSync, private readonly transaction: <T>(run: () => T) => T,
     private readonly reserveRequest: (at: number, exporting: boolean) => number, readonly mode: SupervisedMockupifyPlan['mode'] = 'simulate',
@@ -263,10 +271,11 @@ export class MockupifyExportGroupJournal {
     return next;
   }
 
-  saveObserved(group: ExportGroup, children: GroupChild[], event: object) {
+  saveObserved(group: ExportGroup, children: GroupChild[], event: object, outcome?: () => void) {
     return this.transaction(() => {
       const next = this.saveGroup(group, event);
       for (const child of children) this.saveChild(child, event);
+      outcome?.();
       return next;
     });
   }
@@ -275,8 +284,12 @@ export class MockupifyExportGroupJournal {
     return this.transaction(() => this.saveGroup(group, event));
   }
 
-  updateChild(child: GroupChild, event: object) {
-    return this.transaction(() => this.saveChild(child, event));
+  updateChild(child: GroupChild, event: object, outcome?: () => void) {
+    return this.transaction(() => {
+      const next = this.saveChild(child, event);
+      outcome?.();
+      return next;
+    });
   }
 
   private saveChild(child: GroupChild, event: object) {
@@ -306,7 +319,46 @@ export class MockupifyExportGroupJournal {
   }
 
   private event(id: string, sku: string | null, body: object) {
-    this.db.prepare('INSERT INTO mockupify_export_group_events (group_id,product_sku,body) VALUES (?,?,?)')
-      .run(id, sku, JSON.stringify(body));
+    return this.db.prepare('INSERT INTO mockupify_export_group_events (group_id,product_sku,body) VALUES (?,?,?)')
+      .run(id, sku, JSON.stringify(body)).lastInsertRowid;
+  }
+
+  // Events are diagnostic only. A restart always re-enters the guarded reader
+  // or finalizer, including after interruption between attempt and outcome.
+  async reconcileKnown<T>(group: ExportGroup, sku: string | null, clock: () => number,
+    guard: () => void, resume: (settle?: (verified: boolean) => void) => Promise<T>): Promise<T> {
+    const claim = group.claims.start_export;
+    if (!group.exportId || !claim || !['acknowledged', 'recovered'].includes(claim.state)) return resume();
+    const prior = this.db.prepare(`SELECT sequence,body FROM mockupify_export_group_events
+      WHERE group_id=? AND product_sku IS ? AND json_extract(body,'$.event')='production_recovery_v1'
+      ORDER BY sequence DESC LIMIT 1`).get(group.id, sku);
+    const last = prior && JSON.parse(String(prior.body));
+    const pending = last && last.exportId === group.exportId && last.digest === group.digest &&
+      last.requestDigest === claim.requestDigest && ['attempt', 'blocked', 'pending'].includes(last.state) &&
+      typeof last.code === 'string' && Object.hasOwn(recoveryProcedures, last.code);
+    let previous = pending ? prior?.sequence : null;
+    const record = (code: keyof typeof recoveryProcedures, state: 'attempt' | 'blocked' | 'stopped' | 'verified' | 'pending' | 'held') => {
+      guard();
+      this.assertActive(group.id);
+      previous = Number(this.event(group.id, sku, { event: 'production_recovery_v1', code, procedure: recoveryProcedures[code],
+        exportId: group.exportId, digest: group.digest, requestDigest: claim.requestDigest,
+        previous, state, at: clock() }));
+    };
+    if (pending) record(last.code, 'attempt');
+    let settled = false;
+    let result: T;
+    try {
+      result = await resume(pending ? verified => {
+        record(last.code, verified ? 'verified' : 'held');
+        settled = true;
+      } : undefined);
+    } catch (error) {
+      if (error instanceof WorkerError && Object.hasOwn(recoveryProcedures, error.code)) {
+        record(error.code as keyof typeof recoveryProcedures, 'blocked');
+      } else if (pending) record(last.code, 'stopped');
+      throw error;
+    }
+    if (pending && !settled) record(last.code, 'pending');
+    return result;
   }
 }
