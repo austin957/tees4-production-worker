@@ -57,6 +57,8 @@ jobs:
       - uses: actions/checkout@v4
       - shell: powershell
         run: ./test/artwork-task-identity.ps1
+      - shell: powershell
+        run: ./test/release-swap.ps1
   windows-recovery:
     runs-on: windows-latest
     timeout-minutes: 15
