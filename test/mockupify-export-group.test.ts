@@ -1110,14 +1110,19 @@ test(sandbox ? 'isolated four-row grouped recovery' :
   f.restart();
   f.release();
   if (sandbox) {
-    f.setSourceWriteBlocked(true);
-    await assert.rejects(cycle(), {code:'MASTER_INPUT_COMPLETION_WRITE_UNVERIFIED'});
+    // Acknowledged no-op, not a thrown transport error. An uncertain request
+    // would correctly fence the workbook and forbid this automatic restart.
+    const put = f.sheet.putCells;
+    let ignoredWrites = 0;
+    f.sheet.putCells = async () => { ignoredWrites++; };
+    try { await assert.rejects(cycle(), {code:'MASTER_INPUT_COMPLETION_WRITE_UNVERIFIED'}); }
+    finally { f.sheet.putCells = put; }
+    assert.equal(ignoredWrites,1);
     assert.equal(owner,undefined);
     const partial = f.journal.read(prior.group.id);
     assert.equal(partial.children.filter(c=>c.journal.trackedCompletion?.backlogVerifiedAt).length,1);
     assert.ok(partial.children.every(c=>!c.journal.trackedCompletion?.completedAt));
     assert.ok(f.sources.every(row=>row.completion===null));
-    f.setSourceWriteBlocked(false);
     f.restart();
     f.release();
   }
