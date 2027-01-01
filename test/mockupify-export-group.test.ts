@@ -1,4 +1,6 @@
-import { groupOriginalDownload } from '../src/production-export-group.js';
+import { groupOriginalDownload, prepareGroupTurn } from '../src/production-export-group.js';
+import { sharedArtworkCandidates } from '../src/production-sheet-queue.js';
+import { resolveStandingPhaseCColors } from '../src/production-phase-c-artwork-evidence.js';
 import { checkGroupDuplicates } from '../src/mockupify-export-preflight.js';
 import { CandidateIdentityCatalog } from '../src/shopify-candidate-catalog.js';
 import { withoutBatchStages } from '../src/batch-stages.js';
@@ -43,29 +45,33 @@ const productIds = ['gid://shopify/Product/8101', 'gid://shopify/Product/8102'];
 
 const sharedSizes = ['Small', 'Medium', 'Large', 'X-Small', 'X-Large', '2X-Large', '3X-Large', '4X-Large'];
 
-async function plans(fullMatrix = false, youth = false) {
+async function plans(fullMatrix = false, youth = false, adult = false) {
   const fixture = new Store(':memory:');
   let base: SupervisedMockupifyPlan;
   try { base = fixture.getMockupifyJournal(await prepare(fixture, new FakeMockupify())).plan; }
   finally { fixture.close(); }
-  return (youth ? [[10680, '235', 'Youth Shirt', '17.99'], [10682, '320Y', 'Youth Sweatshirt', '29.99']] :
+  return (adult ? [[10681, '320', 'Adult Sweatshirt', '33.99'], [10683, '202LS', 'Adult LongSleeve Shirt', '21.99']] :
+    youth ? [[10680, '235', 'Youth Shirt', '17.99'], [10682, '320Y', 'Youth Sweatshirt', '29.99']] :
     [[10679, '202', 'Adult Shirt', '19.99'], [10680, '235', 'Youth Shirt', '17.99']]).map(
     ([template, suffix, garment, price], index): SupervisedMockupifyPlan => {
-      const productSku = `000123-${suffix}`;
-      const source = { ...base.source, sourceRow: 31 + index, description: review.design.description, garment: String(garment), productSku };
-      const names = youth ? (index ? ['Heather Grey'] : ['Baby Blue','Heather Kelly','Heather Grey','Silver','Vintage White']) : fullMatrix ? ['White', 'Black', 'Heather Charcoal', 'Heather Grey', ...(index ? ['Vintage White'] : [])] : ['Black'];
+      const artworkSku = adult ? '1860341276' : '000123';
+      const productSku = artworkSku + '-' + suffix;
+      const source = { ...base.source, artworkSku, sourceRow: adult ? (index ? 1133 : 1130) : 31 + index,
+        description: review.design.description, garment: String(garment), productSku };
+      if (adult) source.rawColors = '11, 00';
+      const names = adult ? ['Black', 'White'] : youth ? (index ? ['Heather Grey'] : ['Baby Blue','Heather Kelly','Heather Grey','Silver','Vintage White']) : fullMatrix ? ['White', 'Black', 'Heather Charcoal', 'Heather Grey', ...(index ? ['Vintage White'] : [])] : ['Black'];
       const catalogColors = names.map((name, colorIndex) => ({ id: 300 + index + colorIndex * 2, name,
         sizes: youth ? sharedSizes.slice(0, 5) : fullMatrix ? [...sharedSizes, ...(index ? [] : ['5X-Large'])] : ['M'], price: String(price) }));
       return { ...base, mode: 'simulate', source, sourceEvidence: mockupifyDigest([masterInput, [source]]),
         correlation: { ...base.correlation, ...mockupifyCorrelation(masterInput.spreadsheetId, productSku),
-          spreadsheetId: masterInput.spreadsheetId, sourceRow: source.sourceRow, productSku,
+          spreadsheetId: masterInput.spreadsheetId, sourceRow: source.sourceRow, productSku, artworkSku,
           mockupifyTemplateId: Number(template), mockupifyColorIds: catalogColors.map(color => color.id) },
-        artwork: { ...base.artwork, originalSha256: assetHash, preparedSha256: assetHash },
+        artwork: { ...base.artwork, ...(adult ? {originalRef:'drive:fixture-1860341276@revision:fixture-v2'} : {}), originalSha256: assetHash, preparedSha256: assetHash },
         catalogColors,
         productionRow: { continuousCreation: true, phaseCPlanDigest: 'phase-c-fixture', artworkApprovalDigest: 'artwork-fixture',
-          exportEvidenceDigest: 'export-fixture', preparationEvidenceDigest: 'preparation-fixture', variation: youth || index ? 'Youth' : 'Adult', mockupAsset: {
+          exportEvidenceDigest: 'export-fixture', preparationEvidenceDigest: 'preparation-fixture', variation: !adult && (youth || index) ? 'Youth' : 'Adult', mockupAsset: {
             status: 'MOCKUP_ASSET_METHOD_APPROVED', policy: 'mockup-only-resize-palette-v1', mockupSha256: assetHash,
-            productionSha256: assetHash, driveFileId: 'fixture-drive-png', variation: youth || index ? 'Youth' : 'Adult', width: 1, height: 1, bytes: png.length,
+            productionSha256: assetHash, driveFileId: 'fixture-drive-png', variation: !adult && (youth || index) ? 'Youth' : 'Adult', width: 1, height: 1, bytes: png.length,
           } },
         review: { ...review, design: { ...review.design, extra_title: '', search_tags: 'test, audit' }, publicationSafety: { evidence: 'fixture publication interval', minimumMinutes: 60,
           startsAt: initialTime - 60_000, endsAt: initialTime + 24 * 3600_000 },
@@ -74,17 +80,19 @@ async function plans(fullMatrix = false, youth = false) {
     });
 }
 
-async function fixture(path?: string, fullMatrix = false, youth = false, pngOverride?: Buffer) {
+async function fixture(path?: string, fullMatrix = false, youth = false, pngOverride?: Buffer, adult = false) {
   const upload = pngOverride ?? png;
-  const targetPlans = await plans(fullMatrix, youth);
+  const targetPlans = await plans(fullMatrix, youth, adult);
   const mode = 'simulate' as const;
   const dir = path ? undefined : mkdtempSync(join(tmpdir(), 'tees4-group-'));
   const filename = path ?? join(dir!, 'fixture.sqlite');
   const policy = parseAdmissionPolicy({ schemaVersion: 3, enabled: true, creationMode: 'owner-authorized-window-v1',
     owner: 'Fixture', evidence: 'Synthetic grant', shopId: shop.id, shopDomain: shop.domain,
     spreadsheetId: masterInput.spreadsheetId, observation: filename, approvedAt: initialTime - 1000,
-    templates: targetPlans.map(p => ({ id: p.correlation.mockupifyTemplateId, garment: p.source.garment,
-      price: p.catalogColors[0]!.price, metadataDigest: 'a'.repeat(64) })) }, initialTime);
+    templates: [...targetPlans.map(p => ({ id: p.correlation.mockupifyTemplateId, garment: p.source.garment,
+      price: p.catalogColors[0]!.price, metadataDigest: 'a'.repeat(64) })), ...(adult ? [
+        {id:10679, garment:'Adult Shirt',price:'19.99',metadataDigest:'b'.repeat(64)},
+        {id:10684, garment:"Women's Shirt",price:'18.99',metadataDigest:'c'.repeat(64)}] : [])] }, initialTime);
   for (const plan of targetPlans) Object.assign(plan.productionRow!, {
     registrationScope: standingRegistrationScope, standingPolicyDigest: policy.digest,
   });
@@ -992,20 +1000,65 @@ test('grouped Shopify leading space verifies only the same uploaded paragraph an
     ...plan.expectedInitialDescription!, text: other.design.description } }, live), false);
 });
 
-test('scheduled group rehearses native maintenance and recovers lost publication acknowledgement', async t => {
-  const f = await fixture(undefined, true);
+const sandbox = Reflect.get(globalThis, Symbol.for('tees4.isolated.group')) === true;
+test(sandbox ? 'isolated four-row grouped recovery' :
+  'scheduled group rehearses native maintenance and recovers lost publication acknowledgement', async t => {
+  const f = await fixture(undefined, true, false, undefined, sandbox);
   t.after(() => f.close());
+  const held = new Map<number, string>();
+  const heldRows = [
+    { ...f.sources[0]!, sourceRow:1129, productSku:'1860341276-202', garment:'Adult Shirt', rawColors:'61, 20, 45' },
+    { ...f.sources[0]!, sourceRow:1134, productSku:'1860341276-213', garment:"Women's Shirt", rawColors:'69, 61, 41, 30, 23, 13' },
+  ];
+  const selected = f.queue();
+  if (sandbox) {
+    f.sources.push(...structuredClone(heldRows));
+    const queue = f.queue();
+    const families = sharedArtworkCandidates(queue);
+    assert.equal(families.length, 1);
+    const mappings = new Map([10681,10683].flatMap(templateId => ['11','00'].map((code,i) =>
+      [templateId+':'+code, {templateId,code,mockupifyColorName:i?'White':'Black',approvedBy:'Fixture',evidence:'Synthetic'}] as const)));
+    const chosen = await prepareGroupTurn(queue.ordered, families, async entries => {
+      for (const entry of entries) {
+        try {
+          const id = entry.templateId!;
+          const {chosen} = resolveStandingPhaseCColors(entry.row, id, f.catalog, mappings);
+          const plan = f.plans.find(p => p.source.productSku === entry.productSku)!;
+          assert.equal(plan.correlation.mockupifyTemplateId,id);
+          assert.deepEqual(chosen.map(c=>c.color),plan.catalogColors);
+          for (const {color} of chosen) {
+            assert.equal(color.price,id===10681?'33.99':'21.99');
+            assert.deepEqual(color.sizes,id===10681?[...sharedSizes,'5X-Large']:sharedSizes);
+          }
+        } catch(error) {
+          if (!(error instanceof WorkerError) || error.code !== 'SUPPLIER_COLOR_CODE_MAPPING_REQUIRED') throw error;
+          held.set(entry.row.sourceRow,error.code);
+          return {colorHold:entry};
+        }
+      }
+      return entries;
+    });
+    assert.deepEqual([...held.keys()],[1129,1134]);
+    assert.deepEqual(chosen?.map(e=>e.row.sourceRow),[1130,1133]);
+    selected.ordered = chosen!;
+    const original = {id:'fixture-1860341276',revision:'fixture-v2',bytes:Buffer.from(png)};
+    f.evidence.verifyArtwork = async plan => {
+      assert.equal(plan.artwork.originalRef,'drive:'+original.id+'@revision:'+original.revision);
+      assert.equal(plan.artwork.originalSha256,sha256(original.bytes));
+      assert.equal(plan.artwork.preparedSha256,sha256(png));
+    };
+  }
   const destinations = Array.from({length: 6}, (_, i) => 'gid://shopify/Publication/' + (i + 1));
   const applied: string[] = [];
   const bases = f.products.map(p => p.descriptionHtml);
   for (const product of f.products) Object.assign(product, { publicationIds: [] });
   f.evidence.rehearsal = {
-    policy: gid => ({ garment: gid === productIds[0] ? '202' : '235', spangle: gid === productIds[0],
+    policy: gid => ({ garment: sandbox ? (gid === productIds[0] ? '320' : '202ls') : gid === productIds[0] ? '202' : '235', spangle: !sandbox && gid === productIds[0],
       fragment: '<!-- fixture -->', separator: ' ', destinations }),
     apply: async (step, target) => {
       const product = f.products.find(p => p.id === target.id)!;
       assert.ok(product.tags.includes('adjust'));
-      assert.ok(product.variants.every(v => v.sku?.startsWith('000123-')));
+      assert.ok(product.variants.every(v => v.sku?.startsWith(sandbox ? '1860341276-' : '000123-')));
       Object.assign(product, target);
       applied.push(step);
       if (applied.length === 2) throw Error('lost publication acknowledgement');
@@ -1016,7 +1069,7 @@ test('scheduled group rehearses native maintenance and recovers lost publication
   let owner: object | undefined;
   const cycle = () => runSharedArtworkCycle({
     store: f.store, policy: f.policy, clock: () => f.now, provider: f.provider, evidence: f.evidence,
-    writer: f.writer, sheet: f.sheet, readRegistry: () => f.registry, select: f.queue,
+    writer: f.writer, sheet: f.sheet, readRegistry: () => f.registry, select: () => selected,
     prepareOnce: async rows => { assert.ok(owner); assert.equal(rows.length, 2); prepared++; return png; },
     planRow: async (row, asset) => {
       assert.equal(asset, png);
@@ -1039,7 +1092,7 @@ test('scheduled group rehearses native maintenance and recovers lost publication
   const started = await cycle();
   assert.ok(started.acquired && !started.value.group.terminal);
   assert.equal(owner, undefined);
-  assert.equal(groupedTemporarySkuOverlap(f.plans).count, 32);
+  assert.equal(groupedTemporarySkuOverlap(f.plans).count, sandbox ? 16 : 32);
   f.finishProvider();
   f.detail.products.reverse();
   await assert.rejects(cycle(), /lost publication acknowledgement/);
@@ -1047,6 +1100,11 @@ test('scheduled group rehearses native maintenance and recovers lost publication
   assert.equal(f.backlog.length, 1);
   assert.ok(f.products[0]!.tags.includes('adjust'));
   assert.equal(f.journal.read(started.value.group.id).children[0]?.maintenance?.receipts[2]?.verifiedAt, undefined);
+  const prior = f.journal.read(started.value.group.id);
+  assert.equal(prior.group.exportId,301);
+  assert.equal(prior.group.claims.start_export?.state,'acknowledged');
+  assert.ok(prior.children.every(c=>!c.journal.trackedCompletion?.completedAt));
+  assert.ok(f.sources.every(row=>row.completion===null));
   f.restart();
   f.release();
   const result = await cycle();
@@ -1055,13 +1113,13 @@ test('scheduled group rehearses native maintenance and recovers lost publication
   assert.deepEqual(applied, ['content', 'publication', 'content', 'publication']);
   assert.equal(f.posts.filter(p => p.operation === 'start_export').length, 1);
   assert.equal(f.writes.length, 2);
-  assert.equal(f.products.flatMap(p => p.variants).length, 76);
+  assert.equal(f.products.flatMap(p => p.variants).length, sandbox ? 34 : 76);
   for (const [i, product] of f.products.entries()) {
     assert.equal(product.descriptionHtml, bases[i] + ' <!-- fixture -->');
     assert.deepEqual(product.tags, ['test', 'audit']);
     assert.deepEqual(Reflect.get(product, 'publicationIds'), destinations);
     assert.equal(product.variants[0]?.selectedOptions[1]?.value, 'X-Small');
-    assert.equal(product.variants[0]?.price, i === 0 ? '22.99' : '17.99');
+    assert.equal(product.variants[0]?.price, sandbox ? (i===0?'33.99':'21.99') : i === 0 ? '22.99' : '17.99');
     assert.ok(product.variants.every(v => v.sku === [f.plans[i]!.source.productSku, ...v.selectedOptions.map(o => o.value)].join('-')));
     assert.ok(f.backlog.some(row => row[5] === product.id && row[7] === 'Yes'));
     assert.equal(f.sources[i]!.completion, 'Yes');
@@ -1070,9 +1128,28 @@ test('scheduled group rehearses native maintenance and recovers lost publication
     assert.ok(receipts?.every(r => r.verifiedAt !== undefined));
   }
   const large = f.products[0]!.variants.find(v => v.selectedOptions[1]!.value === '2X-Large')!;
-  assert.equal(large.price, '24.99');
-  assert.equal(Reflect.get(large, 'compareAtPrice'), '29.99');
+  assert.equal(large.price, sandbox ? '38.99' : '24.99');
+  assert.equal(Reflect.get(large, 'compareAtPrice'), sandbox ? '46.99' : '29.99');
   assert.equal(f.journal.pending(), undefined);
+  if (sandbox) {
+    assert.equal(owner,undefined);
+    assert.deepEqual(f.sources.slice(2),heldRows);
+    assert.deepEqual(f.posts.map(p=>p.operation),['create_batch','upload_design','start_export']);
+    assert.deepEqual([...f.writes].sort(),productIds);
+    assert.equal(f.backlog.length,3);
+    const final = f.journal.read(prior.group.id);
+    assert.equal(final.group.terminal,true);
+    assert.equal(final.group.exportId,301);
+    assert.deepEqual(final.group.claims,prior.group.claims);
+    for (const c of final.children) {
+      const receipt = c.journal.trackedCompletion!;
+      assert.ok(receipt.firstVerifiedAt && receipt.backlogVerifiedAt && receipt.completedAt);
+      const index = f.plans.findIndex(p=>p.source.productSku===c.journal.plan.source.productSku);
+      assert.equal(c.journal.shopifyProductGid,productIds[index]);
+      console.log('fixture receipt',c.journal.plan.source.productSku,c.journal.shopifyProductGid,f.products[index]!.variants.length);
+    }
+    console.log('FOUR ROW PASS');
+  }
 });
 
 test('scheduled group may prepare assets but cannot claim an export with unresolved Hextom ownership', async t => {

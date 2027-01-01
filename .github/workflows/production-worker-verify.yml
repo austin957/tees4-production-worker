@@ -44,6 +44,9 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - run: npm run typecheck
+      - run: npm run build
+      - name: Enforce isolation before four-row grouped rehearsal
+        run: node scripts/run-group-sandbox.mjs
       - run: npm test
       - run: npm run build
       - run: node --disable-warning=ExperimentalWarning --test test/pr35-release-preflight.test.mjs test/pr35-installed-evidence.test.mjs
