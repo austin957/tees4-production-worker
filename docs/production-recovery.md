@@ -221,7 +221,7 @@ Only after separate owner authorization, follow the local checklist. The live re
 
 ### Read-only decision before the d447e96 maintenance window
 
-Use Windows PowerShell 5.1 from the interactive elevated operator console. The private package now includes `Install-Maintenance.v2.ps1` (A7DCBD09B232C234BB239A13F9065C18293C19740DDF61FF7EDE00815E5EF833), `Invoke-ReleasePreflight.ps1` and `live-observer.mjs`. Preserve LF bytes. Verify the v2 digest before invoking `-Mode Preflight`. This path returns before the original installer loads. Capture the JSON success stream to a unique operator report file. Human-readable gate states appear on the console. Missing output, an exception or any result other than PASS blocks clearance.
+Use Windows PowerShell 5.1 from the interactive elevated operator console. The private package now includes `Install-Maintenance.v2.ps1` (6A5E1BF4CECA63C91A16DEA4CCA0710759D3395F952E4B014F5E9F24B9EA9B5F), `Invoke-ReleasePreflight.ps1` and `live-observer.mjs`. Preserve LF bytes. Verify the v2 digest before invoking `-Mode Preflight`. This path returns before the original installer loads. Capture the JSON success stream to a unique operator report file. Human-readable gate states appear on the console. Missing output, an exception or any result other than PASS blocks clearance.
 
 ### Owner review of the three Portal processes
 
@@ -236,3 +236,20 @@ Production Artwork must be disabled. Its pinned on-demand Dry Run registration m
 The reader compares task XML, reviewed process identities and child relationships before and after inspection. Only attest QUIET on current external writer evidence. The observer has filesystem read permission only, no child-process grant and no Mockupify credentials. It queries Shopify identity and scopes, Drive access and Sheets lock metadata. It checks the seven databases with no backup destination. The shared Mockupify client writes a request reservation even for GET. Use existing provider.json plus its paired live-preflight.json or original provider-readback.json diagnostic stdout receipt from the same private set. Require the pinned revision, complete coverage, digest and five-minute freshness. Missing proof stays unverified. Do not make unaccounted requests.
 
 The five archived files must have matching SHA-256, integrity, foreign keys, paired restore proof and unchanged sources. Missing or stale sets require a later authorized backup operation. More than 180 seconds to the next trigger is a screening margin only. Recheck all live gates under the installer before any swap. The JSON receipt never authorizes changes. The original Install command and conditional failure rollback are unchanged. There is no standalone Rollback mode.
+
+## Consolidated readiness assessment
+
+Use the pinned v2 wrapper with `-Mode Preflight -OwnerAttestation` in Austin's elevated interactive Windows PowerShell 5.1 session. Keep the private release directory under coverage/native-release-d447e96. Retain the timestamped JSON locally. Never post raw command lines or credentials. A report is diagnostic evidence only. Every gate must pass again before separate owner installation approval and a fresh drained installation check.
+
+| Observation | Resolution and verification |
+| --- | --- |
+| Identity fails | Only inspect packaged artifacts. Live gates require the pinned account, High token, session and shell. Confirm the operator identity gate first. |
+| Registration drift or Artwork reported active | Inspect each task's XML hash, enabled fields, trigger count, instances and next execution independently. Keep Disabled Artwork distinct from Ready on-demand Dry Run. |
+| Child process or time discrepancy | Compare UTC creation ticks and parent edges from full identities, reviewed digests and counters. Retain the hold on unknown or replaced processes. |
+| OWNER_ANCESTRY_AUDIT_UNAVAILABLE | Read auditDiagnostic.detail for log coverage, exact query or parsing failure. Preserve the original audit event hashes. Missing 640 to 784 to 992 links require authenticated historical evidence. Current PIDs cannot replace it. OWNER_ATTESTED approvals remain distinct from independent verification. |
+| One failed gate hid unrelated evidence | Collect registrations, inventory, external quiet evidence, provider reads and backup proof independently. Only final process clearance requires all selected approvals. Regression fixtures combine ancestry, missing evidence, registration and lease failures. |
+| Missing primary database appeared current | Require all seven source paths and modification times, including each existing WAL. Check all five archived files against the same restore proof. An optional missing WAL never excuses a missing primary. |
+
+The observer needs its pinned code, verified candidate distribution and the reviewed Node profile. It cannot make raw Mockupify calls because the ordinary client reserves capacity on GET. Supply a hash-bound provider receipt with complete pagination less than five minutes old. Verify both quarantines and the approved claim exception. Independent file integrity results cannot replace the joint seven-database checks. Lease and unsettled operation counts depend on successful journal interpretation. A stale backup set cannot authorize installation.
+
+Read totals and each gate's blocker, action and operatorRerun field together. BLOCKED BY DEPENDENCY identifies missing prerequisites. NOT VERIFIED covers unreadable or absent evidence. FAIL indicates a rejected condition. Choose QUIET only from current independent observations. Otherwise press Enter to record missing evidence and continue. A changed cycle, expired clearance or at most 180 seconds to the next trigger prevents readiness. Preserve production and repeat the read-only assessment after remediation.

@@ -26,6 +26,18 @@ export function checkReceipt(rows, proof) {
     proof.backups?.length === 5 && rows.every(r => proof.backups.some(b =>
       b.name === r.name && b.file === r.file && b.bytes === r.bytes && b.sha256 === r.sha256)), 'RESTORE_PROOF');
 }
+export function currentSources(files,sources,cutoff) {
+  return [...names,'artworkWorker','artworkQueue'].every(key=>{
+    const file=files[key];
+    if(!file || typeof file!=='string' || sources[key]!==file) return false;
+    try {
+      const primary=lstatSync(file);
+      if(!primary.isFile() || primary.mtimeMs>cutoff) return false;
+      const wal=lstatSync(file+'-wal',{throwIfNoEntry:false});
+      return !wal || (wal.isFile() && wal.mtimeMs<=cutoff);
+    } catch { return false; }
+  });
+}
 function backups(dir, files, api) {
   const folder = join(dir,'online');
   requireGate(!existsSync(join(folder,'NOT-VERIFIED.txt')), 'BACKUP_REJECTED');
@@ -33,6 +45,7 @@ function backups(dir, files, api) {
   inventory(rows);
   const results = [];
   for (const row of rows) {
+    try {
     const file = join(folder,row.file);
     requireGate(statSync(file).size === row.bytes && !existsSync(file+'-wal') &&
       !existsSync(file+'-shm') && !existsSync(file+'-journal'), 'BACKUP_CHANGED');
@@ -44,37 +57,84 @@ function backups(dir, files, api) {
         db.prepare('PRAGMA foreign_key_check').all().length === 0,'BACKUP_INTEGRITY');
     } finally { db.close(); }
     results.push({name:row.name,sha256:digest,integrity:'ok'});
+    } catch(e) {
+      results.push({name:row.name,reason:/^BACKUP_[A-Z_]+$/.test(e.message)?e.message:'BACKUP_READ_FAILED'});
+    }
   }
+  if(results.some(r=>r.reason)) return {status:results.some(r=>r.reason && r.reason!=='BACKUP_READ_FAILED')?'FAIL':'NOT VERIFIED',
+    reason:results.filter(r=>r.reason).map(r=>r.name+' '+r.reason).join(', '),results};
   const path = join(dir,'live-preflight.json');
   if (!existsSync(path)) return {status:'NOT VERIFIED',reason:'NO_PAIRED_RESTORE_RECEIPT',results};
   const proof = json(path);
-  checkReceipt(rows,proof);
+  try { checkReceipt(rows,proof); } catch { return {status:'FAIL',reason:'RESTORE_PROOF',results}; }
   const at = Date.parse(proof.observed);
   const sources = json(join(dir,'inputs.json'));
-  const current = proof.candidate === api.release && proof.rollback === api.rollback &&
+  const current = api && proof.candidate === api.release && proof.rollback === api.rollback &&
     proof.installer === '1E4014341547F66184F4FCA7566E60AFE58C7AE4927AF4395D0D68443C1F641B' &&
-    at <= Date.now() && Object.entries(files).every(([key,file]) => sources[key] === file &&
-      [file,file+'-wal'].every(p => !existsSync(p) || statSync(p).mtimeMs <= Math.min(...rows.map(r=>statSync(join(folder,r.file)).mtimeMs))));
+    at <= Date.now() && currentSources(files,sources,Math.min(...rows.map(r=>statSync(join(folder,r.file)).mtimeMs)));
   return {status:current?'PASS':'NOT VERIFIED',reason:current?'PAIRED_RESTORE':'STALE_OR_OTHER_RELEASE',results};
 }
 
+export async function collect(out,name,read) {
+  let value;
+  try {
+    value=await read();
+    requireGate(['PASS','FAIL','NOT VERIFIED','BLOCKED BY DEPENDENCY'].includes(value?.status),'INCOMPLETE_READER');
+  } catch(e) {
+    const code=/^(?:(?:worker|workerQueue|artworkWorker|artworkQueue|artworkJournal|sheetCheckpoint|shopifyIdentity): )?[A-Z_0-9]{3,60}$/.test(e?.message)?e.message:'READ_FAILED';
+    const failed=/^(?:BACKUP_(?:REJECTED|HASH|INVENTORY|CHANGED|INTEGRITY)|RESTORE_PROOF|PROVIDER_(?:HASH|OPERATIONS_NOT_CLEAR|BINDING)|SHOP_IDENTITY|DRIVE_ACCESS|QUARANTINE_6240_REQUIRED)$|: SQLITE_(INTEGRITY|DATABASE_IDENTITY|SCHEMA)$/.test(code);
+    value={status:failed?'FAIL':'NOT VERIFIED',reason:code};
+  }
+  out[name]={...value,at:new Date().toISOString()};
+}
+export function splitChecks(checks) {
+  const groups={
+    leases:{worker:['pipelineLease','pipelinePaused','jobLeases'],workerQueue:['discoveryRunning','discoveryOwners']},
+    spreadsheetWrites:{worker:['unsettledWorkbook'],artworkJournal:['workbookUploads']},
+    shopifyWrites:{worker:['unsettledShopify','unsettledShopifyRecovery']},
+    driveUploads:{artworkJournal:['pendingDrive']}
+  };
+  for(const group of Object.values(groups)){
+    if(group.worker) group.artworkWorker=group.worker;
+    if(group.workerQueue) group.artworkQueue=group.workerQueue;
+  }
+  return Object.fromEntries(Object.entries(groups).map(([key,expected])=>{
+    const counts={},missing=[];
+    for(const [file,fields] of Object.entries(expected)) for(const field of fields){
+      const n=checks?.[file]?.blockers?.[field];
+      if(!Number.isSafeInteger(n)||n<0) missing.push(file+'.'+field);
+      else counts[file+'.'+field]=n;
+    }
+    const pending=Object.keys(counts).filter(k=>counts[k]!==0);
+    return [key,{status:pending.length?'FAIL':missing.length?'BLOCKED BY DEPENDENCY':'PASS',
+      reason:pending.length?pending.join(','):missing.join(','),counts,missing}];
+  }));
+}
 async function observe() {
   requireGate(process.permission && !process.permission.has('fs.write') &&
     !process.permission.has('child') && !process.permission.has('addons'),'READ_ONLY_RUNTIME_REQUIRED');
   const env = process.env;
   const base = join(env.LOCALAPPDATA,'Tees4-Production-Worker');
-  const cfg = json(join(base,'phase-c-isolated-discovery','continuous-phase-c-activation.json'));
-  const files = {worker:cfg.database,workerQueue:cfg.queueDatabase,artworkJournal:cfg.artworkJournal,
-    sheetCheckpoint:cfg.queueDatabase+'.sheet-checkpoint.sqlite',shopifyIdentity:cfg.queueDatabase+'.shopify-identity.sqlite',
-    artworkWorker:env.artworkWorker,artworkQueue:env.artworkQueue};
-  const api = await import('./candidate-src/scripts/pr35-release-preflight.mjs');
   const out = {};
-  async function gate(name, read) {
-    try { out[name] = await read(); }
-    catch (e) { out[name] = {status:'NOT VERIFIED',reason:/^[A-Z_]{3,50}$/.test(e.message)?e.message:'READ_FAILED'}; }
-  }
+  const gate=(key,read)=>collect(out,key,read);
+  let cfg,api,checks;
+  await gate('configuration',()=>{
+    cfg=json(join(base,'phase-c-isolated-discovery','continuous-phase-c-activation.json'));
+    requireGate([cfg.database,cfg.queueDatabase,cfg.artworkJournal].every(x=>typeof x==='string' && x.length),'DATABASE_PATHS');
+    return {status:'PASS'};
+  });
+  await gate('reader',async()=>{
+    api=await import('./candidate-src/scripts/pr35-release-preflight.mjs');
+    return {status:'PASS'};
+  });
+  const files={worker:cfg?.database,workerQueue:cfg?.queueDatabase,artworkJournal:cfg?.artworkJournal,
+    sheetCheckpoint:cfg?.queueDatabase && cfg.queueDatabase+'.sheet-checkpoint.sqlite',
+    shopifyIdentity:cfg?.queueDatabase && cfg.queueDatabase+'.shopify-identity.sqlite',
+    artworkWorker:env.artworkWorker,artworkQueue:env.artworkQueue};
   await gate('databases',async()=>{
+    if(!api || out.configuration.status!=='PASS') return {status:'BLOCKED BY DEPENDENCY',reason:'reader/configuration'};
     const result = await api.checkDatabases(files,undefined,undefined,true);
+    checks=result.checks;
     const groups = result.checks.worker.isolatedGroups;
     const isolated = groups?.length === 1 && groups[0].batch === 6268 && groups[0].children === 2 &&
       groups[0].artwork === '8092475544' && groups[0].id === '459f1958ab4435c55f54df176139f061e5c0eac56de4839c5ce06101722e78df';
@@ -82,6 +142,19 @@ async function observe() {
       quarantine6240:!!result.checks.worker.quarantine,quarantine6268:!!isolated,
       checks:Object.fromEntries(Object.entries(result.checks).map(([k,v])=>[k,{ok:v.ok,integrity:v.integrity,blockers:v.blockers}]))};
   });
+  for(const [name,path] of Object.entries(files)) await gate('integrity_'+name,()=>{
+    if(!path) return {status:'NOT VERIFIED',reason:'DATABASE_PATH_MISSING'};
+    if(checks?.[name]?.integrity==='ok') return {status:'PASS',integrity:'ok'};
+    const db=open(path);
+    try {
+      const ok=db.prepare('PRAGMA integrity_check').get()?.integrity_check==='ok' && !db.prepare('PRAGMA foreign_key_check').get();
+      return {status:ok?'PASS':'FAIL',integrity:ok?'ok':'failed'};
+    } finally {db.close();}
+  });
+  for(const [key,result] of Object.entries(splitChecks(checks))) await gate(key,()=>result);
+  for(const key of ['quarantine6240','quarantine6268']) await gate(key,()=>typeof out.databases[key]==='boolean'?
+    {status:out.databases[key]?'PASS':'FAIL',reason:out.databases[key]?'':key+'_MISMATCH'}:
+    {status:'BLOCKED BY DEPENDENCY',reason:'databases'});
   await gate('capacity',()=>{
     const db=open(join(base,'mockupify-account-v1.sqlite'));
     try {
@@ -124,8 +197,10 @@ async function observe() {
     return {status:'PASS',file:data.id};
   });
   await gate('workbook',async()=>{
-    const lock=api.workbookLock(await get('spreadsheets.readonly','https://sheets.googleapis.com/v4/spreadsheets/'+workbook,
-      'spreadsheetId,developerMetadata(metadataId,metadataKey,metadataValue,location,visibility)'));
+    const metadata=await get('spreadsheets.readonly','https://sheets.googleapis.com/v4/spreadsheets/'+workbook,
+      'spreadsheetId,developerMetadata(metadataId,metadataKey,metadataValue,location,visibility)');
+    if(!api) return {status:'BLOCKED BY DEPENDENCY',reason:'reader'};
+    const lock=api.workbookLock(metadata);
     return {status:lock.state==='clear' && lock.owner===null?'PASS':'FAIL',metadataId:lock.metadataId,state:lock.state};
   });
   // accountFetch writes a reservation even on GET. Never bypass it with raw requests.
@@ -133,7 +208,7 @@ async function observe() {
     const dir=newest('provider.json');
     const file=join(dir,'provider.json');
     const bytes=readFileSync(file);
-    const evidence=JSON.parse(bytes.toString('utf8'));
+    const evidence=JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/,''));
     const hash=createHash('sha256').update(bytes).digest('hex').toUpperCase();
     // A prior diagnostic stdout receipt can precede all backup creation.
     if(existsSync(join(dir,'live-preflight.json'))) {

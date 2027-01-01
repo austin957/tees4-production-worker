@@ -4,7 +4,7 @@ $tree=[Management.Automation.Language.Parser]::ParseFile($path,[ref]$null,[ref]$
 $commands=$tree.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst]},$true)
 foreach($cmd in $commands){
   $name=$cmd.GetCommandName()
-  if (!$name -and $cmd.Extent.Text -cnotin '. "$repo\scripts\production-worker-idle.ps1"','. "$PSScriptRoot\portal-owner.ps1"'){throw "Dynamic command $cmd"}
+  if (!$name -and $cmd.Extent.Text -cnotin '. "$repo\scripts\production-worker-idle.ps1"','. "$PSScriptRoot\portal-owner.ps1"','& "$PSScriptRoot\..\..\scripts\Read-PortalAncestry.ps1"'){throw "Dynamic command $cmd"}
   if ($name -match '^(Set-|Disable-|Enable-|Start-|Stop-|Register-|Unregister-|Remove-|New-Item|Out-File|Add-Content|Invoke-ReleaseSwap|Invoke-Expression|Copy-|Move-|Rename-)' ){throw "Mutation $name"}
 }
 if ($tree.Extent.Text -match 'backup-and-restore|::Move\(|::Write|::Delete|::CreateDirectory|allow-fs-write|Invoke-ReleaseSwap') {throw 'Unsafe preflight'}
@@ -17,12 +17,12 @@ foreach($mode in 'Install','Rehearse','Rollback'){
 if ($env:COMPUTERNAME -ne 'PRINTHOST'){
   $wrapper=Join-Path $PSScriptRoot '..\scripts\Install-Maintenance.v2.ps1'
   $result=(& $wrapper -Mode Preflight | Out-String) | ConvertFrom-Json
-  if($result.decision -ne 'NO-GO' -or $result.gates.identity.status -ne 'FAIL' -or $result.gates.tasks.status -ne 'NOT VERIFIED'){
+  if($result.decision -ne 'NO-GO' -or $result.gates.identity.status -ne 'FAIL' -or $result.gates.registrations.status -ne 'BLOCKED BY DEPENDENCY' -or $result.gates.installer.status -eq 'PASS'){
     throw 'Identity gate did not stop inspection'
   }
 }
-if ((Get-FileHash -LiteralPath $path).Hash -cne 'ED62962A999371CD8D048612BF98973C08D6B77728F88C01ED16C406A72FB6B8' -or
-    (Get-FileHash -LiteralPath "$PSScriptRoot\..\scripts\live-observer.mjs").Hash -cne 'BBAB83DE9B7C79E184129B116A7FA5C9BC440CCE214000BABCCB6F85F0247EA7') {throw 'Unreviewed reader bytes'}
+if ((Get-FileHash -LiteralPath $path).Hash -cne '1B6C2C3A85B7A7D3B83C57D19A8FCFD7ECD8596D4AB931B9628926119351CB55' -or
+    (Get-FileHash -LiteralPath "$PSScriptRoot\..\scripts\live-observer.mjs").Hash -cne 'B6CA9C6DBC4C0D7F6AD6C13C3077437CB94830C83DEF7FFE52828259030730EB') {throw 'Unreviewed reader bytes'}
 Write-Host 'PASS Preflight command surface and mode isolation'
 # Load only the pure decision function. No Task Scheduler or live installer calls.
 $rule=$tree.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-TaskChecks'},$true)
@@ -82,3 +82,31 @@ if(Test-ReviewedEdge $approved $child 99){throw 'Unknown parent accepted'}
 $approved[11].createdUtc=$fixture.CreatedUtc.AddMinutes(1).ToString('o')
 if(Test-ReviewedEdge $approved $child 11){throw 'Reused parent PID accepted'}
 Write-Host 'PASS exact parent-child evidence, redaction and fail-closed identity changes'
+
+# Exercise the live orchestration functions with disposable, in-memory results only.
+foreach($fn in 'Record-Gate','Measure-Gate','Record-Tasks','Get-Decision'){
+  $rule=$tree.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fn},$true)
+  . ([scriptblock]::Create($rule.Extent.Text))
+}
+$gates=[ordered]@{}
+$ctx=@{}
+Measure-Gate ancestry 'Collect Security evidence' {throw 'OWNER_ANCESTRY_AUDIT_UNAVAILABLE'}
+Measure-Gate processes 'Review exact identities' {$ctx.unsafe=$true} @('ancestry')
+Measure-Gate inventory 'Read counters' { $ctx.inventory=1; 42 }
+Measure-Gate provider 'Supply evidence' {throw 'credential=never-print-this'}
+Measure-Gate workbook 'Read workbook' {'clear'}
+Measure-Gate backups 'Verify proof' {5}
+Measure-Gate leases 'Wait for drain' {throw 'Cycle changed'}
+Record-Tasks @(@{checks=@{ok=$true};failed=@()},@{failed=@('TASK_READ_UNAVAILABLE')},@{checks=@{ok=$false};failed=@('state')}) ''
+$decision=Get-Decision $gates
+if($ctx.unsafe -or !$ctx.inventory -or $decision.ready -or $gates.backups.detail -ne 5 -or $gates.workbook.detail -ne 'clear' -or
+   $gates.ancestry.blocker -cne 'OWNER_ANCESTRY_AUDIT_UNAVAILABLE' -or
+   $decision.totals.PASS -ne 4 -or $decision.totals.FAIL -ne 2 -or $decision.totals.'NOT VERIFIED' -ne 3 -or
+   $decision.totals.'BLOCKED BY DEPENDENCY' -ne 1 -or ($gates|ConvertTo-Json -Depth 8) -match 'never-print-this'){
+  throw ($decision|ConvertTo-Json)
+}
+foreach($row in $gates.Values){
+  if(!$row.at -or ($row.status -ne 'PASS' -and (!$row.blocker -or !$row.action))){throw 'Incomplete gate'}
+}
+if((Get-Decision @{}).ready -or (Get-Decision @{x=@{status='unknown'}}).ready){throw 'Incomplete summary accepted'}
+Write-Host 'PASS independent collection, blocked dependencies, redaction, timestamps and totals'

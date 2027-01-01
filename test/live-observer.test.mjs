@@ -25,3 +25,51 @@ test('observer has no raw Mockupify fetch, backup destination or SQLite mutation
   assert.match(src,/method:'GET'/);
   assert.doesNotMatch(src,/mutation\s|method:'(?:PUT|DELETE|POST|PATCH)'/i);
 });
+
+import {collect,splitChecks} from '../scripts/live-observer.mjs';
+test('unavailable reader and failed proof never skip independent gates or leak exception text',async()=>{
+  const out={};
+  await collect(out,'provider',()=>{throw Error('token=private')});
+  await collect(out,'backups',()=>{throw Error('RESTORE_PROOF')});
+  await collect(out,'workbook',async()=>({status:'PASS',state:'clear'}));
+  await collect(out,'invalid',()=>({status:'OK'}));
+  assert.deepEqual(Object.values(out).map(r=>r.status),['NOT VERIFIED','FAIL','PASS','NOT VERIFIED']);
+  assert.ok(Object.values(out).every(r=>Number.isFinite(Date.parse(r.at))));
+  assert.doesNotMatch(JSON.stringify(out),/private/);
+});
+test('separate counts distinguish a live lease from missing evidence and clear writes',()=>{
+  const worker={blockers:{pipelineLease:0,pipelinePaused:0,jobLeases:0,unsettledWorkbook:0,unsettledShopify:0,unsettledShopifyRecovery:0}};
+  const workerQueue={blockers:{discoveryRunning:0,discoveryOwners:0}};
+  const checks={worker,artworkWorker:structuredClone(worker),workerQueue,artworkQueue:structuredClone(workerQueue),
+    artworkJournal:{blockers:{workbookUploads:0,pendingDrive:0}}};
+  assert.ok(Object.values(splitChecks(checks)).every(r=>r.status==='PASS'));
+  checks.artworkQueue.blockers.discoveryOwners=1;
+  delete checks.worker.blockers.jobLeases;
+  delete checks.artworkJournal.blockers.pendingDrive;
+  checks.artworkWorker.blockers.unsettledShopifyRecovery=1;
+  const out=splitChecks(checks);
+  assert.equal(out.leases.status,'FAIL');
+  assert.equal(out.leases.reason,'artworkQueue.discoveryOwners');
+  assert.equal(out.driveUploads.status,'BLOCKED BY DEPENDENCY');
+  assert.equal(out.shopifyWrites.status,'FAIL');
+  assert.equal(out.spreadsheetWrites.status,'PASS');
+  assert.ok(Object.values(splitChecks()).every(r=>r.status==='BLOCKED BY DEPENDENCY'));
+});
+
+import {currentSources} from '../scripts/live-observer.mjs';
+import {mkdtempSync,writeFileSync,rmSync} from 'node:fs';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+test('backup comparison requires every primary path even if both receipt and inputs omit it',()=>{
+  const dir=mkdtempSync(join(tmpdir(),'release-source-'));
+  try {
+    const files=Object.fromEntries([...rows.map(r=>r.name),'artworkWorker','artworkQueue'].map(k=>[k,join(dir,k)]));
+    const cutoff=Date.now()+10000;
+    assert.equal(currentSources(files,files,cutoff),false);
+    for(const path of Object.values(files)) writeFileSync(path,'fixture');
+    assert.equal(currentSources(files,files,cutoff),true);
+    assert.equal(currentSources(files,files,0),false);
+    delete files.artworkQueue;
+    assert.equal(currentSources(files,files,cutoff),false);
+  } finally {rmSync(dir,{recursive:true,force:true});}
+});
