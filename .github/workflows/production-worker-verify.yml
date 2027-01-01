@@ -21,7 +21,7 @@ jobs:
           node-version: '24'
           cache: npm
       - run: npm ci
-        - run: node --test test/live-observer.test.mjs
+      - run: node --test test/live-observer.test.mjs
       - run: node --test test/tees4-autopilot.test.mjs test/pr35-ci-artifact.test.mjs test/tees4-autopilot-detection.test.mjs
       - name: Demonstrate the zero-spend AutoPilot handoff
         if: >-
