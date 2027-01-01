@@ -1,4 +1,7 @@
 import { maintenanceCutover, nativeShopify } from './shopify-native-maintenance.js';
+import { verifyReadOwner } from './master-input-coordination.js';
+import { workerShutdown } from './process-diagnostics.js';
+import { SheetQueueCheckpoint } from './production-sheet-checkpoint.js';
 import { hasMaintenanceScopes } from './shopify-readonly.js';
 import { isSkippableAdmissionIssue } from './production-mockupify-authorized-cycle.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -10,7 +13,7 @@ import type { Store } from './store.js';
 import type { AdmissionPolicy } from './production-admission-policy.js';
 import { assertStandingAdmissionPlan } from './production-admission-policy.js';
 import { hoodiePlacement, matchesStandingTemplate, readTemplateEvidence, assertTemplateEvidenceGrant, verifyTemplateCatalog, verifyTemplateSupplierEvidence, projectedTemplateTags } from './production-template-evidence.js';
-import { readVerifiedSupplierColors, assertStandingColorScope, supplierColorKey } from './production-supplier-color-mapping.js';
+import { readVerifiedSupplierColors, assertStandingColorScope } from './production-supplier-color-mapping.js';
 import { assertProductionRowPlan } from './stars-supervised.js';
 import { assertCoordinatedGroup } from './master-input-coordination.js';
 import { assertProductionWindow, assertSkuWindow, assertExportWindow, unattendedCheckpointReserveMs } from './production-schedule.js';
@@ -25,7 +28,7 @@ import { completionMockup } from './production-admission-artwork.js';
 import { preparationProfile } from './mockupify-preparation-worker.js';
 import { artworkDiscoverySnapshot, standingQueueRoute, sharedArtworkCandidates, selectSheetQueue } from './production-sheet-queue.js';
 import { ProductionQueue } from './production-queue.js';
-import { discoveryIssue } from './production-preparation.js';
+import { discoveryIssue, TitleOnlyHold } from './production-preparation.js';
 import type { ProductionRegistry } from './production-registry.js';
 import { completionReads } from './mockupify-readonly.js';
 import { checkGroupDuplicates } from './mockupify-export-preflight.js';
@@ -100,43 +103,70 @@ export function groupArtworkReaders(drive: Parameters<typeof standingArtwork>[2]
   return { drive, originalDownload: groupOriginalDownload(drive.download.bind(drive)) };
 }
 
+// One turn per family, starting at its first physical row. Rotate attempted
+// families behind untouched rows even if a sibling never reached preparation.
 export function orderGroupTurns(ordered: QueuedSource[], groups: QueuedSource[][],
-  attempts: ReadonlyMap<string, { at: number }>, mappings?: { has(key: string): boolean },
-  priorTitles: ReadonlySet<string> = new Set()) {
-  // Prefer complete reviewed families. Within each tier rotate by the latest child attempt.
-  const preferred = new Set(groups.filter(group => group.length >= 2 &&
-    group.every(entry => reviewed.has(entry.templateId!))).flat());
-  const turns = new Map(ordered.map(e => [e, attempts.get(e.productSku)?.at ?? 0]));
-  // A title collision may stop preparation before an attempt is recorded. Rank only;
-  // every group still needs full provider reconciliation before admission.
-  const titleRisk = new Set(groups.filter(g => g.some(e => e.row.title && priorTitles.has(e.row.title))).flat());
-  const missingColor = new Set<QueuedSource>();
+  attempts: ReadonlyMap<string, { at: number }>) {
+  const rank = new Map(ordered.map(e => [e, { at: attempts.get(e.productSku)?.at ?? 0, first: e.row.sourceRow }]));
   for (const group of groups) {
-    // Rank the whole family before spending a turn on its first child. Admission still
-    // verifies every live template, name, code and price before registration.
-    if (mappings && preferred.has(group[0]!) && group.some(entry => {
-      const codes = entry.row.rawColors?.split(',').map(value => value.trim()) ?? [];
-      return codes.some(code => /^\d+$/u.test(code)) &&
-        codes.some(code => !/^\d{2}$/u.test(code) || !mappings.has(supplierColorKey(entry.templateId!, code)));
-    })) for (const entry of group) missingColor.add(entry);
-    const latest = Math.max(...group.map(e => turns.get(e)!));
-    for (const e of group) turns.set(e, latest);
+    group.sort((a, b) => a.row.sourceRow - b.row.sourceRow);
+    const at = Math.max(...group.map(e => rank.get(e)!.at));
+    for (const entry of group) rank.set(entry, { at, first: group[0]!.row.sourceRow });
   }
-  ordered.sort((a, b) => Number(preferred.has(b)) - Number(preferred.has(a)) ||
-    Number(missingColor.has(a)) - Number(missingColor.has(b)) ||
-    Number(titleRisk.has(a)) - Number(titleRisk.has(b)) ||
-    turns.get(a)! - turns.get(b)!);
+  ordered.sort((a, b) => rank.get(a)!.at - rank.get(b)!.at ||
+    rank.get(a)!.first - rank.get(b)!.first || a.row.sourceRow - b.row.sourceRow);
+}
+
+export function recoveredTurns(entries: QueuedSource[], attempts: ReadonlyMap<string, { at: number }>,
+  checkpoint: Pick<SheetQueueCheckpoint, 'lastAttempt'>, now: number) {
+  const turns = new Map(attempts);
+  for (const entry of entries) {
+    const last = checkpoint.lastAttempt(entry, now);
+    if (last !== undefined && last > (attempts.get(entry.productSku)?.at ?? 0)) turns.set(entry.productSku, { at: last });
+  }
+  return turns;
+}
+
+// Solo admission may neither peel a child off a family nor jump over one.
+export function soloPrefix(ordered: QueuedSource[], groups: QueuedSource[][], deferred: ReadonlyMap<string, string>,
+  groupRouteAvailable = true) {
+  const grouped = new Set(groups.flat());
+  const rows = [];
+  for (const entry of ordered) {
+    if (deferred.has(entry.productSku)) continue;
+    if (grouped.has(entry)) {
+      if (!groupRouteAvailable) continue;
+      break;
+    }
+    rows.push(entry.row);
+  }
+  return rows;
 }
 
 // Only before registration. A local hold consumes a turn for the whole family.
 // Never carry a partial child plan into a different artwork's claim.
 export async function prepareGroupTurn<T>(ordered: QueuedSource[], groups: QueuedSource[][],
-  prepare: (entries: QueuedSource[]) => Promise<T[] | undefined>) {
+  prepare: (entries: QueuedSource[]) => Promise<T[] | { colorHold: QueuedSource } | undefined>,
+  attempts: ReadonlyMap<string, { at: number }> = new Map()) {
+  const remaining = [...groups];
   for (let turn = 0; turn < 3; turn++) {
-    const leading = groups.find(rows => rows.includes(ordered[0]!));
-    if (!leading || leading.some(entry => !reviewed.has(entry.templateId!))) return;
+    const leading = remaining.find(rows => rows.includes(ordered[0]!));
+    if (!leading) return;
+    if (leading.some(entry => !reviewed.has(entry.templateId!))) hold();
     const prepared = await prepare(leading);
-    if (prepared) return prepared;
+    if (Array.isArray(prepared)) return prepared;
+    if (prepared) {
+      // No parent or child is registered. Discard every prepared plan and
+      // rebuild the exact remaining family, including its preparation profile.
+      const entry = prepared.colorHold;
+      if (!leading.includes(entry) || !ordered.includes(entry)) hold();
+      ordered.splice(ordered.indexOf(entry), 1);
+      const survivors = leading.filter(e => e !== entry);
+      remaining.splice(remaining.indexOf(leading), 1, ...(survivors.length >= 2 ? [survivors] : []));
+      orderGroupTurns(ordered, remaining, attempts);
+      continue;
+    }
+    remaining.splice(remaining.indexOf(leading), 1);
     ordered.splice(0, ordered.length, ...ordered.filter(entry => !leading.includes(entry)));
   }
 }
@@ -177,8 +207,12 @@ export async function scheduledGroup(input: {
       selection = selectSheetQueue(await readSource(), snapshot.items, ds => queue.readSourceObservations(ds), registry,
         policy, attempts);
       const groups = sharedArtworkCandidates(selection);
-      orderGroupTurns(selection.ordered, groups, attempts, readVerifiedSupplierColors(input.colors),
-        new Set(registry.exports.flatMap(({ journal }) => journal.designId && journal.plan.source.title ? [journal.plan.source.title] : [])));
+      const checkpoint = new SheetQueueCheckpoint(input.queuePath + '.sheet-checkpoint.sqlite');
+      let turns;
+      try {
+        turns = recoveredTurns(selection.ordered, attempts, checkpoint, clock());
+        orderGroupTurns(selection.ordered, groups, turns);
+      } finally { checkpoint.close(); }
       const picked = await prepareGroupTurn(selection.ordered, groups, async leading => {
         const prepared: SupervisedMockupifyPlan[] = [];
         assertExportWindow(clock(), margin);
@@ -190,21 +224,29 @@ export async function scheduledGroup(input: {
             prepared.push(await input.prepareChild(entry, preparationProfile(variations)));
           }
           catch (error) {
-            if (!(error instanceof WorkerError && isSkippableAdmissionIssue(error.code))) throw error;
+            if (!(error instanceof WorkerError)) throw error;
+            const stopAfterRecording = error instanceof TitleOnlyHold || error.code === 'PREPARATION_SHOPIFY_DUPLICATE';
+            if (!stopAfterRecording && !isSkippableAdmissionIssue(error.code)) throw error;
             input.guard();
             const source = entry.row;
             const sourceDigest = mockupifyDigest([masterInput, [source]]);
             const prior = attempts.get(entry.productSku);
             if (!source.artworkSku || prior?.completionClaim || prior?.stages.completed) throw error;
             const issue = prior?.issue && !isSkippableAdmissionIssue(prior.issue) ? prior.issue : error.code;
-            store.productionPipeline.record(input.lease, { productSku: entry.productSku, artworkSku: source.artworkSku,
+            const recorded = store.productionPipeline.record(input.lease, { productSku: entry.productSku, artworkSku: source.artworkSku,
               row: source.sourceRow, sourceDigest }, { discovered: sourceDigest }, issue, clock(), true);
+            // The unresolved identity still stops this pass. Persist its turn first.
+            if (stopAfterRecording || recorded.issue !== issue || issue !== error.code) throw error;
+            if (issue === 'SUPPLIER_COLOR_CODE_MAPPING_REQUIRED' || issue === 'SUPPLIER_COLOR_UNAVAILABLE') {
+              input.deferGroup([entry], issue);
+              return { colorHold: entry };
+            }
             input.deferGroup(leading, issue);
             return undefined;
           }
         }
         return prepared;
-      });
+      }, turns);
       if (!picked) return;
       plans.push(...picked);
     } finally { queue.close(); }
@@ -291,8 +333,16 @@ export async function scheduledGroup(input: {
     evidence: {
       shopId: policy.shopId, readSource, finishArtwork: input.finishArtwork, verifyArtwork: async (plan, tracked) => { await artwork(plan, tracked); },
       readMedia: gid => shopify.exportFeaturedMedia(gid),
+      ...(native && cutover ? { signal: workerShutdown, async recheckOwner(signal: AbortSignal) {
+        guard();
+        await verifyReadOwner(signal);
+        guard();
+        await shopify.verifyRecheckGrant(authority.installationId, { signal, recheckGuard: guard });
+        guard();
+      } } : {}),
       ...(native && cutover ? { native: { requireNewExport: cutover.requireNewExport, policy: cutover.policy, apply: native.apply } } : {}),
-      readProduct: gid => native ? native.readTogether(gid, () => shopify.productForExport(gid)) : shopify.productForExport(gid),
+      readProduct: (gid, context) => native ? native.readTogether(gid, () => shopify.productForExport(gid, context), context) :
+        shopify.productForExport(gid, context),
       assertSkuOwners: (gid, expected) => shopify.assertFinalSkuOwners(gid, expected),
       async verifyPreflight(children, op, group) {
         if (cutover?.completionOnly) hold();

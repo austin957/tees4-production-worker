@@ -45,3 +45,9 @@ The hosted test runs an intentionally failing command inside a disposable fixtur
 Existing plan usage limits still apply. Run only within included usage and stop at a paywall or credit requirement. Do not move a user's Codex login or auth.json into Actions or enable an external integration as part of validation. There is no spending recommendation for the assisted workflow.
 
 Run 52825220129 inherited NODE_TEST_CONTEXT from the outer node --test worker. Under that environment the nested CLI exited 0 without running a test, which is reproducible locally. The synthetic baseline now starts with operating-system temp/path necessities only and requires one failed test, zero passing tests, zero skips and exit 1. The Docker candidate verification and read-only PR publication boundary are unchanged.
+
+## Grouped recovery and Master Input coverage
+
+Development follows 36b2115. Production stays on 1769d6f. See [production recovery](production-recovery.md) for evidence boundaries, the queue snapshot and exact reason counts. Preserve the one-extra-read budget across restarts. Never convert a held title, duplicate, transport label or expired grant into dispatch permission. Never use real provider counters for tests. Use the isolated test runner.
+
+The scheduled selector orders untouched units by first physical row, rotates a family on its latest recorded attempt and rechecks all remaining plans after isolating a template-specific supplier color failure before registration. Historical attempts determine order only. Pending journals retain their reservations. A new template, production release or change in writer ownership is outside this development handoff.

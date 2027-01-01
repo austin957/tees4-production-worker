@@ -259,6 +259,13 @@ export function completionReads(env: NodeJS.ProcessEnv, store: {
   }, undefined, live);
 }
 
+// Constructed only at the GET transport boundary, never from message text.
+export class ExportReadReset extends WorkerError {
+  constructor(readonly exportPath: string) {
+    super('MOCKUPIFY_CONNECTION_FAILED', 'The export detail GET connection reset.', true);
+  }
+}
+
 export function mockupifyReadOnly(
   env: NodeJS.ProcessEnv = process.env,
   fetcher: typeof fetch = accountFetch,
@@ -270,7 +277,8 @@ export function mockupifyReadOnly(
     throw new WorkerError('MOCKUPIFY_MISSING_CREDENTIAL', 'Set TEES4_MOCKUPIFY_API_KEY to a valid bearer credential.');
   }
 
-  async function read(path: ReadPath, query?: URLSearchParams): Promise<unknown> {
+  async function read(path: ReadPath, query?: URLSearchParams, signal?: AbortSignal): Promise<unknown> {
+    signal?.throwIfAborted();
     const url = new URL(path, mockupifyOrigin);
     if (query) url.search = query.toString();
     for (let attempt = 0; ; attempt++) {
@@ -282,10 +290,15 @@ export function mockupifyReadOnly(
           headers: { Authorization: `Bearer ${key}`, Accept: 'application/json',
             ...(path.startsWith('/api/products/') ? { 'Cache-Control': 'no-cache', Pragma: 'no-cache' } : {}) },
           redirect: 'error',
-          signal: AbortSignal.timeout(15_000),
+          signal: signal ?? AbortSignal.timeout(15_000),
         });
       } catch (error) {
-        if (error instanceof WorkerError && error.code === 'MOCKUPIFY_RATE_LIMITED') throw error;
+        signal?.throwIfAborted();
+        if (error instanceof WorkerError) throw error;
+        if (attempt === 0 && path.startsWith('/api/exports/') && error instanceof TypeError &&
+            error.cause instanceof Error && 'code' in error.cause && error.cause.code === 'ECONNRESET') {
+          throw new ExportReadReset(path);
+        }
         throw new WorkerError('MOCKUPIFY_CONNECTION_FAILED', 'The Mockupify HTTPS request failed.', true);
       }
 
@@ -300,7 +313,7 @@ export function mockupifyReadOnly(
       await response.body?.cancel().catch(() => {});
       if (!(live && response.status === 429) && [408, 429, 500, 502, 503, 504].includes(response.status)) {
         const delay = mockupifyRetryDelay(response.headers.get('retry-after'), attempt);
-        if (attempt + 1 < maxAttempts && delay <= maxRetryDelay) {
+        if (!signal && attempt + 1 < maxAttempts && delay <= maxRetryDelay) {
           await sleep(delay);
           continue;
         }
@@ -378,8 +391,8 @@ export function mockupifyReadOnly(
     },
     listExports: () => pending ??= (live ? sharedBudget.exclusive('inventory', inventory) : inventory())
       .finally(() => { pending = undefined; }),
-    async getExport(id: number) {
-      const detail = parseExportDetail(await read(`/api/exports/${requestedId(id)}/`));
+    async getExport(id: number, signal?: AbortSignal) {
+      const detail = parseExportDetail(await read(`/api/exports/${requestedId(id)}/`, undefined, signal));
       if (detail.id !== id) return malformed('export.id');
       return detail;
     },

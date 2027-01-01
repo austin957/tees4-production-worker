@@ -272,7 +272,8 @@ test('only terminal acknowledged linked color-policy handoffs can release export
 });
 
 import { artworkDiscoverySnapshot } from '../src/production-sheet-queue.js';
-import { orderGroupTurns, prepareGroupTurn } from '../src/production-export-group.js';
+import { orderGroupTurns, prepareGroupTurn, recoveredTurns, soloPrefix } from '../src/production-export-group.js';
+import { sharedArtworkCandidates } from '../src/production-sheet-queue.js';
 import { isSkippableAdmissionIssue } from '../src/production-mockupify-authorized-cycle.js';
 
 test('new rows require real fresh discovery before dispatch and moved rows preserve the discovery evidence', () => {
@@ -326,42 +327,98 @@ test('group turns discard held siblings, preserve FIFO and stop on provider defe
   assert.equal(singleton.length, 7);
 });
 
-test('reviewed families precede singles and unreviewed groups without losing child rotation', () => {
-  const rows = select(Array.from({ length: 7 }, (_, i) => row(20 + i))).ordered;
-  const groups = [1, 3, 5].map(i => rows.slice(i, i + 2));
-  groups[0]![0]!.templateId = 999999;
-  orderGroupTurns(rows, groups, new Map([[rows[4]!.productSku, { at: 1 }]]));
-  assert.deepEqual(rows.map(e => e.row.sourceRow), [25, 26, 23, 24, 20, 21, 22]);
+test('standing FIFO covers every approved garment and keeps unsupported, completed and held rows out', () => {
+  const templates = [
+    [10679, 'Adult Shirt', '202'], [10681, 'Adult Sweatshirt', '320'], [10684, "Women's Shirt", '213'],
+    [10683, 'Adult LongSleeve Shirt', '202LS'], [10680, 'Youth Shirt', '235'], [10682, 'Youth Sweatshirt', '320Y'],
+  ] as const;
+  const rows = templates.map(([, garment, suffix], i) => {
+    const art = i < 2 ? '100' : i >= 4 ? '200' : String(i + 20);
+    return row(i + 20, { garment, artworkSku: art, productSku: art + '-' + suffix });
+  });
+  rows.push(row(12, { garment: 'Adult Tank Top' }), row(13, { garment: 'Adult Shirt', rawColors: null }),
+    row(14, { garment: 'Adult Shirt', completion: 'Yes' }));
+  const items = rows.map(item);
+  const sources = new Map(rows.map(r => [mockupifyDigest([masterInput, [r]]), [r]]));
+  const result = selectSheetQueue(rows.reverse(), items, () => sources, registry, {
+    ...policy, creationWindow: true, templates: templates.map(([id, garment]) => ({ id, garment })),
+  } as AdmissionPolicy, new Map(), r => r.garment === 'Youth Shirt');
+  const groups = sharedArtworkCandidates(result);
+  orderGroupTurns(result.ordered, groups, new Map());
+  assert.deepEqual(result.ordered.map(e => e.row.sourceRow), [20, 21, 22, 23, 24, 25]);
+  assert.equal(result.entries.get('12-202')?.issue, 'PHASE_C_UNSUPPORTED_GARMENT');
+  assert.equal(result.entries.get('13-202')?.issue, 'PREPARATION_COLOR_EVIDENCE');
+  assert.equal(result.entries.get('14-202')?.state, 'complete');
+  assert.deepEqual(groups.map(g => g.map(e => e.templateId)), [[10680, 10682], [10679, 10681]]);
+  const attempts = new Map([['100-202', { at: 1 }]]);
+  orderGroupTurns(result.ordered, groups, attempts);
+  assert.deepEqual(soloPrefix(result.ordered, groups, new Map()).map(r => r.sourceRow), [22, 23]);
+  attempts.set('22-213', { at: 2 });
+  attempts.set('23-202LS', { at: 3 });
+  orderGroupTurns(result.ordered, groups, attempts);
+  assert.deepEqual(result.ordered.map(e => e.row.sourceRow), [24, 25, 20, 21, 22, 23]);
 });
 
-test('a missing sibling supplier code ranks the entire group behind mapped groups without dropping it', () => {
-  const rows = select(Array.from({ length: 6 }, (_, i) => row(20 + i))).ordered;
-  const groups = [0, 2, 4].map(i => rows.slice(i, i + 2));
-  for (const e of rows) e.row.rawColors = '01';
-  rows[1]!.row.rawColors = '01, 57';
-  rows[4]!.row.rawColors = 'Red, Blue';
-  const mappings = new Set(rows.map(e => e.templateId + ':01'));
-  const attempts = new Map([[rows[3]!.productSku, { at: 1 }]]);
-  orderGroupTurns(rows, groups, attempts, mappings);
-  assert.deepEqual(rows.map(e => e.row.sourceRow), [24, 25, 22, 23, 20, 21]);
-  mappings.add(groups[0]![1]!.templateId + ':57');
-  orderGroupTurns(rows, groups, attempts, mappings);
-  assert.deepEqual(rows.map(e => e.row.sourceRow), [24, 25, 20, 21, 22, 23]);
+test('whole-family hold then isolated color hold reranks only surviving rows on turn three', async () => {
+  const rows = select([20, 21, 22, 23, 24].map(i => row(i))).ordered;
+  const groups = [rows.slice(0, 2), rows.slice(2)];
+  const picked = await prepareGroupTurn<number>(rows, groups, async group => {
+    if (group === groups[0]) return undefined;
+    if (group.length === 3) return { colorHold: group[1]! };
+    return group.map(e => e.row.sourceRow);
+  });
+  assert.deepEqual(picked, [22, 24]);
+  assert.deepEqual(groups.map(g => g.length), [2, 3]);
 });
 
-test('a journal title match on one sibling ranks the family behind independent groups without authorizing it', async () => {
+test('an isolated template color hold rebuilds the remaining family before registration', async () => {
+  const rows = select([row(20), row(21), row(22), row(23)]).ordered;
+  const groups = [rows.slice(0, 4)];
+  const visited: number[][] = [];
+  const picked = await prepareGroupTurn<number>(rows, groups, async members => {
+    visited.push(members.map(e => e.row.sourceRow));
+    if (members.length === 4) return { colorHold: members[1]! };
+    return members.map(e => e.row.sourceRow);
+  });
+  assert.deepEqual(visited, [[20,21,22,23], [20,22,23]]);
+  assert.deepEqual(picked, [20,22,23]);
+  assert.deepEqual(rows.map(e => e.row.sourceRow), picked);
+});
+
+test('an interrupted checkpoint rotates a family and preserves independent solo fallback', () => {
+  const rows = select([row(20), row(21), row(22)]).ordered;
+  const groups = [rows.slice(0, 2)];
+  assert.deepEqual(soloPrefix(rows, groups, new Map(), false).map(e => e.sourceRow), [22]);
+  const turns = recoveredTurns(rows, new Map([['21-202', { at: 1 }], ['22-202', { at: 2 }]]),
+    { lastAttempt: entry => entry.productSku === '21-202' ? 3 : undefined }, 4);
+  orderGroupTurns(rows, groups, turns);
+  assert.deepEqual(rows.map(e => e.row.sourceRow), [22, 20, 21]);
+});
+
+test('an earlier solo is not displaced by a group, and a later solo cannot overtake one', () => {
+  const rows = select(Array.from({ length: 5 }, (_, i) => row(20 + i))).ordered;
+  const groups = [rows.slice(1, 3)];
+  orderGroupTurns(rows, groups, new Map());
+  assert.deepEqual(soloPrefix(rows, groups, new Map()).map(r => r.sourceRow), [20]);
+  orderGroupTurns(rows, groups, new Map([['20-202', { at: 1 }]]));
+  assert.deepEqual(soloPrefix(rows, groups, new Map()), []);
+  assert.deepEqual(rows.map(e => e.row.sourceRow), [21, 22, 23, 24, 20]);
+});
+
+test('prior supplier or title evidence cannot grant priority or authorize an ambiguous export', async () => {
   const rows = select(Array.from({ length: 6 }, (_, i) => row(20 + i))).ordered;
   const groups = [0, 2, 4].map(i => rows.slice(i, i + 2));
   rows[1]!.row.title = 'Jolly Jingle Bow';
+  rows[1]!.row.rawColors = '01, 57';
   const attempts = new Map([[rows[2]!.productSku, { at: 2 }], [rows[4]!.productSku, { at: 1 }]]);
-  orderGroupTurns(rows, groups, attempts, undefined, new Set(['Jolly Jingle Bow']));
-  assert.deepEqual(rows.map(e => e.row.sourceRow), [24, 25, 22, 23, 20, 21]);
+  orderGroupTurns(rows, groups, attempts);
+  assert.deepEqual(rows.map(e => e.row.sourceRow), [20, 21, 24, 25, 22, 23]);
   const visited: number[] = [];
   await assert.rejects(prepareGroupTurn(rows, groups, async group => {
     visited.push(group[0]!.row.sourceRow);
     if (group === groups[0]) throw new Error('PREPARATION_MOCKUPIFY_RECONCILIATION_REQUIRED');
     return undefined;
   }), /PREPARATION_MOCKUPIFY_RECONCILIATION_REQUIRED/);
-  assert.deepEqual(visited, [24, 22, 20]);
+  assert.deepEqual(visited, [20]);
   assert.equal(isSkippableAdmissionIssue('PREPARATION_MOCKUPIFY_RECONCILIATION_REQUIRED'), false);
 });

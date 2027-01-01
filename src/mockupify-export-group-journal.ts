@@ -323,6 +323,34 @@ export class MockupifyExportGroupJournal {
       .run(id, sku, JSON.stringify(body)).lastInsertRowid;
   }
 
+  // One extra read budget for the entire acknowledged export, including restarts.
+  recheck(group: ExportGroup, sku: string | null, reason: 'export_get_reset' | 'shopify_timestamp',
+    clock: () => number, guard: () => void) {
+    const claim = group.claims.start_export;
+    if (!group.exportId || !claim || !['acknowledged', 'recovered'].includes(claim.state)) return;
+    const check = () => {
+      guard();
+      this.assertActive(group.id);
+      const live = this.read(group.id);
+      if (!isDeepStrictEqual(live.group, group) || (sku !== null && !live.children.some(c =>
+          c.journal.plan.correlation.productSku === sku && !c.issue && !c.journal.trackedCompletion?.completedAt))) {
+        fail('EXPORT_GROUP_SCOPE', 'Readback requires the same unfinished export.');
+      }
+    };
+    const write = (state: 'attempt' | 'read_confirmed' | 'stopped') => this.event(group.id, sku, {
+      event: 'bounded_read_v1', state, reason, at: clock(), exportId: group.exportId,
+      digest: group.digest, requestDigest: claim.requestDigest,
+    });
+    check();
+    const reserved = this.transaction(() => {
+      if (this.db.prepare(`SELECT 1 FROM mockupify_export_group_events
+        WHERE group_id=? AND json_extract(body,'$.event')='bounded_read_v1' LIMIT 1`).get(group.id)) return false;
+      write('attempt');
+      return true;
+    });
+    if (reserved) return { check, finish: (ok: boolean) => { check(); write(ok ? 'read_confirmed' : 'stopped'); } };
+  }
+
   // Events are diagnostic only. A restart always re-enters the guarded reader
   // or finalizer, including after interruption between attempt and outcome.
   async reconcileKnown<T>(group: ExportGroup, sku: string | null, clock: () => number,

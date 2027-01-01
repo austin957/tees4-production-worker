@@ -16,6 +16,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { WorkerError } from '../src/model.js';
+import { ExportReadReset, mockupifyReadOnly as resetReader } from '../src/mockupify-readonly.js';
 import { test } from 'node:test';
 import { Store } from '../src/store.js';
 import { masterInput } from '../src/sheets.js';
@@ -205,6 +206,115 @@ async function fixture(path?: string, fullMatrix = false, youth = false, pngOver
       detail!.products.forEach((row, index) => { row.status = index === failIndex ? 'failed' : 'created'; });
       if (failIndex !== undefined) detail!.errors = [{ designId: 72, productId: detail!.products[failIndex]!.product.id, at: detail!.created }];
     } };
+}
+
+function boundedEvents(filename: string) {
+  using db = new DatabaseSync(filename, { readOnly: true });
+  return db.prepare(`SELECT body FROM mockupify_export_group_events WHERE json_extract(body,'$.event')='bounded_read_v1'
+    ORDER BY sequence`).all().map(row => JSON.parse(String(row.body)).state);
+}
+
+test('only first-attempt GET reset is transient, never HTTP, rate, generic or mixed failures', async () => {
+  for (const first of [0, 401, 403, 429, 503, -1]) {
+    let calls = 0;
+    const reader = resetReader({ TEES4_MOCKUPIFY_API_KEY: 'fixture' }, async (_url, init) => {
+      assert.equal(init?.method, 'GET');
+      calls++;
+      if (first > 0 && calls === 1) return new Response(null, { status: first });
+      throw new TypeError('fetch failed', { cause: Object.assign(Error(), { code: first === -1 ? 'TLS' : 'ECONNRESET' }) });
+    }, async () => {}, true);
+    await assert.rejects(reader.getExport(301), e => (e instanceof ExportReadReset) === (first === 0));
+    assert.equal(calls, first === 503 ? 2 : 1);
+  }
+});
+
+for (const scenario of ['success', 'wrongBatch', 'revoked', 'owner', 'expired', 'cancel', 'rate', 'reset', 'lease']) {
+  test('bounded GET recovery: ' + scenario, async t => {
+    const f = await fixture(); t.after(() => f.close());
+    const id = await f.stage();
+    const group = await f.worker.advance(id);
+    f.finishProvider();
+    const controller = new AbortController();
+    f.evidence.signal = controller.signal;
+    let owners = 0, reads = 0;
+    f.evidence.recheckOwner = async () => {
+      owners++;
+      if (scenario === 'revoked') throw new WorkerError('SHOPIFY_PERMISSION', 'revoked');
+      if (scenario === 'owner' && owners === 2) throw new WorkerError('MASTER_INPUT_COORDINATION_CONFLICT', 'changed');
+      if (scenario === 'expired') f.setNow(f.now + 5001);
+      if (scenario === 'lease') f.release();
+    };
+    const read = f.provider.getExport;
+    f.provider.getExport = async (key, signal) => {
+      reads++;
+      if (reads === 1 || scenario === 'reset') {
+        if (scenario === 'cancel') controller.abort();
+        throw new ExportReadReset('/api/exports/301/');
+      }
+      assert.ok(signal);
+      if (scenario === 'rate') throw new WorkerError('MOCKUPIFY_RATE_LIMITED', 'defer');
+      const detail = await read(key);
+      if (scenario === 'wrongBatch') detail.batch!.id++;
+      return detail;
+    };
+    if (scenario === 'success') {
+      assert.equal((await f.worker.observe(id)).terminal, true);
+      assert.equal(owners, 2);
+      assert.deepEqual(boundedEvents(f.filename), ['attempt', 'read_confirmed']);
+    } else {
+      await assert.rejects(f.worker.observe(id));
+      assert.equal(f.journal.read(id).group.terminal, false);
+      assert.deepEqual(boundedEvents(f.filename), scenario === 'lease' ? ['attempt'] : ['attempt', 'stopped']);
+    }
+    assert.equal(reads, ['revoked', 'expired', 'cancel', 'lease'].includes(scenario) ? 1 : 2);
+    if (scenario === 'reset') {
+      f.restart();
+      await assert.rejects(f.worker.observe(id), ExportReadReset);
+      assert.equal(reads, 3);
+      assert.equal(boundedEvents(f.filename).length, 2);
+    }
+    assert.deepEqual(f.journal.read(id).group.claims, group.claims);
+    assert.equal(f.posts.length, 3);
+    assert.equal(f.writes.length, 0);
+    assert.equal(f.backlog.length, 1);
+  });
+}
+
+for (const scenario of ['stable', 'persistent', 'identity', 'price', 'permission', 'throttle']) {
+  test('Shopify confirmation only for timestamp-only drift: ' + scenario, async t => {
+    const f = await fixture(); t.after(() => f.close());
+    const id = await f.stage();
+    await f.worker.advance(id);
+    f.finishProvider();
+    await f.worker.observe(id);
+    const read = f.evidence.readProduct;
+    let reads = 0;
+    f.evidence.recheckOwner = async () => {};
+    f.evidence.readProduct = async (gid, context) => {
+      const p = await read(gid);
+      reads++;
+      if (reads === 2 && ['permission', 'throttle'].includes(scenario)) {
+        throw new WorkerError(scenario === 'permission' ? 'SHOPIFY_PERMISSION' : 'SHOPIFY_THROTTLED', 'stop');
+      }
+      p.updatedAt = new Date(f.now + (scenario === 'persistent' ? reads : Math.min(reads, 2)) * 1000).toISOString();
+      if (reads === 2 && scenario === 'identity') p.id = 'gid://shopify/Product/9';
+      if (reads === 2 && scenario === 'price') p.variants[0]!.price = '999.99';
+      if (reads === 3) assert.ok(context?.signal);
+      return p;
+    };
+    const run = () => f.worker.finish(id, f.plans[0]!.source.productSku!, f.writer, f.sheet);
+    if (scenario === 'stable') {
+      await run();
+      assert.equal(f.writes.length, 1);
+      assert.deepEqual(boundedEvents(f.filename), ['attempt', 'read_confirmed']);
+    } else {
+      await assert.rejects(run());
+      assert.equal(f.writes.length, 0);
+      assert.equal(reads, scenario === 'persistent' ? 3 : 2);
+      assert.deepEqual(boundedEvents(f.filename), scenario === 'persistent' ? ['attempt', 'stopped'] : []);
+    }
+    assert.equal(f.posts.length, 3);
+  });
 }
 
 function learningEvents(filename: string) {

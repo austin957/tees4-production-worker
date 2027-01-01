@@ -54,3 +54,103 @@ First distinguish stale readback from authorization or ownership failure
 using bounded reason codes. Evaluate a bounded, read-only stability recheck
 only for proven transient cases within existing rate, lease and time budgets.
 Keep all write decisions behind fresh checks. No timing changes in v1.
+
+## Phase 2 — bounded reads and queue coverage
+
+Only acknowledged or recovered grouped exports can spend one extra read
+budget **for the lifetime of the group**, across both providers, all children
+and process restarts. An atomic `bounded_read_v1` attempt in the existing
+group journal consumes that budget even if the process dies. A subsequent
+`read_confirmed` records a read only. It never establishes product completion.
+A stopped read or an attempt without an outcome requires ordinary guarded
+reconciliation. Diagnostics do not store provider payloads or credentials.
+
+* Mockupify requires ECONNRESET from the first GET of the exact export path.
+  One GET may confirm the complete batch, design, template, color and product
+  binding. Generic connection errors, mixed failures, 429 and ambiguous
+  dispatches do not authorize an extra call.
+* Shopify requires two successful reads of the exact product differing only
+  by a forward updatedAt. A third independent read must equal the second in
+  full. No failed POST is retried. GraphQL read queries use the existing
+  authenticated transport with a single attempt and no new token grant.
+  Missing products, authorization failures, changed prices, variants or
+  publication, generic native holds and checksum failures stay blocked.
+* Wait 300 ms, check the original lease, policy, group and exclusive ownership,
+  GET the exact workbook metadata owner and validate the installed Shopify
+  app and scopes before and after the confirmation. Propagate cancellation.
+  The five-second acceptance deadline includes backoff. Synchronous SQLite
+  contention may delay rejection. No mutation or export dispatcher runs
+  inside this procedure. All downstream checks remain mandatory.
+* Pre-registration failures lack an acknowledged group or stable export
+  binding. Existing pipeline holds and checkpoints retain their turns.
+  No new pre-export retry authority or incident schema was added.
+
+### Master Input order
+
+Scheduled shared mode orders untouched assignments by physical source row.
+An unregistered family takes the turn of its first row and rotates by the
+latest member attempt, including a matching checkpoint after interruption.
+Historical attempts affect order only. No SKU suffix receives priority.
+A solo cannot overtake an available family. When an existing single journal
+precludes grouping, independent solos retain the existing capacity checks.
+Three family preparation turns are permitted per pass. A newly proven
+template-specific supplier color hold removes only that assignment before
+registration. All partial plans are discarded and the remaining membership
+and preparation profile are recomputed. Other local holds defer the family.
+Title-only ambiguity and possible Shopify duplicates record a turn then stop
+the pass. Global uncertainty, active exports and existing reservations still
+block. Registered groups are never split.
+
+### Read-only snapshot — January 1, 2027, 08:15:35 Central
+
+Production baseline 1769d6f. The read-only selector joined Master Input,
+periodic discovery and source observations, original registration and group
+inventory, matching pipeline issues and sheet checkpoints. Applied the
+verified supplier crosswalk to candidates without an existing hold.
+Complete means Column I Yes, not a fresh historical provider audit.
+Eligible means eligible for **fresh screening**, not permission to dispatch.
+Held includes historical errors requiring fresh evidence, not a claim that
+the same remote failure persists today.
+
+| Garment | Rows | Complete | Eligible | Held | Unsupported |
+|---|---:|---:|---:|---:|---:|
+| Adult Shirt | 224 | 33 | 0 | 191 | 0 |
+| Adult Sweatshirt | 196 | 12 | 18 | 166 | 0 |
+| Women's Shirt | 202 | 1 | 0 | 201 | 0 |
+| Adult LongSleeve Shirt | 185 | 1 | 18 | 166 | 0 |
+| Youth Shirt | 189 | 31 | 0 | 158 | 0 |
+| Youth Sweatshirt | 160 | 20 | 6 | 134 | 0 |
+| Adult Tank Top | 35 | 0 | 0 | 0 | 35 |
+| Total | 1191 | 98 | 42 | 1016 | 35 |
+
+The selector produced 1,042 candidates before prior issues and additional
+color checks. All 42 without individual blockers belonged to 24 mixed
+families. No entire family was proven ready. The 35 tank rows have no
+standing template mapping. Blank completion alone never implies unsupported.
+Two historical sheet holds were identified by the registry (rows 2 and 192).
+
+| Primary reason | Adult shirt | Adult sweatshirt | Women's | Adult long sleeve | Youth shirt | Youth sweatshirt | Tank |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| ARTWORK_APPROVED_REVISION_MISMATCH | 3 | 2 | 3 | 2 | 5 | 2 | – |
+| ARTWORK_ORIGINAL_AMBIGUOUS | 8 | 14 | 3 | 15 | 15 | 16 | – |
+| ARTWORK_ORIGINAL_NOT_FOUND | 16 | 26 | 33 | 16 | 25 | 6 | – |
+| ARTWORK_PNG_INVALID | 1 | 1 | – | 1 | 2 | 1 | – |
+| ARTWORK_SHEET_REFERENCE_CONFLICT | 28 | – | – | – | 6 | – | – |
+| ARTWORK_SOURCE_APPROVAL_REQUIRED | 56 | 109 | 19 | 113 | 86 | 86 | – |
+| ARTWORK_UPLOAD_SIZE_LIMIT | 2 | – | – | 1 | – | – | – |
+| ARTWORK_UPSCALE_APPROVAL_REQUIRED | 5 | 1 | – | 3 | – | – | – |
+| AUTOMATIC_SKU_DISABLED | 1 | 1 | 1 | 1 | – | 1 | – |
+| INVALID_INPUT | 8 | – | 8 | 8 | 9 | 10 | – |
+| MOCKUPIFY_HTTP_ERROR | – | 4 | – | – | – | – | – |
+| MOCKUPIFY_RATE_LIMITED | 1 | 1 | 1 | 1 | 2 | 1 | – |
+| PHASE_C_PROTECTED_SOURCE_ROW | 2 | 3 | 2 | 2 | – | – | – |
+| PHASE_C_RESERVED_REGISTRATION_SKU | – | – | – | 1 | 1 | 1 | – |
+| PHASE_C_UNSUPPORTED_GARMENT | – | – | – | – | – | – | 35 |
+| PREPARATION_COMPLETED_TITLE_MATCH | – | – | – | – | – | 1 | – |
+| PREPARATION_MOCKUPIFY_RECONCILIATION_REQUIRED | – | – | – | – | 1 | 8 | – |
+| QUARANTINED_UNSETTLED | – | – | – | – | 1 | 1 | – |
+| SHOPIFY_PAGINATION | – | 1 | – | 1 | – | – | – |
+| SUPPLIER_COLOR_CODE_MAPPING_REQUIRED | 59 | 2 | 131 | 1 | 5 | – | – |
+| HISTORICAL_SHEET_COMPLETION_REQUIRED | 1 | 1 | – | – | – | – | – |
+
+This snapshot is evidence only. Never use these counts as admission input.

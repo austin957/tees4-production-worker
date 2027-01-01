@@ -291,7 +291,7 @@ class ShopifyReadPacer {
 }
 
 export type ShopifyReadMetrics = { requests: number; retries: number; throttles: number; waitMs: number };
-export type ShopifyReadContext = { signal?: AbortSignal; metrics?: ShopifyReadMetrics };
+export type ShopifyReadContext = { signal?: AbortSignal; metrics?: ShopifyReadMetrics; recheckGuard?: () => void };
 
 async function untilAborted<T>(signal: AbortSignal, work: () => Promise<T>): Promise<T> {
   signal.throwIfAborted();
@@ -321,10 +321,10 @@ class ShopifyReadTransport {
   ) {}
 
   private async request(
-    url: string, headers: Record<string, string>, body: string, queryKey?: string, { signal, metrics }: ShopifyReadContext = {},
+    url: string, headers: Record<string, string>, body: string, queryKey?: string, { signal, metrics, recheckGuard }: ShopifyReadContext = {},
   ): Promise<Record<string, unknown>> {
     const graphql = queryKey !== undefined;
-    const limit = graphql ? graphqlAttemptLimit : transientAttemptLimit;
+    const limit = recheckGuard ? 1 : graphql ? graphqlAttemptLimit : transientAttemptLimit;
     let transientFailures = 0;
     let waited = 0;
     let delay = 0;
@@ -349,6 +349,7 @@ class ShopifyReadTransport {
       code = 'SHOPIFY_TRANSIENT';
       let response: Response | undefined;
       let raw: string | undefined;
+      recheckGuard?.();
       const deadline = AbortSignal.timeout(requestTimeoutMs);
       const attemptSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
       if (metrics) {
@@ -436,6 +437,7 @@ class ShopifyReadTransport {
   async token(context?: ShopifyReadContext): Promise<string> {
     context?.signal?.throwIfAborted();
     if (this.grant && this.grant.expiresAt - this.clock() > 60_000) return this.grant.value;
+    if (context?.recheckGuard) throw new WorkerError('SHOPIFY_AUTH', 'No fresh authorization for readback.');
     const grant = await this.request(`https://${this.config.domain}/admin/oauth/access_token`, {
       'Content-Type': 'application/x-www-form-urlencoded',
     }, new URLSearchParams({
@@ -462,9 +464,9 @@ class ShopifyReadTransport {
     return context?.signal ? untilAborted(context.signal, () => result) : result;
   }
 
-  async authorizeSkuWriter(shopId: string, installationId: string, scope: string) {
-    const token = await this.token();
-    const data = await this.query(token, 'writeIdentity', {});
+  async authorizeSkuWriter(shopId: string, installationId: string, scope: string, context?: ShopifyReadContext) {
+    const token = await this.token(context);
+    const data = await this.query(token, 'writeIdentity', {}, context);
     const shop = record(data.shop);
     if (shop.myshopifyDomain !== this.config.domain || shopifyGid(shop.id, 'Shop') !== shopId) {
       throw new WorkerError('SHOPIFY_SHOP_MISMATCH', 'The SKU writer is authenticated to a different shop.');
@@ -506,7 +508,7 @@ class ShopifyReadTransport {
 export function scopedWriterAuthorization(config: ShopifyReadConfig, installationId: string,
   fetcher: typeof fetch, clock: () => number) {
   const transport = new ShopifyReadTransport(config, fetcher, undefined, clock);
-  return () => transport.authorizeSkuWriter(config.shopId, installationId, 'write_products');
+  return (context?: ShopifyReadContext) => transport.authorizeSkuWriter(config.shopId, installationId, 'write_products', context);
 }
 
 export function authorizeShopifySkuWriter(
@@ -799,8 +801,13 @@ export class ShopifyReadonlyClient {
     return this.readProduct(id, 'product', context);
   }
 
-  productForExport(id: string): Promise<ProductRead> {
-    return this.readProduct(id, 'exportProduct');
+  async verifyRecheckGrant(installation: string, context: ShopifyReadContext) {
+    const grant = await this.transport.authorizeSkuWriter(this.shopId, installation, 'write_products', context);
+    if (!hasMaintenanceScopes(grant.scopes)) throw new WorkerError('SHOPIFY_PERMISSION', 'Require current maintenance scopes.');
+  }
+
+  productForExport(id: string, context?: ShopifyReadContext): Promise<ProductRead> {
+    return this.readProduct(id, 'exportProduct', context);
   }
 
   async exportFeaturedMedia(id: string) {

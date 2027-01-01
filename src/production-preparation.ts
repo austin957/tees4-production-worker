@@ -42,6 +42,10 @@ type PreparationState = typeof preparationStates[number];
 type Snapshot = ReturnType<ProductionQueue['snapshot']>;
 type ApprovedMappings = ReturnType<typeof readApprovedMockupifyConfig>;
 
+export class TitleOnlyHold extends WorkerError {
+  constructor() { super('PREPARATION_MOCKUPIFY_RECONCILIATION_REQUIRED', 'Reconcile the existing title before preparing this garment.'); }
+}
+
 type Finding = { state: PreparationState; reason: string };
 const finding = (state: PreparationState, reason: string): Finding => ({ state, reason });
 const blocked = (code: string, message: string): never => { throw new WorkerError(code, message); };
@@ -426,6 +430,7 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
         if (verified) return blocked('PREPARATION_COMPLETED_TITLE_MATCH', 'Keep this row held for its distinct garment identity and continue evaluating independent candidates.');
       }
     }
+    if (existingBatchId === null) throw new TitleOnlyHold();
     return blocked('PREPARATION_MOCKUPIFY_RECONCILIATION_REQUIRED', 'Reconcile matching Mockupify records and any active exports before preparing.');
   }
   const catalog = await stage('PHASE_C_TEMPLATES', mockupify.listProducts);

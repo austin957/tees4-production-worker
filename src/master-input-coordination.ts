@@ -11,13 +11,22 @@ const key = 'tees4_master_input_lock_v1';
 const ownerPattern = /^(worker|artwork|affiliate):([0-9]{13}):[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 type Role = 'worker' | 'artwork';
 type Metadata = { metadataId: number; metadataKey: string; metadataValue: string };
-type Call = <T>(endpoint: string, data: object) => Promise<T>;
-type WriteState = { pending: number; uncertain: boolean };
+type Call = <T>(endpoint: string, data: object, signal?: AbortSignal) => Promise<T>;
+type WriteState = { pending: number; uncertain: boolean; owner: string; call: Call };
 const writes = new AsyncLocalStorage<WriteState>();
 
 export function assertCoordinatedGroup() {
   const state = writes.getStore();
   if (!state || state.uncertain) throw new WorkerError('MASTER_INPUT_COORDINATION_CONFLICT', 'Require active workbook coordination.');
+}
+
+export async function verifyReadOwner(signal: AbortSignal) {
+  const state = writes.getStore();
+  if (!state || !state.owner.startsWith('worker:') || state.pending || state.uncertain) throw malformed();
+  signal.throwIfAborted();
+  const record = await state.call<Metadata>('/developerMetadata/' + id, {}, signal);
+  signal.throwIfAborted();
+  if (!ownerMatch(record) || record.metadataValue !== state.owner || state.pending || state.uncertain) throw malformed();
 }
 
 function malformed() {
@@ -59,7 +68,7 @@ export async function withMasterInputCoordination<T>(role: Role, run: () => Prom
     }
   }
 
-  const state = { pending: 0, uncertain: false };
+  const state = { pending: 0, uncertain: false, owner, call };
   try {
     return { acquired: true as const, value: await writes.run(state, async () => {
       guardUnattendedRequest();
@@ -96,8 +105,14 @@ export async function trackCoordinatedWorkbookWrite<T>(write: () => Promise<T>):
 function authenticatedCoordinationCall(): Call {
   const auth = new GoogleAuth({ scopes: ['https://www.googleapis.com/auth/spreadsheets'] });
   const url = 'https://sheets.googleapis.com/v4/spreadsheets/' + encodeURIComponent(masterInput.spreadsheetId);
-  return async <T>(endpoint: string, data: object) => {
-    const client = await auth.getClient();
+  // Reuse the client acquired for coordination. No second credential lookup on recovery.
+  let existing: ReturnType<typeof auth.getClient> | undefined;
+  return async <T>(endpoint: string, data: object, signal?: AbortSignal) => {
+    const client = await (existing ??= auth.getClient());
+    if (signal) {
+      signal.throwIfAborted();
+      return (await client.request<T>({ url: url + endpoint, method: 'GET', signal, timeout: 4000, retry: false })).data;
+    }
     return (await client.request<T>({ url: url + endpoint, method: 'POST', data, timeout: 30_000, retry: false })).data;
   };
 }

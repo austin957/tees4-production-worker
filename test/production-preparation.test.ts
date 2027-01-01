@@ -461,7 +461,9 @@ test('only exact completed garment matches are row-local and the matched row rem
     assert.deepEqual(journal, sibling);
     return true;
   };
-  await assert.rejects(prepare({ verifyCompletedTitleMatch: async () => false }), generic);
+  const { TitleOnlyHold } = await import('../src/production-preparation.js');
+  await assert.rejects(prepare({ verifyCompletedTitleMatch: async () => false }), e =>
+    e instanceof TitleOnlyHold && e.code === generic.code);
   await assert.rejects(prepare(), generic);
   await assert.rejects(prepare({ verifyCompletedTitleMatch }), local);
   assert.equal(isSkippableAdmissionIssue(local.code), true);

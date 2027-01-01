@@ -10,7 +10,8 @@ import { masterInput } from './sheets.js';
 import { mockupifyDigest, mockupifyInitialSku, mockupifyRequestDigest } from './mockupify-writer-model.js';
 import type { MockupifyJournal, MockupifyClaim, MockupifyOperation, MockupifyPost, SupervisedMockupifyPlan, SupervisedSourceRow } from './mockupify-writer-model.js';
 import type { GroupChild, ExportGroup, MockupifyExportGroupJournal } from './mockupify-export-group-journal.js';
-import type { mockupifyReadOnly } from './mockupify-readonly.js';
+import { ExportReadReset, type mockupifyReadOnly } from './mockupify-readonly.js';
+import { setTimeout as delay } from 'node:timers/promises';
 import { readStableShopifyProduct } from './shopify-readonly.js';
 import type { ProductRead } from './shopify-readonly.js';
 import { assertExportWindow, assertProductionWindow, unattendedCheckpointReserveMs } from './production-schedule.js';
@@ -66,7 +67,9 @@ export interface GroupEvidence {
   native?: NativeMaintenance;
   shopId: string;
   readSource(): Promise<SupervisedSourceRow[]>;
-  readProduct(gid: string): Promise<ProductRead>;
+  readProduct(gid: string, context?: import('./shopify-readonly.js').ShopifyReadContext): Promise<ProductRead>;
+  recheckOwner?(signal: AbortSignal): Promise<void>;
+  signal?: AbortSignal;
   verifyPreflight(plans: readonly SupervisedMockupifyPlan[], operation: MockupifyOperation, group: ExportGroup): Promise<number | void>;
   verifyArtwork(plan: SupervisedMockupifyPlan, tracked?: boolean): Promise<void>;
   finishArtwork?(journal: MockupifyJournal, guard: () => void): Promise<{ driveFileId: string; productionSha256: string }>;
@@ -360,8 +363,50 @@ export class MockupifyExportGroupWorker {
     return this.acknowledge(group, op, ids[0]!, 'recovered');
   }
 
+  private async confirmRead<T>(group: ExportGroup, sku: string | null, reason: 'export_get_reset' | 'shopify_timestamp',
+    original: Error, read: (signal: AbortSignal, check: () => void) => Promise<T>) {
+    const owner = this.evidence.recheckOwner;
+    if (!owner) throw original;
+    const started = this.clock();
+    const signal = AbortSignal.any([AbortSignal.timeout(5000), ...(this.evidence.signal ? [this.evidence.signal] : [])]);
+    const guard = () => { this.authorize(group.id); this.guardAuthority(); };
+    const receipt = this.journal.recheck(group, sku, reason, this.clock, guard);
+    if (!receipt) throw original;
+    const check = () => {
+      signal.throwIfAborted();
+      receipt.check();
+      const elapsed = this.clock() - started;
+      if (elapsed < 0 || elapsed >= 5000) throw original;
+    };
+    try {
+      check();
+      await delay(300, undefined, { signal });
+      check();
+      await owner(signal);
+      check();
+      const result = await read(signal, check);
+      check();
+      await owner(signal);
+      check();
+      receipt.finish(true);
+      return result;
+    } catch (error) {
+      receipt.finish(false);
+      throw error;
+    }
+  }
+
   private async exportDetail(group: ExportGroup, children: GroupChild[]) {
-    const detail = await this.provider.getExport(group.exportId!);
+    try {
+      return this.validateDetail(group, children, await this.provider.getExport(group.exportId!));
+    } catch (error) {
+      if (!(error instanceof ExportReadReset) || error.exportPath !== '/api/exports/' + group.exportId + '/') throw error;
+      return this.confirmRead(group, null, 'export_get_reset', error, async signal =>
+        this.validateDetail(group, children, await this.provider.getExport(group.exportId!, signal), true));
+    }
+  }
+
+  private validateDetail(group: ExportGroup, children: GroupChild[], detail: Detail, recheck = false) {
     if (!Number.isFinite(Date.parse(detail.created)) || detail.id !== group.exportId || detail.batch?.id !== group.batchId || detail.batch.name !== group.batchName ||
         Date.parse(detail.created) < group.claims.start_export!.claimedAt - 1_000 ||
         detail.products.some(row => row.design.id !== group.designId ||
@@ -371,7 +416,7 @@ export class MockupifyExportGroupWorker {
         detail.errors.some(row => row.designId !== group.designId || !children.some(child => child.templateId === row.productId))) {
       stop('EXPORT_GROUP_LINKAGE', 'Provider results contain unexpected or ambiguous group members.');
     }
-    if (group.claims.start_export?.state !== 'acknowledged' && group.claims.start_export?.state !== 'recovered' &&
+    if ((recheck || (group.claims.start_export?.state !== 'acknowledged' && group.claims.start_export?.state !== 'recovered')) &&
         (detail.products.length !== children.length || detail.products.some(row =>
           row.design.designReference !== group.designReference || !sameSelection(row.colorIds,
             children.find(c => c.templateId === row.product.id)!.journal.plan.correlation.mockupifyColorIds)))) {
@@ -453,9 +498,24 @@ export class MockupifyExportGroupWorker {
     await this.verifySources([plan], !!child.journal.trackedCompletion, true);
     await this.evidence.verifyArtwork(plan, !!child.journal.trackedCompletion);
     const read = async () => {
-      const product = await readStableShopifyProduct({ product: key => this.evidence.readProduct(key) }, gid);
-      if (!product) return stop('EXPORT_GROUP_SHOPIFY_UNSTABLE', 'Require two matching Shopify reads.');
-      return product;
+      const pair: ProductRead[] = [];
+      const product = await readStableShopifyProduct({ product: async key => {
+        const value = await this.evidence.readProduct(key);
+        pair.push(value);
+        return value;
+      } }, gid);
+      if (product) return product;
+      const [a, b] = pair;
+      const unstable = new WorkerError('EXPORT_GROUP_SHOPIFY_UNSTABLE', 'Require two matching Shopify reads.');
+      // Both authorized snapshots succeeded. Only a forward metadata timestamp
+      // with every other field identical qualifies for one independent read.
+      if (!a || !b || a.id !== gid || !(Date.parse(b.updatedAt) > Date.parse(a.updatedAt)) ||
+          !isDeepStrictEqual({ ...a, updatedAt: b.updatedAt }, b)) throw unstable;
+      return this.confirmRead(group, sku, 'shopify_timestamp', unstable, async (signal, recheckGuard) => {
+        const confirmation = await this.evidence.readProduct(gid, { signal, recheckGuard });
+        if (!isDeepStrictEqual(confirmation, b)) throw unstable;
+        return confirmation;
+      });
     };
     if (!child.journal.skuHandoff) {
       const product = await read();

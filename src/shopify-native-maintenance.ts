@@ -118,15 +118,15 @@ export function nativeShopify(env: NodeJS.ProcessEnv, installation: string, guar
       config.clientId !== env.TEES4_SHOPIFY_SKU_WRITE_CLIENT_ID || config.clientSecret !== env.TEES4_SHOPIFY_SKU_WRITE_CLIENT_SECRET ||
       installation !== env.TEES4_SHOPIFY_SKU_WRITE_INSTALLATION_ID) hold();
   const authorize = scopedWriterAuthorization(config, installation, fetcher, clock);
-  async function send(body: object) {
+  async function send(body: object, context?: import('./shopify-readonly.js').ShopifyReadContext) {
     guard();
-    const grant = await authorize();
+    const grant = await authorize(context);
     if (!hasMaintenanceScopes(grant.scopes) || grant.expiresAt <= clock() + mutationTimeoutMs) hold();
     guard();
     guardUnattendedRequest();
     assertSkuWindow(clock());
     const response = await fetcher(`https://${config.domain}/admin/api/${config.version}/graphql.json`, {
-      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(mutationTimeoutMs),
+      method: 'POST', redirect: 'error', signal: context?.signal ?? AbortSignal.timeout(mutationTimeoutMs),
       headers: { 'Content-Type': 'application/json', 'X-Shopify-Access-Token': grant.token },
       body: JSON.stringify(body),
     });
@@ -136,12 +136,13 @@ export function nativeShopify(env: NodeJS.ProcessEnv, installation: string, guar
     return object(result.data, 'Shopify data');
   }
   return {
-    async readTogether(gid: string, readProduct: () => Promise<ProductRead>) {
+    async readTogether(gid: string, readProduct: () => Promise<ProductRead>,
+      context?: import('./shopify-readonly.js').ShopifyReadContext) {
       const id = shopifyGid(gid, 'Product');
       guard();
       // Drain both read-only requests before returning or releasing the fence.
       const [product, data] = await Promise.allSettled([Promise.resolve().then(readProduct),
-        send({ query: readQuery, variables: { id } })]);
+        send({ query: readQuery, variables: { id } }, context)]);
       if (product.status === 'rejected') throw product.reason;
       if (data.status === 'rejected') throw data.reason;
       guard();

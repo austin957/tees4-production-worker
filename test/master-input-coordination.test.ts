@@ -5,7 +5,7 @@ import { resolve } from 'node:path';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { GoogleAuth } from 'google-auth-library';
-import { trackCoordinatedWorkbookWrite, withMasterInputCoordination } from '../src/master-input-coordination.js';
+import { trackCoordinatedWorkbookWrite, verifyReadOwner, withMasterInputCoordination } from '../src/master-input-coordination.js';
 import { runProductionCommand } from '../src/production-cli.js';
 import { runInUnattendedWindow } from '../src/production-schedule.js';
 
@@ -73,6 +73,29 @@ function workbook() {
     metadata, rows,
   };
 }
+
+test('bounded read requires the exact current Worker fence before and after the read', async () => {
+  const book = workbook();
+  const control = new AbortController();
+  let changed = false;
+  const call = async <T>(path: string, data: object, signal?: AbortSignal): Promise<T> => {
+    if (signal) {
+      assert.equal(path, '/developerMetadata/' + coordinationId);
+      const record = book.metadata.get(coordinationId)!;
+      return (changed ? { ...record, metadataValue: 'worker:1798776000000:' + randomUUID() } : record) as T;
+    }
+    return book.call(path, data);
+  };
+  await withMasterInputCoordination('worker', async () => {
+    await verifyReadOwner(control.signal);
+    changed = true;
+    await assert.rejects(verifyReadOwner(control.signal), { code: 'MASTER_INPUT_COORDINATION_CONFLICT' });
+    control.abort();
+    await assert.rejects(verifyReadOwner(control.signal), { name: 'AbortError' });
+  }, call);
+  assert.equal(book.createCount, 1);
+  assert.deepEqual(book.rows, ['historical row']);
+});
 
 test('the scheduled completion-only route defers before opening the journal when Artwork owns the workbook', async t => {
   const sheets = workbook();

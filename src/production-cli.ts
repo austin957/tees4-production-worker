@@ -1,6 +1,6 @@
 import { sharedBudget } from './mockupify-account.js';
 import { reviewedPhaseCPlan } from './production-mockupify-supervised.js';
-import { scheduledGroup } from './production-export-group.js';
+import { orderGroupTurns, recoveredTurns, scheduledGroup, soloPrefix } from './production-export-group.js';
 import { completedArchive } from './completed-export-archive.js';
 import { quarantine6240 } from './quarantine-6240.mjs';
 import { resolveRegisteredSheetSource } from './production-completion-source.js';
@@ -1214,6 +1214,7 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
       ...(skuHold ? { readShopHold: () => readJson(skuHold, 'Current independent Hextom shop hold') } : {}),
     } : undefined;
     const deferredGroup = new Map<string, string>();
+    const deferredSource = new Map<string, QueuedSource>();
     if (execute && env.TEES4_SHARED_ARTWORK_EXPORT === 'true' && spreadsheetFirst && !completionOnly) {
       if (!lock || !standing?.continuous || !standing.creationWindow || !completionWriteEnabled || !skuEvidence ||
           env.TEES4_SCHEDULED_PRODUCT_CYCLE !== 'true' || env.TEES4_PHASE_C_BOUNDED_PROGRESSION !== 'true' ||
@@ -1229,7 +1230,12 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
           colors: requiredText(values['color-mappings'], 'Supplier evidence'), shopify, identity: { catalog, shopify },
           readSource, readRegistry: () => readStandingRegistry(standing.shopId), readPolicy: skuEvidence.readPolicy,
           artwork: standingArtworkOptions(values, env, journalPath, clock, dirname(workerPath)), guard,
-          deferGroup(group, issue) { for (const entry of group) deferredGroup.set(entry.productSku, issue); },
+          deferGroup(group, issue) {
+            for (const entry of group) {
+              deferredGroup.set(entry.productSku, issue);
+              deferredSource.set(entry.productSku, entry);
+            }
+          },
           async prepareChild(entry, profile) {
             const plan = await prepareStandingRow({ values, env, clock, queuePath, workerPath, journalPath,
               store, shopify, approved: readApprovedMockupifyConfig(), readSource, source: entry.row,
@@ -1479,31 +1485,33 @@ async function authorizedPhaseCCycle(values: Record<string, unknown>, queuePath:
                 results.push({ sku: entry.productSku, sourceRows: [entry.row.sourceRow], state: 'held', issue: entry.issue });
               }
             }
-            const recoveredAttempts = new Map<string, Pick<PipelineEntry, 'at'>>(attempts);
+            const recoveredAttempts = recoveredTurns(selected.ordered, attempts, checkpoint, clock());
             const holds: Record<string, number> = {};
             for (const entry of selected.entries.values()) {
               if (entry.state !== 'held') continue;
               const issue = entry.issue ?? 'UNCLASSIFIED';
               holds[issue] = (holds[issue] ?? 0) + 1;
             }
-            for (const entry of selected.ordered) {
-              const lastAttempt = checkpoint.lastAttempt(entry, clock());
-              if (lastAttempt !== undefined && !recoveredAttempts.has(entry.productSku)) recoveredAttempts.set(entry.productSku, { at: lastAttempt });
+            const shared = env.TEES4_SHARED_ARTWORK_EXPORT === 'true';
+            for (const [sku, prior] of deferredSource) {
+              const fresh = selected.entries.get(sku);
+              if (!fresh || fresh.fingerprint !== prior.fingerprint || fresh.identity !== prior.identity ||
+                  prior.row.sourceRow !== fresh.row.sourceRow) admissionHold('PREPARATION_SOURCE_CHANGED', 'Recheck the deferred family.');
             }
-            // A solo fallback may not peel a child off a compatible group.
-            const grouped = env.TEES4_SHARED_ARTWORK_EXPORT === 'true' ?
-              new Set(sharedArtworkCandidates(selected).flat()) : new Set<QueuedSource>();
-            const candidates = selected.ordered.filter(entry => !grouped.has(entry) &&
-              !deferredGroup.has(entry.productSku)).map(entry => entry.row);
+            const ordered = selected.ordered.filter(e => !deferredGroup.has(e.productSku));
+            const groups = shared ? sharedArtworkCandidates({ ...selected, ordered }) : [];
+            if (shared) orderGroupTurns(ordered, groups, recoveredAttempts);
+            const groupRouteAvailable = !route?.actionable.some(j => !j.trackedCompletion?.completedAt);
+            const candidates = soloPrefix(ordered, groups, deferredGroup, groupRouteAvailable);
             for (const [sku, issue] of deferredGroup) {
               evaluated.add(sku);
               results.push({ sku, state: 'held', issue });
             }
-            sheetRows = recoveredAttempts.size === attempts.size ? candidates :
+            sheetRows = shared ? candidates :
               orderStandingCandidates(candidates, recoveredAttempts, artworkReady);
             // Reconsider a reviewed, superseded hold once, after normal candidate
             // filtering and checkpoint recovery. Never clear holds or select a journal.
-            if (boundedProgression && standing.continuous && !backlog?.deferred) {
+            if (!shared && boundedProgression && standing.continuous && !backlog?.deferred) {
               const index = sheetRows.findIndex(row => {
                 if (!row.productSku) return false;
                 const prior = attempts.get(row.productSku);

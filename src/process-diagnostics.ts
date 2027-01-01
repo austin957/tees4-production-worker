@@ -42,6 +42,9 @@ export function reportWorkerStage(event: Omit<BatchStageEvent, 'event'> & { even
   diagnostic({ ...event, lastCompletedStage, memory: memory() });
 }
 
+const shutdown = new AbortController();
+export const workerShutdown = shutdown.signal;
+
 export function observeWorkerProcess() {
   const report = (state: string, fields: object = {}) =>
     diagnostic({ event: 'worker_process', state, lastCompletedStage, memory: memory(), ...fields });
@@ -53,6 +56,7 @@ export function observeWorkerProcess() {
   });
   for (const signal of workerSignals) {
     process.once(signal, () => {
+      shutdown.abort();
       report('signal', { signal });
       process.exit(signalExitCode(signal));
     });
