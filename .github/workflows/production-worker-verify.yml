@@ -64,6 +64,8 @@ jobs:
         run: ./test/live-preflight.ps1
       - shell: powershell
         run: ./test/portal-identity.ps1
+      - shell: pwsh
+        run: ./test/portal-identity.ps1
   windows-recovery:
     runs-on: windows-latest
     timeout-minutes: 15
