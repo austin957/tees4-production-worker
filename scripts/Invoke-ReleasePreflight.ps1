@@ -45,9 +45,30 @@ function Confirm-InstalledLaunchers {
 }
 $workerName='Tees4 Production Worker'
 $workerPin='94D1E35678E82FA9A3D7C7ACBF97AAB2703F420572AD2031F75ECC50C65D723F'
-function Get-RegistrationPin($n){
- [xml]$xml=Export-ScheduledTask -TaskPath '\' -TaskName $n
- ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($xml.DocumentElement.OuterXml)))).Replace('-','')
+function Get-TaskChecks($row,$now) {
+  $expected=switch -CaseSensitive ($row.name) {
+    'Tees4 Production Worker' { $workerPin }
+    'Tees4 Production Artwork' { '74A2F5621AC2485160FA905DAA9C1CB45ACAADB2DB04149A216143062A0A56BD' }
+    'Tees4 Production Artwork - Dry Run' { '14706325BC33184C881F2A1E522154ED8AAC881C1DB9E2D4DFC8A810B613EB23' }
+    default { throw 'Unknown task' }
+  }
+  $dry=$row.name -ceq 'Tees4 Production Artwork - Dry Run'
+  $enabled=$row.name -cne 'Tees4 Production Artwork'
+  # The pinned enabled registrations omit Settings/Enabled. Never infer it from state alone.
+  $xmlMatches=if($enabled){$row.xmlEnabled -ceq 'omitted'}else{$row.xmlEnabled -ceq 'false'}
+  $expectedState=if($enabled){'Ready'}else{'Disabled'}
+  $count=if($dry){0}else{1}
+  $nextOK=if($dry){$null -eq $row.next}elseif($enabled){$row.next -is [datetime] -and $row.next -gt $now}else{$true}
+  return [ordered]@{
+    registration=($expected -cmatch '^[0-9A-F]{64}$' -and $row.xmlSha256 -ceq $expected)
+    state=($row.state -ceq $expectedState)
+    settingsEnabled=($row.settingsEnabled -is [bool] -and $row.settingsEnabled -eq $enabled)
+    schedulerEnabled=($row.schedulerEnabled -is [bool] -and $row.schedulerEnabled -eq $enabled)
+    xmlEnabled=$xmlMatches
+    instances=($null -ne $row.instances -and $row.instances -eq 0)
+    triggers=($null -ne $row.triggerCount -and $row.triggerCount -eq $count -and $row.xmlTriggerCount -eq $count)
+    next=$nextOK
+  }
 }
 function Read-Registrations {
   $state=@()
@@ -56,22 +77,24 @@ function Read-Registrations {
   foreach ($taskName in $workerName,'Tees4 Production Artwork','Tees4 Production Artwork - Dry Run') {
     $task=Get-ScheduledTask -TaskPath '\' -TaskName $taskName
     $info=$task|Get-ScheduledTaskInfo
-    $pin=Get-RegistrationPin $taskName
-    $instances=$scheduler.GetFolder('\').GetTask($taskName).GetInstances(0).Count
-    $state+=@{name=$taskName;state=[string]$task.State;principal=$task.Principal.UserId;xmlSha256=$pin
+    [xml]$xml=Export-ScheduledTask -TaskPath '\' -TaskName $taskName
+    $pin=([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($xml.DocumentElement.OuterXml)))).Replace('-','')
+    $flag=$xml.SelectSingleNode("/*[local-name()='Task']/*[local-name()='Settings']/*[local-name()='Enabled']")
+    $registration=$scheduler.GetFolder('\').GetTask($taskName)
+    $row=@{name=$taskName;state=[string]$task.State;principal=$task.Principal.UserId;xmlSha256=$pin
+      settingsEnabled=$task.Settings.Enabled;schedulerEnabled=$registration.Enabled
+      xmlEnabled=$(if($null -eq $flag){'omitted'}else{$flag.InnerText})
+      triggerCount=@($task.Triggers | Where-Object { $null -ne $_ }).Count
+      xmlTriggerCount=$xml.SelectNodes("/*[local-name()='Task']/*[local-name()='Triggers']/*").Count
       executables=@($task.Actions | ForEach-Object { $_.Execute })
       cadence=@($task.Triggers | ForEach-Object { $_.Repetition.Interval })
-      instances=$instances;next=$info.NextRunTime;last=$info.LastRunTime}
+      instances=$registration.GetInstances(0).Count;next=$info.NextRunTime;last=$info.LastRunTime}
+    $row.checks=Get-TaskChecks $row (Get-Date)
+    $row.failed=@($row.checks.Keys | Where-Object { $row.checks[$_] -ne $true })
+    $state+=$row
     $gates.tasks=@{status='FAIL';detail=$state}
-    Require-PilotCondition ($instances -eq 0) 'Active task'
-    if($taskName -eq $workerName){
-      Require-PilotCondition ($pin -ceq $workerPin -and $task.State -eq 'Ready' -and $task.Settings.Enabled -and $info.NextRunTime -gt (Get-Date)) 'Worker task drift'
-    } else {
-      Require-PilotCondition ($task.State -eq 'Disabled' -and !$task.Settings.Enabled) 'Artwork active'
-    }
+    Require-PilotCondition ($row.failed.Count -eq 0) "Registration mismatch $taskName"
   }
- Require-PilotCondition ((Get-RegistrationPin 'Tees4 Production Artwork') -ceq '74A2F5621AC2485160FA905DAA9C1CB45ACAADB2DB04149A216143062A0A56BD') 'Artwork XML drift'
- Require-PilotCondition ((Get-RegistrationPin 'Tees4 Production Artwork - Dry Run') -ceq '14706325BC33184C881F2A1E522154ED8AAC881C1DB9E2D4DFC8A810B613EB23') 'Dry task drift'
   return $state
 }
 function Read-Processes {
@@ -201,7 +224,7 @@ Require-PilotCondition ($node -ieq 'C:\Program Files\nodejs\node.exe') 'Unexpect
   Passed recheck 'Idle snapshot repeated'
 } catch {
   $gates[$current].status='FAIL'
-  if($_.Exception.Message -match '^(Active task|Child process requires review|Artwork active|Worker task drift|Cycle changed|Unreviewed process PID [0-9]+|Observer incomplete|Expected PRINTHOST Windows PowerShell 5.1|Wrong identity|High-integrity Windows PowerShell required|Interactive PS 5.1 required)$'){$gates[$current].reason=$_.Exception.Message}
+  if($_.Exception.Message -match '^(Registration mismatch Tees4 Production (Worker|Artwork( - Dry Run)?)|Child process requires review|Cycle changed|Unreviewed process PID [0-9]+|Observer incomplete|Expected PRINTHOST Windows PowerShell 5.1|Wrong identity|High-integrity Windows PowerShell required|Interactive PS 5.1 required)$'){$gates[$current].reason=$_.Exception.Message}
   $gates[$current].line=$_.InvocationInfo.ScriptLineNumber
   $gates[$current].errorType=$_.Exception.GetType().Name
 }
