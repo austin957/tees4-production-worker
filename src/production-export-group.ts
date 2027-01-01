@@ -94,6 +94,12 @@ export function groupOriginalDownload(download: Parameters<typeof standingArtwor
   };
 }
 
+// Keep the original adapter for discovery: its verified legacy reader is bound
+// to that exact object. Only the stable byte reader uses the per-pass cache.
+export function groupArtworkReaders(drive: Parameters<typeof standingArtwork>[2]['drive']) {
+  return { drive, originalDownload: groupOriginalDownload(drive.download.bind(drive)) };
+}
+
 export function orderGroupTurns(ordered: QueuedSource[], groups: QueuedSource[][],
   attempts: ReadonlyMap<string, { at: number }>, mappings?: { has(key: string): boolean },
   priorTitles: ReadonlySet<string> = new Set()) {
@@ -250,9 +256,7 @@ export async function scheduledGroup(input: {
     assertSkuWindow(clock());
   };
   await authorizeWriter();
-  const drive = input.artwork.drive;
-  const assetOptions = { ...input.artwork, admissionPreview: input.preview,
-    drive: { ...drive, download: groupOriginalDownload(drive.download.bind(drive)) } };
+  const assetOptions = { ...input.artwork, admissionPreview: input.preview, ...groupArtworkReaders(input.artwork.drive) };
   const artwork = async (plan: SupervisedMockupifyPlan, tracked = false) => {
     guard();
     if (plan.productionRow?.mockupAsset?.preparation) {

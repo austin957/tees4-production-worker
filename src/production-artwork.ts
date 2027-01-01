@@ -165,10 +165,11 @@ function conflictingFileLinks(links: ApprovedArtworkLink[]) {
       new Set(links.map(link => link[field]).filter(value => value !== null)).size > 1);
 }
 
-export async function readStableArtwork(drive: Drive, folderId: string, file: DriveArtworkFile) {
+export async function readStableArtwork(drive: Drive, folderId: string, file: DriveArtworkFile,
+  download: Drive['download'] = drive.download.bind(drive)) {
   const before = await drive.stat(folderId, file.id);
   if (!isDeepStrictEqual(before, file)) throw new WorkerError('ARTWORK_REVISION_CHANGED', 'Drive file changed before download.');
-  const bytes = await drive.download(folderId, before);
+  const bytes = await download(folderId, before);
   const after = await drive.stat(folderId, file.id);
   if (!isDeepStrictEqual(before, after)) throw new WorkerError('ARTWORK_REVISION_CHANGED', 'Drive file changed during download.');
   return bytes;

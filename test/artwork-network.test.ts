@@ -1,3 +1,5 @@
+import { groupArtworkReaders } from '../src/production-export-group.js';
+import { readStableArtwork } from '../src/production-artwork.js';
 import { canonicalSource, legacyReader } from '../src/google-drive-artwork.js';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -131,10 +133,15 @@ test('legacy source is read-only and checks membership, revision and checksum on
   });
   await drive.list(canonicalSource);
   assert.equal(calls, 0);
-  await legacyReader(drive)!(entries => entries[0]!);
+  const group = groupArtworkReaders(drive);
+  assert.equal(group.drive, drive);
+  assert.ok(legacyReader(group.drive));
+  await legacyReader(group.drive)!(entries => entries[0]!);
   const pinned = await drive.stat(canonicalSource, file.id);
   assert.deepEqual(await drive.download(canonicalSource, pinned), Buffer.from('PNG'));
+  assert.deepEqual(await readStableArtwork(group.drive, canonicalSource, pinned, group.originalDownload), Buffer.from('PNG'));
   bytes = 'BAD';
+  await assert.rejects(readStableArtwork(group.drive, canonicalSource, pinned, group.originalDownload));
   await assert.rejects(drive.download(canonicalSource, pinned));
   file.headRevisionId = 'changed';
   await assert.rejects(drive.stat(canonicalSource, file.id));

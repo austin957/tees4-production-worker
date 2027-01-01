@@ -60,6 +60,7 @@ export function originalFromPlan(plan: SupervisedMockupifyPlan): OriginalArtwork
 }
 
 export type StandingArtworkOptions = {
+  originalDownload?: ReturnType<typeof googleDriveArtwork>['download'];
   admissionPreview?: AdmissionPreview; profile?: string | undefined;
   config: ArtworkConfig; journalPath: string; drive: ReturnType<typeof googleDriveArtwork>;
   readRows: () => Promise<MasterInputArtworkRow[]>; clock: () => number; stagingDirectory?: string; reportMissingOriginal?: boolean;
@@ -143,7 +144,7 @@ export async function admissionMockup(row: SupervisedSourceRow, options: Standin
   if (!version || !revisionId || file.version !== location.file.version || file.revisionId !== location.file.revisionId) {
     admissionHold('ARTWORK_REVISION_CHANGED', 'Verify a stable Drive revision.');
   }
-  const bytes = await readStableArtwork(drive, folderId, file);
+  const bytes = await readStableArtwork(drive, folderId, file, options.originalDownload);
   const hash = sha256(bytes);
   if (file.mimeType !== 'image/png') admissionHold('ARTWORK_UNSUPPORTED_TYPE', 'Require an approved PNG original.');
   const image = inspectArtworkPng(bytes, { staticOnly: true });
@@ -259,7 +260,7 @@ export async function standingArtwork(row: SupervisedSourceRow, original: Origin
     }
   } finally { journal.close(); }
   if (file.version !== original.version || file.revisionId !== original.revisionId ||
-      sha256(await readStableArtwork(drive, scope.sourceFolderId, file)) !== original.sha256 ||
+      sha256(await readStableArtwork(drive, scope.sourceFolderId, file, options.originalDownload)) !== original.sha256 ||
       rows.filter(candidate => candidate.artworkSku === artworkSku).some(candidate => {
         const notes = parseArtworkSourceNotes(candidate.notes);
         return notes.invalidReference || notes.ids.some(id => id !== file.id) || notes.filenames.some(name => name !== file.name);
