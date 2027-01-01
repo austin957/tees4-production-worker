@@ -65,6 +65,8 @@ jobs:
       - shell: powershell
         run: ./test/portal-owner.ps1
       - shell: powershell
+        run: ./test/portal-ancestry.ps1
+      - shell: powershell
         run: ./test/portal-identity.ps1
       - shell: pwsh
         run: ./test/portal-identity.ps1
