@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import sharp from 'sharp';
-import { inspectArtworkPng } from './artwork-png.js';
+import { inspectArtworkPng, inspectArtworkPngResolution } from './artwork-png.js';
 import { mockupifyDesignPngMaxBytes, assertMockupifyPng } from './mockupify-preparation.js';
 import { assertProductionWindow } from './production-schedule.js';
 import { WorkerError } from './model.js';
@@ -10,6 +10,19 @@ const maxPixels = 32_000_000;
 const widths = [1800, 1600, 1400, 1200, 1000, 800] as const;
 const paletteSizes = [256, 128, 64] as const;
 
+function inspectPreviewSource(source: Buffer) {
+  try {
+    return inspectArtworkPng(source, { staticOnly: true, expectedDpi: 300 });
+  } catch (error) {
+    if (!(error instanceof WorkerError) || error.code !== 'ARTWORK_PNG_INVALID') throw error;
+    // A malformed image still fails ordinary static inspection.
+    const { resolution } = inspectArtworkPngResolution(source);
+    throw new WorkerError('MOCKUPIFY_PREVIEW_DENSITY_REQUIRED', resolution
+      ? 'Require one valid 300 DPI density record on both axes before preview preparation.'
+      : 'Preview source has no usable metric density record. Require 300 DPI.');
+  }
+}
+
 /**
  * Produces a separate visual-review candidate, NOT a production derivative.
  * Tries larger dimensions and richer palettes first, with no upscaling or
@@ -17,7 +30,7 @@ const paletteSizes = [256, 128, 64] as const;
  */
 export async function prepareMockupifyPreview(source: Buffer, clock?: () => number) {
   if (clock) assertProductionWindow(clock(), 30_000);
-  const original = inspectArtworkPng(source, { staticOnly: true, expectedDpi: 300 });
+  const original = inspectPreviewSource(source);
   if (original.width * original.height > maxPixels) {
     throw new WorkerError('MOCKUPIFY_PREVIEW_PIXEL_LIMIT', 'Preview artwork exceeds the bounded processing limit.');
   }

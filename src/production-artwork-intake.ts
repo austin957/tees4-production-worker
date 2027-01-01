@@ -157,8 +157,49 @@ export function standingSourcePin(options: {
 
 export async function resolveOriginal(drive: ReturnType<typeof googleDriveArtwork>, folder: string,
   artworkSku: string, rows: MasterInputArtworkRow[], files: DriveArtworkFile[], pin?: ApprovedArtworkLink,
-  workerLedgerRows?: readonly MasterInputArtworkRow[]) {
+  workerLedgerRows?: readonly MasterInputArtworkRow[], collisionRows = workerLedgerRows) {
   let result = locateArtworkOriginal(artworkSku, rows, files, pin);
+  // Only standing Master Input admission supplies the complete ledger. Never
+  // disambiguate an orphan, a second SKU claim, or two copies of the same bytes.
+  if (collisionRows && result.issue === 'ARTWORK_ORIGINAL_AMBIGUOUS' && result.exactReference && result.file) {
+    const selected = result.file;
+    const owners = new Map<string, string>();
+    const hashes = new Set<string>();
+    const matches: DriveArtworkFile[] = [];
+    for (const candidate of result.candidates) {
+      const file = files.find(f => f.id === candidate.fileId);
+      if (!file || file.name !== selected.name || file.mimeType !== 'image/png' || !file.version || !file.revisionId ||
+          !file.sha256Checksum || !/^[a-f0-9]{64}$/.test(file.sha256Checksum) || hashes.has(file.sha256Checksum) ||
+          artworkSlotMetadataConflicts(file, 'original') ||
+          (file !== selected && candidate.reasons.some(reason => ![
+            'NOTES_FILENAME', 'EXACT_SOURCE_ARTWORK_NAME', 'NORMALIZED_SOURCE_ARTWORK_NAME',
+          ].includes(reason)))) return result;
+      const linked = collisionRows.filter(r => parseArtworkSourceNotes(r.notes).ids.includes(file.id));
+      if (!linked.length) return result;
+      for (const { artworkSku: sku } of linked) {
+        if (!sku || (sku === artworkSku && file !== selected) || (owners.has(sku) && owners.get(sku) !== file.id)) return result;
+        owners.set(sku, file.id);
+      }
+      if (file.artworkSkus.some(sku => owners.get(sku) !== file.id)) return result;
+      hashes.add(file.sha256Checksum);
+      matches.push(file);
+    }
+    if (owners.get(artworkSku) !== selected.id) return result;
+    for (const row of collisionRows) {
+      const owner = row.artworkSku && owners.get(row.artworkSku);
+      if (!owner) continue;
+      const refs = parseArtworkSourceNotes(row.notes);
+      if (refs.invalidReference || refs.ids.length !== 1 || refs.ids[0] !== owner ||
+          refs.filenames.length !== 1 || refs.filenames[0] !== selected.name) return result;
+    }
+    for (const file of matches) {
+      const bytes = await readStableArtwork(drive, folder, file);
+      if (createHash('sha256').update(bytes).digest('hex') !== file.sha256Checksum) return result;
+    }
+    // Reapply metadata, pin and revision checks that follow the ambiguity guard.
+    return { ...locateArtworkOriginal(artworkSku, rows, [selected], pin),
+      independentOriginals: structuredClone(matches.filter(file => file !== selected)) };
+  }
   const fallback = legacyReader(drive);
   if (folder !== canonicalSource || !fallback || result.issue !== 'ARTWORK_ORIGINAL_NOT_FOUND' || result.candidates.length) return result;
   await fallback(entries => {

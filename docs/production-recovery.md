@@ -154,3 +154,31 @@ Two historical sheet holds were identified by the registry (rows 2 and 192).
 | HISTORICAL_SHEET_COMPLETION_REQUIRED | 1 | 1 | – | – | – | – | – |
 
 This snapshot is evidence only. Never use these counts as admission input.
+
+## Phase 3 queue unlocking — January 1, 2027
+
+The following evidence describes a read-only screen against PR #35. Production remains on 1769d6f. Revalidate before each admission. Never import these observations as approvals or receipts.
+
+| Master Input rows | Artwork SKU | Screening outcome |
+|---|---|---|
+| 1130 / 1133 | 1860341276 | Adult 320 / 202LS, defer 1129 and 1134 |
+| 1179 / 1180 | 7266042326 | Adult 320 / 202LS, defer 1176 and 1181 |
+| 1184 / 1185 | 5412199015 | Adult 320 / 202LS, defer 1183 and 1186 |
+| 1189 / 1190 | 2901009900 | Adult 320 / 202LS, defer 1188 and 1191 |
+| 1131 / 1132 | 9793397586 | Youth 235 / 320Y, 1131 passed fresh source checks despite an earlier journal hold |
+| 1166 / 1168 | 6952027854 | Historical title match, keep held |
+
+The first five pairs passed read-only original and preview checks, template evidence, live supplier selections, price and size checks, Shopify matching and Mockupify inventory checks. The in-memory group selector returned the stated rows after excluding missing supplier codes on siblings. This does not attest to a registered group, writer availability or a future admission. Recheck provider state, spreadsheet identity, claims, leases and native maintenance controls at execution. Preserve both quarantines.
+
+### Same-name originals
+
+Standing Master Input preparation may resolve an exact filename collision only when every competing file has its own explicit sheet references, every sibling agrees on ID and filename, the identities have distinct SHA-256 values and every stable revision download matches Drive's digest. Keep SKU conflicts, missing references, repeated bytes and ambiguous metadata blocked. Recheck the separate files before delivery. The ordinary standalone Artwork discovery path retains its original ambiguity guard.
+
+Rows 1089–1090, 1095–1097, 1101–1102, 1106–1107, 1111–1112, 1116, 1119–1121, 1125–1126 and 1138–1140 passed read-only artwork preparation. Thirteen different files were checked across five filename sets. Repeat full provider and sibling screening before counting these as cleared groups.
+
+### Remaining holds
+
+- The preview path for originals above 1,500,000 bytes requires a valid 300 DPI metric PNG density record. Rows 1144–1145 and 1149–1150 lacked usable density, 1155–1157 reported 72.009 DPI and 1161–1162 reported 96.012 DPI. Valid static originals that fail density verification report `MOCKUPIFY_PREVIEW_DENSITY_REQUIRED`. Corrupt images remain blocked. Obtain approved compliant sources or separately review a derivative policy. Never rewrite originals automatically.
+- Rows 1172–1173 share artwork 3686931490. An Adult variation grant must cover the exact current original, version, revision and digest for 3000 to 3300 pixels. Its 96.012 DPI and size also trigger preview review. Upscale approval alone cannot clear that gate.
+- Design 70575, batch 6267 and finished export 20304 belong to rows 1165 and 1167, artwork 1728276674. Both tracked completions exist. The 35 and 25 Shopify variants matched journal IDs and the respective youth SKU prefixes. The adult pair shares the original revision and hash but has distinct artwork SKU and template IDs. The existing single-product title verifier cannot attest to a grouped parent. Retain the hold until a reviewed grouped verifier checks all children and excludes any conflicting references. Never reuse or replay the youth export.
+- Keep all 35 Adult Tank Tops held. Template 10779 pilot evidence does not grant standing authorization.

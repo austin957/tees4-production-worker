@@ -41,6 +41,21 @@ function png(width: number, height: number, noise = false) {
   ]);
 }
 
+test('preview preserves the density hold and distinguishes malformed PNGs', async () => {
+  const source = png(24, 24);
+  for (const ppm of [0, 2835, 3780]) {
+    const density = Buffer.alloc(9);
+    density.writeUInt32BE(ppm);
+    density.writeUInt32BE(ppm, 4);
+    density[8] = 1;
+    const bytes = Buffer.concat([source.subarray(0, 33), ppm ? chunk('pHYs', density) : Buffer.alloc(0), source.subarray(54)]);
+    const hash = sha(bytes);
+    await assert.rejects(prepareMockupifyPreview(bytes), { code: 'MOCKUPIFY_PREVIEW_DENSITY_REQUIRED' });
+    assert.equal(sha(bytes), hash);
+    await assert.rejects(prepareMockupifyPreview(bytes.subarray(0, -1)), { code: 'ARTWORK_PNG_INVALID' });
+  }
+});
+
 function receipt(bytes: Buffer): ArtworkUploadHandoff {
   return { artworkSku: '123', variation: 'Adult', status: 'UPLOADED',
     driveFileId: 'file-one', sizeBytes: bytes.length,

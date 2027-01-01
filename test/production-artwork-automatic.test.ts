@@ -273,6 +273,40 @@ test('Master Input authorization accepts exact shared Adult and Youth originals 
   assert.equal(f.sends.length, 2);
 }));
 
+for (const fault of ['none', 'orphan', 'checksum', 'duplicate', 'revision', 'sku', 'mixed']) {
+  test('standing Worker exact filename collision evidence ' + fault, async () => fixture(async f => {
+    configureSharedStanding(f);
+    for (const row of f.rows) row.sheetArtworkName = 'Different display name';
+    f.snapshot.items.splice(0, f.snapshot.items.length, ...f.rows.map(queueItem));
+    const original = f.files.get('fixture-original-id')!;
+    original.file.sha256Checksum = digest(sourceBytes);
+    const bytes = fault === 'duplicate' ? sourceBytes : await sharp(sourceBytes).flop().png({ compressionLevel: 9 }).toBuffer();
+    const file = driveFile('other-original-id', original.file.name, 'originals', bytes);
+    file.sha256Checksum = fault === 'checksum' ? '0'.repeat(64) : digest(bytes);
+    if (fault === 'revision') file.revisionId = null;
+    if (fault === 'sku') file.artworkSkus = ['fixture-Art'];
+    f.files.set(file.id, { file, bytes });
+    if (fault !== 'orphan') f.rows.push({ ...f.rows[0]!, sourceRow: 97, artworkSku: 'fixture-other',
+      productSku: 'other-320', notes: 'Drive file ID: other-original-id · Original filename: Original Artwork.png' });
+    if (fault === 'mixed') f.rows.push({ ...f.rows.at(-1)!, sourceRow: 98, notes: null });
+    if (fault === 'none') {
+      assert.equal((await f.mockup()).originalSha256, digest(sourceBytes));
+      assert.partialDeepStrictEqual((await f.run()).results, [{ issue: 'ARTWORK_ORIGINAL_AMBIGUOUS' }]);
+      assert.partialDeepStrictEqual((await f.run(false, undefined, undefined, undefined, true)).results, [{ status: 'READY' }]);
+      // Exercise one scheduled assignment. The sibling remains source evidence
+      // but must not start an independent turn after the injected change.
+      f.snapshot.items.splice(1);
+      let reads = 0;
+      const changed = await f.run(true, async () => {
+        if (++reads === 2) file.revisionId = 'changed-after-preparation';
+        return f.rows;
+      }, undefined, undefined, true);
+      assert.partialDeepStrictEqual(changed.results, [{ status: 'BLOCKED', issue: 'ARTWORK_STANDING_SOURCE_CHANGED' }]);
+    } else await assert.rejects(f.mockup(), { code: 'ARTWORK_ORIGINAL_AMBIGUOUS' });
+    assert.deepEqual(f.sends, []);
+  }));
+}
+
 function configureSharedStanding(f: ReturnType<typeof setup>) {
   f.config.approvedLinks.length = 0;
   f.config.automaticProduction!.standingSourceApproval = {

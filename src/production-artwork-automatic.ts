@@ -361,8 +361,10 @@ export async function runAutomaticArtwork(options: {
           config.attributions, file.attributions);
         return mockupifyDigest(currentRows.filter(row => sharedArtworkSkus.includes(row.artworkSku ?? '')));
       };
+      const standingWorker = options.standingAdmission && authorization?.policy === 'master-input-authorized-v1';
       const assessSource = async () => {
-        const location = await resolveOriginal(drive, policy.sourceFolderId, artworkSku, siblings, await list(), pins[0] ?? stored?.pin);
+        const location = await resolveOriginal(drive, policy.sourceFolderId, artworkSku, siblings, await list(), pins[0] ?? stored?.pin,
+          undefined, standingWorker ? rows : undefined);
         const source = location.file ? await inspect(location.file, tracedDrive) : null;
         const quality = artworkSourceQuality(source, variation);
         const unchanged = !location.file || !source?.sha256 || !location.file.version || !location.file.revisionId ||
@@ -427,8 +429,18 @@ export async function runAutomaticArtwork(options: {
           [...config.approvedLinks.filter(link => link !== configuredPins[0]), pin],
           attributions: [...config.attributions.filter(entry => entry.artworkSku !== artworkSku), verifiedCredit] };
         const first = targets[0]!;
+        const independent = assessment && 'independentOriginals' in assessment ? assessment.independentOriginals : [];
+        const sourceDrive: Drive = !independent.length ? tracedDrive : {
+          ...tracedDrive,
+          async list(id, containers) {
+            const entries = await tracedDrive.list(id, containers);
+            return id === policy.sourceFolderId
+              ? entries.filter(entry => !independent.some(other => isDeepStrictEqual(other, entry)))
+              : entries;
+          },
+        };
         const verified = await stage('VERIFY_SOURCE_APPROVAL', () => verifyLocalArtworkSource({ ...first, artworkSku, variation,
-          fileId: file.id, sourceName: file.name, attribution: verifiedCredit.value }, sourceConfig, listed ? tracedDrive : {
+          fileId: file.id, sourceName: file.name, attribution: verifiedCredit.value }, sourceConfig, listed ? sourceDrive : {
           ...tracedDrive,
           async list(id, containers) {
             if (id !== policy.sourceFolderId) return tracedDrive.list(id, containers);
@@ -481,8 +493,11 @@ export async function runAutomaticArtwork(options: {
             if (stored?.versionTransition && !isDeepStrictEqual(stored, journal.standingSourceApproval(policy.sourceFolderId, artworkSku))) {
               stop('ARTWORK_STANDING_VERSION_AUDIT_CONFLICT', 'The standing version transition changed before delivery.');
             }
-            const currentLocation = await resolveOriginal(drive, policy.sourceFolderId, artworkSku, siblings, await stage('DRIVE_ORIGINAL_FOLDER_RELIST', () => drive.list(policy.sourceFolderId)), pin);
+            const currentLocation = await resolveOriginal(drive, policy.sourceFolderId, artworkSku, siblings,
+              await stage('DRIVE_ORIGINAL_FOLDER_RELIST', () => drive.list(policy.sourceFolderId)), pin,
+              undefined, standingWorker ? current : undefined);
             if (currentLocation.issue || (authorization?.policy !== 'master-input-authorized-v1' && !currentLocation.exactReference) ||
+                !isDeepStrictEqual(independent, 'independentOriginals' in currentLocation ? currentLocation.independentOriginals : []) ||
                 !isDeepStrictEqual(currentLocation.file, file) ||
                 sharedSourceHasConflict(file, current)) {
               stop('ARTWORK_STANDING_SOURCE_CHANGED', 'The original or its sheet references changed before standing approval or delivery.');
