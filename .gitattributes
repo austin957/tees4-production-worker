@@ -1,0 +1,3 @@
+scripts/Install-Maintenance.v2.ps1 text eol=lf
+scripts/Invoke-ReleasePreflight.ps1 text eol=lf
+scripts/live-observer.mjs text eol=lf
