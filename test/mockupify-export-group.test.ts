@@ -1,3 +1,4 @@
+import { originalFromPlan } from '../src/production-admission-artwork.js';
 import { groupOriginalDownload, prepareGroupTurn } from '../src/production-export-group.js';
 import { sharedArtworkCandidates } from '../src/production-sheet-queue.js';
 import { resolveStandingPhaseCColors } from '../src/production-phase-c-artwork-evidence.js';
@@ -45,7 +46,24 @@ const productIds = ['gid://shopify/Product/8101', 'gid://shopify/Product/8102'];
 
 const sharedSizes = ['Small', 'Medium', 'Large', 'X-Small', 'X-Large', '2X-Large', '3X-Large', '4X-Large'];
 
-async function plans(fullMatrix = false, youth = false, adult = false) {
+// Sanitized catalog snapshot. Drive IDs and original bytes stay outside CI.
+const adultStyles = [
+  { '50':[20182,'Black',9], '59':[20185,'Charcoal',7], '10':[20190,'Heather Graphite',9],
+    '65':[20199,'Navy',9], '67':[20203,'Purple',7], '75':[20205,'Royal',7] },
+  { '50':[20220,'Black',8], '59':[20223,'Charcoal',8], '15':[20226,'Heather Graphite',8],
+    '65':[20235,'Navy',8], '34':[20237,'Royal',8] },
+] as const;
+const adults = [
+  { art:'7266042326', rows:[1176,1179,1180,1181], codes:['61','50, 59, 10, 65, 67','50, 59, 15, 65','69, 57'], counts:[41,32], overlap:31 },
+  { art:'5412199015', rows:[1183,1184,1185,1186], codes:['61, 20','50, 59, 67, 65','50, 59, 65','69, 41'], counts:[32,24], overlap:23 },
+  { art:'2901009900', rows:[1188,1189,1190,1191], codes:['61','50, 59, 10, 65, 67, 75','50, 59, 15, 65, 34','69, 57'], counts:[48,40], overlap:38 },
+] as const;
+type Adult = typeof adults[number];
+function style(index: number): Readonly<Record<string, readonly [number,string,number]>> {
+  return adultStyles[index]!;
+}
+
+async function plans(fullMatrix = false, youth = false, adult?: Adult) {
   const fixture = new Store(':memory:');
   let base: SupervisedMockupifyPlan;
   try { base = fixture.getMockupifyJournal(await prepare(fixture, new FakeMockupify())).plan; }
@@ -54,24 +72,27 @@ async function plans(fullMatrix = false, youth = false, adult = false) {
     youth ? [[10680, '235', 'Youth Shirt', '17.99'], [10682, '320Y', 'Youth Sweatshirt', '29.99']] :
     [[10679, '202', 'Adult Shirt', '19.99'], [10680, '235', 'Youth Shirt', '17.99']]).map(
     ([template, suffix, garment, price], index): SupervisedMockupifyPlan => {
-      const artworkSku = adult ? '1860341276' : '000123';
+      const artworkSku = adult?.art ?? '000123';
       const productSku = artworkSku + '-' + suffix;
-      const source = { ...base.source, artworkSku, sourceRow: adult ? (index ? 1133 : 1130) : 31 + index,
+      const source = { ...base.source, artworkSku, sourceRow: adult ? adult.rows[index+1]! : 31 + index,
         description: review.design.description, garment: String(garment), productSku };
-      if (adult) source.rawColors = '11, 00';
-      const names = adult ? ['Black', 'White'] : youth ? (index ? ['Heather Grey'] : ['Baby Blue','Heather Kelly','Heather Grey','Silver','Vintage White']) : fullMatrix ? ['White', 'Black', 'Heather Charcoal', 'Heather Grey', ...(index ? ['Vintage White'] : [])] : ['Black'];
-      const catalogColors = names.map((name, colorIndex) => ({ id: 300 + index + colorIndex * 2, name,
+      if (adult) source.rawColors = adult.codes[index+1]!;
+      const names = youth ? (index ? ['Heather Grey'] : ['Baby Blue','Heather Kelly','Heather Grey','Silver','Vintage White']) : fullMatrix ? ['White', 'Black', 'Heather Charcoal', 'Heather Grey', ...(index ? ['Vintage White'] : [])] : ['Black'];
+      const catalogColors = adult ? source.rawColors!.split(', ').map(code => {
+        const [id,name,count] = style(index)[code]!;
+        return {id,name,price:String(price),sizes:[...sharedSizes,'5X-Large'].slice(0,count)};
+      }) : names.map((name, colorIndex) => ({ id: 300 + index + colorIndex * 2, name,
         sizes: youth ? sharedSizes.slice(0, 5) : fullMatrix ? [...sharedSizes, ...(index ? [] : ['5X-Large'])] : ['M'], price: String(price) }));
       return { ...base, mode: 'simulate', source, sourceEvidence: mockupifyDigest([masterInput, [source]]),
         correlation: { ...base.correlation, ...mockupifyCorrelation(masterInput.spreadsheetId, productSku),
           spreadsheetId: masterInput.spreadsheetId, sourceRow: source.sourceRow, productSku, artworkSku,
           mockupifyTemplateId: Number(template), mockupifyColorIds: catalogColors.map(color => color.id) },
-        artwork: { ...base.artwork, ...(adult ? {originalRef:'drive:fixture-1860341276@revision:fixture-v2'} : {}), originalSha256: assetHash, preparedSha256: assetHash },
+        artwork: { ...base.artwork, ...(adult ? {originalRef:'drive:fixture-'+adult.art+'@revision:fixture-v2'} : {}), originalSha256: assetHash, preparedSha256: assetHash },
         catalogColors,
         productionRow: { continuousCreation: true, ...(adult ? {finalSkuPolicy:'product-color-v1' as const} : {}),
           phaseCPlanDigest: 'phase-c-fixture', artworkApprovalDigest: 'artwork-fixture',
           exportEvidenceDigest: 'export-fixture', preparationEvidenceDigest: 'preparation-fixture', variation: !adult && (youth || index) ? 'Youth' : 'Adult', mockupAsset: {
-            status: 'MOCKUP_ASSET_METHOD_APPROVED', policy: 'mockup-only-resize-palette-v1', mockupSha256: assetHash,
+            ...(adult ? {originalVersion:'2'} : {}), status: 'MOCKUP_ASSET_METHOD_APPROVED', policy: 'mockup-only-resize-palette-v1', mockupSha256: assetHash,
             productionSha256: assetHash, driveFileId: 'fixture-drive-png', variation: !adult && (youth || index) ? 'Youth' : 'Adult', width: 1, height: 1, bytes: png.length,
           } },
         review: { ...review, design: { ...review.design, extra_title: '', search_tags: 'test, audit' }, publicationSafety: { evidence: 'fixture publication interval', minimumMinutes: 60,
@@ -81,7 +102,7 @@ async function plans(fullMatrix = false, youth = false, adult = false) {
     });
 }
 
-async function fixture(path?: string, fullMatrix = false, youth = false, pngOverride?: Buffer, adult = false) {
+async function fixture(path?: string, fullMatrix = false, youth = false, pngOverride?: Buffer, adult?: Adult) {
   const upload = pngOverride ?? png;
   const targetPlans = await plans(fullMatrix, youth, adult);
   const mode = 'simulate' as const;
@@ -1002,24 +1023,27 @@ test('grouped Shopify leading space verifies only the same uploaded paragraph an
 });
 
 const sandbox = Reflect.get(globalThis, Symbol.for('tees4.isolated.group')) === true;
-test(sandbox ? 'isolated four-row grouped recovery' :
+for (const family of sandbox ? adults : [undefined]) {
+for (const fault of family ? ['none','revision','supplier','identity','uncertain'] : ['none']) {
+test(family ? 'isolated four-row '+family.art+' '+fault :
   'scheduled group rehearses native maintenance and recovers lost publication acknowledgement', async t => {
-  const f = await fixture(undefined, true, false, undefined, sandbox);
+  const f = await fixture(undefined, true, false, undefined, family);
   t.after(() => f.close());
   const held = new Map<number, string>();
   const originalVariants = f.products.map(p => new Map(p.variants.map(v => [v.id, structuredClone(v.selectedOptions)])));
-  const heldRows = [
-    { ...f.sources[0]!, sourceRow:1129, productSku:'1860341276-202', garment:'Adult Shirt', rawColors:'61, 20, 45' },
-    { ...f.sources[0]!, sourceRow:1134, productSku:'1860341276-213', garment:"Women's Shirt", rawColors:'69, 61, 41, 30, 23, 13' },
-  ];
+  const heldRows = family ? [
+    { ...f.sources[0]!, sourceRow:family.rows[0], productSku:family.art+'-202', garment:'Adult Shirt', rawColors:family.codes[0] },
+    { ...f.sources[0]!, sourceRow:family.rows[3], productSku:family.art+'-213', garment:"Women's Shirt", rawColors:family.codes[3] },
+  ] : [];
   const selected = f.queue();
-  if (sandbox) {
+  if (family) {
     f.sources.push(...structuredClone(heldRows));
     const queue = f.queue();
     const families = sharedArtworkCandidates(queue);
     assert.equal(families.length, 1);
-    const mappings = new Map([10681,10683].flatMap(templateId => ['11','00'].map((code,i) =>
-      [templateId+':'+code, {templateId,code,mockupifyColorName:i?'White':'Black',approvedBy:'Fixture',evidence:'Synthetic'}] as const)));
+    const mappings = new Map([10681,10683].flatMap((templateId,i) => Object.entries(style(i)).map(([code,[,name]]) =>
+      [templateId+':'+code, {templateId,code,mockupifyColorName:name,approvedBy:'Fixture',evidence:'Synthetic'}] as const)));
+    if (fault === 'supplier') mappings.delete('10681:50');
     const chosen = await prepareGroupTurn(queue.ordered, families, async entries => {
       for (const entry of entries) {
         try {
@@ -1030,7 +1054,7 @@ test(sandbox ? 'isolated four-row grouped recovery' :
           assert.deepEqual(chosen.map(c=>c.color),plan.catalogColors);
           for (const {color} of chosen) {
             assert.equal(color.price,id===10681?'33.99':'21.99');
-            assert.deepEqual(color.sizes,id===10681?[...sharedSizes,'5X-Large']:sharedSizes);
+            assert.equal(color.sizes.length,id===10683?8:['Black','Heather Graphite','Navy'].includes(color.name)?9:7);
           }
         } catch(error) {
           if (!(error instanceof WorkerError) || error.code !== 'SUPPLIER_COLOR_CODE_MAPPING_REQUIRED') throw error;
@@ -1040,12 +1064,21 @@ test(sandbox ? 'isolated four-row grouped recovery' :
       }
       return entries;
     });
-    assert.deepEqual([...held.keys()],[1129,1134]);
-    assert.deepEqual(chosen?.map(e=>e.row.sourceRow),[1130,1133]);
+    if (fault === 'supplier') {
+      assert.equal(held.get(family.rows[1]),'SUPPLIER_COLOR_CODE_MAPPING_REQUIRED');
+      assert.equal(chosen,undefined);
+      assert.equal(f.posts.length,0);
+      return;
+    }
+    assert.deepEqual([...held.keys()],[family.rows[0],family.rows[3]]);
+    assert.deepEqual(chosen?.map(e=>e.row.sourceRow),family.rows.slice(1,3));
     selected.ordered = chosen!;
-    const original = {id:'fixture-1860341276',revision:'fixture-v2',bytes:Buffer.from(png)};
+    const original = {id:'fixture-'+family.art,revision:fault==='revision'?'fixture-v3':'fixture-v2',bytes:Buffer.from(png)};
     f.evidence.verifyArtwork = async plan => {
-      assert.equal(plan.artwork.originalRef,'drive:'+original.id+'@revision:'+original.revision);
+      const pin = originalFromPlan(plan);
+      if (pin.revisionId !== original.revision) throw new WorkerError('ARTWORK_REVISION_CHANGED','Fixture revision changed');
+      assert.equal(pin.fileId,original.id);
+      assert.equal(pin.version,'2');
       assert.equal(plan.artwork.originalSha256,sha256(original.bytes));
       assert.equal(plan.artwork.preparedSha256,sha256(png));
     };
@@ -1060,7 +1093,7 @@ test(sandbox ? 'isolated four-row grouped recovery' :
     apply: async (step, target) => {
       const product = f.products.find(p => p.id === target.id)!;
       assert.ok(product.tags.includes('adjust'));
-      assert.ok(product.variants.every(v => v.sku?.startsWith(sandbox ? '1860341276-' : '000123-')));
+      assert.ok(product.variants.every(v => v.sku?.startsWith(family ? family.art+'-' : '000123-')));
       Object.assign(product, target);
       applied.push(step);
       if (applied.length === 2) throw Error('lost publication acknowledgement');
@@ -1091,11 +1124,25 @@ test(sandbox ? 'isolated four-row grouped recovery' :
       return { replies: [{ deleteDeveloperMetadata: { deletedDeveloperMetadata: [released] } }] } as T;
     },
   });
+  if (fault === 'revision') {
+    await assert.rejects(cycle(),{code:'ARTWORK_REVISION_CHANGED'});
+    assert.equal(f.posts.length,0);
+    assert.equal(owner,undefined);
+    return;
+  }
   const started = await cycle();
   assert.ok(started.acquired && !started.value.group.terminal);
   assert.equal(owner, undefined);
-  assert.equal(groupedTemporarySkuOverlap(f.plans).count, sandbox ? 16 : 32);
+  assert.equal(groupedTemporarySkuOverlap(f.plans).count, family?.overlap ?? 32);
   f.finishProvider();
+  if (fault === 'identity') {
+    Object.assign(f.detail.products[1]!,{shopifyProductGid:productIds[0],shopifyProductId:'8101'});
+    await assert.rejects(cycle(),{code:'EXPORT_GROUP_LINKAGE'});
+    assert.equal(f.writes.length,0);
+    assert.equal(f.backlog.length,1);
+    assert.equal(owner,undefined);
+    return;
+  }
   f.detail.products.reverse();
   await assert.rejects(cycle(), /lost publication acknowledgement/);
   assert.equal(owner, undefined);
@@ -1109,6 +1156,15 @@ test(sandbox ? 'isolated four-row grouped recovery' :
   assert.ok(f.sources.every(row=>row.completion===null));
   f.restart();
   f.release();
+  if (fault === 'uncertain') {
+    f.setSourceWriteBlocked(true);
+    await assert.rejects(cycle(),{code:'MASTER_INPUT_COORDINATION_WRITE_UNCERTAIN'});
+    assert.ok(owner);
+    assert.ok(f.journal.read(prior.group.id).children.every(c=>!c.journal.trackedCompletion?.completedAt));
+    assert.deepEqual(f.sources.slice(2),heldRows);
+    assert.equal(f.posts.filter(p=>p.operation==='start_export').length,1);
+    return;
+  }
   if (sandbox) {
     // Acknowledged no-op, not a thrown transport error. An uncertain request
     // would correctly fence the workbook and forbid this automatic restart.
@@ -1132,8 +1188,9 @@ test(sandbox ? 'isolated four-row grouped recovery' :
   assert.deepEqual(applied, ['content', 'publication', 'content', 'publication']);
   assert.equal(f.posts.filter(p => p.operation === 'start_export').length, 1);
   assert.equal(f.writes.length, 2);
-  assert.equal(f.products.flatMap(p => p.variants).length, sandbox ? 34 : 76);
+  assert.equal(f.products.flatMap(p => p.variants).length, family ? family.counts[0]+family.counts[1] : 76);
   for (const [i, product] of f.products.entries()) {
+    if (family) assert.equal(product.variants.length,family.counts[i]);
     assert.equal(product.descriptionHtml, bases[i] + ' <!-- fixture -->');
     assert.deepEqual(product.tags, ['test', 'audit']);
     assert.deepEqual(Reflect.get(product, 'publicationIds'), destinations);
@@ -1175,9 +1232,11 @@ test(sandbox ? 'isolated four-row grouped recovery' :
       assert.equal(c.journal.shopifyProductGid,productIds[index]);
       console.log('fixture receipt',c.journal.plan.source.productSku,c.journal.shopifyProductGid,f.products[index]!.variants.length);
     }
-    console.log('FOUR ROW PASS');
+    console.log('FOUR ROW PASS', family!.art);
   }
 });
+}
+}
 
 test('scheduled group may prepare assets but cannot claim an export with unresolved Hextom ownership', async t => {
   const { runProductCycle } = await import('../src/production-schedule.js');
