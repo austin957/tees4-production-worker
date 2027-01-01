@@ -34,7 +34,13 @@ try {
   console.log(out);
   assert.equal(execFileSync('docker',['inspect','-f','{{.State.ExitCode}}',id],{encoding:'utf8'}).trim(),'0');
   assert.match(out,/ISOLATION PASS/);
-  assert.match(out,/FOUR ROW PASS/);
+  const families=['7266042326','5412199015','2901009900'];
+  const cases=['none','revision','supplier','identity','uncertain'];
+  assert.deepEqual([...out.matchAll(/^FOUR ROW PASS (\d+)$/gm)].map(m=>m[1]).sort(),[...families].sort());
+  assert.deepEqual([...out.matchAll(/^✔ isolated four-row (\d+ \w+) \(/gm)].map(m=>m[1]).sort(),
+    families.flatMap(id=>cases.map(name=>id+' '+name)).sort());
+  assert.match(out,/^ℹ pass 15$/m);
+  assert.match(out,/^ℹ skipped 0$/m);
 } finally {
   try { if(id) execFileSync('docker',['rm','-f',id]); }
   finally { rmSync(root,{recursive:true,force:true}); }

@@ -193,6 +193,8 @@ The first pair at ad49246 used the original 34-variant synthetic plan. The same 
 | 5412199015 | 1184 / 1185 | 1183 / 1186 | 32 / 24 |
 | 2901009900 | 1189 / 1190 | 1188 / 1191 | 48 / 40 |
 
+Hosted run 53158931352 passed the isolated step for these three pairs. The first pair (1860341276, rows 1130/1133, holds 1129/1134) passed in run 53157052845 with 18 and 16 fixture variants. Across four independent simulations that is eight products and 251 variant checks. These counts include synthetic sizes for the first pair and do not measure production throughput. The launcher now requires the exact set of positive markers and 15 named test successes with no skips.
+
 The sanitized catalog uses seven or nine sizes per sweatshirt color and eight per long sleeve color. Verify source IDs, versions, revisions and SHA-256 separately before deployment. Only synthetic file references and bytes enter CI. Changed revision, missing supplier evidence, duplicate Shopify identity and an uncertain spreadsheet write must each block progress. An uncertain write retains its simulated workbook owner. Only the acknowledged no-op path can continue automatically after readback reconciliation.
 
 After a clean build on hosted Linux x64, run `node scripts/run-group-sandbox.mjs`. Windows is unsupported for this rehearsal. The ordinary test runner alone does not exercise the isolated case.
