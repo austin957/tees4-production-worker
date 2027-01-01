@@ -349,7 +349,8 @@ export function scheduledTelemetry() {
         verifiedProducts, productsVerifiedCompleteInShopify: verifiedProducts.length,
         shopifyVerifiedProducts, productsVerifiedInShopify: shopifyVerifiedProducts.length };
     } else totals = current;
-    return { ...pass, metrics: totals, throughput: { observedAt: sample?.observedAt ?? now,
+    return { ...pass, ...('outcome' in pass && pass.outcome === 'ZERO_SHOPIFY_COMPLETIONS' && receipts.size
+      ? { outcome: 'SHOPIFY_COMPLETION_VERIFIED' } : {}), metrics: totals, throughput: { observedAt: sample?.observedAt ?? now,
       productiveSteps: [...steps], verifiedCompletions: [...receipts.values()], lockDeferrals } };
   };
 }
@@ -384,7 +385,7 @@ export async function runScheduledPasses<T>(
         next.exportId !== scope.exportId || next.policyDigest !== scope.policyDigest)) {
       throw new WorkerError('PHASE_C_COMPLETION_EXPORT_CHANGED', 'Stop polling a changed assignment.');
     }
-    const delay = 60_000;
+    const delay = next.groupId && index < 2 ? 15_000 * (index + 1) : 60_000;
     const before = clock();
     const allowed = (at: number) => sameProductionWindow(start, at) && at - start < 12 * 60_000 &&
       unattendedDeferredUntil(at) === undefined;

@@ -1,3 +1,7 @@
+import { groupOriginalDownload } from '../src/production-export-group.js';
+import { checkGroupDuplicates } from '../src/mockupify-export-preflight.js';
+import { CandidateIdentityCatalog } from '../src/shopify-candidate-catalog.js';
+import { withoutBatchStages } from '../src/batch-stages.js';
 import sharp from 'sharp';
 import { prepareMockupifyAsset, reconciledPreparation } from '../src/mockupify-preparation-worker.js';
 import { conflictingSingleExport } from '../src/mockupify-export-group-journal.js';
@@ -961,3 +965,56 @@ for (const status of [413, 422, 429, 503, null]) {
     assert.throws(() => groupInventory(db), /QUARANTINE_DRIFT/);
   });
 }
+
+test('group duplicate scan shares one index pair and catches a conflict on only the second garment', async () => {
+  const children = await plans(false, true);
+  const catalog = new CandidateIdentityCatalog(':memory:');
+  const updatedAt = new Date(initialTime - 10000).toISOString();
+  const other: ProductRead = { id: 'gid://shopify/Product/91', title: 'Unrelated', handle: 'other',
+    productType: 'Other', vendor: 'Other', options: [], tags: [], status: 'ACTIVE', createdAt: updatedAt, updatedAt, publishedAt: null,
+    variants: [{ id: 'gid://shopify/ProductVariant/91', sku: 'unrelated', selectedOptions: [] }] };
+  let indexes = 0;
+  const reader = {
+    verifyShop: async () => ({ ...shop, scopes: ['read_products'], apiVersion: '2026-10' }),
+    product: async () => structuredClone(other),
+    catalog: async (report?: (pages: number, count: number) => void) => {
+      indexes++;
+      report?.(1, 1);
+      return [{ id: other.id, updatedAt: other.updatedAt }];
+    },
+    changedVariantOwners: async () => [],
+    variantSkuPrefixOwners: async (prefixes: readonly string[]) => {
+      for (const plan of children) assert.ok(prefixes.includes(plan.correlation.productSku));
+      return [];
+    },
+  };
+  const check = () => checkGroupDuplicates(children, null, reader, () => initialTime, withoutBatchStages, { catalog, shopify: reader });
+  try {
+    assert.equal(await check(), true);
+    assert.equal(indexes, 2);
+    other.title = children[1]!.review.product.title!;
+    other.updatedAt = new Date(initialTime - 1000).toISOString();
+    assert.equal(await check(), false);
+    assert.equal(indexes, 4);
+    children[1]!.review.shop = { ...children[1]!.review.shop, id: 'gid://shopify/Shop/88' };
+    await assert.rejects(check(), { code: 'SHOPIFY_SHOP_MISMATCH' });
+    assert.equal(indexes, 4);
+  } finally { catalog.close(); }
+});
+
+test('group original reuse is byte checked, revision scoped and isolated from caller mutation', async () => {
+  const bytes = Buffer.from('original');
+  const file = { id:'file', name:'source.png', mimeType:'image/png', parents:['folder'], driveId:null, version:'1',
+    revisionId:'rev', sha256Checksum:sha256(bytes), size:bytes.length, modifiedTime:null, owners:[], canDownload:true,
+    artworkSkus:[], artworkRoles:[], artworkVariations:[], attributions:[], reportedDimensions:null };
+  let reads = 0;
+  const read = groupOriginalDownload(async () => { reads++; return Buffer.from(bytes); });
+  (await read('folder',file)).fill(0);
+  assert.deepEqual(await read('folder',file),bytes);
+  assert.equal(reads,1);
+  await read('folder',{ ...file, revisionId:'rev2' });
+  await read('folder',{ ...file, revisionId:null });
+  await read('folder',{ ...file, revisionId:null });
+  assert.equal(reads,4);
+  await assert.rejects(read('folder',{...file,sha256Checksum:'0'.repeat(64)}));
+});

@@ -501,6 +501,14 @@ class ShopifyReadTransport {
   }
 }
 
+// Reuse only the short-lived token within one adapter. Identity and scopes are
+// still fetched from Shopify before each request, including every mutation.
+export function scopedWriterAuthorization(config: ShopifyReadConfig, installationId: string,
+  fetcher: typeof fetch, clock: () => number) {
+  const transport = new ShopifyReadTransport(config, fetcher, undefined, clock);
+  return () => transport.authorizeSkuWriter(config.shopId, installationId, 'write_products');
+}
+
 export function authorizeShopifySkuWriter(
   config: ShopifyReadConfig, installationId: string, scope: string, fetcher: typeof fetch, clock: () => number,
 ) {

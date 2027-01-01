@@ -4,7 +4,7 @@ import type { RunBatchStage } from './batch-stages.js';
 import type { SupervisedSourceRow } from './mockupify-writer-model.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
-import { emptyCoverage } from './production-catalog.js';
+import { emptyCoverage, scanCatalog, type CatalogReader } from './production-catalog.js';
 import type { CatalogCoverage, ReadProduct } from './production-catalog.js';
 import { normalizeProductIdentity as normalize, productIdentitySlug as slug } from './production-matching.js';
 import { readStableShopifyProduct } from './shopify-readonly.js';
@@ -94,7 +94,12 @@ export class CandidateIdentityCatalog {
     }
   }
 
-  replace(shopId: string, startedAt: number, finishedAt: number, products: Projection[], coverage: CatalogCoverage) {
+  revision() {
+    return [this.db.prepare('PRAGMA data_version').get()?.data_version,
+      this.db.prepare('SELECT total_changes() AS n').get()?.n];
+  }
+
+  replace(shopId: string, startedAt: number, finishedAt: number, products: Projection[], coverage: CatalogCoverage, expected?: ReturnType<CandidateIdentityCatalog['revision']>) {
     if (!coverage.complete || coverage.verificationProducts !== products.length || finishedAt < startedAt ||
         new Set(products.map(product => product.id)).size !== products.length) {
       throw new WorkerError('SHOPIFY_IDENTITY_PROJECTION_INCOMPLETE', 'Require complete catalog reconciliation to publish the identity projection.');
@@ -102,6 +107,9 @@ export class CandidateIdentityCatalog {
     this.checked = undefined;
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      if (expected && !isDeepStrictEqual(expected, this.revision())) {
+        throw new WorkerError('SHOPIFY_CANDIDATE_CHANGED', 'Identity projection changed during the catalog refresh.');
+      }
       this.db.exec('DELETE FROM identity_keys; DELETE FROM identity_products; DELETE FROM identity_snapshot');
       const productStatement = this.db.prepare('INSERT INTO identity_products VALUES (?, ?)');
       const keyStatement = this.db.prepare('INSERT INTO identity_keys VALUES (?, ?)');
@@ -270,4 +278,27 @@ export async function scanCandidateIdentity<T>(catalog: CandidateIdentityCatalog
   coverage.inspectedProducts = products.size;
   coverage.complete = true;
   return { coverage, products, projectionDigest: mockupifyDigest([snapshot.shopId, snapshot.startedAt, snapshot.finishedAt, snapshot.index]) };
+}
+
+
+// A complete uncached fallback is also a discovery pass for the identity sidecar.
+// Use the scan start as the delta anchor. Never publish partial or intermediate drift reads.
+export async function scanWithIdentityRefresh<T>(reader: CatalogReader, shopId: string, clock: () => number,
+  inspect: (product: ProductRead) => T, stage: RunBatchStage, catalog?: CandidateIdentityCatalog,
+  cache?: import('./shopify-catalog-cache.js').ShopifyCatalogCache) {
+  const coverage = emptyCoverage();
+  const revision = catalog?.revision();
+  const startedAt = clock();
+  const projections = new Map<string, Projection>();
+  const products = await scanCatalog(reader, shopId, [], new Set(), coverage, clock, product => {
+    if (catalog) projections.set(product.id, projectCandidateIdentity(product));
+    return inspect(product);
+  }, stage, catalog ? undefined : cache);
+  if (catalog && coverage.complete) {
+    const final = [...products.keys()].map(id => projections.get(id)!);
+    const shop = await stage('SHOPIFY_REFRESH_IDENTITY', signal => reader.verifyShop({ signal }));
+    if (shop.id !== shopId) throw new WorkerError('SHOPIFY_SHOP_MISMATCH', 'Shop changed during catalog refresh.');
+    catalog.replace(shopId, startedAt, clock(), final, coverage, revision);
+  }
+  return { products, coverage };
 }

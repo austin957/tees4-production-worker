@@ -787,3 +787,26 @@ test('bounded polling rejects group substitution even when export and child matc
       groupId: prior ? 'other' : 'parent', journalDigest: 'journal' });
   }, () => now, async ms => { now += ms; }, () => {}), { code: 'PHASE_C_COMPLETION_EXPORT_CHANGED' });
 });
+
+test('later pending group does not erase an earlier durable completion or count it twice', () => {
+  const accumulate = scheduledTelemetry();
+  const receipt = { sku: 'test', productGid: 'gid://shopify/Product/99', completedAt: initialTime };
+  const pass = (verifiedCompletions: typeof receipt[]) => accumulate({ mode: 'shared_artwork', outcome: 'ZERO_SHOPIFY_COMPLETIONS',
+    throughput: { observedAt: initialTime, verifiedCompletions, productiveSteps: [], lockDeferrals: 0 } }, initialTime);
+  assert.equal(pass([]).outcome, 'ZERO_SHOPIFY_COMPLETIONS');
+  pass([receipt, receipt]);
+  const result = pass([]);
+  assert.equal(result.outcome, 'SHOPIFY_COMPLETION_VERIFIED');
+  assert.deepEqual(result.throughput.verifiedCompletions, [receipt]);
+});
+
+test('group readback starts promptly and backs off within the same bounded polling budget', async () => {
+  let now = initialTime;
+  const waits: number[] = [];
+  await runScheduledPasses(async (_, arm) => {
+    arm({ groupId: 'group', sku: 'test', exportId: 1, correlationId: 'group', policyDigest: 'policy', journalDigest: 'journal' });
+  }, () => now, async ms => { waits.push(ms); now += ms; }, () => {});
+  assert.deepEqual(waits.slice(0, 3), [15000, 30000, 60000]);
+  assert.equal(waits.length, 10);
+  assert.ok(now - initialTime < 720000);
+});

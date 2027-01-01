@@ -14,7 +14,7 @@ import { readVerifiedSupplierColors, assertStandingColorScope, supplierColorKey 
 import { assertProductionRowPlan } from './stars-supervised.js';
 import { assertCoordinatedGroup } from './master-input-coordination.js';
 import { assertProductionWindow, assertSkuWindow, assertExportWindow, unattendedCheckpointReserveMs } from './production-schedule.js';
-import { mockupifyDigest } from './mockupify-writer-model.js';
+import { mockupifyDigest, sha256 } from './mockupify-writer-model.js';
 import { masterInput } from './sheets.js';
 import type { SupervisedMockupifyPlan, MockupifyOperation, SupervisedSourceRow } from './mockupify-writer-model.js';
 import { groupedProvider } from './mockupify-group-transport.js';
@@ -28,7 +28,7 @@ import { ProductionQueue } from './production-queue.js';
 import { discoveryIssue } from './production-preparation.js';
 import type { ProductionRegistry } from './production-registry.js';
 import { completionReads } from './mockupify-readonly.js';
-import { inspectMockupifyShopifyDuplicates } from './mockupify-export-preflight.js';
+import { checkGroupDuplicates } from './mockupify-export-preflight.js';
 import { withoutBatchStages } from './batch-stages.js';
 import { originalFromPlan, standingArtwork } from './production-admission-artwork.js';
 import { AdmissionPreview } from './production-mockupify-preview.js';
@@ -72,6 +72,26 @@ export function validateGroupGrant(grant: Grant, policy: AdmissionPolicy, now: n
     assertProductionRowPlan(plan);
     originalFromPlan(plan);
   }
+}
+
+// One original per scheduled group pass. The existing stable reader still calls
+// Drive stat before and after each use. Require a direct parent and an explicit revision.
+export function groupOriginalDownload(download: Parameters<typeof standingArtwork>[2]['drive']['download']) {
+  let previous: { key: string; bytes: Buffer } | undefined;
+  return async (folder: string, file: Parameters<typeof download>[1]) => {
+    const reusable = file.canDownload && file.parents.length === 1 && file.parents[0] === folder &&
+      file.version && file.revisionId && file.size && file.mimeType === 'image/png' &&
+      /^[a-f0-9]{64}$/.test(file.sha256Checksum ?? '');
+    if (!reusable) return download(folder, file);
+    const key = mockupifyDigest([folder, file]);
+    if (previous?.key === key && previous.bytes.length === file.size && sha256(previous.bytes) === file.sha256Checksum) {
+      return Buffer.from(previous.bytes);
+    }
+    const bytes = await download(folder, file);
+    if (bytes.length !== file.size || sha256(bytes) !== file.sha256Checksum) hold();
+    previous = { key, bytes: Buffer.from(bytes) };
+    return bytes;
+  };
 }
 
 export function orderGroupTurns(ordered: QueuedSource[], groups: QueuedSource[][],
@@ -230,7 +250,9 @@ export async function scheduledGroup(input: {
     assertSkuWindow(clock());
   };
   await authorizeWriter();
-  const assetOptions = { ...input.artwork, admissionPreview: input.preview };
+  const drive = input.artwork.drive;
+  const assetOptions = { ...input.artwork, admissionPreview: input.preview,
+    drive: { ...drive, download: groupOriginalDownload(drive.download.bind(drive)) } };
   const artwork = async (plan: SupervisedMockupifyPlan, tracked = false) => {
     guard();
     if (plan.productionRow?.mockupAsset?.preparation) {
@@ -266,10 +288,7 @@ export async function scheduledGroup(input: {
       shopId: policy.shopId, readSource, finishArtwork: input.finishArtwork, verifyArtwork: async (plan, tracked) => { await artwork(plan, tracked); },
       readMedia: gid => shopify.exportFeaturedMedia(gid),
       ...(native && cutover ? { native: { requireNewExport: cutover.requireNewExport, policy: cutover.policy, apply: native.apply } } : {}),
-      readProduct: async gid => {
-        const product = await shopify.productForExport(gid);
-        return native ? native.read(product) : product;
-      },
+      readProduct: gid => native ? native.readTogether(gid, () => shopify.productForExport(gid)) : shopify.productForExport(gid),
       assertSkuOwners: (gid, expected) => shopify.assertFinalSkuOwners(gid, expected),
       async verifyPreflight(children, op, group) {
         if (cutover?.completionOnly) hold();
@@ -286,9 +305,11 @@ export async function scheduledGroup(input: {
           verifyTemplateCatalog(evidence, live);
           const resolved = resolveStandingPhaseCColors(plan.source, evidence.templateId, live.catalog, readVerifiedSupplierColors(input.colors));
           if (!isDeepStrictEqual(resolved.chosen.map(x => x.color.id), plan.correlation.mockupifyColorIds)) hold();
-          const check = await inspectMockupifyShopifyDuplicates(plan, group.designId, shopify, clock, withoutBatchStages,
-            undefined, undefined, input.identity);
-          if (!check.coverage.complete || check.candidateCount) hold();
+        }
+        guard();
+        if (!await checkGroupDuplicates(children, group.designId, shopify, clock, withoutBatchStages, input.identity)) hold();
+        guard();
+        for (const plan of children) {
           until = Math.min(until, input.verifyRoute(plan, group, op));
         }
         guard();

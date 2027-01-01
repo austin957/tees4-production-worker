@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { readJson, object } from './config.js';
 import { WorkerError } from './model.js';
-import { authorizeShopifySkuWriter, hasMaintenanceScopes, shopifyGid, shopifyReadConfig } from './shopify-readonly.js';
+import { scopedWriterAuthorization, hasMaintenanceScopes, shopifyGid, shopifyReadConfig } from './shopify-readonly.js';
 import type { ProductRead } from './shopify-readonly.js';
 import { assertSkuWindow, guardUnattendedRequest } from './production-schedule.js';
 import { mockupifyDigest } from './mockupify-writer-model.js';
@@ -117,9 +117,10 @@ export function nativeShopify(env: NodeJS.ProcessEnv, installation: string, guar
       env.TEES4_SHOPIFY_SKU_WRITE_ALLOW_SINGLE_APP !== 'true' ||
       config.clientId !== env.TEES4_SHOPIFY_SKU_WRITE_CLIENT_ID || config.clientSecret !== env.TEES4_SHOPIFY_SKU_WRITE_CLIENT_SECRET ||
       installation !== env.TEES4_SHOPIFY_SKU_WRITE_INSTALLATION_ID) hold();
+  const authorize = scopedWriterAuthorization(config, installation, fetcher, clock);
   async function send(body: object) {
     guard();
-    const grant = await authorizeShopifySkuWriter(config, installation, 'write_products', fetcher, clock);
+    const grant = await authorize();
     if (!hasMaintenanceScopes(grant.scopes) || grant.expiresAt <= clock() + mutationTimeoutMs) hold();
     guard();
     guardUnattendedRequest();
@@ -135,6 +136,18 @@ export function nativeShopify(env: NodeJS.ProcessEnv, installation: string, guar
     return object(result.data, 'Shopify data');
   }
   return {
+    async readTogether(gid: string, readProduct: () => Promise<ProductRead>) {
+      const id = shopifyGid(gid, 'Product');
+      guard();
+      // Drain both read-only requests before returning or releasing the fence.
+      const [product, data] = await Promise.allSettled([Promise.resolve().then(readProduct),
+        send({ query: readQuery, variables: { id } })]);
+      if (product.status === 'rejected') throw product.reason;
+      if (data.status === 'rejected') throw data.reason;
+      guard();
+      if (product.value.id !== id) return hold();
+      return maintenanceReadback(data.value, product.value, installation);
+    },
     async read(product: ProductRead) {
       const data = await send({ query: readQuery, variables: { id: shopifyGid(product.id, 'Product') } });
       return maintenanceReadback(data, product, installation);

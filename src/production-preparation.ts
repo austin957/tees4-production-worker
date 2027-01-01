@@ -9,7 +9,7 @@ import { integer, requiredText } from './config.js';
 import { matchesVerifiedSiblingSnapshot } from './mockupify-export-preflight.js';
 import type { ProductRead } from './shopify-readonly.js';
 import type { ShopifyCatalogCache } from './shopify-catalog-cache.js';
-import { candidateIdentityKeys, scanCandidateIdentity } from './shopify-candidate-catalog.js';
+import { candidateIdentityKeys, scanCandidateIdentity, scanWithIdentityRefresh } from './shopify-candidate-catalog.js';
 import type { ScopedIdentityCatalog } from './shopify-candidate-catalog.js';
 import { mockupifyCorrelation, parsePhaseCMockupifyInput, preparePhaseCMockupifyExport } from './mockupify-preparation.js';
 import type { readApprovedMockupifyConfig } from './mockupify-preparation.js';
@@ -17,7 +17,6 @@ import type { mockupifyReadOnly } from './mockupify-readonly.js';
 import { assertElectricianUploadJournal, mockupifyDigest } from './mockupify-writer-model.js';
 import type { MockupifyJournal, SupervisedSourceRow } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
-import { emptyCoverage, scanCatalog } from './production-catalog.js';
 import { pendingProductionItems } from './production-discovery.js';
 import type { ProductionItem } from './production-discovery.js';
 import { indexProductionSources } from './production-matching.js';
@@ -352,9 +351,8 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
   const scoped = evidence.identityCatalog && await scanCandidateIdentity(evidence.identityCatalog.catalog,
     evidence.identityCatalog.shopify, evidence.shopId, candidateIdentityKeys(sourceRows, [productSku]), clock, stage, inspect,
     [...(evidence.supervisedSiblings?.keys() ?? [])]);
-  const coverage = scoped?.coverage ?? emptyCoverage();
-  const products = scoped?.products ?? await scanCatalog(evidence.shopify, evidence.shopId, [], new Set(), coverage, clock,
-    inspect, stage, evidence.identityCatalog ? undefined : evidence.catalogCache);
+  const { coverage, products } = scoped ?? await scanWithIdentityRefresh(evidence.shopify, evidence.shopId, clock,
+    inspect, stage, evidence.identityCatalog?.catalog, evidence.catalogCache);
   if (!coverage.complete) return blocked('PREPARATION_SCAN_INCOMPLETE', 'The fresh Shopify catalog check did not cover all visible products.');
   if ([...products.values()].some(product => product.snapshot === true)) {
     return blocked('PREPARATION_SHOPIFY_DUPLICATE', 'The fresh Shopify catalog contains a possible match. Resolve it through independent evidence.');

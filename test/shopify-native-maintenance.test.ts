@@ -61,13 +61,14 @@ test('readback refuses partial, staged, wrong channel, changed shop, variant or 
 });
 
 test('production adapter authenticates the exact installation on each request and never retries a failed mutation', async () => {
-  let mutations = 0;
+  let mutations = 0, identities = 0, tokens = 0;
   let missing = true;
   const fetcher: typeof fetch = async (_url, init) => {
     const body = String(init?.body);
-    if (body.includes('client_credentials')) return Response.json({access_token:'fixture',expires_in:3600});
+    if (body.includes('client_credentials')) { tokens++; return Response.json({access_token:'fixture',expires_in:3600}); }
     const query = JSON.parse(body).query;
     const reply = (value: unknown) => Response.json({data:value}, {headers:{'X-Shopify-API-Version':'2026-10'}});
+    if (query.includes('Tees4SkuWriteIdentity')) identities++;
     if (query.includes('Tees4SkuWriteIdentity')) return reply(missing ?
       {...data,currentAppInstallation:{id:installation,accessScopes:scopes.slice(0,3).map(handle=>({handle}))}} : data);
     if (query.includes('MaintenanceRead')) return reply(data);
@@ -83,6 +84,11 @@ test('production adapter authenticates the exact installation on each request an
   assert.deepEqual((await adapter.read(product)).variants,target.variants);
   await adapter.apply('publication',target);
   await assert.rejects(adapter.apply('publication',target), /lost response/);
+  assert.deepEqual((await adapter.readTogether(product.id,async () => product)).variants,target.variants);
+  await assert.rejects(adapter.readTogether(product.id,async () => ({...product,updatedAt:'changed'})));
+  await assert.rejects(adapter.readTogether(product.id,async () => { throw Error('read lost'); }), /read lost/);
+  assert.equal(tokens,1);
+  assert.equal(identities,7);
   assert.equal(mutations,2);
   assert.throws(() => nativeShopify({...env,TEES4_SHOPIFY_SKU_WRITE_CLIENT_ID:'changed'},installation,()=>{},()=>now,fetcher));
 });

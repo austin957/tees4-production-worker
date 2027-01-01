@@ -10,7 +10,7 @@ import type { SupervisedSourceRow } from '../src/mockupify-writer-model.js';
 import { emptyCoverage } from '../src/production-catalog.js';
 import { indexProductionSources } from '../src/production-matching.js';
 import { CandidateIdentityCatalog, candidateCatalogMaxAgeMs, candidateIdentityKeys, projectCandidateIdentity,
-  scanCandidateIdentity } from '../src/shopify-candidate-catalog.js';
+  scanCandidateIdentity, scanWithIdentityRefresh } from '../src/shopify-candidate-catalog.js';
 import type { ProductRead } from '../src/shopify-readonly.js';
 
 const start = Date.parse('2026-12-22T12:00:00Z');
@@ -62,7 +62,7 @@ function fixture(t: TestContext, initial: ProductRead[]) {
   };
   const run = () => scanCandidateIdentity(catalog, reader, shop.id, keys, () => state.now, withoutBatchStages, relevant);
   t.after(() => { catalog.close(); rmSync(root, { recursive: true, force: true }); });
-  return { reader, state, run, path, reopen() { catalog.close(); catalog = new CandidateIdentityCatalog(path); } };
+  return { reader, state, run, path, get catalog() { return catalog; }, reopen() { catalog.close(); catalog = new CandidateIdentityCatalog(path); } };
 }
 
 test('projection retains conflicts for blank, unexpected, temporary and mismatched-suffix SKUs', async t => {
@@ -176,4 +176,46 @@ test('incremental verification reads only changed owners across bounded pages an
     assert.deepEqual(pages, [60, 1, 60, 1]);
     await assert.rejects(run(), { code: 'SHOPIFY_CANDIDATE_CHANGED' });
   } finally { catalog.close(); }
+});
+
+test('a verified fallback refreshes the durable delta anchor and avoids repeating full reads after restart', async t => {
+  const f = fixture(t, Array.from({ length: 4365 }, (_, i) => product(i + 1)));
+  f.reader.changedVariantOwners = async () => { throw new PaginationError('SHOPIFY_PAGINATION', 'bounded page budget'); };
+  assert.equal(await f.run(), undefined);
+  const clock = () => f.state.now;
+  const scan = await scanWithIdentityRefresh(f.reader, shop.id, clock, relevant, withoutBatchStages, f.catalog);
+  assert.equal(scan.coverage.complete, true);
+  assert.equal(f.state.detailReads.length, 4365);
+  f.reopen();
+  f.reader.changedVariantOwners = async since => { assert.equal(since, start + 1000 - 2000); return f.state.variants; };
+  f.state.now += 5000;
+  f.state.detailReads.length = 0;
+  assert.equal((await f.run())?.coverage.complete, true);
+  assert.equal(f.state.detailReads.length, 0);
+  const changed = f.state.products[4]!;
+  changed.variants[0]!.sku = sourceSku + '-new';
+  f.state.variants.push({ productId: changed.id, variantId: changed.variants[0]!.id!, updatedAt });
+  assert.equal((await f.run())?.products.get(changed.id)?.snapshot, true);
+  assert.deepEqual(new Set(f.state.detailReads), new Set([changed.id]));
+});
+
+test('interruption, wrong shop and competing projection cannot publish a fallback', async t => {
+  const f = fixture(t, [product(1)]);
+  const refresh = () => scanWithIdentityRefresh(f.reader, shop.id, () => f.state.now, relevant, withoutBatchStages, f.catalog);
+  const read = f.reader.product;
+  f.reader.product = async () => { throw new Error('interrupted'); };
+  await assert.rejects(refresh(), /interrupted/);
+  f.reader.product = read;
+  let count = 0;
+  f.reader.verifyShop = async () => ++count === 2 ? { ...shop, id: 'other' } : shop;
+  await assert.rejects(refresh(), { code: 'SHOPIFY_SHOP_MISMATCH' });
+  assert.equal(f.catalog.snapshot(shop.id, f.state.now, [])?.startedAt, start);
+  f.reader.product = async id => {
+    const other = new CandidateIdentityCatalog(f.path);
+    try { other.replace(shop.id, start+2, start+3, [projectCandidateIdentity(product(2))],
+      { ...emptyCoverage(), complete: true, verificationProducts: 1 }); } finally { other.close(); }
+    return read(id);
+  };
+  await assert.rejects(refresh(), { code: 'SHOPIFY_CANDIDATE_CHANGED' });
+  assert.equal(f.catalog.snapshot(shop.id, f.state.now, [])?.startedAt, start+2);
 });
