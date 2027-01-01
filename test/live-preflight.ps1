@@ -21,7 +21,7 @@ if ($env:COMPUTERNAME -ne 'PRINTHOST'){
     throw 'Identity gate did not stop inspection'
   }
 }
-if ((Get-FileHash -LiteralPath $path).Hash -cne '40C72A57291504EC1C25DE726C67E2508A66ED68225E4275E25375F3C4C594FC' -or
+if ((Get-FileHash -LiteralPath $path).Hash -cne 'CF80C7F47CE30B7F36B2AA0C0983B931F55AAE422A8D13EFB3E1DC8BAE45AC59' -or
     (Get-FileHash -LiteralPath "$PSScriptRoot\..\scripts\live-observer.mjs").Hash -cne 'BBAB83DE9B7C79E184129B116A7FA5C9BC440CCE214000BABCCB6F85F0247EA7') {throw 'Unreviewed reader bytes'}
 Write-Host 'PASS Preflight command surface and mode isolation'
 # Load only the pure decision function. No Task Scheduler or live installer calls.
@@ -56,3 +56,29 @@ foreach($change in @(@{triggerCount=1;xmlTriggerCount=1},@{next=$now.AddMinutes(
 $worker.next=$now
 if((Get-TaskChecks $worker $now).next){throw 'Expired trigger accepted'}
 Write-Host "PASS three approved task states and $($count+1) rejected drifts"
+foreach($name in 'Get-SafeProcessEvidence','Test-ReviewedEdge'){
+  $fn=$tree.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true)
+  . ([scriptblock]::Create($fn.Extent.Text))
+}
+$reader=$tree.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Read-Processes'},$true)
+if ($reader.Extent.Text -match '\bGet-WorkerProcessIdentity\b' -or $reader.Extent.Text -notmatch 'Get-WorkerCallerIdentity -ProcessId \$proc.Id'){throw 'Missing caller evidence'}
+$fixture=@{ProcessId=22;ParentProcessId=11;CreatedUtc=[datetime]::UtcNow;OwnerSid='fixture-owner';SessionId=1
+  ExecutablePath='C:\fixture\node.exe';CommandLine='node.exe --secret=private-test-canary'}
+$child=Get-SafeProcessEvidence $fixture
+if (($child|ConvertTo-Json) -match 'CommandLine|private-test-canary'){throw 'Process data leaked'}
+$approved=@{11=@{createdUtc=$fixture.CreatedUtc.AddMinutes(-1).ToString('o')};22=$child}
+if (!(Test-ReviewedEdge $approved $child 11)){throw 'Exact reviewed child rejected'}
+foreach($field in 'parent','pid','ownerSid','session','identitySha256'){
+  $bad=$child.Clone()
+  $bad[$field]=0
+  if(Test-ReviewedEdge $approved $bad 11){throw "Accepted invalid child $field"}
+}
+$fixture.CommandLine='different'
+if(Test-ReviewedEdge $approved (Get-SafeProcessEvidence $fixture) 11){throw 'Changed command accepted'}
+$fixture.ProcessId=33
+$fixture.ExecutablePath='C:\Windows\System32\conhost.exe'
+if(Test-ReviewedEdge $approved (Get-SafeProcessEvidence $fixture) 11){throw 'Unknown console accepted'}
+if(Test-ReviewedEdge $approved $child 99){throw 'Unknown parent accepted'}
+$approved[11].createdUtc=$fixture.CreatedUtc.AddMinutes(1).ToString('o')
+if(Test-ReviewedEdge $approved $child 11){throw 'Reused parent PID accepted'}
+Write-Host 'PASS exact parent-child evidence, redaction and fail-closed identity changes'

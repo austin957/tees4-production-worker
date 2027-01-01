@@ -97,31 +97,67 @@ function Read-Registrations {
   }
   return $state
 }
-function Read-Processes {
- $parents=@{}
- foreach($proc in @(Get-Process -Name node,powershell,pwsh,powershell_ise -ErrorAction SilentlyContinue)){
-  if($proc.Id -eq $PID){continue}
-  $ident=Get-WorkerProcessIdentity -ProcessId $proc.Id
-  $str=[string]$ident.ProcessId+'|'+$ident.CreatedUtc.ToString('o')+'|'+$ident.ExecutablePath+'|'+$ident.CommandLine
+function Get-SafeProcessEvidence($identity) {
+  $str=[string]$identity.ProcessId+'|'+$identity.CreatedUtc.ToString('o')+'|'+$identity.ExecutablePath+'|'+$identity.CommandLine
   $hash=([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($str)))).Replace('-','').ToLowerInvariant()
-  Require-PilotCondition ($proc.StartTime.ToUniversalTime() -eq $ident.CreatedUtc -and @($known | Where-Object {$_.pid -eq $proc.Id -and $_.identitySha256 -ceq $hash -and $_.reason}).Count -eq 1) "Unreviewed process PID $($proc.Id)"
-  Confirm-UnrelatedWorkerProcess -ReviewedIdentity $ident -Reason 'Reviewed exact process digest'
-  $parents[[int]$ident.ProcessId]=[int]$ident.ParentProcessId
- }
- Assert-WorkerIdle | Out-Null
+  return @{pid=$identity.ProcessId;parent=$identity.ParentProcessId;createdUtc=$identity.CreatedUtc.ToString('o')
+    executable=$identity.ExecutablePath;ownerSid=$identity.OwnerSid;session=$identity.SessionId;identitySha256=$hash}
+}
+function Test-ReviewedEdge($reviewed,$evidence,[int]$parentId) {
+  if (!$evidence -or $parentId -le 0 -or $parentId -eq $evidence.pid -or
+      !$reviewed.ContainsKey([int]$evidence.pid) -or !$reviewed.ContainsKey($parentId)) { return $false }
+  $prior=$reviewed[[int]$evidence.pid]
+  return ($evidence.parent -eq $parentId -and $prior.parent -eq $parentId -and
+    $prior.identitySha256 -cmatch '^[a-f0-9]{64}$' -and $prior.identitySha256 -ceq $evidence.identitySha256 -and
+    $prior.ownerSid -and $prior.ownerSid -ceq $evidence.ownerSid -and $prior.session -eq $evidence.session -and
+    $reviewed[$parentId].createdUtc -cle $evidence.createdUtc)
+}
+function Read-Processes {
+  $reviewed=@{}
+  $detail=@{parents=@();children=@();operator=(Get-SafeProcessEvidence (Get-WorkerCallerIdentity -ProcessId $PID))}
+  $gates[$current]=@{status='FAIL';detail=$detail}
+  foreach($proc in @(Get-Process -Name node,powershell,pwsh,powershell_ise -ErrorAction SilentlyContinue)){
+    if($proc.Id -eq $PID){continue}
+    # The lightweight identity reader never populates ParentProcessId or OwnerSid.
+    $ident=Get-WorkerCallerIdentity -ProcessId $proc.Id
+    $record=Get-SafeProcessEvidence $ident
+    $detail.parents+=$record
+    Require-PilotCondition ($proc.StartTime.ToUniversalTime() -eq $ident.CreatedUtc -and @($known | Where-Object {$_.pid -eq $proc.Id -and $_.identitySha256 -ceq $record.identitySha256 -and $_.reason}).Count -eq 1) "Unreviewed process PID $($proc.Id)"
+    Confirm-UnrelatedWorkerProcess -ReviewedIdentity $ident -Reason 'Reviewed exact process digest' | Out-Null
+    $reviewed[[int]$ident.ProcessId]=$record
+  }
+  Assert-WorkerIdle | Out-Null
   $snapshot=@((Get-Counter -Counter '\Process(*)\Creating Process ID','\Process(*)\ID Process' -ErrorAction Stop).CounterSamples)
   Require-PilotCondition ($snapshot.Count -gt 0) 'No child process coverage'
-  $ids=@(Get-Process -Name node,powershell,pwsh,powershell_ise -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
-  Require-PilotCondition ($ids.Count -eq ($parents.Count+1) -and $PID -in $ids) 'Process list changed'
+  $ids=@($reviewed.Keys)+$PID
   $children=@($snapshot | Where-Object { $_.Path.EndsWith('\creating process id',[StringComparison]::OrdinalIgnoreCase) -and $_.RawValue -in $ids })
   foreach($item in $children){
     $peer=$item.Path.Substring(0,$item.Path.LastIndexOf('\'))+'\ID Process'
     $match=@($snapshot | Where-Object { $_.Path -ieq $peer })
-    Require-PilotCondition ($match.Count -eq 1 -and $parents.ContainsKey([int]$match[0].RawValue) -and
-      $parents[[int]$match[0].RawValue] -eq $item.RawValue -and $parents.ContainsKey([int]$item.RawValue)) 'Child process requires review'
+    $edge=@{parent=[int]$item.RawValue;matches=$match.Count;reviewed=$false;reason='COUNTER_AMBIGUOUS'}
+    $detail.children+=$edge
+    if($match.Count -ne 1){continue}
+    $edge.pid=[int]$match[0].RawValue
+    try {
+      $actual=Get-WorkerCallerIdentity -ProcessId $edge.pid
+      $edge.identity=Get-SafeProcessEvidence $actual
+      $edge.reviewed=Test-ReviewedEdge $reviewed $edge.identity $edge.parent
+      $edge.reason=if($edge.reviewed){'EXACT_REVIEWED_PAIR'}else{'REVIEW_REQUIRED'}
+    } catch { $edge.reason='IDENTITY_UNAVAILABLE' }
+  }
+  Require-PilotCondition (@($detail.children | Where-Object { !$_.reviewed }).Count -eq 0) 'Child process requires review'
+  foreach($id in $ids){
+    $fresh=Get-SafeProcessEvidence (Get-WorkerCallerIdentity -ProcessId $id)
+    $prior=if($id -eq $PID){$detail.operator}else{$reviewed[$id]}
+    Require-PilotCondition ($fresh.identitySha256 -ceq $prior.identitySha256 -and $fresh.parent -eq $prior.parent -and
+      $fresh.ownerSid -ceq $prior.ownerSid -and $fresh.session -eq $prior.session) 'Process list changed'
+    $samples=@($snapshot|Where-Object {$_.Path.EndsWith('\id process',[StringComparison]::OrdinalIgnoreCase) -and $_.RawValue -eq $id})
+    Require-PilotCondition ($samples.Count -eq 1) 'Incomplete process counters'
+    $parentPath=$samples[0].Path.Substring(0,$samples[0].Path.LastIndexOf('\'))+'\Creating Process ID'
+    Require-PilotCondition (@($snapshot|Where-Object {$_.Path -ieq $parentPath -and $_.RawValue -eq $fresh.parent}).Count -eq 1) 'Parent counter changed'
   }
   Assert-WorkerIdle | Out-Null
-  return @{reviewedPids=$ids;childCount=$children.Count}
+  return $detail
 }
 try {
   $gates.identity=@{status='FAIL';computer=$env:COMPUTERNAME;powerShell=$PSVersionTable.PSVersion.ToString();pid=$PID}
