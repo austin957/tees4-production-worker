@@ -4,7 +4,7 @@ $tree=[Management.Automation.Language.Parser]::ParseFile($path,[ref]$null,[ref]$
 $commands=$tree.FindAll({param($n) $n -is [Management.Automation.Language.CommandAst]},$true)
 foreach($cmd in $commands){
   $name=$cmd.GetCommandName()
-  if (!$name -and $cmd.Extent.Text -cne '. "$repo\scripts\production-worker-idle.ps1"'){throw "Dynamic command $cmd"}
+  if (!$name -and $cmd.Extent.Text -cnotin '. "$repo\scripts\production-worker-idle.ps1"','. "$PSScriptRoot\portal-owner.ps1"'){throw "Dynamic command $cmd"}
   if ($name -match '^(Set-|Disable-|Enable-|Start-|Stop-|Register-|Unregister-|Remove-|New-Item|Out-File|Add-Content|Invoke-ReleaseSwap|Invoke-Expression|Copy-|Move-|Rename-)' ){throw "Mutation $name"}
 }
 if ($tree.Extent.Text -match 'backup-and-restore|::Move\(|::Write|::Delete|::CreateDirectory|allow-fs-write|Invoke-ReleaseSwap') {throw 'Unsafe preflight'}
@@ -21,7 +21,7 @@ if ($env:COMPUTERNAME -ne 'PRINTHOST'){
     throw 'Identity gate did not stop inspection'
   }
 }
-if ((Get-FileHash -LiteralPath $path).Hash -cne 'CF80C7F47CE30B7F36B2AA0C0983B931F55AAE422A8D13EFB3E1DC8BAE45AC59' -or
+if ((Get-FileHash -LiteralPath $path).Hash -cne 'ED62962A999371CD8D048612BF98973C08D6B77728F88C01ED16C406A72FB6B8' -or
     (Get-FileHash -LiteralPath "$PSScriptRoot\..\scripts\live-observer.mjs").Hash -cne 'BBAB83DE9B7C79E184129B116A7FA5C9BC440CCE214000BABCCB6F85F0247EA7') {throw 'Unreviewed reader bytes'}
 Write-Host 'PASS Preflight command surface and mode isolation'
 # Load only the pure decision function. No Task Scheduler or live installer calls.

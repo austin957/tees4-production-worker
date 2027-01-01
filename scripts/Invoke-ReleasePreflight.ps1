@@ -1,5 +1,6 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][ValidateSet('Preflight')][string]$Mode)
+param([Parameter(Mandatory)][ValidateSet('Preflight')][string]$Mode,[switch]$OwnerAttestation)
+$portalReceipt=$null
 $ErrorActionPreference='Stop'
 $started=[datetime]::UtcNow
 $gates=[ordered]@{}
@@ -127,6 +128,14 @@ function Read-Processes {
     $reviewed[[int]$ident.ProcessId]=$record
   }
   Assert-WorkerIdle | Out-Null
+  if($OwnerAttestation){
+    Assert-OwnerReceipt $portalReceipt (Read-OwnerEvidence $portalPins) $portalPins ([datetime]::UtcNow)
+    # The two existing approvals still require their reviewed inventory matches.
+    Require-PilotCondition ($reviewed.ContainsKey(19120) -and $reviewed.ContainsKey(20764)) 'OWNER_ROOT_MISSING'
+    $console=@($portalReceipt.evidence.targets|Where-Object {$_.pid -eq 2696})
+    Require-PilotCondition ($console.Count -eq 1 -and $console[0].parent -eq 19120) 'OWNER_CONSOLE_MISMATCH'
+    $reviewed[2696]=$console[0]
+  }
   $snapshot=@((Get-Counter -Counter '\Process(*)\Creating Process ID','\Process(*)\ID Process' -ErrorAction Stop).CounterSamples)
   Require-PilotCondition ($snapshot.Count -gt 0) 'No child process coverage'
   $ids=@($reviewed.Keys)+$PID
@@ -143,6 +152,7 @@ function Read-Processes {
       $edge.identity=Get-SafeProcessEvidence $actual
       $edge.reviewed=Test-ReviewedEdge $reviewed $edge.identity $edge.parent
       $edge.reason=if($edge.reviewed){'EXACT_REVIEWED_PAIR'}else{'REVIEW_REQUIRED'}
+      if($OwnerAttestation -and $edge.reviewed -and $edge.pid -eq 2696){$edge.reason='OWNER_ATTESTED'}
     } catch { $edge.reason='IDENTITY_UNAVAILABLE' }
   }
   Require-PilotCondition (@($detail.children | Where-Object { !$_.reviewed }).Count -eq 0) 'Child process requires review'
@@ -157,6 +167,7 @@ function Read-Processes {
     Require-PilotCondition (@($snapshot|Where-Object {$_.Path -ieq $parentPath -and $_.RawValue -eq $fresh.parent}).Count -eq 1) 'Parent counter changed'
   }
   Assert-WorkerIdle | Out-Null
+  if($OwnerAttestation){Assert-OwnerReceipt $portalReceipt (Read-OwnerEvidence $portalPins) $portalPins ([datetime]::UtcNow)}
   return $detail
 }
 try {
@@ -215,6 +226,17 @@ Require-PilotCondition ($node -ieq 'C:\Program Files\nodejs\node.exe') 'Unexpect
   Confirm-StandingOwnership
   Require-PilotCondition (!$p.Environment[$key]) 'Profile cutover input'
  }
+  if($OwnerAttestation){
+    $current='ownerReview'
+    $gates.ownerReview=@{status='FAIL';requested='OWNER_ATTESTED'}
+    Test-PilotPin "$PSScriptRoot\portal-owner.ps1" '85ED5FE0396F3CF856231032363B6ABBDE4478950DB30B8CF915E794AD734BDB'
+    Test-PilotPin "$PSScriptRoot\owner-pins.json" '1624A948BB2715F71E3BD0BB09BBAB55682E747DC920376C140BB41950C86C2A'
+    . "$PSScriptRoot\portal-owner.ps1"
+    $portalPins=Get-Content -LiteralPath "$PSScriptRoot\owner-pins.json" -Raw | ConvertFrom-Json
+    $portalReceipt=Request-PortalOwnerEvidence $portalPins
+    Passed ownerReview $portalReceipt
+    $current='processes'
+  }
   Passed processes (Read-Processes)
   $current='external'
   $quiet=(Read-Host 'Only if 26 Hextom overlaps inactive, queue/running/throttled zero, affiliate and SKU paused, no other writers, enter QUIET. Otherwise press Enter')
@@ -260,12 +282,14 @@ Require-PilotCondition ($node -ieq 'C:\Program Files\nodejs\node.exe') 'Unexpect
   Passed recheck 'Idle snapshot repeated'
 } catch {
   $gates[$current].status='FAIL'
+  if($_.Exception.Message -cmatch '^OWNER_[A-Za-z0-9_]+$'){$gates[$current].reason=$_.Exception.Message}
   if($_.Exception.Message -match '^(Registration mismatch Tees4 Production (Worker|Artwork( - Dry Run)?)|Child process requires review|Cycle changed|Unreviewed process PID [0-9]+|Observer incomplete|Expected PRINTHOST Windows PowerShell 5.1|Wrong identity|High-integrity Windows PowerShell required|Interactive PS 5.1 required)$'){$gates[$current].reason=$_.Exception.Message}
   $gates[$current].line=$_.InvocationInfo.ScriptLineNumber
   $gates[$current].errorType=$_.Exception.GetType().Name
 }
 $ready=@($gates.Values|Where-Object {$_.status -cne 'PASS'}).Count -eq 0
-$report=[ordered]@{mode='Preflight';started=$started.ToString('o');finished=[datetime]::UtcNow.ToString('o')
+$reviewState=if(!$OwnerAttestation){'STANDARD'}elseif($null -ne $portalReceipt -and $gates.ownerReview.status -ceq 'PASS'){'OWNER_ATTESTED'}else{'OWNER_REVIEW_INCOMPLETE'}
+$report=[ordered]@{mode='Preflight';processReview=$reviewState;started=$started.ToString('o');finished=[datetime]::UtcNow.ToString('o')
   decision=$(if($ready){'READY FOR OWNER REVIEW'}else{'NO-GO'});installationAuthorized=$false;gates=$gates}
 foreach($key in $gates.Keys){Write-Host "$key  $($gates[$key].status)"}
 Write-Host $report.decision
