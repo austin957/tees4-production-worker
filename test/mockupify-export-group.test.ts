@@ -68,7 +68,8 @@ async function plans(fullMatrix = false, youth = false, adult = false) {
           mockupifyTemplateId: Number(template), mockupifyColorIds: catalogColors.map(color => color.id) },
         artwork: { ...base.artwork, ...(adult ? {originalRef:'drive:fixture-1860341276@revision:fixture-v2'} : {}), originalSha256: assetHash, preparedSha256: assetHash },
         catalogColors,
-        productionRow: { continuousCreation: true, phaseCPlanDigest: 'phase-c-fixture', artworkApprovalDigest: 'artwork-fixture',
+        productionRow: { continuousCreation: true, ...(adult ? {finalSkuPolicy:'product-color-v1' as const} : {}),
+          phaseCPlanDigest: 'phase-c-fixture', artworkApprovalDigest: 'artwork-fixture',
           exportEvidenceDigest: 'export-fixture', preparationEvidenceDigest: 'preparation-fixture', variation: !adult && (youth || index) ? 'Youth' : 'Adult', mockupAsset: {
             status: 'MOCKUP_ASSET_METHOD_APPROVED', policy: 'mockup-only-resize-palette-v1', mockupSha256: assetHash,
             productionSha256: assetHash, driveFileId: 'fixture-drive-png', variation: !adult && (youth || index) ? 'Youth' : 'Adult', width: 1, height: 1, bytes: png.length,
@@ -1006,6 +1007,7 @@ test(sandbox ? 'isolated four-row grouped recovery' :
   const f = await fixture(undefined, true, false, undefined, sandbox);
   t.after(() => f.close());
   const held = new Map<number, string>();
+  const originalVariants = f.products.map(p => new Map(p.variants.map(v => [v.id, structuredClone(v.selectedOptions)])));
   const heldRows = [
     { ...f.sources[0]!, sourceRow:1129, productSku:'1860341276-202', garment:'Adult Shirt', rawColors:'61, 20, 45' },
     { ...f.sources[0]!, sourceRow:1134, productSku:'1860341276-213', garment:"Women's Shirt", rawColors:'69, 61, 41, 30, 23, 13' },
@@ -1107,6 +1109,18 @@ test(sandbox ? 'isolated four-row grouped recovery' :
   assert.ok(f.sources.every(row=>row.completion===null));
   f.restart();
   f.release();
+  if (sandbox) {
+    f.setSourceWriteBlocked(true);
+    await assert.rejects(cycle(), {code:'MASTER_INPUT_COMPLETION_WRITE_UNVERIFIED'});
+    assert.equal(owner,undefined);
+    const partial = f.journal.read(prior.group.id);
+    assert.equal(partial.children.filter(c=>c.journal.trackedCompletion?.backlogVerifiedAt).length,1);
+    assert.ok(partial.children.every(c=>!c.journal.trackedCompletion?.completedAt));
+    assert.ok(f.sources.every(row=>row.completion===null));
+    f.setSourceWriteBlocked(false);
+    f.restart();
+    f.release();
+  }
   const result = await cycle();
   assert.ok(result.acquired);
   assert.equal(prepared, 1);
@@ -1120,7 +1134,13 @@ test(sandbox ? 'isolated four-row grouped recovery' :
     assert.deepEqual(Reflect.get(product, 'publicationIds'), destinations);
     assert.equal(product.variants[0]?.selectedOptions[1]?.value, 'X-Small');
     assert.equal(product.variants[0]?.price, sandbox ? (i===0?'33.99':'21.99') : i === 0 ? '22.99' : '17.99');
-    assert.ok(product.variants.every(v => v.sku === [f.plans[i]!.source.productSku, ...v.selectedOptions.map(o => o.value)].join('-')));
+    assert.equal(new Set(product.variants.map(v=>v.id)).size,originalVariants[i]!.size);
+    for (const variant of product.variants) {
+      const options = originalVariants[i]!.get(variant.id)!;
+      assert.deepEqual(variant.selectedOptions, options);
+      const values = options.filter(o=>!sandbox || o.name==='Color').map(o=>o.value);
+      assert.equal(variant.sku,[f.plans[i]!.source.productSku,...values].join('-'));
+    }
     assert.ok(f.backlog.some(row => row[5] === product.id && row[7] === 'Yes'));
     assert.equal(f.sources[i]!.completion, 'Yes');
     const receipts: {verifiedAt?: number}[] | undefined = result.value.children[i]?.maintenance?.receipts;
@@ -1137,6 +1157,8 @@ test(sandbox ? 'isolated four-row grouped recovery' :
     assert.deepEqual(f.posts.map(p=>p.operation),['create_batch','upload_design','start_export']);
     assert.deepEqual([...f.writes].sort(),productIds);
     assert.equal(f.backlog.length,3);
+    const lease = f.store.productionPipeline.acquire();
+    try { f.store.productionPipeline.guard(lease); } finally { f.store.productionPipeline.release(lease); }
     const final = f.journal.read(prior.group.id);
     assert.equal(final.group.terminal,true);
     assert.equal(final.group.exportId,301);
