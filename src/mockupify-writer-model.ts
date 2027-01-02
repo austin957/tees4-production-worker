@@ -174,9 +174,10 @@ export interface SupervisedMockupifyPlan {
   stars?: { phaseCPlanDigest: string; artworkApprovalDigest: string; exportEvidenceDigest: string; variation: string; namedColorEvidenceDigest?: string; ownerRetailReview?: true };
   productionRow?: { phaseCPlanDigest: string; artworkApprovalDigest: string; exportEvidenceDigest: string;
     preparationEvidenceDigest: string; variation: string; registrationScope?: typeof phaseCRegistrationScope | typeof standingRegistrationScope;
-    standingPolicyDigest?: string; continuousCreation?: true; mockupAsset?: {
+    standingPolicyDigest?: string; continuousCreation?: true; finalSkuPolicy?: 'product-color-v1'; mockupAsset?: {
       status: 'MOCKUP_ASSET_METHOD_APPROVED'; policy: 'mockup-only-resize-palette-v1';
-      mockupSha256: string; productionSha256: string; driveFileId: string;
+      mockupSha256: string; productionSha256?: string; driveFileId?: string;
+      preparation?: import('./mockupify-preparation-worker.js').PreparationReceipt;
       variation: string; width: number; height: number; bytes: number; originalVersion?: string;
     } };
   electricianBatch?: { phaseCPlanDigest: string; connectionObservedAt: number };

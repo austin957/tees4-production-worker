@@ -52,7 +52,7 @@ export async function previewPhaseCRegistration(productSku: string, evidence: Pa
   if (!scope || !staged || !mockupOnlyApproval || !packet.coverage.complete ||
       source.sourceRow < 12 || source.productSku === starsRow15.productSku || source.productSku !== productSku ||
       source.artworkSku !== scope.artworkSku || source.garment !== scope.garment || staged.variation !== scope.variation ||
-      (!standing?.readOnly && (!staged.preparedPath || !isAbsolute(staged.preparedPath))) || staged.sourceDigest !== sourceDigest ||
+      (!standing?.readOnly && staged.provenance.preparation?.status !== 'SKIPPED_NOT_REQUIRED' && (!staged.preparedPath || !isAbsolute(staged.preparedPath))) || staged.sourceDigest !== sourceDigest ||
       staged.originalRef !== originalRef || staged.originalSha256 !== originalSha256 || staged.preparedSha256 !== preparedSha256 ||
       staged.provenance.originalSha256 !== originalSha256 || staged.provenance.mockupifySha256 !== preparedSha256 ||
       originalRef !== `drive:${staged.provenance.originalDriveFileId}@revision:${staged.realizedSource.revisionId}` ||
@@ -60,7 +60,8 @@ export async function previewPhaseCRegistration(productSku: string, evidence: Pa
       (!standing && variants.length !== pilotVariants.get(productSku)) || !price || variants.some(variant => variant.price !== price)) {
     throw new WorkerError('PHASE_C_REGISTRATION_SCOPE', 'The verified row, artwork provenance, exact pilot variant count or approved retail does not match.');
   }
-  const { width, height } = inspectArtworkPng(staged.png, { staticOnly: true, expectedDpi: 300 });
+  const { width, height } = inspectArtworkPng(staged.png, staged.provenance.preparation?.status === 'SKIPPED_NOT_REQUIRED'
+    ? { staticOnly: true } : { staticOnly: true, expectedDpi: 300 });
   if (!standing && (width !== 1800 || height !== 1800)) {
     throw new WorkerError('PHASE_C_MOCKUP_DIMENSIONS', 'Require the exact reviewed 1800 × 1800 mockup PNG.');
   }
@@ -86,7 +87,7 @@ export async function previewPhaseCRegistration(productSku: string, evidence: Pa
     productionRow: {
       registrationScope: standing ? standingRegistrationScope : phaseCRegistrationScope,
       ...(standing ? { standingPolicyDigest: standing.digest } : {}),
-      ...(standing?.continuous ? { continuousCreation: true as const } : {}),
+      ...(standing?.continuous ? { continuousCreation: true as const, finalSkuPolicy: 'product-color-v1' as const } : {}),
       phaseCPlanDigest: packet.planDigest,
       artworkApprovalDigest: mockupifyDigest({ originalRef, originalSha256, preparedSha256, mockupOnlyApproval }),
       exportEvidenceDigest: mockupifyDigest({ catalog: phaseC.catalogEvidenceDigest, shop: expectedShopify.shopId, discoveryRun: packet.discoveryRun }),
@@ -94,8 +95,9 @@ export async function previewPhaseCRegistration(productSku: string, evidence: Pa
       variation: scope.variation,
       mockupAsset: {
         status: 'MOCKUP_ASSET_METHOD_APPROVED', policy: mockupOnlyApproval.policy, variation: scope.variation,
-        mockupSha256: preparedSha256, productionSha256: staged.provenance.productionSha256,
-        driveFileId: staged.provenance.productionDriveFileId, width, height, bytes: staged.png.length,
+        mockupSha256: preparedSha256, width, height, bytes: staged.png.length,
+        ...(staged.provenance.preparation ? { preparation: staged.provenance.preparation } :
+          { productionSha256: staged.provenance.productionSha256!, driveFileId: staged.provenance.productionDriveFileId! }),
         ...(standing ? { originalVersion: staged.realizedSource.version } : {}),
       },
     },
@@ -119,7 +121,7 @@ export async function previewPhaseCRegistration(productSku: string, evidence: Pa
   };
   assertProductionRowPlan(plan, true);
   assertProductionMockupPreview(plan, staged.png);
-  assertCurrentMockupHandoff(plan, journalPath);
+  if (!staged.provenance.preparation) assertCurrentMockupHandoff(plan, journalPath);
   return {
     mode: 'read_only' as const, executionAuthorized: false as const, stage: 'PHASE_C_REGISTRATION_PREVIEW',
     productSku, sourceRow: source.sourceRow, variation: scope.variation, templateId: mappings.template.id,

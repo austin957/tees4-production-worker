@@ -1,3 +1,5 @@
+import { accountFetch, sharedBudget } from './mockupify-account.js';
+import { createHash } from 'node:crypto';
 import { guardUnattendedRequest } from './production-schedule.js';
 import { WorkerError } from './model.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -9,6 +11,24 @@ const maxAttempts = 4;
 const maxRetryDelay = 30_000;
 type ListPath = '/api/batches/' | '/api/designs/' | '/api/products/' | '/api/exports/';
 type ReadPath = ListPath | `/api/exports/${number}/` | `/api/products/${number}/`;
+
+// Only the internal GET route and a fingerprint leave the adapter. Never attach
+// the response, request headers, provider text, query string or original error.
+export class MockupifyReadFailure extends WorkerError {
+  readonly requestDigest: string;
+  constructor(readonly endpoint: ReadPath, readonly status: number, url: URL) {
+    super(status === 401 || status === 403 ? 'MOCKUPIFY_AUTH_FAILED' :
+      status === 429 ? 'MOCKUPIFY_RATE_LIMITED' : 'MOCKUPIFY_HTTP_ERROR',
+      status === 401 || status === 403 ? 'Mockupify rejected authentication or access (HTTP ' + status + ').' :
+      status === 429 ? 'Mockupify rate limited the request. Retry later.' : 'Mockupify returned HTTP ' + status + '.',
+      status >= 500 || status === 429);
+    this.requestDigest = createHash('sha256').update('GET ' + url.pathname + url.search).digest('hex');
+  }
+  diagnostic() {
+    return { errorClass: 'MockupifyReadFailure', method: 'GET', endpoint: this.endpoint,
+      status: this.status, requestDigest: this.requestDigest };
+  }
+}
 
 interface Batch { id: number; name: string; designsCount: number }
 interface ProductRef { id: number; title: string }
@@ -220,17 +240,45 @@ export function parseDesignEvidence(value: unknown) {
   };
 }
 
+// Completion traffic shares the durable writer budget. Exit the pass on 429
+// instead of sleeping or retrying while holding workbook and pipeline ownership.
+export function completionReads(env: NodeJS.ProcessEnv, store: {
+  reserveMockupifyRead(now: number): void;
+  deferMockupifyRequests(until: number): void;
+}, clock: () => number, transport: typeof fetch = accountFetch, live = transport === accountFetch) {
+  return mockupifyReadOnly(env, async (input, init) => {
+    store.reserveMockupifyRead(clock());
+    const response = await transport(input, init);
+    if (response.status === 429) {
+      const now = clock();
+      store.deferMockupifyRequests(Math.min(Number.MAX_SAFE_INTEGER, now + mockupifyRetryDelay(response.headers.get('retry-after'), 0, now)));
+      await response.body?.cancel().catch(() => {});
+      throw new WorkerError('MOCKUPIFY_RATE_LIMITED', 'Defer completion until the persisted Retry-After expires.', true);
+    }
+    return response;
+  }, undefined, live);
+}
+
+// Constructed only at the GET transport boundary, never from message text.
+export class ExportReadReset extends WorkerError {
+  constructor(readonly exportPath: string) {
+    super('MOCKUPIFY_CONNECTION_FAILED', 'The export detail GET connection reset.', true);
+  }
+}
+
 export function mockupifyReadOnly(
   env: NodeJS.ProcessEnv = process.env,
-  fetcher: typeof fetch = fetch,
+  fetcher: typeof fetch = accountFetch,
   sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)),
+  live = fetcher === accountFetch,
 ) {
   const key = env.TEES4_MOCKUPIFY_API_KEY;
   if (!key || !/^[\x21-\x7e]+$/.test(key)) {
     throw new WorkerError('MOCKUPIFY_MISSING_CREDENTIAL', 'Set TEES4_MOCKUPIFY_API_KEY to a valid bearer credential.');
   }
 
-  async function read(path: ReadPath, query?: URLSearchParams): Promise<unknown> {
+  async function read(path: ReadPath, query?: URLSearchParams, signal?: AbortSignal): Promise<unknown> {
+    signal?.throwIfAborted();
     const url = new URL(path, mockupifyOrigin);
     if (query) url.search = query.toString();
     for (let attempt = 0; ; attempt++) {
@@ -242,10 +290,15 @@ export function mockupifyReadOnly(
           headers: { Authorization: `Bearer ${key}`, Accept: 'application/json',
             ...(path.startsWith('/api/products/') ? { 'Cache-Control': 'no-cache', Pragma: 'no-cache' } : {}) },
           redirect: 'error',
-          signal: AbortSignal.timeout(15_000),
+          signal: signal ?? AbortSignal.timeout(15_000),
         });
       } catch (error) {
-        if (error instanceof WorkerError && error.code === 'MOCKUPIFY_RATE_LIMITED') throw error;
+        signal?.throwIfAborted();
+        if (error instanceof WorkerError) throw error;
+        if (attempt === 0 && path.startsWith('/api/exports/') && error instanceof TypeError &&
+            error.cause instanceof Error && 'code' in error.cause && error.cause.code === 'ECONNRESET') {
+          throw new ExportReadReset(path);
+        }
         throw new WorkerError('MOCKUPIFY_CONNECTION_FAILED', 'The Mockupify HTTPS request failed.', true);
       }
 
@@ -258,33 +311,34 @@ export function mockupifyReadOnly(
       }
 
       await response.body?.cancel().catch(() => {});
-      if (response.status === 401 || response.status === 403) {
-        throw new WorkerError('MOCKUPIFY_AUTH_FAILED', `Mockupify rejected authentication or access (HTTP ${response.status}).`);
-      }
-      if (response.status === 429) {
+      if (!(live && response.status === 429) && [408, 429, 500, 502, 503, 504].includes(response.status)) {
         const delay = mockupifyRetryDelay(response.headers.get('retry-after'), attempt);
-        if (attempt + 1 < maxAttempts && delay <= maxRetryDelay) {
+        if (!signal && attempt + 1 < maxAttempts && delay <= maxRetryDelay) {
           await sleep(delay);
           continue;
         }
-        throw new WorkerError('MOCKUPIFY_RATE_LIMITED', 'Mockupify rate limited the request. Retry later.', true);
       }
-      throw new WorkerError('MOCKUPIFY_HTTP_ERROR', `Mockupify returned HTTP ${response.status}.`, response.status >= 500);
+      throw new MockupifyReadFailure(path, response.status, url);
     }
   }
 
   async function list<T>(path: ListPath, parse: (value: unknown) => T, batchId?: number): Promise<T[]> {
     const query = new URLSearchParams({ page_size: pageSize });
     if (batchId !== undefined) query.set('batch', String(requestedId(batchId)));
+    let expected: number | undefined;
     const results: T[] = [];
     for (let page = 1; page <= maxPages; page++) {
       if (page > 1) query.set('page', String(page));
       const raw = record(await read(path, query), 'pagination');
       const count = integer(raw.count, 'pagination.count', 0);
+      expected ??= count;
+      if (count !== expected) return malformed('pagination.count');
       const items = array(raw.results, 'pagination.results');
       for (const item of items) results.push(parse(item));
+      if (path === '/api/exports/' && raw.next === undefined) return malformed('pagination.next');
       if (raw.next === null || raw.next === undefined) {
         if (results.length !== count) return malformed('pagination.next');
+        if (path === '/api/exports/' && new Set(results.map(row => (row as { id: number }).id)).size !== count) return malformed('pagination.duplicate');
         return results;
       }
       if (items.length === 0) return malformed('pagination.results');
@@ -295,6 +349,8 @@ export function mockupifyReadOnly(
     throw new WorkerError('MOCKUPIFY_PAGE_LIMIT', 'Mockupify pagination exceeded the supported page limit.');
   }
 
+  const inventory = () => list('/api/exports/', value => parseExportSummary(record(value, 'export')));
+  let pending: ReturnType<typeof inventory> | undefined;
   return {
     listBatches: () => list('/api/batches/', parseBatch),
     listDesigns: (batchId?: number) => list('/api/designs/', parseDesign, batchId),
@@ -316,8 +372,7 @@ export function mockupifyReadOnly(
       let value: unknown;
       try { value = await read(`/api/products/${templateId}/`); }
       catch (error) {
-        if (!(error instanceof WorkerError) || error.code !== 'MOCKUPIFY_HTTP_ERROR' ||
-            !/^Mockupify returned HTTP (404|405)\.$/u.test(error.message)) throw error;
+        if (!(error instanceof MockupifyReadFailure) || ![404, 405].includes(error.status)) throw error;
         return { catalog, templateFields: listed };
       }
       const detail = parseProduct(value);
@@ -334,9 +389,10 @@ export function mockupifyReadOnly(
         description: listed.fields.includes('description') ? listed.description : declared.description,
         tags: listed.fields.includes('tags') ? listed.tags : declared.tags } };
     },
-    listExports: () => list('/api/exports/', value => parseExportSummary(record(value, 'export'))),
-    async getExport(id: number) {
-      const detail = parseExportDetail(await read(`/api/exports/${requestedId(id)}/`));
+    listExports: () => pending ??= (live ? sharedBudget.exclusive('inventory', inventory) : inventory())
+      .finally(() => { pending = undefined; }),
+    async getExport(id: number, signal?: AbortSignal) {
+      const detail = parseExportDetail(await read(`/api/exports/${requestedId(id)}/`, undefined, signal));
       if (detail.id !== id) return malformed('export.id');
       return detail;
     },

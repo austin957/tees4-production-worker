@@ -17,6 +17,18 @@ export function diagnostic(record: object) {
   }
 }
 
+export async function productionStage<T>(stage: string, work: () => Promise<T>) {
+  const start = performance.now();
+  let state = 'failed';
+  try {
+    const value = await work();
+    state = 'completed';
+    return value;
+  } finally {
+    diagnostic({ event: 'phase_c_timing', stage, state, elapsedMs: performance.now() - start });
+  }
+}
+
 function memory() {
   const { rss, heapUsed, heapTotal, external } = process.memoryUsage();
   return { rss, heapUsed, heapTotal, external, peakRss: process.resourceUsage().maxRSS * 1024,
@@ -30,6 +42,9 @@ export function reportWorkerStage(event: Omit<BatchStageEvent, 'event'> & { even
   diagnostic({ ...event, lastCompletedStage, memory: memory() });
 }
 
+const shutdown = new AbortController();
+export const workerShutdown = shutdown.signal;
+
 export function observeWorkerProcess() {
   const report = (state: string, fields: object = {}) =>
     diagnostic({ event: 'worker_process', state, lastCompletedStage, memory: memory(), ...fields });
@@ -41,6 +56,7 @@ export function observeWorkerProcess() {
   });
   for (const signal of workerSignals) {
     process.once(signal, () => {
+      shutdown.abort();
       report('signal', { signal });
       process.exit(signalExitCode(signal));
     });

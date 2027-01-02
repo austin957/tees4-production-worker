@@ -1,10 +1,11 @@
+import { WorkerError } from '../src/model.js';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { runMockupifyCommand } from '../src/mockupify-cli.js';
 import { templateCatalogDigest } from '../src/production-template-evidence.js';
 import { reviewedTemplateMetadata } from '../src/production-admission-policy.js';
 import { mockupifyDigest } from '../src/mockupify-writer-model.js';
-import { mockupifyReadOnly } from '../src/mockupify-readonly.js';
+import { completionReads, MockupifyReadFailure, mockupifyReadOnly } from '../src/mockupify-readonly.js';
 
 const env = { TEES4_MOCKUPIFY_API_KEY: 'fixture-key' };
 const created = '2026-01-01T00:00:00Z';
@@ -314,4 +315,93 @@ test('export parsing distinguishes an empty array from malformed or unsupported 
   for (let index = 0; index < 3; index++) {
     await assert.rejects(client.getExport(1), { code: 'MOCKUPIFY_INVALID_RESPONSE' });
   }
+});
+
+test('a missing historical reference reports the exact GET route and digest without body or token and retries only transient GETs', async () => {
+  const hashes: string[] = [];
+  for (const status of [404, 503, 403]) {
+    let calls = 0;
+    const client = mockupifyReadOnly(env, async (_, options) => {
+      calls++;
+      assert.equal(options?.method, 'GET');
+      return new Response('sensitive provider response', { status });
+    }, async () => {});
+    await assert.rejects(client.getExport(20216), error => {
+      assert.ok(error instanceof MockupifyReadFailure);
+      const report = error.diagnostic();
+      assert.equal(report.endpoint, '/api/exports/20216/');
+      assert.equal(report.status, status);
+      assert.equal(report.method, 'GET');
+      assert.match(report.requestDigest, /^[a-f0-9]{64}$/);
+      hashes.push(report.requestDigest);
+      assert.doesNotMatch(JSON.stringify(error), /sensitive|fixture-key|Bearer/);
+      assert.equal(error.retryable, status === 503);
+      return true;
+    });
+    assert.equal(calls, status === 503 ? 4 : 1);
+  }
+  assert.equal(new Set(hashes).size, 1);
+});
+
+test('completion polls meter each GET and persist Retry-After without a second HTTP attempt', async () => {
+  let calls = 0;
+  let until = 0;
+  const now = Date.parse('2026-12-24T15:00:00Z');
+  const client = completionReads(env, {
+    reserveMockupifyRead(at) { if (at < until) throw new WorkerError('MOCKUPIFY_RATE_LIMITED', 'budget blocked'); },
+    deferMockupifyRequests(at) { until = at; },
+  }, () => now, async (_, init) => {
+    calls++;
+    assert.equal(init?.method, 'GET');
+    return new Response('sensitive', { status: 429, headers: { 'Retry-After': '45' } });
+  });
+  await assert.rejects(client.getExport(3), { code: 'MOCKUPIFY_RATE_LIMITED' });
+  assert.equal(until, now + 45_000);
+  await assert.rejects(client.getExport(3), { code: 'MOCKUPIFY_RATE_LIMITED' });
+  assert.equal(calls, 1);
+});
+
+test('one live inventory per simultaneous pair, fresh verification after settlement and targeted polling', async () => {
+  const requests: string[] = [];
+  const client = mockupifyReadOnly(env, async input => {
+    const url = new URL(String(input));
+    requests.push(url.pathname);
+    if (url.pathname.endsWith('/1/')) return Response.json(detail);
+    assert.equal(url.searchParams.get('page_size'), '500');
+    return url.searchParams.get('page') === '2' ? page([{ ...summary, id: 2 }], null, 2)
+      : page([summary], 'https://mockupify.io/api/exports/?page_size=500&page=2', 2);
+  });
+  const pair = await Promise.all([client.listExports(), client.listExports()]);
+  assert.deepEqual(pair.map(list => list.length), [2, 2]);
+  assert.equal(requests.length, 2);
+  await client.getExport(1);
+  assert.equal(requests[2], '/api/exports/1/');
+  await client.listExports();
+  assert.equal(requests.length, 5);
+  await assert.rejects(mockupifyReadOnly(env, async () => page([summary, summary])).listExports(), { code: 'MOCKUPIFY_INVALID_RESPONSE' });
+});
+
+test('shared rolling limit, cross-client Retry-After and mutually exclusive loops survive reopening', async t => {
+  const { AccountBudget } = await import('../src/mockupify-account.js');
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join((await import('node:os')).tmpdir(), 'account-'));
+  t.after(() => rmSync(dir, { recursive: true }));
+  let now = Date.now();
+  const client = () => new AccountBudget(join(dir, 'test.sqlite'), () => now);
+  const a = client();
+  const limited = { code: 'MOCKUPIFY_RATE_LIMITED' };
+  a.limited('757');
+  client().limited('2');
+  now += 756999;
+  assert.throws(() => client().reserve(), limited);
+  now++;
+  for (let n = 0; n < 900; n++) a.reserve();
+  assert.throws(() => client().reserve(), limited);
+  now += 3600001;
+  client().reserve();
+  await a.exclusive('scheduled-cycle', async () => {
+    await assert.rejects(client().exclusive('scheduled-cycle', async () => assert.fail()), limited);
+  });
+  await client().exclusive('scheduled-cycle', async () => {});
 });

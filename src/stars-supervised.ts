@@ -1,3 +1,4 @@
+import { verifyPreparation } from './mockupify-preparation-worker.js';
 import { isDeepStrictEqual } from 'node:util';
 import { integer, object, onlyKeys, requiredText } from './config.js';
 import { mockupifyCorrelation, readApprovedMockupifyConfig } from './mockupify-preparation.js';
@@ -123,17 +124,18 @@ export function assertProductionRowPlan(plan: SupervisedMockupifyPlan, allowPhas
     throw new WorkerError('MOCKUPIFY_PENDING_REVIEW', 'Supply independent evidence for the exact Shopify output and provider connection.');
   }
   const mockupAsset = row?.mockupAsset;
-  if (mockupAsset && (mockupAsset.variation !== row?.variation ||
+  if (mockupAsset?.preparation) verifyPreparation(plan);
+  else if (mockupAsset && (mockupAsset.variation !== row?.variation ||
       mockupAsset.mockupSha256 !== artwork.preparedSha256 ||
       mockupAsset.mockupSha256 !== correlation.preparedArtworkSha256 ||
       mockupAsset.policy !== 'mockup-only-resize-palette-v1' ||
       mockupAsset.status !== 'MOCKUP_ASSET_METHOD_APPROVED' ||
-      !sha(mockupAsset.productionSha256) ||
+      !sha(mockupAsset.productionSha256 ?? '') ||
       !Number.isSafeInteger(mockupAsset.bytes) || mockupAsset.bytes < 8 ||
       mockupAsset.bytes > 1_500_000 ||
       !Number.isSafeInteger(mockupAsset.width) || mockupAsset.width < 1 || mockupAsset.width > 1800 ||
       !Number.isSafeInteger(mockupAsset.height) || mockupAsset.height < 1 ||
-      !mockupAsset.driveFileId.trim())) {
+      !mockupAsset.driveFileId?.trim())) {
     throw new WorkerError('PRODUCTION_ROW_MOCKUP_POLICY', 'The mockup-only file proof must match exact prepared artwork and standing owner policy.');
   }
   const variantDigest = (options: Record<string, string>, price: string | null) =>

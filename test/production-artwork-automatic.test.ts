@@ -8,11 +8,11 @@ import { Readable } from 'node:stream';
 import { test } from 'node:test';
 import sharp from 'sharp';
 import type { ArtworkProgress } from '../src/artwork-progress.js';
-import { standingArtwork, standingArtworkPriority, standingOriginalProbe } from '../src/production-admission-artwork.js';
+import { admissionMockup, standingArtwork, standingArtworkPriority, standingOriginalProbe } from '../src/production-admission-artwork.js';
 import { isSkippableAdmissionIssue, orderStandingCandidates } from '../src/production-mockupify-authorized-cycle.js';
 import { standingVersionFingerprint } from '../src/artwork-standing-version.js';
 import { ArtworkUploadJournal } from '../src/artwork-upload-journal.js';
-import { googleDriveArtwork } from '../src/google-drive-artwork.js';
+import { canonicalSource, googleDriveArtwork } from '../src/google-drive-artwork.js';
 import type { DriveArtworkFile } from '../src/google-drive-artwork.js';
 import { destinationArtworkUpload, googleDriveArtworkWriter, verifyArtworkWriterAccess } from '../src/google-drive-artwork-upload.js';
 import type { ArtworkCreateWriter } from '../src/google-drive-artwork-upload.js';
@@ -102,6 +102,10 @@ function setup(path: string) {
   const registry = { bindings: [], exports: [], dispatches: [] };
   return {
     rows, snapshot, config, files, writer, sends, drive,
+    async mockup(index = 0) {
+      const { notes: _notes, ledgerCredits: _credits, ...source } = rows[index]!;
+      return admissionMockup(source, { config, journalPath: path, drive, readRows: async () => rows, clock: () => now });
+    },
     probe: () => standingOriginalProbe({ config, journalPath: path, drive, readRows: async () => rows, clock: () => now }),
     reviews: () => journal.sourceReviews(null, 100),
     recordVisual: (decision: Parameters<ArtworkUploadJournal['recordVisualDecisions']>[0][number]) =>
@@ -110,6 +114,8 @@ function setup(path: string) {
     readQueue: (sku?: string) => runProductionCommand('production-artwork-source-queue', [], { 'artwork-sku': sku },
       { TEES4_ARTWORK_UPLOAD_JOURNAL: path }),
     downloads: () => downloads,
+    drySource: (reader: ReturnType<typeof googleDriveArtwork>) => runAutomaticArtwork({ config,
+      readRows: async () => rows, drive: reader, journal, readiness: () => ({ snapshot, registry }), clock: () => now }),
     run: (live = false, readRows = async () => rows, knownOutput?: Parameters<typeof runAutomaticArtwork>[0]['knownOutput'], progress?: ArtworkProgress, standingAdmission = false, groupDeadline?: number) => runAutomaticArtwork({ config, readRows, drive, journal,
       readiness: () => ({ snapshot, registry }), writer: live ? writer : undefined, knownOutput, progress, standingAdmission, groupDeadline, clock: () => now }),
     reconcileVersion(newVersion: string) {
@@ -266,6 +272,40 @@ test('Master Input authorization accepts exact shared Adult and Youth originals 
   assert.deepEqual(reused.results.map((result: any) => result.status), ['REUSED', 'REUSED']);
   assert.equal(f.sends.length, 2);
 }));
+
+for (const fault of ['none', 'orphan', 'checksum', 'duplicate', 'revision', 'sku', 'mixed']) {
+  test('standing Worker exact filename collision evidence ' + fault, async () => fixture(async f => {
+    configureSharedStanding(f);
+    for (const row of f.rows) row.sheetArtworkName = 'Different display name';
+    f.snapshot.items.splice(0, f.snapshot.items.length, ...f.rows.map(queueItem));
+    const original = f.files.get('fixture-original-id')!;
+    original.file.sha256Checksum = digest(sourceBytes);
+    const bytes = fault === 'duplicate' ? sourceBytes : await sharp(sourceBytes).flop().png({ compressionLevel: 9 }).toBuffer();
+    const file = driveFile('other-original-id', original.file.name, 'originals', bytes);
+    file.sha256Checksum = fault === 'checksum' ? '0'.repeat(64) : digest(bytes);
+    if (fault === 'revision') file.revisionId = null;
+    if (fault === 'sku') file.artworkSkus = ['fixture-Art'];
+    f.files.set(file.id, { file, bytes });
+    if (fault !== 'orphan') f.rows.push({ ...f.rows[0]!, sourceRow: 97, artworkSku: 'fixture-other',
+      productSku: 'other-320', notes: 'Drive file ID: other-original-id · Original filename: Original Artwork.png' });
+    if (fault === 'mixed') f.rows.push({ ...f.rows.at(-1)!, sourceRow: 98, notes: null });
+    if (fault === 'none') {
+      assert.equal((await f.mockup()).originalSha256, digest(sourceBytes));
+      assert.partialDeepStrictEqual((await f.run()).results, [{ issue: 'ARTWORK_ORIGINAL_AMBIGUOUS' }]);
+      assert.partialDeepStrictEqual((await f.run(false, undefined, undefined, undefined, true)).results, [{ status: 'READY' }]);
+      // Exercise one scheduled assignment. The sibling remains source evidence
+      // but must not start an independent turn after the injected change.
+      f.snapshot.items.splice(1);
+      let reads = 0;
+      const changed = await f.run(true, async () => {
+        if (++reads === 2) file.revisionId = 'changed-after-preparation';
+        return f.rows;
+      }, undefined, undefined, true);
+      assert.partialDeepStrictEqual(changed.results, [{ status: 'BLOCKED', issue: 'ARTWORK_STANDING_SOURCE_CHANGED' }]);
+    } else await assert.rejects(f.mockup(), { code: 'ARTWORK_ORIGINAL_AMBIGUOUS' });
+    assert.deepEqual(f.sends, []);
+  }));
+}
 
 function configureSharedStanding(f: ReturnType<typeof setup>) {
   f.config.approvedLinks.length = 0;
@@ -954,3 +994,107 @@ test('scheduled upload saves a deferred backlog and resumes it without duplicate
   await f.run(true, undefined, undefined, undefined, false, time + 60_000);
   assert.deepEqual(f.sends, ['generated-1']);
 }));
+
+test('legacy-only source survives downstream verification and generation with physical ancestry intact', async () => fixture(async f => {
+  const legacy = '1F9EupLQSmsQX7MY6z8xtIcnSmPmL01eO';
+  const original = f.config.folders.find(d => d.id === 'originals')!;
+  original.id = canonicalSource;
+  f.config.automaticProduction!.sourceFolderId = canonicalSource;
+  f.config.approvedLinks.length = 0;
+  f.config.automaticProduction!.standingSourceApproval = {
+    policy: 'master-input-authorized-v1', effectiveAt: '2026-12-07T00:00:00.000Z',
+    approvedBy: 'Fixture', evidence: 'Fixture source authorization',
+  };
+  const entry = { id: 'fixture-original-id', name: 'Original Artwork.png', mimeType: 'image/png', parents: [legacy],
+    trashed: false, size: String(sourceBytes.length), sha256Checksum: digest(sourceBytes), capabilities: { canDownload: true },
+    version: '4', headRevisionId: 'fixture-revision', properties: { artworkSku: 'fixture-Art' },
+    owners: [{ emailAddress: 'fixture@example.invalid' }] };
+  const reader = googleDriveArtwork(f.config.folders, async (url, kind) => {
+    if (kind === 'stream') return Readable.from([sourceBytes]);
+    const id = url.pathname.split('/').at(-1)!;
+    if (id === entry.id) return entry;
+    if (id === 'files') return { files: url.searchParams.get('q')?.includes(legacy) ? [entry] : [] };
+    return { id, name: id, mimeType: 'application/vnd.google-apps.folder', trashed: false,
+      driveId: id === legacy ? null : original.driveId };
+  });
+  const result = await f.drySource(reader);
+  assert.partialDeepStrictEqual(result.results, [{ status: 'READY', sourceApproval: 'master-input-authorized-v1' }]);
+  assert.deepEqual(f.sends, []);
+}));
+
+test('admission reads the exact approved original before any print run and rechecks approval on reuse', async () => fixture(async f => {
+  const first = await f.mockup();
+  assert.equal(first.provenance.preparation?.status, 'SKIPPED_NOT_REQUIRED');
+  assert.deepEqual(first.png, sourceBytes);
+  assert.equal(first.provenance.productionDriveFileId, undefined);
+  f.reopen();
+  const sibling = await f.mockup(1);
+  assert.deepEqual(sibling.provenance.preparation, first.provenance.preparation);
+  assert.notEqual(sibling.sourceDigest, first.sourceDigest);
+  f.files.get('fixture-original-id')!.file.version = '5';
+  await assert.rejects(f.mockup(), { code: 'ARTWORK_APPROVED_REVISION_MISMATCH' });
+  f.files.get('fixture-original-id')!.file.version = '4';
+  f.config.approvedLinks.length = 0;
+  await assert.rejects(f.mockup(), { code: 'ARTWORK_SOURCE_APPROVAL_REQUIRED' });
+  assert.deepEqual(f.handoffs(), []);
+  assert.deepEqual(f.sends, []);
+}));
+
+test('an approved original never implies an upscale grant', async () => fixture(async f => {
+  const bytes = await sharp(sourceBytes).resize(3000).png().toBuffer();
+  const original = f.files.get('fixture-original-id')!;
+  original.bytes = bytes;
+  original.file.size = bytes.length;
+  f.config.approvedLinks[0]!.sha256 = digest(bytes);
+  await assert.rejects(f.mockup(), { code: 'ARTWORK_UPSCALE_APPROVAL_REQUIRED' });
+  assert.deepEqual(f.handoffs(), []);
+  assert.deepEqual(f.sends, []);
+}));
+
+import { conditionalConfig } from '../src/production-admission-artwork.js';
+import { productionArtworkName as profiledName } from '../src/production-artwork-config.js';
+
+test('conditional delivery isolates Adult and Youth names without changing the standing config', async () => fixture(async f => {
+  const scope = conditionalConfig(f.config).automaticProduction!;
+  assert.equal(profiledName(scope, '123', 'Adult'), '123-Adult.png');
+  assert.equal(profiledName(scope, '123', 'Youth'), '123-Youth.png');
+  assert.equal(f.config.automaticProduction!.filenameTemplate, '{ArtworkSKU}.png');
+}));
+
+for (const index of [0, 1]) test('shared conditional admission preserves ' + (index ? 'Youth' : 'Adult') +
+  ' identity with a complete sibling family and reuses only its own receipt', async () => fixture(async f => {
+  configureSharedStanding(f);
+  f.rows.push({ ...f.rows[1 - index]!, productSku: 'fixture-sibling', sourceRow: 80 });
+  const result = await f.mockup(index);
+  const peer = await f.mockup(1 - index);
+  assert.equal(result.provenance.preparation?.status, 'SKIPPED_NOT_REQUIRED');
+  assert.equal(result.provenance.preparation?.source.artworkSku, f.rows[index]!.artworkSku);
+  assert.equal(result.originalRef, peer.originalRef);
+  assert.notEqual(result.provenance.preparation?.inputKey, peer.provenance.preparation?.inputKey);
+  assert.notEqual(result.variation, peer.variation);
+  f.reopen();
+  assert.deepEqual((await f.mockup(index)).provenance.preparation, result.provenance.preparation);
+  assert.deepEqual(f.sends, []);
+}));
+
+for (const fault of ['designer', 'filename', 'missing', 'different ID', 'revision', 'checksum', 'ambiguous']) {
+  test('shared conditional admission holds ' + fault + ' even after a cache hit', async () => fixture(async f => {
+    configureSharedStanding(f);
+    await f.mockup();
+    const extra = { ...f.rows[1]!, productSku: 'fixture-peer', sourceRow: 81 };
+    f.rows.push(extra);
+    const original = f.files.get('fixture-original-id')!;
+    if (fault === 'designer') f.config.attributions.find(a => a.artworkSku === extra.artworkSku)!.value = 'Other Designer';
+    if (fault === 'filename') extra.notes = extra.notes!.replace('Original Artwork.png', 'Other.png');
+    if (fault === 'missing') extra.notes = null;
+    if (fault === 'different ID') extra.notes = extra.notes!.replace('fixture-original-id', 'other-original-id');
+    if (fault === 'revision' || fault === 'checksum') f.config.approvedLinks.push({
+      artworkSku: extra.artworkSku!, slot: 'original', folderId: 'originals', fileId: original.file.id,
+      version: '4', revisionId: fault === 'revision' ? 'stale' : 'fixture-revision',
+      sha256: fault === 'checksum' ? '0'.repeat(64) : digest(sourceBytes),
+      approvedBy: 'Fixture owner', evidence: 'Fixture pin', ownerEmail: null });
+    if (fault === 'ambiguous') f.files.set('other-original-id', { ...original, file: { ...original.file, id: 'other-original-id' } });
+    await assert.rejects(f.mockup(), { code: fault === 'ambiguous' ? 'ARTWORK_ORIGINAL_AMBIGUOUS' : 'ARTWORK_SOURCE_APPROVAL_REQUIRED' });
+    assert.deepEqual(f.sends, []);
+  }));
+}

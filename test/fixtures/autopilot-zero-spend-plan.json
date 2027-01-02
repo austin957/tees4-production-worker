@@ -1,0 +1,13 @@
+{
+  "rootCause": "The strict greater-than comparison rejects a reservation when available capacity equals the requested amount. The exact-capacity fixture requires that equality be accepted. Use an inclusive comparison and verify an insufficient request remains rejected.",
+  "edits": [
+    {
+      "path": "src/capacity.ts",
+      "text": "export const canReserve = (available: number, needed: number) => available >= needed;\n"
+    },
+    {
+      "path": "test/autopilot-regression-capacity.test.mjs",
+      "text": "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport {readdirSync} from 'node:fs';\nimport {canReserve} from '../src/capacity.ts';\ntest('accepts equality and rejects insufficient capacity in an isolated runner', () => {\n  assert.equal(process.env.TEES4_TEST_CREDENTIAL, undefined);\n  assert.equal(process.env.OPENAI_API_KEY, undefined);\n  assert.equal(process.env.GITHUB_TOKEN, undefined);\n  assert.deepEqual(readdirSync('/sys/class/net'), ['lo']);\n  assert.equal(canReserve(1, 1), true);\n  assert.equal(canReserve(1, 2), false);\n});\n"
+    }
+  ]
+}

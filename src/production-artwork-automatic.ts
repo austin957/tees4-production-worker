@@ -18,7 +18,7 @@ import { mockupifyDigest } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
 import { checkArtworkLink, verifyLocalArtworkSource } from './production-artwork.js';
 import type { ApprovedArtworkLink, ArtworkConfig, ArtworkVariation } from './production-artwork-config.js';
-import { assertSheetReference, artworkSourceQuality, inspectSource, locateArtworkOriginal, standingSourcePin } from './production-artwork-intake.js';
+import { assertSheetReference, artworkSourceQuality, inspectSource, resolveOriginal, standingSourcePin } from './production-artwork-intake.js';
 import type { SourceInspection } from './production-artwork-intake.js';
 import { parseArtworkSourceNotes } from './production-artwork-source.js';
 import { assertProductionWindow, ProductionWriteDeferred } from './production-schedule.js';
@@ -361,8 +361,10 @@ export async function runAutomaticArtwork(options: {
           config.attributions, file.attributions);
         return mockupifyDigest(currentRows.filter(row => sharedArtworkSkus.includes(row.artworkSku ?? '')));
       };
+      const standingWorker = options.standingAdmission && authorization?.policy === 'master-input-authorized-v1';
       const assessSource = async () => {
-        const location = locateArtworkOriginal(artworkSku, siblings, await list(), pins[0] ?? stored?.pin);
+        const location = await resolveOriginal(drive, policy.sourceFolderId, artworkSku, siblings, await list(), pins[0] ?? stored?.pin,
+          undefined, standingWorker ? rows : undefined);
         const source = location.file ? await inspect(location.file, tracedDrive) : null;
         const quality = artworkSourceQuality(source, variation);
         const unchanged = !location.file || !source?.sha256 || !location.file.version || !location.file.revisionId ||
@@ -410,7 +412,10 @@ export async function runAutomaticArtwork(options: {
         if (pins.length > 1 || !pin?.revisionId || !pin.version || pin.folderId !== policy.sourceFolderId) {
           throw new WorkerError('ARTWORK_SOURCE_APPROVAL_REQUIRED', 'Approve the exact original file, Drive version and revision, and SHA-256.');
         }
-        const file = (await list()).find(candidate => candidate.id === pin.fileId);
+        const canonical = await list();
+        const listed = canonical.find(candidate => candidate.id === pin.fileId);
+        const fallback = listed ? undefined : assessment ?? await resolveOriginal(drive, policy.sourceFolderId, artworkSku, siblings, canonical, pin);
+        const file = listed ?? (fallback && !fallback.issue && fallback.file?.id === pin.fileId ? fallback.file : undefined);
         if (!file) throw new WorkerError('ARTWORK_ORIGINAL_NOT_FOUND', 'The approved original is absent from the authorized folder.');
         assertSheetReference(siblings, file);
         const exactSheetReference = siblings.some(row => {
@@ -424,8 +429,29 @@ export async function runAutomaticArtwork(options: {
           [...config.approvedLinks.filter(link => link !== configuredPins[0]), pin],
           attributions: [...config.attributions.filter(entry => entry.artworkSku !== artworkSku), verifiedCredit] };
         const first = targets[0]!;
+        const independent = assessment && 'independentOriginals' in assessment ? assessment.independentOriginals : [];
+        const sourceDrive: Drive = !independent.length ? tracedDrive : {
+          ...tracedDrive,
+          async list(id, containers) {
+            const entries = await tracedDrive.list(id, containers);
+            return id === policy.sourceFolderId
+              ? entries.filter(entry => !independent.some(other => isDeepStrictEqual(other, entry)))
+              : entries;
+          },
+        };
         const verified = await stage('VERIFY_SOURCE_APPROVAL', () => verifyLocalArtworkSource({ ...first, artworkSku, variation,
-          fileId: file.id, sourceName: file.name, attribution: verifiedCredit.value }, sourceConfig, tracedDrive,
+          fileId: file.id, sourceName: file.name, attribution: verifiedCredit.value }, sourceConfig, listed ? sourceDrive : {
+          ...tracedDrive,
+          async list(id, containers) {
+            if (id !== policy.sourceFolderId) return tracedDrive.list(id, containers);
+            const current = await drive.list(id);
+            const resolved = await resolveOriginal(drive, id, artworkSku, siblings, current, pin);
+            if (resolved.issue || !isDeepStrictEqual(resolved.file, file) || current.some(entry => entry.id === file.id)) {
+              throw new WorkerError('ARTWORK_STANDING_SOURCE_CHANGED', 'Recheck the exact legacy original and canonical precedence.');
+            }
+            return [...current, file];
+          },
+        },
         async () => rows.map(supervisedRow), clock, { verifyCredit: () => attribution.status === 'verified', exactSheetReference }));
         if (!rebaseline && !journal.observeSource(policy.sourceFolderId, artworkSku, fingerprint(file, pin.sha256)) && !pins.length) {
           stop('ARTWORK_SOURCE_CHANGED_SINCE_DISCOVERY', 'The source observation changed during verification.');
@@ -467,8 +493,11 @@ export async function runAutomaticArtwork(options: {
             if (stored?.versionTransition && !isDeepStrictEqual(stored, journal.standingSourceApproval(policy.sourceFolderId, artworkSku))) {
               stop('ARTWORK_STANDING_VERSION_AUDIT_CONFLICT', 'The standing version transition changed before delivery.');
             }
-            const currentLocation = locateArtworkOriginal(artworkSku, siblings, await stage('DRIVE_ORIGINAL_FOLDER_RELIST', () => drive.list(policy.sourceFolderId)), pin);
+            const currentLocation = await resolveOriginal(drive, policy.sourceFolderId, artworkSku, siblings,
+              await stage('DRIVE_ORIGINAL_FOLDER_RELIST', () => drive.list(policy.sourceFolderId)), pin,
+              undefined, standingWorker ? current : undefined);
             if (currentLocation.issue || (authorization?.policy !== 'master-input-authorized-v1' && !currentLocation.exactReference) ||
+                !isDeepStrictEqual(independent, 'independentOriginals' in currentLocation ? currentLocation.independentOriginals : []) ||
                 !isDeepStrictEqual(currentLocation.file, file) ||
                 sharedSourceHasConflict(file, current)) {
               stop('ARTWORK_STANDING_SOURCE_CHANGED', 'The original or its sheet references changed before standing approval or delivery.');

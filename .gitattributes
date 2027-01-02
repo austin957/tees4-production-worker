@@ -1,0 +1,6 @@
+scripts/Install-Maintenance.v2.ps1 text eol=lf
+scripts/Invoke-ReleasePreflight.ps1 text eol=lf
+scripts/live-observer.mjs text eol=lf
+scripts/portal-owner.ps1 text eol=lf
+scripts/Read-PortalAncestry.ps1 text eol=lf
+scripts/portal-ancestry-policy.mjs text eol=lf

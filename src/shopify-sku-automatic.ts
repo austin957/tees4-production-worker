@@ -7,7 +7,7 @@ import { mockupifyDigest } from './mockupify-writer-model.js';
 import type { MockupifyJournal } from './mockupify-writer-model.js';
 import type { parseExportDetail } from './mockupify-readonly.js';
 import { WorkerError } from './model.js';
-import { assertSkuWindow, sameProductionWindow } from './production-schedule.js';
+import { requireExclusiveProductWrite, assertSkuWindow, sameProductionWindow } from './production-schedule.js';
 import { shopifyGid } from './shopify-readonly.js';
 import { verifyRecoveryHextomPause } from './shopify-sku-hextom.js';
 import { starsSafety } from './stars-supervised.js';
@@ -130,6 +130,7 @@ export async function processAutomaticSku(store: Store, initial: MockupifyJourna
     }
     const source = await verifySkuSource(evidence, assignment);
     const product = await readUnpublishedSkuProduct(evidence, assignment.productId);
+    if (product.tags.some(tag => tag.toLowerCase() === 'adjust')) requireExclusiveProductWrite(clock(), 'adjust', false);
     if (handoffSnapshotDigest(product, handoff.priceReview) !== handoff.productSnapshotDigest ||
         !isDeepStrictEqual(source, await verifySkuSource(evidence, assignment)) ||
         variants.some(variant => variant.targetSku !== source.targetSku)) {
@@ -150,6 +151,7 @@ export async function processAutomaticSku(store: Store, initial: MockupifyJourna
       installationId: authority.installationId });
     if (mode === 'window') {
       const latest = await readUnpublishedSkuProduct(evidence, assignment.productId);
+      if (latest.tags.some(tag => tag.toLowerCase() === 'adjust')) requireExclusiveProductWrite(clock(), 'adjust', false);
       if (!isDeepStrictEqual(product, latest)) {
         throw new WorkerError('SKU_HANDOFF_CHANGED', 'Shopify changed after the SKU claim. Reconcile before any further action.');
       }

@@ -1,4 +1,4 @@
-import { supplierColorKey, type VerifiedSupplierColors } from './production-supplier-color-mapping.js';
+import { assertStandingColorScope, supplierColorKey, type VerifiedSupplierColors } from './production-supplier-color-mapping.js';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
@@ -268,7 +268,11 @@ export async function verifyStagedPhaseCArtwork(options: {
     provenance: reconciliation.proof, png,
   };
 }
-export type VerifiedStagedPhaseCArtwork = Omit<Awaited<ReturnType<typeof verifyStagedPhaseCArtwork>>, 'variation' | 'realizedSource' | 'preparedPath'> & {
+export type VerifiedStagedPhaseCArtwork = Omit<Awaited<ReturnType<typeof verifyStagedPhaseCArtwork>>, 'variation' | 'realizedSource' | 'preparedPath' | 'provenance'> & {
+  provenance: Omit<PhaseCArtworkReconciliation['proof'], 'productionDriveFileId' | 'productionSha256'> & {
+    productionDriveFileId?: string; productionSha256?: string;
+    preparation?: import('./mockupify-preparation-worker.js').PreparationReceipt;
+  };
   variation: PhaseCArtworkEvidence['variation'];
   preparedPath: string | null;
   realizedSource: { folderId: string; revisionId: string | null; version?: string };
@@ -291,6 +295,7 @@ function resolvePhaseCColors<T>(templateId: number, catalog: ColorCatalog, selec
     if (colors.length !== 1 || !color?.sizes.length || idCounts.get(color.id) !== 1) {
       return stop('SUPPLIER_COLOR_UNAVAILABLE', 'A selected color is unavailable or ambiguous in the current template. Hold the entire product.');
     }
+    assertStandingColorScope(templateId, [color]);
     return { ...selection, color };
   });
   if (new Set(chosen.map(entry => entry.color.id)).size !== chosen.length) {

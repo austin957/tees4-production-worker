@@ -421,7 +421,7 @@ test('all Shopify CLI paths stay read-only during the protected window', t => {
     return JSON.parse(result.stdout);
   };
   const run = (...args: string[]) => runWithScopes(['read_products'], ...args);
-  for (const scopes of [exportScopes, upgradedScopes]) {
+  for (const scopes of [exportScopes, upgradedScopes, [...upgradedScopes, 'write_publications']]) {
     const auth = cli(config.shopId, ['shopify-auth'], scopes);
     assert.equal(auth.status, 0, auth.stderr);
     assert.deepEqual(JSON.parse(auth.stdout), {
@@ -672,8 +672,8 @@ test('export reconciliation reads sales-channel evidence without changing existi
   assert.match((await calls[3]!.json()).query, /resourcePublicationsV2\(first: 1, catalogType: APP, onlyPublished: false\)/);
 });
 
-test('both app scope sets allow only fixed GraphQL publication queries', async () => {
-  for (const scopes of [exportScopes, upgradedScopes]) {
+test('approved app scope sets allow only fixed GraphQL publication queries', async () => {
+  for (const scopes of [exportScopes, upgradedScopes, [...upgradedScopes, 'write_publications']]) {
     const publication = { resourcePublicationsV2: { nodes: [], pageInfo: { hasNextPage: false } } };
     const { client, calls } = mocked([
       response(grant),
@@ -692,6 +692,8 @@ test('both app scope sets allow only fixed GraphQL publication queries', async (
 
 test('read scope validation rejects incomplete, duplicate and unrelated scope combinations', async () => {
   const rejectedScopes = [
+    [...exportScopes, 'write_publications'], ['read_products', 'write_publications'],
+    [...upgradedScopes, 'write_publications', 'write_publications'], [...upgradedScopes, 'write_publications', 'read_inventory'],
     [],
     ['read_publications', 'write_products'],
     ['read_products', 'write_products'],

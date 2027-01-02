@@ -6,10 +6,11 @@
     "outDir": "dist",
     "types": ["node"],
     "strict": true,
+    "allowJs": true,
     "noUncheckedIndexedAccess": true,
     "exactOptionalPropertyTypes": true,
     "verbatimModuleSyntax": true,
     "forceConsistentCasingInFileNames": true
   },
-  "include": ["src/**/*.ts", "test/**/*.ts"]
+  "include": ["src/**/*.ts", "src/pr35-legacy-artwork-settlement.mjs", "test/**/*.ts"]
 }

@@ -1,3 +1,5 @@
+import { requireExclusiveProductWrite } from './production-schedule.js';
+import { productionStage } from './process-diagnostics.js';
 import { isDeepStrictEqual } from 'node:util';
 import { WorkerError } from './model.js';
 import { assertProductionWindow, unattendedCheckpointReserveMs } from './production-schedule.js';
@@ -47,13 +49,15 @@ export async function finalizeShopifySkus(store: Store, id: string, evidence: Ev
     }
     guard();
   };
-  const duplicateCheck = () => evidence.assertSkuOwners(productId, new Map(state.targets.map(row => [row.targetSku, row.variantId])));
+  const duplicateCheck = () => state.journal.plan.productionRow?.finalSkuPolicy === 'product-color-v1' ? Promise.resolve() : productionStage('SHOPIFY_FINAL_OWNERS', () =>
+    evidence.assertSkuOwners(productId, new Map(state.targets.map(row => [row.targetSku, row.variantId]))));
   const refresh = async () => {
     guard();
     const latest = await readDirectSkuEvidence(store, id, evidence);
     if (latest.digest !== digest || !isDeepStrictEqual(latest.source, state.source)) {
       throw new WorkerError('FINAL_SKU_READBACK_CHANGED', 'The product or Master Input source changed during finalization.');
     }
+    if (latest.tagPresent) requireExclusiveProductWrite(clock(), 'adjust', false);
     state = latest;
   };
   if (state.journal.directFinalization && state.journal.directFinalization.digest !== digest) {
@@ -62,6 +66,7 @@ export async function finalizeShopifySkus(store: Store, id: string, evidence: Ev
   if (state.journal.directFinalization?.verifiedAt !== undefined && !state.finished) {
     throw new WorkerError('FINAL_SKU_READBACK_CHANGED', 'A previously verified SKU or adjust tag changed after finalization.');
   }
+  if (state.tagPresent) requireExclusiveProductWrite(clock(), 'adjust', false);
   if (!state.journal.directFinalization) {
     await duplicateCheck();
     await refresh();
@@ -76,7 +81,7 @@ export async function finalizeShopifySkus(store: Store, id: string, evidence: Ev
     await verifyWriter();
     await refresh();
     guard();
-    if (state.tagPresent) await writer.removeAdjustTag(productId);
+    if (state.tagPresent) await productionStage('SHOPIFY_REMOVE_ADJUST', () => writer.removeAdjustTag(productId));
     await refresh();
     if (state.tagPresent) throw new WorkerError('FINAL_SKU_TAG_UNCERTAIN', 'Shopify still exposes the adjust tag. Final SKU writes are held.');
   }
@@ -90,7 +95,7 @@ export async function finalizeShopifySkus(store: Store, id: string, evidence: Ev
       store.updateMockupifyJournal(state.journal, { event: 'direct_final_skus_dispatched',
         at: clock(), productId, exportId: state.handoff.exportId, variants: pending });
       guard();
-      await writer.updateSkus(skuBulkUpdateRequest(productId, pending));
+      await productionStage('SHOPIFY_UPDATE_SKUS', () => writer.updateSkus(skuBulkUpdateRequest(productId, pending)));
     }
   }
   await refresh();

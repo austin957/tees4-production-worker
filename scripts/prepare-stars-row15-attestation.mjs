@@ -1,3 +1,4 @@
+import { accountFetch } from '../dist/src/mockupify-account.js';
 import { linkSync, lstatSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
@@ -20,14 +21,14 @@ const cacheHeaders = ['date', 'age', 'cache-control', 'etag', 'cf-cache-status',
 async function readCatalog() {
   const responses = [];
   const client = mockupifyReadOnly(process.env, async (url, options) => {
-    const response = await fetch(url, options);
+    const response = await accountFetch(url, options);
     responses.push({ status: response.status, page: url.searchParams.get('page') ?? '1',
       headers: Object.fromEntries(cacheHeaders.flatMap(key => {
         const value = response.headers.get(key);
         return value === null ? [] : [[key, value]];
       })) });
     return response;
-  });
+  }, undefined, true);
   try {
     return { ...await client.listProductsForExportReview(starsRow15.templateId), observedAt: Date.now(), responses };
   } catch (error) {

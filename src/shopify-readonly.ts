@@ -20,8 +20,12 @@ const maxGraphqlWaitMs = 90_000;
 const productScope = 'read_products';
 const publicationScope = 'read_publications';
 const productWriteScope = 'write_products';
-const allowedReadScopes = new Set([productScope, publicationScope, productWriteScope]);
-const exportScopeMessage = 'Use a dedicated Shopify app installation with exactly read_products and read_publications, optionally with write_products.';
+const publicationWriteScope = 'write_publications';
+const allowedReadScopes = new Set([productScope, publicationScope, productWriteScope, publicationWriteScope]);
+export function hasMaintenanceScopes(scopes: readonly string[]) {
+  return scopes.length === allowedReadScopes.size && [...allowedReadScopes].every(scope => scopes.includes(scope));
+}
+const exportScopeMessage = 'Use a dedicated Shopify app installation with exactly read_products and read_publications, optionally with write_products or both maintenance write scopes.';
 
 interface ShopifyConnectionConfig {
   domain: string;
@@ -157,8 +161,17 @@ const finalSkuOwnersQuery = `query Tees4FinalSkuOwners($search: String!, $after:
   }
 }`;
 
+const changedVariantOwnersQuery = `query Tees4ChangedVariantOwners($search: String!, $after: String) {
+  productVariants(first: 100, query: $search, after: $after) {
+    nodes { id updatedAt product { id } }
+    pageInfo { hasNextPage endCursor }
+  }
+}`;
+
 const queries = {
   finalSkuOwners: finalSkuOwnersQuery,
+  candidateSkuOwners: finalSkuOwnersQuery,
+  changedVariantOwners: changedVariantOwnersQuery,
   identity: shopQuery, writeIdentity: writeIdentityQuery, products: productsQuery, adjustCandidates: adjustCandidatesQuery,
   catalog: catalogQuery, catalogDetails: catalogDetailsQuery, catalogContinuations: catalogContinuationQuery, product: productReadQuery(false), exportProduct: productReadQuery(true), provenance: provenanceQuery,
   checkPublicationRead: checkPublicationReadQuery,
@@ -278,7 +291,7 @@ class ShopifyReadPacer {
 }
 
 export type ShopifyReadMetrics = { requests: number; retries: number; throttles: number; waitMs: number };
-export type ShopifyReadContext = { signal?: AbortSignal; metrics?: ShopifyReadMetrics };
+export type ShopifyReadContext = { signal?: AbortSignal; metrics?: ShopifyReadMetrics; recheckGuard?: () => void };
 
 async function untilAborted<T>(signal: AbortSignal, work: () => Promise<T>): Promise<T> {
   signal.throwIfAborted();
@@ -308,10 +321,10 @@ class ShopifyReadTransport {
   ) {}
 
   private async request(
-    url: string, headers: Record<string, string>, body: string, queryKey?: string, { signal, metrics }: ShopifyReadContext = {},
+    url: string, headers: Record<string, string>, body: string, queryKey?: string, { signal, metrics, recheckGuard }: ShopifyReadContext = {},
   ): Promise<Record<string, unknown>> {
     const graphql = queryKey !== undefined;
-    const limit = graphql ? graphqlAttemptLimit : transientAttemptLimit;
+    const limit = recheckGuard ? 1 : graphql ? graphqlAttemptLimit : transientAttemptLimit;
     let transientFailures = 0;
     let waited = 0;
     let delay = 0;
@@ -336,6 +349,7 @@ class ShopifyReadTransport {
       code = 'SHOPIFY_TRANSIENT';
       let response: Response | undefined;
       let raw: string | undefined;
+      recheckGuard?.();
       const deadline = AbortSignal.timeout(requestTimeoutMs);
       const attemptSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
       if (metrics) {
@@ -385,7 +399,16 @@ class ShopifyReadTransport {
             }
             this.pacer.observe(queryKey, data, this.clock());
             const errors = data.errors === undefined ? [] : array(data.errors).map(error => record(error));
-            if (!errors.length) return record(data.data);
+            if (!errors.length) {
+              if (queryKey.startsWith('candidateSkuOwners:') || queryKey.startsWith('changedVariantOwners:')) {
+                const search = array(record(data.extensions).search);
+                if (search.length !== 1 || search.some(value => {
+                  const warnings = record(value).warnings;
+                  return warnings !== undefined && array(warnings).length > 0;
+                })) throw new WorkerError('SHOPIFY_SKU_SEARCH_WARNING', 'Shopify reported an invalid or incompatible SKU filter.');
+              }
+              return record(data.data);
+            }
             const codes = errors.map(error => (error.extensions as { code?: string } | undefined)?.code);
             if (codes.includes('ACCESS_DENIED')) {
               throw new WorkerError('SHOPIFY_PERMISSION', 'The app cannot read the requested Shopify resource.');
@@ -414,6 +437,7 @@ class ShopifyReadTransport {
   async token(context?: ShopifyReadContext): Promise<string> {
     context?.signal?.throwIfAborted();
     if (this.grant && this.grant.expiresAt - this.clock() > 60_000) return this.grant.value;
+    if (context?.recheckGuard) throw new WorkerError('SHOPIFY_AUTH', 'No fresh authorization for readback.');
     const grant = await this.request(`https://${this.config.domain}/admin/oauth/access_token`, {
       'Content-Type': 'application/x-www-form-urlencoded',
     }, new URLSearchParams({
@@ -434,14 +458,15 @@ class ShopifyReadTransport {
       operation === 'catalogContinuations' ? continuationSlots.filter(slot => variables[`include${slot}`] === true).length : '';
     const result = this.queryTail.then(() => this.request(`https://${this.config.domain}/admin/api/${this.config.version}/graphql.json`, {
       'Content-Type': 'application/json', 'X-Shopify-Access-Token': token,
+      ...(operation === 'candidateSkuOwners' || operation === 'changedVariantOwners' ? { 'Shopify-Search-Query-Debug': '1' } : {}),
     }, JSON.stringify({ query: queries[operation], variables }), `${operation}:${variables.first ?? ''}:${batchSize}`, context));
     this.queryTail = result.then(() => undefined, () => undefined);
     return context?.signal ? untilAborted(context.signal, () => result) : result;
   }
 
-  async authorizeSkuWriter(shopId: string, installationId: string, scope: string) {
-    const token = await this.token();
-    const data = await this.query(token, 'writeIdentity', {});
+  async authorizeSkuWriter(shopId: string, installationId: string, scope: string, context?: ShopifyReadContext) {
+    const token = await this.token(context);
+    const data = await this.query(token, 'writeIdentity', {}, context);
     const shop = record(data.shop);
     if (shop.myshopifyDomain !== this.config.domain || shopifyGid(shop.id, 'Shop') !== shopId) {
       throw new WorkerError('SHOPIFY_SHOP_MISMATCH', 'The SKU writer is authenticated to a different shop.');
@@ -468,13 +493,22 @@ class ShopifyReadTransport {
     const requiresPublicationScope = this.config.exportPublicationReads || scopes.includes(productWriteScope);
     if (!scopes.includes(productScope) || new Set(scopes).size !== scopes.length ||
       scopes.some(scope => !allowedReadScopes.has(scope)) ||
+      (scopes.includes(publicationWriteScope) && !hasMaintenanceScopes(scopes)) ||
       (requiresPublicationScope && !scopes.includes(publicationScope))) {
       throw new WorkerError('SHOPIFY_PERMISSION', this.config.exportPublicationReads ? exportScopeMessage :
-        'Use a dedicated Shopify app installation with exactly read_products alone or read_products and read_publications, with write_products allowed only alongside both read scopes.');
+        'Use a dedicated Shopify app installation with exactly read_products alone or read_products and read_publications, with write_products allowed alongside both read scopes and write_publications only alongside all three.');
     }
     const id = shopifyGid(shop.id, 'Shop');
     return { id, domain: this.config.domain, apiVersion: this.config.version, scopes };
   }
+}
+
+// Reuse only the short-lived token within one adapter. Identity and scopes are
+// still fetched from Shopify before each request, including every mutation.
+export function scopedWriterAuthorization(config: ShopifyReadConfig, installationId: string,
+  fetcher: typeof fetch, clock: () => number) {
+  const transport = new ShopifyReadTransport(config, fetcher, undefined, clock);
+  return (context?: ShopifyReadContext) => transport.authorizeSkuWriter(config.shopId, installationId, 'write_products', context);
 }
 
 export function authorizeShopifySkuWriter(
@@ -624,6 +658,90 @@ export class ShopifyReadonlyClient {
     }
   }
 
+  async exactSkuOwners(skus: readonly string[], context?: ShopifyReadContext) {
+    return this.scopedSkuOwners(skus, false, context);
+  }
+
+  async variantSkuPrefixOwners(prefixes: readonly string[], context?: ShopifyReadContext) {
+    if (prefixes.some(value => !/^[A-Za-z0-9_-]+$/u.test(value))) {
+      throw new WorkerError('SHOPIFY_SKU_COVERAGE_INVALID', 'Use a reviewed literal SKU prefix.');
+    }
+    return this.scopedSkuOwners(prefixes, true, context);
+  }
+
+  private async scopedSkuOwners(skus: readonly string[], prefixes: boolean, context?: ShopifyReadContext) {
+    if (!skus.length || new Set(skus).size !== skus.length ||
+        skus.some(sku => !sku.trim() || sku !== sku.trim() || !sku.isWellFormed() || /\p{Cc}/u.test(sku))) {
+      throw new WorkerError('SHOPIFY_SKU_COVERAGE_INVALID', 'Supply a complete set of distinct exact SKUs.');
+    }
+    const owners: { sku: string; productId: string; variantId: string }[] = [];
+    for (let offset = 0; offset < skus.length; offset += 20) {
+      const group = new Set(skus.slice(offset, offset + 20));
+      const search = [...group].flatMap(sku => prefixes ?
+        [`sku:${JSON.stringify(sku)}`, `sku:${sku}-*`] : [`sku:${JSON.stringify(sku)}`]).join(' OR ');
+      const cursors = new Set<string>();
+      const variants = new Set<string>();
+      let after: string | null = null;
+      for (;;) {
+        const result = await this.verifiedQuery('candidateSkuOwners', { search, after }, context);
+        const connection = record(result.productVariants);
+        const nodes = array(connection.nodes);
+        if (nodes.length > 100 || (!nodes.length && after !== null)) invalidResponse();
+        for (const value of nodes) {
+          const variant = record(value);
+          const sku = nullableString(variant.sku);
+          const variantId = shopifyGid(variant.id, 'ProductVariant');
+          const productId = shopifyGid(record(variant.product).id, 'Product');
+          if (variants.has(variantId)) invalidResponse();
+          variants.add(variantId);
+          if (sku !== null && (group.has(sku) || prefixes && [...group].some(prefix => sku.startsWith(prefix + '-')))) {
+            owners.push({ sku, productId, variantId });
+          }
+        }
+        const next = record(connection.pageInfo);
+        if (next.hasNextPage === false) break;
+        if (next.hasNextPage !== true || !nodes.length || typeof next.endCursor !== 'string' ||
+            !next.endCursor || cursors.has(next.endCursor) || cursors.size >= 24) {
+          throw new WorkerError('SHOPIFY_PAGINATION', 'Exact SKU-owner coverage is incomplete.');
+        }
+        after = next.endCursor;
+        cursors.add(after);
+      }
+    }
+    if (new Set(owners.map(owner => owner.variantId)).size !== owners.length) invalidResponse();
+    return owners.sort((a, b) => a.variantId.localeCompare(b.variantId));
+  }
+
+  async changedVariantOwners(since: number, context?: ShopifyReadContext) {
+    const search = `updated_at:>='${new Date(since).toISOString()}'`;
+    const changes: { variantId: string; productId: string; updatedAt: string }[] = [];
+    const cursors = new Set<string>();
+    const variants = new Set<string>();
+    let after: string | null = null;
+    for (let page = 0; page < 25; page++) {
+      const data = await this.verifiedQuery('changedVariantOwners', { search, after }, context);
+      const connection = record(data.productVariants);
+      const nodes = array(connection.nodes);
+      if (nodes.length > 100 || (!nodes.length && after !== null)) invalidResponse();
+      for (const value of nodes) {
+        const node = record(value);
+        const variantId = shopifyGid(node.id, 'ProductVariant');
+        const productId = shopifyGid(record(node.product).id, 'Product');
+        const updatedAt = string(node.updatedAt);
+        if (variants.has(variantId) || !Number.isFinite(Date.parse(updatedAt)) || Date.parse(updatedAt) < since) invalidResponse();
+        variants.add(variantId);
+        changes.push({ variantId, productId, updatedAt });
+      }
+      const next = record(connection.pageInfo);
+      if (next.hasNextPage === false) return changes.sort((a, b) => a.variantId.localeCompare(b.variantId));
+      if (next.hasNextPage !== true || !nodes.length || typeof next.endCursor !== 'string' ||
+          !next.endCursor || cursors.has(next.endCursor)) break;
+      after = next.endCursor;
+      cursors.add(after);
+    }
+    throw new WorkerError('SHOPIFY_PAGINATION', 'Changed Shopify variant-owner coverage is incomplete.');
+  }
+
   async adjustCandidates(): Promise<TaggedProduct[]> {
     const products = new Map<string, TaggedProduct>();
     const cursors = new Set<string>();
@@ -683,8 +801,13 @@ export class ShopifyReadonlyClient {
     return this.readProduct(id, 'product', context);
   }
 
-  productForExport(id: string): Promise<ProductRead> {
-    return this.readProduct(id, 'exportProduct');
+  async verifyRecheckGrant(installation: string, context: ShopifyReadContext) {
+    const grant = await this.transport.authorizeSkuWriter(this.shopId, installation, 'write_products', context);
+    if (!hasMaintenanceScopes(grant.scopes)) throw new WorkerError('SHOPIFY_PERMISSION', 'Require current maintenance scopes.');
+  }
+
+  productForExport(id: string, context?: ShopifyReadContext): Promise<ProductRead> {
+    return this.readProduct(id, 'exportProduct', context);
   }
 
   async exportFeaturedMedia(id: string) {

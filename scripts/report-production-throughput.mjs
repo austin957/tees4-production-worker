@@ -1,7 +1,6 @@
 // Read-only aggregation of Phase C cycle logs from the reviewed Worker build.
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { protectedUntil } from '../dist/src/production-schedule.js';
 
 const [directory, from, to] = process.argv.slice(2);
 const start = Date.parse(from);
@@ -12,13 +11,7 @@ if (!directory || !offset.test(from ?? '') || !offset.test(to ?? '') ||
   throw new Error('Usage: node scripts/report-production-throughput.mjs <log directory> <ISO start with offset> <ISO end with offset>');
 }
 
-let eligibleMs = 0;
-const minute = 60_000;
-for (let at = start; at < end;) {
-  const next = Math.min(end, (Math.floor(at / minute) + 1) * minute);
-  if (protectedUntil(at) === undefined) eligibleMs += next - at;
-  at = next;
-}
+const eligibleMs = end - start;
 
 const completions = new Map();
 const stages = {};
@@ -39,7 +32,7 @@ for (const name of readdirSync(directory)) {
   const sample = report.throughput;
   if (!sample) continue;
   for (const receipt of sample.verifiedCompletions) {
-    if (receipt.completedAt >= start && receipt.completedAt < end && protectedUntil(receipt.completedAt) === undefined) {
+    if (receipt.completedAt >= start && receipt.completedAt < end) {
       completions.set(receipt.productGid, receipt);
     }
   }

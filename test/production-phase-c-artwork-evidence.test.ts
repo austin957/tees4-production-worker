@@ -1,3 +1,4 @@
+import { assertStandingColorScope } from '../src/production-supplier-color-mapping.js';
 import { strict as assert } from 'node:assert';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
@@ -166,4 +167,24 @@ test('standing color evidence supports exact live names and retains template-spe
   }
   assert.equal(isSkippableAdmissionIssue('PIPELINE_RECONCILE_REQUIRED'), false);
   assert.equal(isSkippableAdmissionIssue('RETAIL_CATALOG_PRICE_MISMATCH'), false);
+});
+
+test('standing exclusions hold named, mapped, mixed and previously staged selections by template and outgoing ID', () => {
+  const row = { productSku: 'fixture-202', artworkSku: 'fixture' } as Parameters<typeof resolveStandingPhaseCColors>[0];
+  for (const [templateId, id, name] of [[10679, 20094, 'Coral'], [10679, 20099, 'Fuchsia'],
+    [10679, 20117, 'Heather Orange'], [10679, 20128, 'Lime'], [10679, 20134, 'Orange'], [10684, 20248, 'Fucshia']] as const) {
+    const allowed = { id: 1, name: 'Fixture', price: '19.99', sizes: ['Small'] };
+    const catalog = [{ id: templateId, library: false, colors: [allowed, { ...allowed, id, name }] }];
+    const mappings = new Map([[`${templateId}:99`, { templateId, code: '99', mockupifyColorName: name,
+      approvedBy: 'Fixture', evidence: 'Fixture' }]]);
+    const hold = { code: 'SUPPLIER_COLOR_UNAVAILABLE' };
+    for (const rawColors of [name, 'Fixture,' + name, '99']) {
+      assert.throws(() => resolveStandingPhaseCColors({ ...row, rawColors }, templateId, catalog, mappings), hold);
+    }
+    assert.throws(() => assertStandingColorScope(templateId, [allowed], [id]), hold);
+    assert.throws(() => assertStandingColorScope(templateId, [{ ...allowed, id }]), hold);
+    assert.throws(() => assertStandingColorScope(templateId, [{ ...allowed, name }]), hold);
+    assert.doesNotThrow(() => assertStandingColorScope(10680, [{ ...allowed, name }], [1]));
+    assert.equal(resolveStandingPhaseCColors({ ...row, rawColors: 'Fixture' }, templateId, catalog, mappings).chosen.length, 1);
+  }
 });

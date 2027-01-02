@@ -1,10 +1,15 @@
+import { mockupifyDigest } from '../src/mockupify-writer-model.js';
+import { hoodiePlacement, matchesStandingTemplate } from '../src/production-template-evidence.js';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { readFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { parseAdmissionPolicy } from '../src/production-admission-policy.js';
-import { assertTemplateEvidenceGrant, readTemplateEvidence, templateCatalogDigest, templateSupplierMappingsDigest, verifyTemplateCatalog, verifyTemplateSupplierEvidence } from '../src/production-template-evidence.js';
+import { MockupifyReadFailure } from '../src/mockupify-readonly.js';
+import { isSkippableAdmissionIssue } from '../src/production-mockupify-authorized-cycle.js';
+import { WorkerError } from '../src/model.js';
+import { classifyReferenceFailure, assertTemplateEvidenceGrant, readTemplateEvidence, templateCatalogDigest, templateSupplierMappingsDigest, verifyTemplateCatalog, verifyTemplateSupplierEvidence } from '../src/production-template-evidence.js';
 import { masterInput } from '../src/sheets.js';
 import { readApprovedMockupifyConfig } from '../src/mockupify-preparation.js';
 import { parseVerifiedSupplierColors } from '../src/production-supplier-color-mapping.js';
@@ -59,9 +64,12 @@ test('reusable template evidence pins catalog and grant while rejecting explicit
   assert.equal(standing.expiresAt, Number.MAX_SAFE_INTEGER);
   read();
   assert.throws(() => readTemplateEvidence(path, later));
-  const priorEvidence = readTemplateEvidence(path, later, standing.creationWindow);
-  assert.doesNotThrow(() => assertTemplateEvidenceGrant(priorEvidence, standing, rule));
-  assert.throws(() => assertTemplateEvidenceGrant(priorEvidence, standing, { ...rule, metadataDigest: 'a'.repeat(64) }),
+  // A fixture grant cannot stand in for the reviewed 10681 baseline.
+  assert.throws(() => readTemplateEvidence(path, later, standing.creationWindow),
+    { code: 'PHASE_C_TEMPLATE_REVIEW_EXPIRED' });
+  assert.throws(() => assertTemplateEvidenceGrant(evidence, standing, rule),
+    { code: 'PHASE_C_TEMPLATE_EVIDENCE_INVALID' });
+  assert.throws(() => assertTemplateEvidenceGrant(evidence, standing, { ...rule, metadataDigest: 'a'.repeat(64) }),
     { code: 'PHASE_C_TEMPLATE_EVIDENCE_INVALID' });
   assert.doesNotThrow(() => verifyTemplateCatalog(evidence, omitted));
   assert.doesNotThrow(() => verifyTemplateCatalog(evidence, { ...omitted,
@@ -120,9 +128,42 @@ test('dashboard-only standing approval pins the five templates without needing a
       { code: 'PHASE_C_TEMPLATE_EVIDENCE_INVALID' });
     assert.throws(() => assertTemplateEvidenceGrant(evidence, policy, { ...rule, price: '31.99' }), { code: 'PHASE_C_TEMPLATE_EVIDENCE_INVALID' });
     assert.throws(() => assertTemplateEvidenceGrant(evidence, { ...policy, owner: 'Someone else' }, rule), { code: 'PHASE_C_TEMPLATE_EVIDENCE_INVALID' });
-    assert.throws(() => read(input, input.review.expiresAt));
+    assert.throws(() => read(input, input.review.expiresAt), { code: 'PHASE_C_TEMPLATE_REVIEW_EXPIRED' });
     assert.throws(() => read({ ...input, dashboard: { ...input.dashboard, stagedPublications: 1 } }));
     assert.throws(() => read({ ...input, dashboard: { ...input.dashboard, verifiedBy: '' } }));
     assert.throws(() => read({ ...input, templateId: 10681 }));
   }
+});
+
+test('only the pinned 10681 missing detail becomes a row hold', () => {
+  const ref = { exportId: 20216, batchId: 6156, designId: 70333, productSku: '7216454957-320',
+    productGid: 'gid://shopify/Product/10504471642403' };
+  const failure = (status: number, path: '/api/exports/20216/' | '/api/exports/20270/' = '/api/exports/20216/', query = '') =>
+    new MockupifyReadFailure(path, status, new URL(path + query, 'https://fixture.invalid'));
+  const missing = failure(404);
+  const hold = classifyReferenceFailure(10681, ref, missing);
+  assert.ok(hold instanceof WorkerError && isSkippableAdmissionIssue(hold.code));
+  assert.equal(classifyReferenceFailure(10680, ref, missing), missing);
+  for (const key of Object.keys(ref)) {
+    assert.equal(classifyReferenceFailure(10681, { ...ref, [key]: 0 }, missing), missing);
+  }
+  for (const error of [failure(401), failure(403), failure(429), failure(500), failure(404, '/api/exports/20270/'),
+    failure(404, undefined, '?page=2'), new WorkerError('MOCKUPIFY_HTTP_ERROR', '404')]) {
+    assert.equal(classifyReferenceFailure(10681, ref, error), error);
+    assert.equal(isSkippableAdmissionIssue(error.code), false);
+  }
+});
+
+test('standing hoodie approval pins every dashboard color, size count and placement', () => {
+  const rows = JSON.parse(readFileSync('docs/pr35-10681.json', 'utf8')) as number[][];
+  assert.equal(rows.length, 23);
+  assert.equal(new Set(rows.map(row => row[0])).size, 23);
+  assert.equal(rows.reduce((sum, row) => sum + row[3]!, 0), 179);
+  assert.equal(mockupifyDigest(rows), hoodiePlacement);
+  rows[0]![6] = -1;
+  assert.notEqual(mockupifyDigest(rows), hoodiePlacement);
+  const digest = '81bba3441f9962ac8af4cf7119f7dd3cc1b3e962f6746148679fbad0c5c8d9ee';
+  assert.ok(matchesStandingTemplate(10681, digest));
+  assert.ok(!matchesStandingTemplate(10682, digest));
+  assert.ok(!matchesStandingTemplate(10681, hoodiePlacement));
 });

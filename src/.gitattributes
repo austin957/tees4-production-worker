@@ -1,0 +1,9 @@
+# Reviewed Windows candidate bytes depend on line endings inside emitted literals.
+mockupify-durability.ts text eol=crlf
+mockupify-group-schema.ts text eol=crlf
+pr35-legacy-artwork-settlement.mjs text eol=crlf
+production-registry.ts text eol=crlf
+production-sheet-checkpoint.ts text eol=crlf
+shopify-readonly.ts text eol=crlf
+store.ts text eol=crlf
+shopify-candidate-catalog.ts text eol=lf

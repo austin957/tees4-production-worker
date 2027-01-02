@@ -153,6 +153,7 @@ const help = `Tees-4 Production Worker
     [--sheet-fixture <rows.json> | --header-row <number> --garment-header <name>]
   shopify-auth
   shopify-adjust [shopify-product-gid]
+  shopify-maintenance-shadow <verified-snapshot.json>
   shopify-match [--confirmations <owner.json>] [--sheet-fixture <fixture.json> | --header-row <number>]
   shopify-hextom-verify <shopify-product-gid> [--verified-base-sku <sku>]
   shopify-production-audit <shopify-product-gid>

@@ -51,6 +51,7 @@ export function classifyBoundProduct(evidence: {
   completion: string | null;
   liveSource: boolean;
   designId: number | null;
+  colorPolicy?: boolean;
   dispatches: DispatchEvidence[];
 }) {
   const { product, approvedSnapshot, base, completion, liveSource, designId, dispatches } = evidence;
@@ -58,6 +59,16 @@ export function classifyBoundProduct(evidence: {
   const { counts, issues, variantCount, hasAdjustTag, variants } = comparison;
   const verifiedIds = verifiedBoundVariantIds(product, approvedSnapshot, comparison, base);
   const variantIds = verifiedIds ?? [];
+  if (evidence.colorPolicy) {
+    const rows = variants.map(v => {
+      const expectedSku = v.option1 ? base + '-' + v.option1 : null;
+      return { ...v, expectedSku, status: expectedSku && v.currentSku === expectedSku ?
+        'TRANSFORMED' as const : 'UNEXPECTED_SKU' as const };
+    });
+    const valid = verifiedIds && product.status === 'ACTIVE' && !hasAdjustTag && completion === 'Yes' &&
+      !dispatches.some(d => !d.settled) && rows.every(v => v.status === 'TRANSFORMED');
+    return { finding: valid ? finding('COMPLETED') : finding('MANUAL_REVIEW', 'STANDING_BINDING_CHANGED'), variantIds, variants: rows };
+  }
   const classify = () => {
     if (!verifiedIds) {
       return finding('MANUAL_REVIEW', 'VARIANT_ID_OR_COLOR_SIZE_CHANGED', ...issues);

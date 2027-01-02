@@ -1,3 +1,4 @@
+import { completedArchive } from './completed-export-archive.js';
 import { statSync } from 'node:fs';
 import { withoutBatchStages } from './batch-stages.js';
 import type { RunBatchStage } from './batch-stages.js';
@@ -8,13 +9,14 @@ import { integer, requiredText } from './config.js';
 import { matchesVerifiedSiblingSnapshot } from './mockupify-export-preflight.js';
 import type { ProductRead } from './shopify-readonly.js';
 import type { ShopifyCatalogCache } from './shopify-catalog-cache.js';
+import { candidateIdentityKeys, scanCandidateIdentity, scanWithIdentityRefresh } from './shopify-candidate-catalog.js';
+import type { ScopedIdentityCatalog } from './shopify-candidate-catalog.js';
 import { mockupifyCorrelation, parsePhaseCMockupifyInput, preparePhaseCMockupifyExport } from './mockupify-preparation.js';
 import type { readApprovedMockupifyConfig } from './mockupify-preparation.js';
 import type { mockupifyReadOnly } from './mockupify-readonly.js';
 import { assertElectricianUploadJournal, mockupifyDigest } from './mockupify-writer-model.js';
 import type { MockupifyJournal, SupervisedSourceRow } from './mockupify-writer-model.js';
 import { WorkerError } from './model.js';
-import { emptyCoverage, scanCatalog } from './production-catalog.js';
 import { pendingProductionItems } from './production-discovery.js';
 import type { ProductionItem } from './production-discovery.js';
 import { indexProductionSources } from './production-matching.js';
@@ -25,7 +27,9 @@ import type { ProductionQueue } from './production-queue.js';
 import type { ProductionRegistry } from './production-registry.js';
 import { assertExportWindow, ProductionWriteDeferred } from './production-schedule.js';
 import { masterInput } from './sheets.js';
-import type { ShopifyReadonlyClient } from './shopify-readonly.js';
+import { directSkuTargets } from './production-pipeline-verification.js';
+import { verifiedExport } from './mockupify-sku-replacement.js';
+import { readStableShopifyProduct, ShopifyReadonlyClient } from './shopify-readonly.js';
 
 export const maxDiscoveryAgeMs = 24 * 60 * 60_000;
 
@@ -37,6 +41,10 @@ export const preparationStates = [
 type PreparationState = typeof preparationStates[number];
 type Snapshot = ReturnType<ProductionQueue['snapshot']>;
 type ApprovedMappings = ReturnType<typeof readApprovedMockupifyConfig>;
+
+export class TitleOnlyHold extends WorkerError {
+  constructor() { super('PREPARATION_MOCKUPIFY_RECONCILIATION_REQUIRED', 'Reconcile the existing title before preparing this garment.'); }
+}
 
 type Finding = { state: PreparationState; reason: string };
 const finding = (state: PreparationState, reason: string): Finding => ({ state, reason });
@@ -121,7 +129,8 @@ export function cachedAttributionRows(snapshot: Snapshot, sources: Map<string, S
 }
 
 export function preparationEligibility(item: ProductionItem, snapshot: Snapshot, registry: ProductionRegistry, input: PreparationEvidence | undefined,
-  approved: ApprovedMappings, now: number, source?: SupervisedSourceRow, attribution?: AttributionEvidence): Finding {
+  approved: ApprovedMappings, now: number, source?: SupervisedSourceRow, attribution?: AttributionEvidence,
+  queueCandidate = false): Finding {
   const existing = nearbyEvidence(item, registry);
   if (existing.dispatches.length) return finding('BLOCKED_BY_SHOPIFY_EVIDENCE', 'PREPARATION_EXISTING_SKU_CLAIM');
   if (hasRecordedMockupifyOperation(existing.journals)) {
@@ -167,7 +176,7 @@ export function preparationEligibility(item: ProductionItem, snapshot: Snapshot,
       return finding('BLOCKED_BY_SOURCE_EVIDENCE', error.code);
     }
   }
-  if (item.exportAssessment !== 'NO_MATCH_IN_COMPLETE_SCAN' || item.state !== 'AWAITING_EXPORT') {
+  if ((!queueCandidate && item.exportAssessment !== 'NO_MATCH_IN_COMPLETE_SCAN') || item.state !== 'AWAITING_EXPORT') {
     return finding('BLOCKED_BY_SOURCE_EVIDENCE', 'PREPARATION_SOURCE_UNVERIFIED');
   }
   return finding('READY_FOR_PREPARATION', 'PREPARATION_PREFLIGHT_REQUIRED');
@@ -188,6 +197,8 @@ type Evidence = {
   electricianJournal?: MockupifyJournal | undefined;
   batchStage?: RunBatchStage | undefined;
   catalogCache?: ShopifyCatalogCache | undefined;
+  identityCatalog?: ScopedIdentityCatalog;
+  liveSheetCandidate?: boolean;
   supervisedSiblings?: ReadonlyMap<string, ProductRead> | undefined;
   verifyCompletedTitleMatch?: ((journal: MockupifyJournal) => Promise<boolean>) | undefined;
   exportMarginMinutes: number | undefined;
@@ -203,6 +214,61 @@ function verifiedSource(rows: SupervisedSourceRow[], item: ProductionItem, input
     return blocked('PREPARATION_SOURCE_CHANGED', 'Verify the unique current Master Input row, both SKUs, garment and artwork name, then rerun discovery.');
   }
   return row;
+}
+
+// Only disambiguate a title. This is not a substitute export read, a binding or a completion.
+async function distinctYouthGarment(evidence: Evidence, registry: ProductionRegistry, row: SupervisedSourceRow,
+  batches: Awaited<ReturnType<ReturnType<Evidence['mockupify']>['listBatches']>>,
+  designs: Awaited<ReturnType<ReturnType<Evidence['mockupify']>['listDesigns']>>,
+  exports: Awaited<ReturnType<ReturnType<Evidence['mockupify']>['listExports']>>) {
+  const oldSku = '4388232043-235';
+  const art = '4388232043';
+  const gid = 'gid://shopify/Product/10525389062435';
+  const reader = evidence.identityCatalog?.shopify;
+  if (!evidence.verifyCompletedTitleMatch || evidence.electricianJournal || evidence.supervisedSiblings ||
+      !(reader instanceof ShopifyReadonlyClient) || evidence.shopId !== 'gid://shopify/Shop/76973965603' ||
+      row.sourceRow !== 198 || row.productSku !== '4388232043-320Y' || row.artworkSku !== art ||
+      row.garment !== 'Youth Sweatshirt' || row.completion !== null ||
+      evidence.approved.config.mappings.find(m => m.garment === row.garment)?.templateId !== 10682) return false;
+  const identity = mockupifyCorrelation(masterInput.spreadsheetId, oldSku);
+  const owners = registry.exports.filter(({ journal: j }) => j.designId === 70383 || j.batchId === 6175 ||
+    j.exportId === 20228 || j.shopifyProductGid === gid || j.observedProductGids.includes(gid) ||
+    j.plan.correlation.designReference === identity.designReference || j.plan.correlation.batchName === identity.batchName ||
+    j.plan.correlation.artworkSku === art);
+  const record = owners[0];
+  const batch = batches.find(b => b.id === 6175);
+  const design = designs.find(d => d.id === 70383);
+  if (owners.length !== 1 || !record || batch?.name !== identity.batchName || batch.designsCount !== 1 ||
+      batches.some(b => b.id !== 6175 && b.name === identity.batchName) ||
+      design?.batchId !== 6175 || design.title !== row.title || design.batchName !== identity.batchName ||
+      design.designReference !== identity.designReference ||
+      designs.some(d => d.id !== 70383 && (d.batchId === 6175 || d.batchName === identity.batchName ||
+        d.designReference === identity.designReference || d.title === row.title)) ||
+      exports.some(e => e.id === 20228 || e.batch?.id === 6175 || e.batch?.name === identity.batchName) ||
+      registry.bindings.some(b => b.productId === gid || b.artworkSku === art) ||
+      registry.dispatches.some(d => d.productId === gid)) return false;
+  const j = record.journal;
+  // Pins cover the original claims, exact handoff, finalization and paired receipts,
+  // plus the recorded provider observation. Neither record is modified.
+  if (mockupifyDigest(j) !== 'ea196578d3fc12fdab7bb8ef5df9822564527b21b5691637ee368cfd7c68f03c' ||
+      mockupifyDigest(record.history) !== '12b6b46d9c16598b31b4f4e75934fe462b61196a3b46633742f55effc8ddc4a7' ||
+      !j.skuHandoff || !j.trackedCompletion?.completedAt || j.plan.correlation.mockupifyTemplateId !== 10680 ||
+      j.plan.review.design.title !== row.title || row.sheetArtworkName !== j.plan.source.sheetArtworkName) return false;
+  verifiedExport(j.skuHandoff.assignment, record, identity);
+  const rows = (await evidence.readSource()).filter(r => r.artworkSku === art || r.productSku === oldSku ||
+    r.productSku === row.productSku || r.sourceRow === 196 || r.sourceRow === 198);
+  if (rows.length !== 2 || !rows.some(r => mockupifyDigest(r) === mockupifyDigest(row)) ||
+      !rows.some(r => r.sourceRow === 196 && r.productSku === oldSku && r.artworkSku === art &&
+        r.garment === 'Youth Shirt' && r.completion === 'Yes' && r.title === row.title &&
+        r.sheetArtworkName === row.sheetArtworkName)) return false;
+  const shop = await reader.verifyShop();
+  if (shop.id !== evidence.shopId || shop.domain !== j.plan.review.shop.domain ||
+      !shop.scopes.includes('read_publications') || !shop.scopes.includes('read_products')) return false;
+  const product = await readStableShopifyProduct({ product: id => reader.productForExport(id) }, gid);
+  if (!product) return false;
+  const current = directSkuTargets(j, product, undefined, j.plan.review.product.tags);
+  return current.finished && current.digest === j.directFinalization?.digest &&
+    current.digest === j.trackedCompletion.verificationDigest;
 }
 
 export async function prepareProduction(productSku: string, evidence: Evidence, clock = Date.now) {
@@ -232,7 +298,8 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
     }
     eligibilityRegistry = { ...registry, exports: registry.exports.filter(({ journal }) => mockupifyDigest(journal) !== expected) };
   }
-  let readiness = preparationEligibility(item, snapshot, eligibilityRegistry, local, evidence.approved, clock());
+  let readiness = preparationEligibility(item, snapshot, eligibilityRegistry, local, evidence.approved, clock(),
+    undefined, undefined, evidence.liveSheetCandidate);
   if (!local && readiness.reason === 'PREPARATION_ARTWORK_REQUIRED' && evidence.readStaged) {
     const rows = await stage('SHEETS_STAGED_SOURCE', evidence.readSource);
     const row = rows.find(candidate => candidate.productSku === productSku);
@@ -241,7 +308,8 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
       return blocked('PREPARATION_SOURCE_CHANGED', 'The current Master Input row must match the discovery snapshot.');
     }
     local = await stage('MOCKUP_ONLY_ARTWORK_INITIAL', () => evidence.readStaged!(productSku, row));
-    readiness = preparationEligibility(item, snapshot, eligibilityRegistry, local, evidence.approved, clock(), row);
+    readiness = preparationEligibility(item, snapshot, eligibilityRegistry, local, evidence.approved, clock(), row,
+      undefined, evidence.liveSheetCandidate);
   }
   if (readiness.state !== 'READY_FOR_PREPARATION') {
     return blocked(readiness.reason, `Preparation is blocked for this assignment (${readiness.state}).`);
@@ -274,18 +342,21 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
   };
   const { png, review } = await stage('ARTWORK_INITIAL', verifyArtwork);
 
-  const coverage = emptyCoverage();
   const matcherRow = { ...row, rawColors: parsed.colors.map(color => color.name).join(', ') };
   const sourceRows = input.expectedShopifyTitle?.value && input.expectedShopifyTitle.value !== row.title
     ? [matcherRow, { ...matcherRow, title: input.expectedShopifyTitle.value }] : [matcherRow];
   const match = indexProductionSources(new Map([[productSku, { rows: sourceRows }]]), new Set([productSku]));
   // An existing product can be relevant even if it is already reserved in another workflow.
-  const products = await scanCatalog(evidence.shopify, evidence.shopId, [], new Set(), coverage, clock,
-    product => {
-      if (product.variants.some(variant => variant.sku === productSku || variant.sku?.startsWith(productSku + '-'))) return true;
-      const sibling = evidence.supervisedSiblings?.get(product.id);
-      return !(sibling && matchesVerifiedSiblingSnapshot(product, sibling)) && match(product, false).has(productSku);
-    }, stage, evidence.catalogCache);
+  const inspect = (product: ProductRead) => {
+    if (product.variants.some(variant => variant.sku === productSku || variant.sku?.startsWith(productSku + '-'))) return true;
+    const sibling = evidence.supervisedSiblings?.get(product.id);
+    return !(sibling && matchesVerifiedSiblingSnapshot(product, sibling)) && match(product, false).has(productSku);
+  };
+  const scoped = evidence.identityCatalog && await scanCandidateIdentity(evidence.identityCatalog.catalog,
+    evidence.identityCatalog.shopify, evidence.shopId, candidateIdentityKeys(sourceRows, [productSku]), clock, stage, inspect,
+    [...(evidence.supervisedSiblings?.keys() ?? [])]);
+  const { coverage, products } = scoped ?? await scanWithIdentityRefresh(evidence.shopify, evidence.shopId, clock,
+    inspect, stage, evidence.identityCatalog?.catalog, evidence.catalogCache);
   if (!coverage.complete) return blocked('PREPARATION_SCAN_INCOMPLETE', 'The fresh Shopify catalog check did not cover all visible products.');
   if ([...products.values()].some(product => product.snapshot === true)) {
     return blocked('PREPARATION_SHOPIFY_DUPLICATE', 'The fresh Shopify catalog contains a possible match. Resolve it through independent evidence.');
@@ -318,7 +389,9 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
       evidence.supervisedSiblings?.has(journal.shopifyProductGid) && journal.designId === design.id &&
       journal.batchId === design.batchId && journal.plan.correlation.designReference === design.designReference &&
       journal.plan.correlation.batchName === design.batchName));
-  if (titleMatches.length) {
+  const distinct = titleMatches.length === 1 && await stage('VERIFY_DISTINCT_GARMENT',
+    () => distinctYouthGarment(evidence, registry, row, batches, designs, exports));
+  if (titleMatches.length && !distinct) {
     // A completed distinct product makes this hold local to the candidate. Its IDs
     // remain reserved, and this candidate still requires reconciliation to proceed.
     const verify = evidence.verifyCompletedTitleMatch;
@@ -332,6 +405,10 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
         const journal = owners.length === 1 ? owners[0]!.journal : undefined;
         const batch = batches.find(candidate => candidate.id === design.batchId);
         const batchExports = exports.filter(entry => entry.batch?.id === design.batchId || entry.batch?.name === design.batchName);
+        if (!batchExports.length && journal?.exportId) {
+          const archived = completedArchive(journal, journal.exportId);
+          if (archived) batchExports.push(archived);
+        }
         if (!journal || !batch || batch.name !== design.batchName || batch.designsCount !== 1 ||
             journal.batchId !== design.batchId || journal.designId !== design.id ||
             journal.plan.correlation.designReference !== design.designReference || journal.plan.correlation.batchName !== design.batchName ||
@@ -353,6 +430,7 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
         if (verified) return blocked('PREPARATION_COMPLETED_TITLE_MATCH', 'Keep this row held for its distinct garment identity and continue evaluating independent candidates.');
       }
     }
+    if (existingBatchId === null) throw new TitleOnlyHold();
     return blocked('PREPARATION_MOCKUPIFY_RECONCILIATION_REQUIRED', 'Reconcile matching Mockupify records and any active exports before preparing.');
   }
   const catalog = await stage('PHASE_C_TEMPLATES', mockupify.listProducts);
@@ -409,6 +487,8 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
     return blocked('PREPARATION_QUEUE_CHANGED', 'The production queue changed during preparation. Review the latest scan and run again.');
   }
 
+  const catalogReadEvidence = [...products.entries()].sort(([a], [b]) => a.localeCompare(b))
+    .map(([id, value]) => [id, value.digest]);
   const plan = {
     schemaVersion: 1, mode: 'read_only', executionAuthorized: false, source: row, sourceReference: item.source!.reference,
     sourceDigest: item.source!.digest, ...(input.driveArtwork ? { driveProvenance: input.driveArtwork.provenance } : {}), artwork: {
@@ -433,8 +513,7 @@ export async function prepareProduction(productSku: string, evidence: Evidence, 
       identityEvidenceRequired: ['verified Mockupify export, batch, and design IDs', 'explicit Shopify Product GID from export provenance',
         'independent Shopify readback of metadata, publication state, and exact variant identities', 'owner-approved assignment binding'],
     },
-    catalogEvidenceDigest: mockupifyDigest([...products.entries()].sort(([a], [b]) => a.localeCompare(b))
-      .map(([id, value]) => [id, value.digest])),
+    catalogEvidenceDigest: mockupifyDigest(scoped ? [scoped.projectionDigest, catalogReadEvidence] : catalogReadEvidence),
   };
   let writeDeferral = null as { code: string; until: string | null } | null;
   try {

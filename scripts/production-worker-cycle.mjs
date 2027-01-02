@@ -91,6 +91,12 @@ function phaseCArguments() {
   }
   const args = [workerScript, 'production-mockupify-authorized-cycle', '--policy', policy, ...(admit ? ['--admit'] : []),
     ...(candidate ? ['--candidate', candidate] : []), ...(completionExport ? ['--completion-only-export', completionExport] : [])];
+  if (requestedLive && process.env.TEES4_SHARED_ARTWORK_EXPORT === 'true' &&
+      (!admit || candidate || completionExport || process.env.TEES4_SPREADSHEET_FIRST_QUEUE !== 'true' ||
+       process.env.TEES4_PHASE_C_BOUNDED_PROGRESSION !== 'true' ||
+       process.env.TEES4_MASTER_INPUT_COMPLETION_WRITE_ENABLED !== 'true')) {
+    throw new Error('CYCLE_GROUP_AUTHORIZATION_REQUIRED');
+  }
   const colors = process.env.TEES4_PHASE_C_COLOR_MAPPINGS;
   if (!requestedLive) return admit && artworkConfig && colors ? [...args, '--config', artworkConfig, '--color-mappings', colors] : args;
   const manifests = JSON.parse(process.env.TEES4_PHASE_C_MANIFESTS ?? '[]');
@@ -119,7 +125,7 @@ async function run(args) {
     process.stdout.write(JSON.stringify({ mode: 'preview', script, argv }) + '\n');
     return;
   }
-  const retryAt = unattendedDeferredUntil(Date.now());
+  const retryAt = phaseC && requestedLive ? undefined : unattendedDeferredUntil(Date.now());
   if (retryAt !== undefined) {
     const deferred = { state: 'deferred', issue: 'PRODUCTION_WINDOW', retryAt, workerStarted: false };
     if (logPrefix) appendFileSync(logPrefix + '.stdout.json', JSON.stringify(deferred) + '\n');
