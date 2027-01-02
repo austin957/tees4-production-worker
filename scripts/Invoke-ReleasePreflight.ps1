@@ -305,7 +305,7 @@ Measure-Gate runtime $fix { Confirm-Distribution $dist $old; $old.Count } @('ide
 Measure-Gate launchers $fix { Confirm-InstalledLaunchers; 2 } @('identity')
 Measure-Gate standingOwnership $fix { Confirm-StandingOwnership } @('identity')
 Measure-Gate observerPins $fix {
-  Test-PilotPin "$PSScriptRoot\live-observer.mjs" 'B6CA9C6DBC4C0D7F6AD6C13C3077437CB94830C83DEF7FFE52828259030730EB'
+  Test-PilotPin "$PSScriptRoot\live-observer.mjs" '41B8F3CCACC1816F9B6F01B6C8F72712FD56FE6400CCECA1A7F99916D7CB7D70'
 Test-PilotPin "$repo/scripts/pr35-release-preflight.mjs" 'E54822D797A1691334AD84A800E4E64C34DD23F181545C0F34B71BC1EF732A8A'
 Test-PilotPin "$repo/scripts/read-pr35-provider-diagnostic.mjs" 'D32B64E8F312BA10E22F12129B11B1442D99B0736147CFCD18B41D688BE2BB51'
 Test-PilotPin "$repo/scripts/pr35-legacy-artwork-settlement.mjs" 'EBF1AAE9D43C423C3DE53797EAB7BF0C05C7D1E10013AB754019802CD364969E'

@@ -171,9 +171,20 @@ function inspectDatabase(db, name, settledDispatches = []) {
   return { applicationId, userVersion, tables, blockers, integrity: 'ok', ok, ...(isolatedGroups?.length ? { isolatedGroups } : {}), ...(quarantine ? { quarantine } : {}) };
 }
 
-function readOnlyDatabase(path) {
+function requireStandalone(path) {
+  for (const suffix of ['-wal','-shm','-journal']) {
+    requireThat(!lstatSync(path + suffix, { throwIfNoEntry: false }), 'BACKUP_SIDECAR_PRESENT');
+  }
+}
+
+function readOnlyDatabase(path, detached = false) {
   const url = pathToFileURL(path);
   url.searchParams.set('mode', 'ro');
+  // Completed, private copies only. Live sources must always see their WAL.
+  if (detached) {
+    requireStandalone(path);
+    url.searchParams.set('immutable', '1');
+  }
   return new DatabaseSync(url, { readOnly: true, timeout: 5000 });
 }
 
@@ -230,12 +241,13 @@ export async function checkDatabases(paths, destination, settlementEvidence = le
         const handle = openSync(file, 'r+');
         try { fsyncSync(handle); }
         finally { closeSync(handle); }
-        const copied = readOnlyDatabase(file);
+        const copied = readOnlyDatabase(file, true);
         try {
           const copySettlement = name === 'worker' ? workerDispatches(copied) : [];
           requireThat(name !== 'worker' || isDeepStrictEqual(copySettlement, settledDispatches), 'WORKER_BACKUP_SETTLEMENT_CHANGED');
           requireThat(isDeepStrictEqual(inspectDatabase(copied, name, copySettlement), checks[name]), name + ': BACKUP_READBACK_CHANGED');
         } finally { copied.close(); }
+        requireStandalone(file);
         receipts.push({ name, file: name + '.sqlite', bytes: statSync(file).size, sha256: await sha256(file) });
       }
       restore = await rehearseRestore(destination, receipts, workerDispatches, settledDispatches);
@@ -265,11 +277,12 @@ async function rehearseRestore(backupDirectory, receipts, workerDispatches, sett
     for (const receipt of receipts) {
       requireThat(required.includes(receipt.name) && receipt.file === receipt.name + '.sqlite', 'RESTORE_FILE_IDENTITY');
       const source = ordinaryPath(join(dir, receipt.file), false);
+      requireStandalone(source);
       requireThat(await sha256(source) === receipt.sha256 && statSync(source).size === receipt.bytes, receipt.name + ': BACKUP_HASH_MISMATCH');
       const restored = join(root, receipt.file);
       copyFileSync(source, restored);
       requireThat(await sha256(restored) === receipt.sha256, receipt.name + ': RESTORE_HASH_MISMATCH');
-      const database = readOnlyDatabase(restored);
+      const database = readOnlyDatabase(restored, true);
       try {
         const restoredSettlement = receipt.name === 'worker' ? workerDispatches(database) : [];
         requireThat(receipt.name !== 'worker' || isDeepStrictEqual(restoredSettlement, settledDispatches),
@@ -277,6 +290,8 @@ async function rehearseRestore(backupDirectory, receipts, workerDispatches, sett
         requireThat(inspectDatabase(database, receipt.name, restoredSettlement).ok, receipt.name + ': RESTORE_CHECK_FAILED');
       }
       finally { database.close(); }
+      requireStandalone(restored);
+      requireStandalone(source);
     }
     return { ok: true, restoredFiles: receipts.length, integrity: 'ok', destination: 'disposable' };
   } finally {

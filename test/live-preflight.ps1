@@ -21,8 +21,8 @@ if ($env:COMPUTERNAME -ne 'PRINTHOST'){
     throw 'Identity gate did not stop inspection'
   }
 }
-if ((Get-FileHash -LiteralPath $path).Hash -cne '1B6C2C3A85B7A7D3B83C57D19A8FCFD7ECD8596D4AB931B9628926119351CB55' -or
-    (Get-FileHash -LiteralPath "$PSScriptRoot\..\scripts\live-observer.mjs").Hash -cne 'B6CA9C6DBC4C0D7F6AD6C13C3077437CB94830C83DEF7FFE52828259030730EB') {throw 'Unreviewed reader bytes'}
+if ((Get-FileHash -LiteralPath $path).Hash -cne '2CEC535D16673069FD79E45EE3266685D795EA23D6CAFAA65E36E09FC01C7A1C' -or
+    (Get-FileHash -LiteralPath "$PSScriptRoot\..\scripts\live-observer.mjs").Hash -cne '41B8F3CCACC1816F9B6F01B6C8F72712FD56FE6400CCECA1A7F99916D7CB7D70') {throw 'Unreviewed reader bytes'}
 Write-Host 'PASS Preflight command surface and mode isolation'
 # Load only the pure decision function. No Task Scheduler or live installer calls.
 $rule=$tree.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-TaskChecks'},$true)

@@ -7,7 +7,7 @@ function Assert-ReleasePin($path,$expected) {
 }
 if($Mode -ceq 'Preflight'){
   $observer=Join-Path $PSScriptRoot 'Invoke-ReleasePreflight.ps1'
-  Assert-ReleasePin $observer '1B6C2C3A85B7A7D3B83C57D19A8FCFD7ECD8596D4AB931B9628926119351CB55'
+  Assert-ReleasePin $observer '2CEC535D16673069FD79E45EE3266685D795EA23D6CAFAA65E36E09FC01C7A1C'
   & $observer -Mode Preflight -OwnerAttestation:$OwnerAttestation
   return
 }

@@ -38,6 +38,26 @@ export function currentSources(files,sources,cutoff) {
     } catch { return false; }
   });
 }
+export function inspectArchive(file, row) {
+  const stat=lstatSync(file);
+  requireGate(stat.isFile(),'BACKUP_CHANGED');
+  const sha256=createHash('sha256').update(readFileSync(file)).digest('hex');
+  const sidecars=[];
+  for(const suffix of ['-wal','-shm','-journal']){
+    const sibling=lstatSync(file+suffix,{throwIfNoEntry:false});
+    if(sibling) sidecars.push({suffix,bytes:sibling.size});
+  }
+  const reason=stat.size!==row.bytes?'BACKUP_SIZE':sha256!==row.sha256.toLowerCase()?'BACKUP_HASH':
+    sidecars.length?'BACKUP_SIDECARS':undefined;
+  return {name:row.name,sha256,bytes:stat.size,sidecars,reason};
+}
+export function verifyArchive(file,row,readIntegrity) {
+  const before=inspectArchive(file,row);
+  if(before.reason) return before;
+  readIntegrity(file);
+  const after=inspectArchive(file,row);
+  return after.reason ? after : {...after,integrity:'ok'};
+}
 function backups(dir, files, api) {
   const folder = join(dir,'online');
   requireGate(!existsSync(join(folder,'NOT-VERIFIED.txt')), 'BACKUP_REJECTED');
@@ -47,23 +67,21 @@ function backups(dir, files, api) {
   for (const row of rows) {
     try {
     const file = join(folder,row.file);
-    requireGate(statSync(file).size === row.bytes && !existsSync(file+'-wal') &&
-      !existsSync(file+'-shm') && !existsSync(file+'-journal'), 'BACKUP_CHANGED');
-    const digest = createHash('sha256').update(readFileSync(file)).digest('hex');
-    requireGate(digest === row.sha256.toLowerCase(),'BACKUP_HASH');
-    const db = open(file,true);
-    try {
-      requireGate(db.prepare('PRAGMA integrity_check').get()?.integrity_check === 'ok' &&
-        db.prepare('PRAGMA foreign_key_check').all().length === 0,'BACKUP_INTEGRITY');
-    } finally { db.close(); }
-    results.push({name:row.name,sha256:digest,integrity:'ok'});
+    results.push(verifyArchive(file,row,path=>{
+      const db = open(path,true);
+      try {
+        requireGate(db.prepare('PRAGMA integrity_check').get()?.integrity_check === 'ok' &&
+          db.prepare('PRAGMA foreign_key_check').all().length === 0,'BACKUP_INTEGRITY');
+      } finally { db.close(); }
+    }));
     } catch(e) {
       results.push({name:row.name,reason:/^BACKUP_[A-Z_]+$/.test(e.message)?e.message:'BACKUP_READ_FAILED'});
     }
   }
-  if(results.some(r=>r.reason)) return {status:results.some(r=>r.reason && r.reason!=='BACKUP_READ_FAILED')?'FAIL':'NOT VERIFIED',
-    reason:results.filter(r=>r.reason).map(r=>r.name+' '+r.reason).join(', '),results};
   const path = join(dir,'live-preflight.json');
+  if(results.some(r=>r.reason)) return {status:results.some(r=>r.reason && r.reason!=='BACKUP_READ_FAILED')?'FAIL':'NOT VERIFIED',
+    reason:results.filter(r=>r.reason).map(r=>r.name+' '+r.reason).join(', '),results,
+    pairedRestore:existsSync(path)?'NOT VERIFIED':'NO_PAIRED_RESTORE_RECEIPT'};
   if (!existsSync(path)) return {status:'NOT VERIFIED',reason:'NO_PAIRED_RESTORE_RECEIPT',results};
   const proof = json(path);
   try { checkReceipt(rows,proof); } catch { return {status:'FAIL',reason:'RESTORE_PROOF',results}; }
@@ -75,6 +93,12 @@ function backups(dir, files, api) {
   return {status:current?'PASS':'NOT VERIFIED',reason:current?'PAIRED_RESTORE':'STALE_OR_OTHER_RELEASE',results};
 }
 
+export function unboundProvider(evidence,hash,release,now=Date.now()) {
+  const observed=Date.parse(evidence?.observedAt);
+  return {status:'NOT VERIFIED',reason:'PROVIDER_PROOF_MISSING',sha256:hash,
+    revisionMatches:evidence?.revision===release && !!release,
+    timeWithinWindow:Number.isFinite(observed) && observed<=now && now-observed<300000};
+}
 export async function collect(out,name,read) {
   let value;
   try {
@@ -216,7 +240,7 @@ async function observe() {
       requireGate(proof.candidate===api.release && proof.installer==='1E4014341547F66184F4FCA7566E60AFE58C7AE4927AF4395D0D68443C1F641B','PROVIDER_BINDING');
       requireGate(proof.providerSha256===hash,'PROVIDER_HASH');
     } else {
-      requireGate(existsSync(join(dir,'provider-readback.json')),'PROVIDER_PROOF_MISSING');
+      if(!existsSync(join(dir,'provider-readback.json'))) return unboundProvider(evidence,hash,api?.release);
       const receipt=json(join(dir,'provider-readback.json'));
       requireGate(receipt.written===true && receipt.coverageComplete===true &&
         receipt.observedAt===evidence.observedAt && receipt.path===file &&

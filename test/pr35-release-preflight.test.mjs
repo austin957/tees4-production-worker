@@ -330,10 +330,14 @@ test('legacy preflight rejects fewer than 140 readbacks, duplicates, and contrad
 
 test('five-database backup and restore verifies the paired legacy Shopify receipts throughout', async t => {
   const f = legacyFixture(t);
+  f.worker.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0');
+  f.worker.exec('PRAGMA user_version=12');
   f.artwork.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0');
   f.editEvent(f.artwork, 5, { backupSha256: '3'.repeat(64) });
   const destination = join(f.directory, 'backup');
   const result = await checkDatabases(f.files, destination, f.evidence);
+  assert.equal(result.checks.worker.userVersion, 12);
+  assert.deepEqual(fs.readdirSync(destination).sort(), result.receipts.map(r=>r.file).sort());
   assert.equal(result.ok, true);
   assert.equal(result.checks.worker.blockers.unsettledShopify, 0);
   assert.equal(result.checks.artworkWorker.blockers.unsettledShopify, 0);

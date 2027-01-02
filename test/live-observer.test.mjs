@@ -73,3 +73,37 @@ test('backup comparison requires every primary path even if both receipt and inp
     assert.equal(currentSources(files,files,cutoff),false);
   } finally {rmSync(dir,{recursive:true,force:true});}
 });
+
+import {createHash} from 'node:crypto';
+import {inspectArchive,verifyArchive,unboundProvider} from '../scripts/live-observer.mjs';
+test('unchanged primary with zero WAL and shared memory remains held, distinct from hash or length failure',()=>{
+  const dir=mkdtempSync(join(tmpdir(),'release-sidecars-'));
+  try {
+    const file=join(dir,'worker.sqlite');
+    const row={name:'worker',bytes:3,sha256:createHash('sha256').update('abc').digest('hex')};
+    writeFileSync(file,'abc');
+    assert.equal(inspectArchive(file,row).reason,undefined);
+    assert.equal(verifyArchive(file,row,()=>writeFileSync(file,'xyz')).reason,'BACKUP_HASH');
+    writeFileSync(file,'abc');
+    assert.equal(verifyArchive(file,row,()=>writeFileSync(file+'-wal','')).reason,'BACKUP_SIDECARS');
+    assert.equal(verifyArchive(file,row,()=>assert.fail('sidecar present')).reason,'BACKUP_SIDECARS');
+    writeFileSync(file+'-shm',Buffer.alloc(32768));
+    const actual=inspectArchive(file,row);
+    assert.equal(actual.reason,'BACKUP_SIDECARS');
+    assert.equal(actual.sha256,row.sha256);
+    assert.deepEqual(actual.sidecars,[{suffix:'-wal',bytes:0},{suffix:'-shm',bytes:32768}]);
+    writeFileSync(file,'xyz');
+    assert.equal(inspectArchive(file,row).reason,'BACKUP_HASH');
+    writeFileSync(file,'x');
+    assert.equal(inspectArchive(file,row).reason,'BACKUP_SIZE');
+  }finally{rmSync(dir,{recursive:true,force:true});}
+});
+test('unbound provider data never passes even when fresh, and reports stale or wrong release independently',()=>{
+  const value={observedAt:new Date(0).toISOString(),revision:'old'};
+  for(const age of [-1,0,299999,300000]){
+    const r=unboundProvider(value,'hash','old',age);
+    assert.equal(r.status,'NOT VERIFIED');
+    assert.equal(r.timeWithinWindow,age>=0 && age<300000);
+  }
+  assert.equal(unboundProvider(value,'hash','new',0).revisionMatches,false);
+});
